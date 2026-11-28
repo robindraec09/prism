@@ -1,0 +1,116 @@
+# Design note: driver interface in `@prismtest/core`
+
+| | |
+| --- | --- |
+| Task | P0-03 |
+| Requirements | CORE-1 (types for CORE-2, CORE-3, CORE-4, CORE-5, CORE-9 used by later tasks) |
+| Protocol version | 1.0.0 ([`protocol.md`](./protocol.md), [`protocol.schema.json`](./protocol.schema.json)) |
+| Status | Draft, for review |
+| Code | `packages/core/src/driver/*.ts`, exported from `packages/core/src/index.ts` |
+
+## 1. What this is
+
+The TypeScript contract every UI driver implements: web (CDP, BiDi), Android, iOS and cloud. Core builds the user-facing API (`by.*`, auto-wait, `expect`, `launch()`) on top of it. Tests never call it directly.
+
+```ts
+import type { Driver, DriverSession } from '@prismtest/core';
+
+declare const driver: Driver<{ executablePath?: string }>;
+
+const session: DriverSession = await driver.launch({ headless: true });
+const snapshot = await session.tree({ settle: { maxWaitMs: 200, quietMs: 50 } });
+await session.tap(
+  { node: { snapshotId: snapshot.snapshotId, nodeId: 'n5' } },
+  { checks: { visible: true, enabled: true, onScreen: true, unobscured: true, stableMs: 0 } },
+);
+const shot = await session.screenshot();
+await session.close();
+```
+
+| File | Holds |
+| --- | --- |
+| `open-string.ts` | `OpenString<Known>` |
+| `geometry.ts` | `Point`, `Rect`, `Insets`, `Rotation`, `Orientation`, `ScreenInfo` |
+| `tree.ts` | Roles, platforms, context IDs, `UiNode`/`UiNodeBase`/`MatchedNode`, `UiSnapshot`, `Idle`, `Settle`, `NodeRef`, `NodeFingerprint`, `NodeMatch`, `Ancestor`, `FindResult` |
+| `locator.ts` | Locator AST (`Locator`, `ResolvedLocator`, one type per kind), `TextMatch`, `LocatorFilter` |
+| `actions.ts` | `CallOptions`, `Target`, `Checks`, `ActionOptions`, `ActionResult`, `ActedOn`, typing, swipe, scroll, drag, pinch, keys, hit test |
+| `screenshot.ts` | `ScreenshotOptions`, `Screenshot` |
+| `errors.ts` | Error codes, `not-interactable` reasons, `PrismError`, `WireError`, `defaultRetryable` |
+| `capabilities.ts` | Capability names |
+| `driver.ts` | `Driver`, `DriverSession`, `DriverLaunchOptions`, `SessionInfo`, `DeviceInfo`, `AppSpec`, `TreeOptions`, `FindOptions`, `WaitForIdleOptions` |
+| `wire.ts` | `PROTOCOL_VERSION`, envelope types (`WireRequest`, `WireResponse`, `WireEvent`, frames), `hello`/`/version`/`/v1/health` bodies, `WireScreenshot` |
+
+## 2. Rules the types follow
+
+1. **Same names as the wire.** Node, snapshot, locator, target, checks, result and error fields have the protocol's names and meanings, so the Android and iOS host drivers can pass agent JSON through with no mapping, and the web driver produces the same shapes (protocol.md §4.5). Type names get a prefix only where the wire name would clash or be vague: `UiNode` (not `Node`, which clashes with the DOM), `UiSnapshot`, `ScreenInfo`, `NodeMatch`, `WireError`.
+2. **Open strings for what core receives, closed unions for what core sends.** Node and snapshot roles, platforms, orientation, received image format, error codes, reasons, capabilities, type method and event source are `OpenString<Known…>`: autocompletion for the 1.0 values, but any string compiles, so code must handle values from newer peers (protocol.md §5.2 rule 3). Values core sends are closed, so a typo fails to compile; sending unknown values gives `invalid-request` anyway (§5.2 rule 2). That includes locator fields (`RoleLocator.role` is `KnownRole`, `NativeLocator.engine` is `KnownNativeEngine`) as well as `TypeMode`, `Direction`, `NamedKey`, `webContent`, screenshot `format` and regex `flags`. `Rotation` is a closed numeric set in the schema and stays closed. `ProtocolVersion` is `` `${bigint}.${bigint}` ``, so `'1.0'` fits and `'1.0.0'` does not; `toWireVersion()` converts `PROTOCOL_VERSION` (`1.0.0`) to `1.0`.
+3. **Known values are runtime constants.** `KNOWN_ROLES`, `KNOWN_PLATFORMS`, `KNOWN_ORIENTATIONS`, `KNOWN_IMAGE_FORMATS`, `KNOWN_EVENT_SOURCES`, `KNOWN_NATIVE_ENGINES`, `KNOWN_ERROR_CODES`, `NOT_INTERACTABLE_REASONS` (in §9.2 precedence order) and `KNOWN_CAPABILITIES` are `as const` arrays; the `Known…` types derive from them. A unit test compares every one of them that has a schema counterpart with the `Known…` enum in `protocol.schema.json` and checks the schema `$id` against `PROTOCOL_VERSION`. The §12.2 and §12.3 examples are embedded verbatim, typed, and compared with the JSON blocks in protocol.md. So the TypeScript, the schema and the examples cannot drift silently. `KNOWN_CAPABILITIES` has no schema counterpart yet (§6).
+4. **Readonly data.** Every field is `readonly` and every array `readonly T[]`. Snapshots and results are values; nothing in core mutates them.
+5. **Members are readonly function properties, not methods.** `DriverSession` and `Driver` declare `readonly tap: (target: Target, options?: ActionOptions) => Promise<ActionResult>` rather than `tap(...)`. Under `strictFunctionTypes`, method parameters are checked bivariantly, so a driver could implement `tap(target: NodeTarget)` and still typecheck while failing at runtime on locator or point targets. Property signatures are checked contravariantly, and a type test proves a narrowed implementation is rejected.
+6. **Exclusive shapes are types, not comments.** `Target` is node | locator | point with `?: never` on the others; `TextMatch` is text | regex; `PlatformLocator` needs at least one branch; `and`/`or` need at least one operand. These mirror the schema's `oneOf`/`anyOf`/`minItems`.
+7. **Locators are data.** `Locator` is the full AST of protocol.md §3.1, including `platform` overrides at any depth. `ResolvedLocator` is the same AST with no `platform` node anywhere; it is the only locator type a driver receives, because core picks the branch by context (§3.2). `isResolvedLocator()` checks this at runtime.
+8. **Errors carry codes.** Every driver method rejects with `PrismError`: `code` (open), `message` (what was tried, what was found, what to do next), `retryable`, `reason` (from the options, else lifted from `details.reason`), `details`, optional `cause`. `PrismError.fromWire()` keeps the agent's `retryable` flag; `toJSON()` writes `reason` into `details.reason`, so `fromWire(err.toJSON())` round-trips. `defaultRetryable(code, { reason, cmd })` encodes the §6.3 table for errors a host driver raises itself; `timeout` is retryable only for `STATELESS_COMMANDS` (`tree.get`, `element.find`, `element.hitTest`, `screen.screenshot`, `device.info`, `alert.get`, `keyboard.state`, `idle.wait`), which are exported so every driver shares one list. `isPrismError()` also accepts a `PrismError` from a second copy of the package (ESM + CommonJS, P0-16), where `instanceof` fails.
+
+## 3. Mapping to the wire protocol
+
+| Host side (`DriverSession`) | Wire (agent drivers) | Differences |
+| --- | --- | --- |
+| `Driver.launch(options)` | `GET /version`, `hello`, `session.start`, `device.info` | One call. Agent start, port forwarding, token and version negotiation are the driver's job. `options.app` is `session.start.app`. Driver-specific options come through `Driver<TOptions>` |
+| `session.info: SessionInfo` | `hello` result + `session.start` result + `device.info` | `device.serial` / `udid` filled by the host (§7.1); `protocol` is the selected `MAJOR.MINOR`. Web drivers fill `DeviceInfo` without an agent: `platform: 'web'`, `osVersion` = host OS and version, `model` = emulated device descriptor or `desktop`, `emulator: false`, `screen` = viewport (CSS px, `scale` = `devicePixelRatio`), and `browser: { name, version }` |
+| `session.capabilities: ReadonlySet<Capability>` | `hello.capabilities[]` | A set, for `has()`. Web drivers advertise the capabilities that apply to them |
+| `tree(options)` → `UiSnapshot` | `tree.get` → `Snapshot` | `delivery` and `since` are not exposed: the driver may fetch large trees as artifacts and apply diffs (phase 3), but always returns a full snapshot |
+| `find?(locator, options)` → `FindResult` | `element.find` | Optional; see §4 |
+| `tap(target, options)` → `ActionResult` | `action.tap` | `offset`, `checks`, `settle` are the wire params. `match` (`ActionMatch`) always has `ancestors` (§10.1) |
+| `type?(target \| undefined, text, options)` → `TypeResult` | `action.type` | `undefined` target = focused element; `method` reported |
+| `doubleTap?` | `action.doubleTap` | Same params as `tap` (`ActionOptions`, with `offset`) |
+| `longPress?`, `clear?`, `setValue?` | `action.longPress`, `action.clear`, `action.setValue` | `ElementActionOptions`: `checks` and `settle`, no `offset`, because the §7.1 table defines none for them (see §6) |
+| `hover?(target, options)` | — | Web only (CDP `Input.dispatchMouseEvent` move, BiDi `input.performActions` pointer move); no agent command. Same `ActionOptions` and one-shot checks as `tap` |
+| `swipe?(target \| undefined, options)` | `action.swipe` | A point target is the wire `from` |
+| `scroll?`, `scrollIntoView?`, `drag?`, `pinch?`, `pressKey?`, `back?`, `home?`, `hitTest?` | `action.scroll`, `element.scrollIntoView`, `action.drag`, `action.pinch`, `action.pressKey`, `action.back`, `action.home`, `element.hitTest` | Same params. `back?` on web goes back in history |
+| `waitForIdle?(options)` → `Idle` | `idle.wait` | |
+| `screenshot(options)` → `Screenshot` | `screen.screenshot` → `Screenshot` (wire) | `data` is decoded bytes (`Uint8Array`), never base64 or an artifact ID; `WireScreenshot` is the wire form |
+| `navigate?(url)` | — | Web only (CDP `Page.navigate`, BiDi `browsingContext.navigate`); no agent command |
+| `close()` | `session.stop`, then agent shutdown / forward removal | Idempotent |
+| Rejection `PrismError` | Response `error` | `PrismError.fromWire(error)`; transport failures become host-synthesised codes (`agent-crashed`, `timeout`) |
+| `CallOptions.timeoutMs` | Envelope `timeoutMs` | Per-call budget, not the auto-wait timeout. Moved to the envelope; never sent in `params` |
+| `CallOptions.signal` | — | Host only; never sent. Aborting rejects with `cancelled` |
+
+**Building `params`.** Every options type extends `CallOptions`. Agent drivers MUST strip `timeoutMs` and `signal` before using the remaining fields as the command's `params`: `timeoutMs` goes into the envelope, and `signal` is not serialisable. Agents ignore unknown parameter names (§5.2 rule 1), so a leak would not fail loudly. That makes it a driver-side rule, tested in each driver.
+
+**Concurrency and closing.** Core may call a session from more than one async task (for example a test step and a failure-dump hook). The contract is:
+
+1. A driver **serialises calls per session**. A call made while another runs waits for it, and the wait counts against its own `timeoutMs`. This mirrors the agent's single executor (§4.2) and also applies to web drivers.
+2. A driver **handles `busy` itself**. On `busy` it polls `GET /v1/health` until `running` is null, then retries the command, all within the call's `timeoutMs` (§6.3 host guidance). `busy` never reaches core; if the budget runs out, the call rejects with `timeout`.
+3. **`close()` cancels in-flight work.** Calls running or queued when `close()` is called reject with `cancelled`; agent drivers send `session.stop`, which marks the running command `cancelled` (§4.2). Calls made after `close()` reject with `session-not-found`. `close()` resolves once the session is released; a second call is a no-op.
+
+Envelope fields (`v`, `id`, `session`, `timing`) never reach core: they stay inside the host driver. `timing.implicitWaitMs` should surface as a warning in the report (principle 5); how drivers report warnings is part of the runner/reporter work (P0-07). `wire.ts` exports the envelope types so the Android and iOS host drivers share one definition instead of two.
+
+## 4. Required and optional members
+
+Required members are what phase 0 needs from every driver: `info`, `capabilities`, `tree`, `tap`, `screenshot`, `close`. That matches the protocol's phase-0 commands (`hello`, `session.*`, `device.info`, `tree.get`, `action.tap` with `checks` and `settle`, `screen.screenshot`).
+
+Everything else is optional, because agents add it in phase 1 or a platform cannot do it (`back` on iOS, `pinch` without `action.pinch`, `hover` and `navigate` on native). Core's rule:
+
+- **Missing method:** fall back if a fallback exists (`find` → `tree` + host-side matching, §3.2; `scroll { until }` → host loop), else fail with `unsupported` naming the feature and the driver.
+- **Present but `unsupported` for this input:** same fallback (for example an agent's `find` for a regex outside the portable subset, or `css` in a native context).
+
+Optional methods (not one `execute(cmd, params)` entry point) keep each call typed and let a driver declare exactly what it implements.
+
+## 5. Deliberately not in this task
+
+| Not here | Where |
+| --- | --- |
+| Locator engine: `by.*` builders, platform branch selection, matching on a snapshot, text normalisation, innermost rule, XPath projection | P0-04 |
+| Auto-wait and retrying `expect`: retry loop, back-off, `stableMs` choice, `scrollIntoView` on `off-screen`, timeouts per action | P0-05 |
+| User-facing `launch()` (CORE-1): config schema, choosing a driver for `browser` / `android` / `ios` / `cloud`, driver registration | Not yet a roadmap task; proposed as a follow-up (it needs P0-04/P0-05 to be useful and the plugin API for driver registration, RUN-6) |
+| Hybrid contexts: `context.list`, WebView attach, `webview(name)`, automatic context switching (HYB-1..3) | Phase 1. `FindOptions` has no `context` option yet on purpose |
+| App lifecycle (CORE-8), device controls (CORE-7), screen recording (CORE-9), `select` composite, alerts, keyboard state | Phase 1, as optional members in a minor change to this interface |
+| Events (`app.crashed`, `alert.appeared`, …) | Phase 1 |
+| Wire transport (HTTP client, auth token, gzip, artifact download, `busy` polling) | Android and iOS host drivers; a shared transport may move into core later if both need the same code |
+
+## 6. Open points for review
+
+1. **Swipe/scroll direction.** protocol.md §7.1 does not say whether `direction: "up"` means the finger moves up or the content scrolls up. `Direction` documents the gap; it should be settled in the protocol before phase-1 drivers implement swipes (candidate for P0-02a).
+2. **Capability list.** The protocol names capabilities in several places but has no normative list. `KNOWN_CAPABILITIES` collects them; `locator.native.nspredicate` and `locator.native.classchain` follow the pattern of `locator.native.uiautomator` and are marked **provisional** in their TSDoc until P0-02a confirms them. Adding a list (and these names) to protocol.md and the schema would let the sync test cover capabilities too.
+3. **`offset` on `longPress`, `clear` and `setValue`.** The §7.1 command table gives these no `offset`, but `protocol.schema.json` allows `offset` (and `checks`/`settle`) for every command matching `action.(tap|doubleTap|longPress|clear|setValue)`. The types follow the table (no `offset`) and keep `checks`/`settle` as in the schema. P0-02a should align the two; adding `offset` later is a minor, non-breaking change here.
+4. **`password` invariant** (`text`/`value` null) is documented, not enforced by the type, because drivers build nodes from a computed boolean and a discriminated union would force branching everywhere. Conformance fixtures (§14 Q13) should check it.
