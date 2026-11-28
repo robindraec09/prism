@@ -27,6 +27,7 @@ export {
 export {
   createLineMasker,
   generateToken,
+  MAX_MASKER_CARRY,
   launchAgent,
   waitForReady,
   type LaunchOptions,

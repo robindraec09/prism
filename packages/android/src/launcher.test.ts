@@ -45,4 +45,27 @@ describe('createLineMasker', () => {
     expect(lines).toEqual(['arg -e prismToken *** done', 'next line ***']);
     expect(lines.join('\n')).not.toContain('SECR');
   });
+
+  it('bounds the carry-over for output without newlines and still masks across the cut', () => {
+    const secret = 'S'.repeat(40);
+    const lines: string[] = [];
+    const m = createLineMasker([secret], (l) => lines.push(l), 100);
+    // 95 filler characters, then a secret split over two chunks so it crosses the 100-char cap.
+    m.push('x'.repeat(95) + secret.slice(0, 20));
+    m.push(secret.slice(20) + 'y'.repeat(200));
+    m.flush();
+    const all = lines.join('');
+    expect(all).not.toContain('SSSSS');
+    expect(all).toBe('x'.repeat(95) + '***' + 'y'.repeat(200));
+    expect(lines.length).toBeLessThan(10);
+    for (const l of lines.slice(0, -1)) expect(l.length).toBeLessThan(200);
+  });
+
+  it('keeps memory bounded for a long stream without newlines', () => {
+    let emitted = 0;
+    const m = createLineMasker(['TOKEN'], (l) => (emitted += l.length));
+    for (let i = 0; i < 100; i++) m.push('a'.repeat(10_000));
+    m.flush();
+    expect(emitted).toBe(1_000_000);
+  });
 });

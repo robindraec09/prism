@@ -88,6 +88,9 @@ export function waitForReady(
   });
 }
 
+/** Longest partial line {@link createLineMasker} buffers before emitting it (64 KiB of text). */
+export const MAX_MASKER_CARRY = 64 * 1024;
+
 /**
  * Splits a byte stream into lines and masks secrets per whole line, carrying partial lines over
  * between chunks so a secret split across two chunks is still masked.
@@ -102,7 +105,11 @@ export function waitForReady(
 export function createLineMasker(
   secrets: readonly string[],
   onLine: (line: string) => void,
+  maxCarry = MAX_MASKER_CARRY,
 ): { push(chunk: Buffer | string): void; flush(): void } {
+  // Keep fewer characters than the longest secret, so the kept tail can never hold a whole secret
+  // and no secret can straddle what was emitted and what is kept.
+  const keep = Math.max(0, ...secrets.map((s) => s.length - 1));
   let carry = '';
   return {
     push(chunk) {
@@ -111,6 +118,12 @@ export function createLineMasker(
       while ((nl = carry.indexOf('\n')) >= 0) {
         onLine(maskSecrets(carry.slice(0, nl).replace(/\r$/, ''), secrets));
         carry = carry.slice(nl + 1);
+      }
+      if (carry.length > maxCarry) {
+        // A stream without newlines must not grow without bound: emit the masked text so far.
+        const masked = maskSecrets(carry, secrets);
+        onLine(masked.slice(0, masked.length - keep));
+        carry = masked.slice(masked.length - keep);
       }
     },
     flush() {

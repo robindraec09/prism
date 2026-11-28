@@ -13,6 +13,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * The agent's HTTP/1.1 server (protocol.md 4.1, 11), on `java.net.ServerSocket` with no
@@ -39,12 +40,27 @@ class AgentServer(
     private val connections = Executors.newCachedThreadPool { r -> Thread(r, "prism-http").apply { isDaemon = true } }
     private val slots = Semaphore(MAX_CONNECTIONS)
 
-    /** Connections that have not yet sent an authorised request, oldest first. */
-    private val pending = ConcurrentLinkedDeque<Socket>()
+    /**
+     * One accepted connection. [state] moves once, by compare-and-set, from [PENDING] to either
+     * [AUTHORISED] (first authorised request) or [EVICTED] (dropped to free a slot), so eviction
+     * and authorisation can never both win.
+     */
+    private class Conn(val socket: Socket) {
+        val state = AtomicInteger(PENDING)
+    }
+
+    /** Connections that may still be pending (not yet authorised), oldest first. */
+    private val pending = ConcurrentLinkedDeque<Conn>()
     private val stopped = CountDownLatch(1)
     private val stopping = AtomicBoolean(false)
 
     @Volatile private var server: ServerSocket? = null
+
+    /** Accepted sockets so far (tests poll it instead of sleeping). */
+    internal val acceptedCount = AtomicInteger(0)
+
+    /** Connections whose handler has not finished yet, including any final response write. */
+    internal fun openConnections(): Int = MAX_CONNECTIONS - slots.availablePermits()
 
     @Volatile private var lastRequestMs = System.currentTimeMillis()
 
@@ -110,38 +126,53 @@ class AgentServer(
                 continue
             }
             guarded("connection setup") { admit(socket) }
+            acceptedCount.incrementAndGet()
         }
     }
 
     private fun admit(socket: Socket) {
         if (!slots.tryAcquire()) {
             // All slots busy: evict the oldest connection that never authorised, then retry briefly.
-            pending.pollFirst()?.let { closeQuietly(it) }
+            while (true) {
+                val victim = pending.pollFirst() ?: break
+                if (victim.state.compareAndSet(PENDING, EVICTED)) {
+                    closeQuietly(victim.socket)
+                    break
+                }
+            }
             if (!slots.tryAcquire(200, TimeUnit.MILLISECONDS)) {
                 closeQuietly(socket)
                 return
             }
         }
-        pending.addLast(socket)
+        val conn = Conn(socket)
+        pending.addLast(conn)
         try {
             connections.execute {
                 try {
-                    guarded("connection") { serve(socket) }
+                    serve(conn)
+                } catch (e: IOException) {
+                    // An evicted socket fails in getInputStream/setSoTimeout/read: that is expected
+                    // and must stay quiet, or a flooding app could spam logcat.
+                    if (conn.state.get() != EVICTED && !stopping.get()) log.warn("Prism agent connection failed", e)
+                } catch (t: Throwable) {
+                    if (!stopping.get()) log.warn("Prism agent connection failed", t)
                 } finally {
-                    pending.remove(socket)
+                    pending.remove(conn)
                     closeQuietly(socket)
                     slots.release()
                 }
             }
         } catch (t: Throwable) {
-            pending.remove(socket)
+            pending.remove(conn)
             closeQuietly(socket)
             slots.release()
             throw t
         }
     }
 
-    private fun serve(s: Socket) {
+    private fun serve(conn: Conn) {
+        val s = conn.socket
         s.tcpNoDelay = true
         val input = BufferedInputStream(s.getInputStream())
         val output = BufferedOutputStream(s.getOutputStream())
@@ -162,8 +193,10 @@ class AgentServer(
                 return
             }
             if (!authorised) {
+                // Lost the race against eviction: the socket is already closed, so just stop.
+                if (!conn.state.compareAndSet(PENDING, AUTHORISED)) return
                 authorised = true
-                pending.remove(s)
+                pending.remove(conn)
             }
             lastRequestMs = System.currentTimeMillis()
             s.soTimeout = headerTimeoutMs
@@ -221,6 +254,9 @@ class AgentServer(
     companion object {
         private val EMPTY = ByteArray(0)
         const val MAX_CONNECTIONS = 8
+        private const val PENDING = 0
+        private const val AUTHORISED = 1
+        private const val EVICTED = 2
 
         /** Time an unauthorised connection gets to send its request line and headers, and any body. */
         const val HEADER_TIMEOUT_MS = 5_000

@@ -9,6 +9,8 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.Socket
 import java.net.SocketException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /** Real sockets on the JVM: exercises section 11 checks and keep-alive end to end. */
@@ -113,17 +115,21 @@ class AgentServerTest {
     @Test
     fun survivesAHostThatDisconnectsMidCommand() {
         raw(post("""{"v":"1.0","id":"a","cmd":"session.start","params":{}}"""))
-        device.tapDelayMs = 300
         val tap = """{"v":"1.0","id":"b","cmd":"action.tap","session":"k7q2xm4p.sess-1","params":{"target":{"point":{"x":1,"y":1}}}}"""
         repeat(3) {
+            val gate = CountDownLatch(1)
+            device.tapStarted = CountDownLatch(1)
+            device.tapGate = gate
             val s = Socket("127.0.0.1", port)
             s.setSoLinger(true, 0) // close with RST, so the agent's write fails
             s.getOutputStream().write(post(tap).toByteArray())
             s.getOutputStream().flush()
-            Thread.sleep(50)
-            s.close()
+            assertTrue("tap started", device.tapStarted.await(5, TimeUnit.SECONDS))
+            s.close() // the host vanishes while the command runs
+            gate.countDown() // now the agent finishes the tap and writes to a reset socket
+            waitUntil("connection handler finished") { server.openConnections() == 0 }
         }
-        Thread.sleep(1500)
+        device.tapGate = null
         val h = health()
         assertTrue(h, h.startsWith("HTTP/1.1 200") && h.contains("\"running\":null"))
     }
@@ -131,7 +137,7 @@ class AgentServerTest {
     @Test
     fun idleUnauthorisedConnectionsCannotLockTheHostOut() {
         val idle = (1..AgentServer.MAX_CONNECTIONS + 2).map { Socket("127.0.0.1", port) }
-        Thread.sleep(100)
+        waitUntil("all idle sockets accepted") { server.acceptedCount.get() == idle.size }
         val h = health() // must evict an idle connection rather than wait for its timeout
         assertTrue(h, h.startsWith("HTTP/1.1 200"))
         idle.forEach { it.close() }

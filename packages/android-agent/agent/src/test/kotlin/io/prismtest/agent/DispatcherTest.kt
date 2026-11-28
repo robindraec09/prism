@@ -5,6 +5,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class DispatcherTest {
     private fun dispatcher(device: FakeDevice = loginScreen()) = Dispatcher(device, "k7q2xm4p", SilentLog())
@@ -139,12 +141,13 @@ class DispatcherTest {
 
     @Test
     fun secondCommandWhileBusyGetsBusyAndSlowCommandTimesOut() {
-        val device = loginScreen().apply { tapDelayMs = 600 }
+        val gate = CountDownLatch(1)
+        val device = loginScreen().apply { tapGate = gate }
         val d = dispatcher(device)
         val s = d.call("session.start")["result"].obj()["session"] as String
         val tap = mapOf("target" to mapOf("point" to mapOf("x" to 10, "y" to 10)))
         val first = CompletableFuture.supplyAsync { d.call("action.tap", tap, session = s, extra = mapOf("timeoutMs" to 250)) }
-        Thread.sleep(100)
+        assertTrue("tap started", device.tapStarted.await(5, TimeUnit.SECONDS))
         val second = d.call("tree.get", session = s)
         assertEquals("busy", second.errorCode())
         assertEquals(true, second["error"].obj()["retryable"])
@@ -152,9 +155,9 @@ class DispatcherTest {
         val r = first.get()
         assertEquals("timeout", r.errorCode())
         assertEquals(false, r["error"].obj()["retryable"]) // actions may already have happened
-        assertEquals("action.tap", d.healthBody()["running"].obj()["cmd"])
-        Thread.sleep(700)
-        assertEquals(null, d.healthBody()["running"])
+        assertEquals("action.tap", d.healthBody()["running"].obj()["cmd"]) // still on the executor
+        gate.countDown()
+        waitUntil("executor free") { d.healthBody()["running"] == null }
     }
 
     @Test
@@ -176,13 +179,15 @@ class DispatcherTest {
 
     @Test
     fun commandStillRunningWhenItsSessionStopsAnswersCancelled() {
-        val device = loginScreen().apply { tapDelayMs = 300 }
+        val gate = CountDownLatch(1)
+        val device = loginScreen().apply { tapGate = gate }
         val d = dispatcher(device)
         val s = d.call("session.start")["result"].obj()["session"] as String
         val tap = mapOf("target" to mapOf("point" to mapOf("x" to 10, "y" to 10)))
         val running = CompletableFuture.supplyAsync { d.call("action.tap", tap, session = s) }
-        Thread.sleep(100)
+        assertTrue("tap started", device.tapStarted.await(5, TimeUnit.SECONDS))
         assertEquals(true, d.call("session.stop", session = s)["ok"]) // never waits for the executor
+        gate.countDown()
         val r = running.get()
         assertEquals("cancelled", r.errorCode())
         assertEquals(false, r["error"].obj()["retryable"])

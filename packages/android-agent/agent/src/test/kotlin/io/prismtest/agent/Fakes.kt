@@ -1,5 +1,18 @@
 package io.prismtest.agent
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/** Polls [condition] until it holds or [timeoutMs] passes; fails the test on timeout. */
+fun waitUntil(what: String, timeoutMs: Long = 5000, condition: () -> Boolean) {
+    val deadline = System.nanoTime() + timeoutMs * 1_000_000
+    while (!condition()) {
+        if (System.nanoTime() > deadline) throw AssertionError("Timed out after $timeoutMs ms waiting for: $what")
+        Thread.onSpinWait()
+        Thread.yield()
+    }
+}
+
 data class FakeNode(
     override val className: String? = "android.view.View",
     override val packageName: String? = "com.example.shop",
@@ -54,7 +67,11 @@ class FakeDevice(
 ) : DeviceBackend {
     val taps = mutableListOf<Triple<Float, Float, Long>>()
     var idleResult = true
-    var tapDelayMs = 0L
+    /** Counted down when a tap starts. Replace it before each tap you want to observe. */
+    @Volatile var tapStarted = CountDownLatch(1)
+
+    /** When set, a tap blocks until this latch opens (at most 10 s): a deterministic slow device. */
+    @Volatile var tapGate: CountDownLatch? = null
     var changeDuringCapture = false
     private var uptime = 1000L
     private var lastChange = 0L
@@ -76,7 +93,8 @@ class FakeDevice(
     override fun waitForIdle(quietMs: Long, maxWaitMs: Long) = idleResult
 
     override fun tap(xPx: Float, yPx: Float, downMs: Long) {
-        if (tapDelayMs > 0) Thread.sleep(tapDelayMs)
+        tapStarted.countDown()
+        tapGate?.await(10, TimeUnit.SECONDS)
         taps.add(Triple(xPx, yPx, downMs))
     }
 }
