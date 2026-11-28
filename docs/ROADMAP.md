@@ -21,23 +21,32 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | --- | --- | --- | --- | --- | --- |
 | P0-01 | Monorepo tooling: pnpm workspaces, TypeScript strict, ESLint, Prettier, Vitest, CI on Linux/macOS/Windows | — | core-engineer | — | done |
 | P0-01a | Commit `pnpm-lock.yaml` and switch CI to `pnpm install --frozen-lockfile` with pnpm caching. **Needs a human** (package installs are blocked in the agents' environment) | — | human | P0-01 | todo |
-| P0-02 | Design note: normalised UI tree and versioned host↔agent JSON protocol (`docs/design/protocol.md`) | CORE-2, AND-2, IOS-1 | core-engineer | — | review |
-| P0-02a | Protocol follow-ups from final review: iOS hit test at the tap point (not `isHittable`); clickable/focusable filter in the Android `within` rule; let `checks.within` take a locator or define the refresh rule; settle before reading in-page rects | CORE-5, HYB-2 | core-engineer | P0-02 | todo |
-| P0-03 | Driver interface types in `@prismtest/core` (session, find, actions, screenshot, tree) | CORE-1 | core-engineer | P0-01, P0-02 | todo |
+| P0-02 | Design note: normalised UI tree and versioned host↔agent JSON protocol (`docs/design/protocol.md`) | CORE-2, AND-2, IOS-1 | core-engineer | — | done |
+| P0-02a | Protocol follow-ups from final review: iOS hit test at the tap point (not `isHittable`); clickable/focusable filter in the Android `within` rule; let `checks.within` take a locator or define the refresh rule; settle before reading in-page rects; define swipe/scroll `direction` (finger vs content); add a normative capability list (incl. `locator.native.nspredicate`/`classchain`); resolve the §7.1 table vs schema conflict on `offset` for longPress/clear/setValue | CORE-5, HYB-2 | core-engineer | P0-02 | todo |
+| P0-03 | Driver interface types in `@prismtest/core` (session, find, actions, screenshot, tree) | CORE-1 | core-engineer | P0-01, P0-02 | review |
 | P0-04 | Locator engine v0: `by.role`, `by.text`, `by.testId`, `by.css`, platform overrides, on the normalised tree | CORE-2, CORE-3 | core-engineer | P0-03 | todo |
 | P0-05 | Auto-wait (visible, stable, enabled, unobscured) and retrying `expect` v0. Phase 0 cannot act on `off-screen` (scrollIntoView is phase 1): retry until timeout and say so in the error | CORE-5, CORE-6 | core-engineer | P0-03 | todo |
 | P0-06 | Chromium driver over CDP: launch, navigate, find, click, type, screenshot, headless | WEB-1 | web-driver-engineer | P0-03 | todo |
 | P0-07 | Runner skeleton: `test()`, fixtures, hooks, retries, parallel workers; HTML + JUnit reporters | RUN-1, RUN-3 | core-engineer | P0-01 | todo |
 | P0-08 | CLI skeleton: `prism test`, `prism doctor` | EMU-5 | core-engineer | P0-07 | todo |
-| P0-09 | Spike: Android agent — instrumentation APK that dumps the UI tree and taps by coordinates over ADB | AND-1, AND-2 | android-engineer | P0-02 | todo |
+| P0-09 | Spike: Android agent — instrumentation APK that dumps the UI tree and taps by coordinates over ADB | AND-1, AND-2 | android-engineer | P0-02 | review |
 | P0-10 | Spike: iOS runner — start from an open-source XCTest agent, run on a simulator, dump tree and tap. **Needs a human with macOS + Xcode** | IOS-1, IOS-2 | ios-engineer | P0-02 | todo |
-| P0-11 | Spike: cloud farms — document which providers allow custom on-device agents and which need the Appium/WebDriver adapter (`docs/design/cloud-farms.md`) | CLD-1 | project-manager | — | todo |
-| P0-12 | Spike: load-engine benchmark — Node HTTP client + worker threads against the 5,000 req/s target; write results to `docs/design/load-engine.md` | PERF-5 | perf-engineer | P0-01 | todo |
-| P0-13 | HTTP engine v0: shared request pipeline (methods, headers, JSON bodies, timeouts, metrics hooks) | API-1 | api-engineer | P0-01 | todo |
+| P0-11 | Spike: cloud farms — document which providers allow custom on-device agents and which need the Appium/WebDriver adapter (`docs/design/cloud-farms.md`) | CLD-1 | project-manager | — | review |
+| P0-12 | Spike: load-engine benchmark — Node HTTP client + worker threads against the 5,000 req/s target; write results to `docs/design/load-engine.md` | PERF-5 | perf-engineer | P0-01 | review |
+| P0-13 | HTTP engine v0: shared request pipeline (methods, headers, JSON bodies, timeouts, metrics hooks) | API-1 | api-engineer | P0-01 | review |
 | P0-14 | Docs site skeleton for prism.dev with quick-start placeholders | — | docs-writer | P0-01 | todo |
 | P0-15 | Contributor guide, code of conduct, issue and PR templates polished | — | docs-writer | — | todo |
 | P0-16 | CommonJS build alongside ESM for published packages (`require` export condition). Blocks the first npm publish | PRD runtime | core-engineer | P0-01 | todo |
 | P0-17 | Enforce ≥ 85% unit-test coverage on `core` in CI | PRD quality | core-engineer | P0-01 | todo |
+| P0-18 | User-facing `launch()` from config and a driver registry (CORE-1 entry point) | CORE-1, RUN-6 | core-engineer | P0-03, P0-04, P0-05 | todo |
+| P0-19 | CI job for the Gradle project (`testDebugUnitTest`, `lintDebug`, assemble) and Gradle wrapper validation + `distributionSha256Sum` | AND-1 | android-engineer | P0-09 | todo |
+| P0-20 | Android agent licence (decided 2026-11-29): replace AndroidJUnitRunner (pulls EPL-1.0 junit) with a plain `Instrumentation` subclass in one APK. First patch protocol §4.3 (start command), then the agent and launcher | AND-1 | android-engineer | P0-09 | todo |
+| P0-21 | Run the P0-09 device procedure on an emulator (API 34 and 29) and record results in `docs/design/android-agent.md` §5. **Needs a human** | AND-1, AND-2, AND-3 | human | P0-09 | todo |
+| P0-22 | Re-run the load benchmark on an 8-core machine with the target on a separate host; decide the < 1 ms overhead target. **Needs a human** | PERF-5 | human | P0-12 | todo |
+| P0-23 | Cloud experiment E1: short AWS Device Farm and Google DDP trial running the P0-09 agent (`am instrument`, `adb forward`, hello/tree.get, latency). **Needs a human** for accounts and secrets | CLD-1 | android-engineer | P0-09, P0-11 | todo |
+| P0-24 | HTTP engine follow-ups: form/multipart bodies, cookies, decompression, max body size / discard mode, `query` option must not re-encode a path query | API-1, PERF-5 | api-engineer | P0-13 | todo |
+| P0-25 | API testing layer: auth helpers, retrying assertions, schema validation, `api` fixture and session sharing with UI tests | API-2, API-3, API-4, API-8 | api-engineer | P0-13, P0-03 | todo |
+| P0-26 | `packages/perf` skeleton: move the benchmark histogram in, worker-based engine on `@prismtest/api`, saturation warnings per `docs/design/load-engine.md` | PERF-1, PERF-3, PERF-5 | perf-engineer | P0-12, P0-13 | todo |
 
 ## Backlog for later phases
 
@@ -50,7 +59,10 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 - [x] Create the GitHub repository and push this starter.
 - [x] Merge P0-01 (PR #1).
 - [x] Answer the protocol open questions (recorded in `docs/design/protocol.md` §14).
-- [ ] Open and merge the P0-02 PR.
+- [x] Merge P0-02 (PR #2) and the roadmap update (PR #3).
+- [ ] Open and merge the PRs for P0-03, P0-09, P0-11, P0-12 and P0-13 once CI passes.
+- [x] Decide the Android agent licence approach: replace the runner (P0-20).
+- [ ] Run the Android device procedure (P0-21), the 8-core benchmark (P0-22) and, later, cloud experiment E1 (P0-23).
 - [ ] P0-01a: commit `pnpm-lock.yaml` and switch CI to frozen installs.
 - [ ] Claim the npm organisation `prismtest`.
 - [ ] Register the domain prism.dev (or a fallback such as prismtest.dev).
@@ -64,3 +76,4 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | 2026-11-26 | Roadmap created from the PRD. |
 | 2026-11-27 | P0-01 and P0-02 in review (branches pushed, reviewer approved with nits). Added P0-01a, P0-02a, P0-16, P0-17 and backlog item B-01 from review follow-ups. |
 | 2026-11-27 | P0-01 merged (PR #1). Protocol questions answered by the maintainer. |
+| 2026-11-29 | P0-02 merged (PR #2). P0-03, P0-09, P0-11, P0-12, P0-13 in review (reviewer approved). Added P0-18 to P0-26 from review follow-ups; extended P0-02a. |
