@@ -1,0 +1,420 @@
+# Load engine: benchmark spike (P0-12)
+
+Requirement: PERF-5 (high-concurrency single-machine engine on worker threads). Non-functional
+targets from the PRD: **≥ 5,000 req/s and 5,000 virtual users from one 8-core machine (simple
+HTTP)**, **< 1 ms engine overhead on reported p95**, and **warn when the load machine saturates**.
+
+Status: spike result, input to the phase 0 go/no-go. Harness: [`benchmarks/load-engine/`](../../benchmarks/load-engine/README.md).
+Raw results: `benchmarks/load-engine/results/*.json` (file names carry the UTC date and host).
+
+## TL;DR
+
+- **Throughput and virtual users: go.** One worker thread on **one vCPU** sustained **5,000 req/s
+  with 5,000 keep-alive virtual users** (1 s think time) using **~20 % of that core** (three runs,
+  two hosts). From measured CPU cost (30–37 µs per request), a fully used core does about
+  **27–33k req/s** with `node:http`. Extrapolated (not measured) to 8 cores: roughly 95k–115k
+  req/s at a 50 % CPU budget, ~20× the target.
+- **< 1 ms overhead on p95: NOT met on this hardware in the PRD scenario, under either reading.**
+  With 5,000 VUs and 1 s think time the reported p95 was **1.95–3.40 ms**, against a loopback
+  floor of ~0.05 ms (1 VU: p50 0.051 ms, p95 0.079 ms). A raw-socket reference client that uses the
+  same VU loop and timers showed p95 0.82–1.46 ms in the same scenario, so the tail is mostly
+  generator-side (timers, event-loop batching), i.e. engine overhead, not the target. Corrected
+  (intended-start) latency in the open model is also above 1 ms with the cheap scheduler (p95
+  1.55–1.73 ms). Only service time in the open model (p95 0.35–0.49 ms) and a core-burning spin
+  scheduler (corrected p95 0.11–0.26 ms) were under 1 ms, and neither is the PRD scenario.
+  **This is an open risk for the 8-core re-run**, with candidate fixes below.
+- **Use `node:http`/`node:https` with a keep-alive `Agent`, not `fetch`,** for the load path.
+  `fetch` (undici bundled in Node) costs 2.5–3× more CPU per request and could not hold 5,000 req/s
+  in the open model on one core (two hosts).
+- **Architecture:** coordinator main thread + workers, each with its own HTTP engine instance and
+  a share of VUs/arrival rate. Size workers by busy request rate and requests in flight, not by
+  open sockets (provisional limits below).
+- **Histogram:** log-linear (HDR-style), integer µs, 3 significant digits, fixed 184 KiB, O(1)
+  record, mergeable. Implemented and tested; move it to `packages/perf`.
+- **Saturation warning:** generator saturated when, for 3 consecutive seconds in any worker,
+  ELU > 0.85 **or** event-loop delay p99 > 20 ms **or** schedule lag p99 > 20 ms. Separately,
+  arrivals queued at the in-flight cap mean "the target is slower than the arrival rate allows".
+
+## Test hosts (read this before the numbers)
+
+| | Host 1 | Host 2 |
+| --- | --- | --- |
+| CPU | Intel Xeon @ 2.10 GHz, KVM guest | Intel Xeon @ 2.30 GHz, KVM guest |
+| Cores | 2 vCPUs, 1 thread per core | 2 vCPUs, 1 thread per core |
+| Memory / OS | 8 GiB, Linux 6.18 x64 | 8 GiB, Linux 6.18 x64 |
+| Node.js | v22.23.5 | v22.23.5 |
+| Runs (UTC) | 2026-11-27 03:13–03:28: groups A–G | 2026-11-28 15:20: group H (first run, old harness); 15:31–15:34: C, D and H re-run with the review fixes |
+| Files | `2026-11-27-2vcpu-xeon*.json` | `2026-11-28-2vcpu-xeon2.3-*.json` |
+
+Caveats:
+
+- **Neither host is the 8-core reference machine.** Per-core numbers are measured; anything for
+  8 cores is **extrapolation** and is labelled as such.
+- Both hosts are shared VMs; other agents may have been running builds at the same time. Two
+  repetitions of groups A, C, D on host 1 are reported as `run 1 / run 2`. Throughput varied by up
+  to ±35 % between runs (A http 1-worker: 25.6k vs 16.1k req/s; in run 2 the generator only got
+  57 % of its core). **CPU µs per request varied ±10 % and is the basis for extrapolation.**
+- Generator and target ran on the same host and talked over loopback, so loopback and target
+  latency are inside every number. With `taskset` the generator was pinned to CPU 0 and the target
+  to CPU 1 (groups A–E, G). Pinning does not stop other processes, kernel threads or interrupt
+  handling from using the generator's CPU, so the generator was **not guaranteed** a whole core.
+- µs/req counts the generator process's user + system CPU. Kernel network work that the kernel
+  accounts to softirq context or `ksoftirqd` **may not be included**, so the true cost may be
+  somewhat higher. This was not measured.
+- Host 1 group D corrected-latency and schedule-lag numbers came from the first harness version.
+  That version selected samples by completion time and dropped arrivals that had not finished.
+  For the saturated cases (20k, 30k) they are **lower bounds**. Host 2 group D uses the fixed
+  method and is the reference for open-model latency.
+
+## Method
+
+### Harness
+
+| Part | Design |
+| --- | --- |
+| Target | `server.ts`, own process. `raw` = minimal HTTP/1.1 responder on `node:net` (counts `\r\n\r\n`, writes a canned 2-byte 200 response). It used 25–45 % of its core while the generator was saturated, so the generator was the bottleneck. `http` = plain `node:http` server (last row of A) for realism. Optional stall mode blocks its event loop 200 ms every 2 s. |
+| Clients | `http`: `node:http` with `Agent({ keepAlive, maxSockets = VUs, scheduling: 'lifo' })`. `fetch`: global `fetch`, body read with `arrayBuffer()`. `raw`: a ~100-line `node:net` HTTP/1.1 client, **reference only**, to measure Node's socket I/O ceiling (Prism must not ship a second client). |
+| Threads | `--threads 0` runs the load in the main thread; `--threads N` splits VUs and rate across N `worker_threads` and merges histograms (counts buffers are transferred, not copied). |
+| Closed model | N VUs, each loops: request → read body → think time (`timers/promises` `setTimeout`). VU starts are staggered across one think period. Latency = end of body − request start. |
+| Open model | Arrivals at fixed intended times `t_i = t_0 + i / rate`. A scheduler tick launches every arrival whose time has passed; at most `vus` in flight, the rest queue. Scheduler: `timer` = `setTimeout(1)` loop; `hybrid` = `setImmediate` spin when the next arrival is < 2 ms away. |
+| Open-model samples | Selected by **intended time** in the window `[mStart, mEnd]`, so warm-up arrivals are excluded. **Service time** = end − actual send, completed requests only. **Corrected time** = end − intended send. **Schedule lag** = actual − intended send. When the window closes, every in-window arrival that has not completed is recorded in corrected time as `mEnd − intended` and counted as `unfinished`. That covers arrivals still in flight, still queued, or never generated because the scheduler fell behind. Queued and never-generated ones are also recorded in lag. With unfinished > 0, corrected percentiles are lower bounds. |
+| Timing | `performance.now()` (monotonic, sub-µs) in the thread that does the I/O; never compared across threads. |
+| Window | 2 s warm-up, then 8 s measured. The window starts when the warm-up timer actually fires in each thread. Throughput counts completions inside the window, so after a backlog it can exceed the arrival rate. `arrivals` reports the offered load. |
+| CPU | Generator: `process.cpuUsage()` (all threads), sampled when the first thread starts measuring and when the last one stops. Target: sampled over IPC when the generator prints `MEASURE_START` / `MEASURE_END`, with a 2 s timeout (reported as NaN if the target does not answer). |
+| Saturation signals | Per thread: `performance.eventLoopUtilization()` over the window; `monitorEventLoopDelay({ resolution: 10 })` p99/max minus the 10 ms resolution. The monitor is enabled from the start and only reset at the window start, because its first sample after `enable()` is bogus. |
+
+### Histogram (precision)
+
+Log-linear layout, the same idea as HdrHistogram with 3 significant digits:
+
+- values are integer microseconds; 0–2,047 µs have one bucket each (**exact to 1 µs**);
+- each power-of-two range above that is split into 1,024 sub-buckets, so a bucket is at most
+  1/1,024 of its value wide (**relative error ≤ 0.098 %**, e.g. ±1 ms at 1 s);
+- range 0 µs to 2³² − 1 µs (~71 min). Larger values are clamped and counted (`clamped`). NaN and
+  ±Infinity are rejected and counted (`invalid`);
+- 23,552 float64 counters = 184 KiB, fixed; `record()` is O(1) with no allocation;
+- merge = element-wise add; percentile = highest value of the bucket holding rank
+  `ceil(p/100 × n)`, so a percentile is never under-reported. p ≤ 0 returns min, p ≥ 100 max,
+  NaN throws.
+
+`histogram.test.ts` (Vitest, picked up by the root config) checks:
+
+- bucket contiguity and width over the full range;
+- p50–p99.9 against an exact sort of 100k log-spread samples (within one bucket, never below);
+- merge, clamping, p ≤ 0 and NaN percentiles, and rejection of non-finite values.
+
+### Matrix
+
+| Group | Question |
+| --- | --- |
+| A | CPU cost per request of each client (closed, 64 VUs, no think), main thread vs one worker |
+| B | Cost and latency as busy connections per thread grow (1 → 5,000 VUs, no think) |
+| C | **PRD scenario**: 5,000 VUs, 1 s think ≈ 5,000 req/s, one worker on one core |
+| D | Open model at 5k/10k/20k/30k req/s; timer vs hybrid scheduler; fetch at 5k |
+| E | Coordinated omission: target stalls 200 ms every 2 s; closed vs open |
+| F | Worker scaling when generator and target share both CPUs |
+| G | 5,000 req/s with 1,250 and 625 VUs per thread |
+| H | PRD scenarios split over 2 workers (generator on both CPUs, target shares CPU 1) |
+
+## Results
+
+Notation: `run 1 / run 2`. Latency in ms. "Gen CPU" is % of one core. ELU and loop delay are the
+worst thread.
+
+### A. Client cost per request (host 1, one pinned core, 64 VUs, no think)
+
+| Client | Thread | req/s | Gen CPU µs/req | Gen CPU % | p50 | p95 | p99 | Target CPU % |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| node:http | main | 28,242 / 24,718 | 31.6 / 30.3 | 88 / 75 | 1.97 / 2.08 | 3.77 / 5.53 | 6.32 / 10.2 | 31 / 32 |
+| node:http | worker | 25,587 / 16,122 | 37.4 / 35.6 | 96 / 57 | 2.31 / 2.64 | 3.53 / 10.1 | 5.34 / 17.3 | 28 / 25 |
+| fetch | main | 11,581 / 12,232 | 79.7 / 76.7 | 92 / 94 | 3.40 / 3.01 | 13.5 / 12.5 | 19.6 / 20.0 | 11 / 11 |
+| fetch | worker | 11,359 / 8,805 | 81.3 / 94.4 | 92 / 83 | 3.33 / 4.24 | 13.2 / 17.7 | 20.2 / 32.3 | 10 / 9 |
+| raw (reference) | main | 64,784 / 64,199 | 7.0 / 6.8 | 45 / 44 | 0.41 / 0.40 | 4.32 / 4.15 | 8.46 / 8.56 | 42 / 41 |
+| node:http → node:http target | main | 29,856 / 29,668 | 31.8 / 32.2 | 95 / 96 | 2.02 / 2.05 | 3.15 / 3.33 | 5.04 / 5.01 | 51 / 54 |
+
+- `node:http`: **30–37 µs CPU per request, i.e. 27–33k req/s per fully used core.** The best
+  measured throughput was 28–30k req/s; lower values had less than a full core.
+- `fetch`: **77–94 µs, 2.5–3× the cost of node:http.**
+- Raw sockets: ~7 µs. Most of `node:http`'s cost is in the HTTP client layer (parser, agent,
+  streams), not the socket I/O. The raw runs did not reach 100 % CPU (an earlier, overwritten
+  pass reached 122k req/s at 90 %), so treat their req/s as a lower bound.
+- Worker vs main thread: in every pass a worker used 3–15 % more CPU per request. A separate
+  2 × 3-run check found 35.8–38.4 µs in a worker against 34.0–34.9 µs in the main thread. Raising
+  the worker's young generation to 48 MB did not change this measurably. The cause is unknown; it
+  does not affect the throughput decision.
+
+### B. Busy connections per thread (host 1, one worker, one core, no think)
+
+| VUs | req/s | µs/req | p50 | p95 | p99 | ELU | Loop delay p99 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 15,961 | 40.1 | 0.051 | 0.079 | 0.236 | 0.58 | 1.1 |
+| 16 | 14,565 | 33.3 | 0.50 | 3.83 | 7.80 | 0.69 | 21.9 |
+| 256 | 28,515 | 28.1 | 7.23 | 18.7 | 29.8 | 0.99 | 23.6 |
+| 1,000 | 25,800 | 37.5 | 38.5 | 59.9 | 74.7 | 1.00 | 53.9 |
+| 5,000 | 18,057 | 54.2 | 272 | 339 | 355 | 1.00 | 2,683 |
+| 5,000 (fetch) | 5,625 | 175.5 | 883 | 1,399 | 2,773 | 1.00 | 1,015 |
+
+- With no think time a closed model always saturates the generator. Latency is then
+  `VUs / throughput` (Little's law), i.e. client-side queueing, not target latency. These runs must
+  trigger the saturation warning, and they do (ELU ≈ 1).
+- With many **busy** connections in one thread, cost per request rises (28 → 54 µs from 256 to
+  5,000). One libuv poll phase can then process tens of thousands of events, starving timers for
+  seconds (loop delay 2.7 s). This is about requests in flight, not open sockets: group C keeps
+  5,000 sockets open with ~5 requests in flight on average and stays healthy.
+- At 1 VU the loopback round trip is 51 µs p50 / 79 µs p95: the floor the harness can resolve.
+
+### C. PRD scenario: 5,000 VUs, 1 s think time, one worker on one core
+
+| Client | Host / run | req/s | µs/req | Gen CPU % | p50 | p95 | p99 | max | ELU | Loop delay p99 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| node:http | 1 / run 1 | 4,999 | 37.8 | 19 | 0.36 | 1.95 | 3.35 | 8.2 | 0.18 | 2.1 |
+| node:http | 1 / run 2 | 4,988 | 39.5 | 20 | 0.48 | 3.15 | 5.98 | 14.9 | 0.20 | 4.0 |
+| node:http | 2 | 4,997 | 40.2 | 20 | 0.48 | 3.40 | 9.03 | 63.9 | 0.21 | 4.3 |
+| fetch | 1 / run 1, run 2 | 4,823 / 4,725 | 106 / 105 | 51 / 50 | 5.0 / 22.2 | 76.9 / 233 | 206 / 289 | 235 / 359 | 0.52 / 0.56 | 26 / 70 |
+| fetch | 2 | 4,940 | 119 | 59 | 6.3 | 47.0 | 70.7 | 94.8 | 0.59 | 30 |
+| raw (reference) | 1 / run 1, run 2 | 4,997 / 4,999 | 17.6 / 18.4 | 9 / 9 | 0.14 / 0.14 | 0.84 / 1.46 | 5.40 / 4.20 | 13.8 / 7.9 | 0.07 / 0.08 | 1.0 / 1.7 |
+| raw (reference) | 2 | 4,998 | 18.9 | 10 | 0.13 | 0.82 | 2.40 | 8.0 | 0.08 | 1.0 |
+
+- Throughput and VUs: met, with ~80 % of one core to spare.
+- **Overhead: not met.** p95 1.95–3.40 ms against a ~0.05–0.08 ms floor. The target used only
+  6–8 % of its core, so the tail is generator-side. The raw client (same VU loop, timers and event
+  loop, only the HTTP client swapped) still has p95 0.82–1.46 ms. So roughly half the tail comes
+  from the VU/timer machinery and half from the `node:http` client layer, and both are engine
+  overhead.
+- `fetch` could not hold the rate (per-second throughput dipped to 3.6k) and its p95 was 47–233 ms.
+
+### G. Same 5,000 req/s, fewer VUs per thread (host 1, one worker, one core)
+
+| Client | VUs / think | req/s | µs/req | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| node:http | 1,250 / 250 ms | 4,980 | 38.7 | 0.51 | 1.80 | 3.61 |
+| node:http | 625 / 125 ms | 4,938 | 41.8 | 0.52 | 2.35 | 4.89 |
+| raw (reference) | 1,250 / 250 ms | 4,985 | 17.4 | 0.41 | 1.86 | 3.79 |
+| raw (reference) | 625 / 125 ms | 4,943 | 15.6 | 0.33 | 1.31 | 2.55 |
+
+Fewer sockets per thread at the same request rate did not bring p95 under 1 ms. The tail follows
+the request rate per thread and the timer-driven arrival pattern, not the socket count.
+
+### H. 2 workers (host 2, generator on both vCPUs, target shares vCPU 1)
+
+| Scenario | Run (UTC) | req/s | µs/req | p50 | p95 | p99 | ELU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 5,000 VUs, think 1 s | 15:20 (old harness) | 4,997 | 55.8 | 0.26 | 1.35 | 4.07 | 0.13 |
+| 5,000 VUs, think 1 s | 15:33 | 4,998 | 47.8 | 0.30 | 1.96 | 4.10 | 0.12 |
+| open 5,000/s, timer: service | 15:20 / 15:33 | 5,000 / 5,001 | 68.3 / 63.2 | 0.16 / 0.15 | 0.48 / 0.42 | 1.87 / 1.31 | 0.15 / 0.13 |
+| open 5,000/s, timer: corrected | 15:20 / 15:33 | | | | 1.68 / 1.55 | | |
+| 2,000 VUs no think (max) | 15:20 / 15:33 | 40,139 / 45,868 | 34.7 / 32.5 | 47 / 39 | 97 / 77 | 132 / 105 | 1.00 |
+
+On host 2, C with 1 worker (15:31) gave p95 3.40 ms, and H with 2 workers (15:33) gave 1.35 and
+1.96 ms. That is one run against two, the target shared a vCPU in H, and both hosts are noisy. It
+**suggests** that spreading the same load over more workers shortens the tail, but it does not show
+cause. With 2 workers p95 was still above 1 ms. CPU per request at low load is higher with more
+workers because each thread has fixed timer and loop costs; at this load that does not matter.
+
+### D. Open model (host 2, fixed method; one worker, one core, max 2,000 in flight)
+
+| Rate | Scheduler | Completed req/s | Arrivals in window | Unfinished | Gen CPU % | Service p50 / p95 / p99 | Corrected p50 / p95 / p99 | Lag p95 / p99 | Max queue | ELU | Loop delay p99 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 5,000 | timer | 5,001 | 40,000 | 4 | 21 | 0.18 / **0.49** / 2.42 | 0.90 / **1.73** / 3.84 | 1.32 / 1.95 | 0 | 0.19 | 1.1 |
+| 10,000 | timer | 10,000 | 80,000 | 12 | 34 | 0.28 / 11.5 / 61.7 | 1.25 / 23.5 / 102 | 7.5 / 36.7 | 0 | 0.36 | 15.5 |
+| 20,000 | timer | 21,735 | 160,000 | 160 | 79 | 2.6 / 94.3 / 115 | 5.6 / 550 / 604 | 476 / 508 | 9,335 | **0.79** | 254 |
+| 30,000 | timer | 19,604 | 240,000 | **139,780** | 99 | 96 / 170 / 194 | ≥ 3,133 / ≥ 4,547 / ≥ 4,637 | 4,477 / 4,571 | 154,363 | 1.00 | 2,746 |
+| 5,000 | hybrid | 4,999 | 40,000 | 6 | **99** | 0.05 / 0.14 / 1.80 | 0.05 / **0.26** / 2.75 | 0.04 / 0.41 | 0 | 1.00 | 0.4 |
+| 10,000 | hybrid | 9,999 | 80,000 | 11 | 97 | 0.05 / 2.51 / 14.9 | 0.05 / 3.15 / 22.6 | 0.56 / 5.23 | 0 | 1.00 | 3.0 |
+| 5,000 | timer, fetch | 5,765 | 40,000 | 10 | 79 | 8.4 / 330 / 356 | 13.9 / 1,044 / 1,135 | 758 / 851 | 4,749 | 0.78 | 273 |
+
+Host 1 (old method, two runs) agreed on service time at 5,000/s (p95 0.35–0.38 ms), corrected p95
+at 5,000/s (1.56–1.57 ms) and the hybrid scheduler (corrected p95 0.11–0.13 ms). It was healthier
+at 10,000/s (service p95 1.5–1.9 ms, corrected p95 4.3–5.0 ms, lag p99 5.7–5.8 ms). Its
+saturated-case corrected numbers are lower bounds and are superseded by the table above.
+
+- At 5,000/s the request path is cheap: **service p95 0.35–0.49 ms** for the full round trip at
+  ~20 % of one core.
+- The `setTimeout(1)` scheduler wakes at ≥ 1 ms granularity, so arrivals start late (lag p95
+  ~1.3 ms) and **corrected p95 is 1.55–1.73 ms: over the 1 ms target**. The hybrid scheduler brings
+  corrected p95 down to 0.11–0.26 ms but burns a whole core and pins ELU at 1, which hides real
+  saturation from ELU.
+- 10,000/s on one core is where the tail starts to break down on host 2 (corrected p99 102 ms), so
+  ~10k req/s per worker is a reasonable provisional budget.
+- **Coordinated omission in the generator itself:** at 30k/s the naive service time says
+  p95 ≈ 170 ms. Users arriving on schedule waited **at least 4.5 s** (p95), and 58 % of the
+  in-window arrivals had not even completed when the window closed. Completed throughput above
+  the offered rate at 20k/s is the warm-up backlog draining.
+- `fetch` could not sustain 5,000/s on one core (both hosts).
+
+### E. Coordinated omission against a stalling target (host 1; 200 ms stall every 2 s = 10 % of the time)
+
+| Model | req/s | p50 | p90 | p95 | p99 | max |
+| --- | --- | --- | --- | --- | --- | --- |
+| Closed, 16 VUs | 24,419 | 0.47 | 0.86 | **0.98** | **3.13** | 200.3 |
+| Open, 2,000/s (service ≈ corrected) | 2,000 | 0.18 | 10.1 | **106** | **181** | 200.8 |
+
+A user arriving during the stall waits up to 200 ms, and the stall covers 10 % of wall time, so p95
+should be about 100 ms. The closed model reports p95 0.98 ms because its 16 VUs simply stop sending
+during the stall; the open model reports the truth. **Closed-model results are unsafe for latency
+SLOs, and Prism's docs and reports must say so.** Arrival-rate models should be the default for
+latency thresholds.
+
+### F. Worker scaling, generator and target sharing both vCPUs (host 1, 256 VUs)
+
+| Workers | req/s | Gen CPU % | µs/req | Target CPU % | p95 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 23,899 | 98 | 41.0 | 28 | 15.3 |
+| 2 | 52,015 | 142 | 27.3 | 42 | 8.9 |
+
+Two workers delivered 2.2× one worker, using 1.42 cores plus 0.42 for the target. This is **weak
+evidence** for linear scaling: one run, two vCPUs, and a target sharing them. The run did not show
+a main-thread bottleneck, but scaling to 7 workers is not demonstrated.
+
+## Extrapolation to 8 cores (not measured)
+
+Assumptions:
+
+- 7 workers on 7 cores, with the main thread and the OS on the remaining core;
+- the target on another machine;
+- the same per-request cost as above: 30–37 µs CPU for trivial `node:http` keep-alive GETs;
+- linear scaling, which is only weakly supported (see F).
+
+| Quantity | Estimate | Basis |
+| --- | --- | --- |
+| Max throughput, trivial HTTP | 7 × 27–33k ≈ **190k–230k req/s** at 100 % CPU; **95k–115k req/s** at a 50 % budget | A, F |
+| CPU for 5,000 req/s + 5,000 VUs | ~0.2 core (≈ 3 % of the machine) | C |
+| Headroom vs throughput target | ~20× (50 % budget) | |
+| p95 overhead | **unknown**: faster cores and less contention may help, but the timer-driven tail seen here is a design issue, not just a speed issue | C, D, G, H |
+
+Real-world cost will be higher. TLS adds encryption per request plus handshakes, and larger
+bodies, JSON parsing, checks, user scenario code and the `packages/api` engine's own pipeline all
+add cost. Even at 5–10× the measured per-request cost, 5,000 req/s needs 1–2 cores. **The
+throughput and VU targets look reachable with margin. The overhead target is not reachable as
+measured and needs the design changes below.**
+
+## Findings
+
+1. Throughput and VU targets: **reachable**. The PRD load was measured at one-fifth of one slow
+   vCPU.
+2. `node:http` is the right client for load and `fetch` is not. `fetch` costs 2.5–3× more CPU,
+   collapses with thousands of busy connections, and failed 5k/s on one core on both hosts.
+3. Overhead on reported p95: **not met in the PRD scenario** (1.95–3.40 ms). Generator timers, the
+   event loop and the HTTP client layer each add to the tail. Under 1 ms was seen only for open-model
+   service time and for a spin scheduler.
+4. Saturation is visible in ELU, loop delay and schedule lag. **ELU alone is not enough**: the
+   saturated 20k/s run on host 2 had ELU 0.79, while its lag p99 was 508 ms and loop delay p99
+   254 ms.
+5. Busy requests in flight per thread drive cost and timer starvation. Idle keep-alive sockets
+   (5,000 per thread in C) did not.
+6. Coordinated omission is real and large in both directions (target stalls, generator
+   saturation). The open model with intended-time selection and censoring catches both.
+
+## Recommendation
+
+### Architecture (PERF-5)
+
+- **Main thread = coordinator only.** It never sends requests. It owns the plan (stages, rates,
+  VU counts), the live console summary, thresholds and the saturation monitor.
+- **Workers:** size by work, not by sockets. Provisional formula:
+  `W = clamp(max(ceil(peakRate / 10,000), ceil(peakInFlight / 1,000)), 1, availableParallelism() − 1)`.
+  The user can override it. For closed models without a known rate, estimate `peakRate` from
+  `VUs / (think time + expected latency)`. Both constants are provisional (from D and B on 2 vCPUs)
+  and must be re-calibrated on 8 cores. With this formula the PRD scenario (5,000 req/s, ~5 in
+  flight) gets one or two workers and raises no warning.
+- Each worker runs its share of VUs or arrival rate (rate split evenly) and owns its own HTTP
+  engine instance and connection pool. No shared state on the hot path.
+- **Metrics transport:** every 1 s each worker posts a delta: per-request-name histograms (sparse,
+  or the transferable `Float64Array`), counters, and its own ELU, loop delay and lag. Main merges
+  these into the interval and cumulative histograms that drive the console, thresholds, time
+  series and the HTML report.
+- **Socket limits:** no warning on open sockets by default. 1,250 sockets per worker is
+  **provisional** guidance until a think-time socket sweep (e.g. 1k/5k/10k/20k sockets at a fixed
+  rate) has been run on 8 cores. Check `ulimit -n` and ephemeral ports at start-up instead.
+
+### HTTP client
+
+- Load scenarios **reuse the `packages/api` HTTP engine** (P0-13, reviewed on its own branch; this
+  spike does not depend on it). For load, the engine must:
+  - run on `node:http`/`node:https` with a keep-alive `Agent` (LIFO scheduling, `maxSockets` set by
+    the load engine);
+  - offer the load engine a low-overhead path: no allocation-heavy per-request middleware, and an
+    optional or discardable body read;
+  - provide timing hooks that take `performance.now()` at request write and at end of body.
+- Do **not** use `fetch` for the load path. Do **not** build a second client; the raw client in the
+  harness is a measurement reference only.
+- The `node:http` layer accounts for roughly half of the p95 tail in C. If the 8-core re-run still
+  misses the target after the scheduler changes, benchmark undici's lower-level `Pool`/`request` API
+  (MIT) as an engine transport.
+
+### Timing and histograms
+
+- `performance.now()` in the worker that does the I/O; never compare timestamps across threads.
+- Move the harness histogram (µs, 3 significant digits, ≤ 0.1 % error, 184 KiB, mergeable) into
+  `packages/perf` as is. For per-second time series a 2-significant-digit variant (~1/10 the size)
+  is enough.
+- Open model: record service time, corrected time and schedule lag. Select samples by intended
+  time, and censor unfinished arrivals at the end of each interval and run. Thresholds default to
+  corrected time so coordinated omission cannot hide problems. Closed model: record service time
+  and document that it is subject to coordinated omission.
+
+### Reducing engine overhead (needed for the < 1 ms target)
+
+- **Arrival scheduler:** timer-based by default, with **adaptive spinning** (`setImmediate`) only
+  while the next arrival is < 1–2 ms away and the worker's rate is high enough (≥ ~2,000/s) that
+  the loop is busy anyway. When spinning, base the saturation warning on lag and loop delay, or
+  measure ELU of non-spin work only.
+- **Closed VUs:** jitter think time by default (e.g. ±10 %) so VUs do not wake in batches, and
+  consider driving think-time wake-ups from one scheduler per worker instead of one timer per VU.
+- **Spread load:** keep the request rate per worker well below the ~10k/s where the tail breaks
+  down. The 2-worker runs in H hint that this helps.
+- Re-measure C, D and H on 8 cores after these changes. Accept the target only if the PRD scenario
+  p95 minus the 1-VU floor is < 1 ms.
+
+### Saturation warning (initial thresholds, to be re-calibrated on 8 cores)
+
+Evaluated per worker every second; warn when a condition holds for 3 consecutive seconds.
+
+**Generator saturated** (results are not trustworthy), when any of these holds:
+
+| Signal | Warn when | Healthy runs here | Saturated runs here |
+| --- | --- | --- | --- |
+| Event-loop utilisation | > 0.85 | 0.07–0.38 | 0.69–1.00 (misses host 2 20k at 0.79, which lag catches) |
+| Event-loop delay p99 (minus resolution) | > 20 ms | 1–6 ms (one 10k run: 15.5 ms) | 54–2,700 ms |
+| Schedule lag p99 (open model) | > 20 ms | 0.4–5.8 ms (one 10k run: 36.7 ms) | 240–5,000 ms |
+| Process CPU | > 90 % of W cores | | |
+
+**Target slower than the arrival rate allows** (not a generator problem): arrivals queued at
+the in-flight cap (`maxVUs`) while the generator signals above are healthy. The report should say
+to raise `maxVUs` or accept that the system under test is saturated.
+
+Also warn at the end of a run when completed throughput or arrivals fell short of the requested
+rate, or when arrivals were still queued or never generated at the end of the window. Requests
+merely in flight when the window closes are normal (3–12 in every healthy run here), so
+`unfinished` alone warns only above about 0.1 % of arrivals. Report warnings in the console, the HTML report and as a flag in
+exported metrics. The one 10k/s run that crossed the lag threshold on host 2 (lag p99 36.7 ms,
+corrected p99 102 ms) is a run that should warn.
+
+## Risks
+
+| Risk | Mitigation |
+| --- | --- |
+| **< 1 ms p95 overhead not met** (1.95–3.40 ms in the PRD scenario) | Scheduler and VU changes above, then re-measure on 8 cores; if it still fails, the PRD owner decides on the target (Needs a human) |
+| Numbers come from noisy shared 2-vCPU VMs, with the target on the same host | Re-run on the 8-core machine with a separate target host |
+| Linear worker scaling only weakly supported (one run, 2 vCPUs) | Group F/H with 1/2/4/8 workers on 8 cores (`--max-threads 8`) |
+| TLS, real payloads and scenario code are not measured | Add HTTPS and JSON-body groups once the `packages/api` engine lands; budget 5–10× per-request cost |
+| `packages/api` engine overhead is unknown | Run this suite against the engine once merged; it must stay within ~1.5× raw `node:http` CPU per request |
+| Worker-sizing constants (10k req/s, 1,000 in flight, 1,250 sockets) are provisional | Calibrate on 8 cores, including a think-time socket sweep |
+| File-descriptor limits (macOS default `ulimit -n` 256) and ephemeral ports | Check limits at start-up and warn with the fix; document `ulimit` |
+| Worker threads cost 3–15 % more CPU per request than the main thread (cause unknown) | Investigate on 8 cores; does not change the throughput decision |
+| Type stripping is only on by default from Node 22.18; the CI floor is 22.12 | The harness runs only in Vitest (histogram) in CI; the docs say to add `--experimental-strip-types` on older 22.x |
+
+## Needs a human
+
+1. Run the suite on an **8-core (or larger) Linux machine**, ideally with the target on a second
+   machine. For a single machine with 16 vCPUs:
+   `node benchmarks/load-engine/suite.ts --gen-cpus 0-7 --srv-cpus 8-15 --all-cpus 0-15 --max-threads 8 --out results/<date>-8core.json`.
+   Attach `nproc`, the `lscpu` model and `node -v`. Group H then exercises 8 workers on the PRD
+   scenarios.
+2. Treat **< 1 ms p95 engine overhead as an open risk**: it is not met on this hardware in the PRD
+   scenario under either reading (service or corrected time). After the scheduler and VU changes
+   land, re-measure on 8 cores. If it is still not met, the PRD owner decides whether to change the
+   target or its definition (for example, p95 minus a measured idle floor, or open-model service
+   time only).
+3. Agree that closed-model latency is documented as prone to coordinated omission, and that
+   arrival-rate models are the default for latency thresholds.
