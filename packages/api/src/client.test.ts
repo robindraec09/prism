@@ -917,7 +917,9 @@ describe('review fixes: timeouts, listeners and timers', () => {
     expect(getEventListeners(aborted.signal, 'abort')).toHaveLength(0);
 
     await new Promise((resolve) => setImmediate(resolve));
-    expect(timers()).toBe(before);
+    // A leak shows up as more timers than before. Fewer is fine: timers that
+    // other tests (or Vitest) created can finish while these requests run.
+    expect(timers()).toBeLessThanOrEqual(before);
   });
 
   it('lets an extended client send after the root was closed', async () => {
