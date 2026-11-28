@@ -25,6 +25,7 @@ export {
   type CallStats,
 } from './client.js';
 export {
+  createLineMasker,
   generateToken,
   launchAgent,
   waitForReady,
