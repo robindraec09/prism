@@ -2,6 +2,7 @@ import type {
   ActionOptions,
   ActionResult,
   CallOptions,
+  ElementActionOptions,
   DragOptions,
   HitTestResult,
   Key,
@@ -26,6 +27,14 @@ import type { AgentInfo, ProtocolVersion } from './wire.js';
 /**
  * The device a session runs on (wire result of `device.info`).
  *
+ * Web drivers fill it from the browser and the host: `platform` is `web`;
+ * `osVersion` is the host OS name and version (for example `macOS 15.1`,
+ * from the browser's reported platform or Node's `os` module); `model` is the
+ * browser's device descriptor when emulating one (for example `Pixel 7`),
+ * else `desktop`; `emulator` is `false` (device emulation in a desktop
+ * browser is not an emulator); `screen` is the viewport in CSS pixels with
+ * `scale` = `devicePixelRatio`; `browser` names the browser and its version.
+ *
  * @example
  * ```ts
  * import type { DeviceInfo } from '@prismtest/core';
@@ -34,6 +43,12 @@ import type { AgentInfo, ProtocolVersion } from './wire.js';
  *   platform: 'android', osVersion: '14', apiLevel: 34, model: 'sdk_gphone64_x86_64',
  *   emulator: true, serial: 'emulator-5554',
  *   screen: { width: 360, height: 800, scale: 3, rotation: 0, orientation: 'portrait' },
+ * };
+ *
+ * const chrome: DeviceInfo = {
+ *   platform: 'web', osVersion: 'Linux 6.8', model: 'desktop', emulator: false,
+ *   browser: { name: 'chromium', version: '131.0.6778.85' },
+ *   screen: { width: 1280, height: 720, scale: 1, rotation: 0, orientation: 'landscape' },
  * };
  * ```
  */
@@ -47,13 +62,15 @@ export interface DeviceInfo {
   readonly serial?: string;
   /** iOS UDID; filled by the host driver. */
   readonly udid?: string;
-  /** `true` for emulators, simulators and headless browsers on the host. */
+  /** `true` for emulators and simulators; always `false` for browsers. */
   readonly emulator: boolean;
   readonly screen: ScreenInfo;
   /** BCP 47 locale, for example `en-GB`. */
   readonly locale?: string;
   /** IANA time zone, for example `Europe/London`. */
   readonly timeZone?: string;
+  /** Web sessions only: the browser under test. */
+  readonly browser?: { readonly name: string; readonly version: string };
 }
 
 /**
@@ -185,10 +202,21 @@ export interface WaitForIdleOptions extends CallOptions {
  * **Contract**
  *
  * - All coordinates are DIP; all trees are normalised (protocol.md §2).
- * - Every method rejects with a {@link PrismError} carrying a protocol error
+ * - Every method rejects with a `PrismError` carrying a protocol error
  *   code (protocol.md §6.3), never with a bare `Error`.
  * - Drivers run checks once and never retry or wait beyond `settle`; retry
  *   policy (auto-wait) belongs to core.
+ * - **Concurrency.** A driver serialises calls per session: a call made while
+ *   another is running waits for it, inside its own `timeoutMs`. An agent
+ *   driver that gets `busy` polls `GET /v1/health` until `running` is null
+ *   and then retries, all within the call's `timeoutMs` (protocol.md §4.2,
+ *   §6.3), so `busy` never reaches core; if the budget runs out, the call
+ *   rejects with `timeout`.
+ * - **Closing.** `close()` does not wait for queued calls: calls still
+ *   running or waiting when it is called reject with `cancelled` (an agent
+ *   driver sends `session.stop`, which cancels the running command). Calls
+ *   made after `close()` reject with `session-not-found`. `close()` itself
+ *   resolves once the session is released, and calling it again is a no-op.
  * - Required members are what phase 0 needs. Optional members are features a
  *   driver may not offer yet or at all; when one is missing, core falls back
  *   (for example `find` → `tree` + host-side matching) or fails with
@@ -214,7 +242,7 @@ export interface WaitForIdleOptions extends CallOptions {
 export interface DriverSession {
   /** Session, device and (for agent drivers) protocol details. */
   readonly info: SessionInfo;
-  /** Capabilities this session supports (see {@link KNOWN_CAPABILITIES}). */
+  /** Capabilities this session supports (see `KNOWN_CAPABILITIES`). */
   readonly capabilities: ReadonlySet<Capability>;
 
   /**
@@ -225,7 +253,7 @@ export interface DriverSession {
    * const snapshot = await session.tree({ settle: { maxWaitMs: 200, quietMs: 50 } });
    * ```
    */
-  tree(options?: TreeOptions): Promise<UiSnapshot>;
+  readonly tree: (options?: TreeOptions) => Promise<UiSnapshot>;
 
   /**
    * Taps (clicks on web) a target, after the requested one-shot checks.
@@ -235,7 +263,7 @@ export interface DriverSession {
    * await session.tap({ node: ref }, { checks: { visible: true, enabled: true } });
    * ```
    */
-  tap(target: Target, options?: ActionOptions): Promise<ActionResult>;
+  readonly tap: (target: Target, options?: ActionOptions) => Promise<ActionResult>;
 
   /**
    * Captures the screen (native) or viewport (web).
@@ -245,17 +273,19 @@ export interface DriverSession {
    * const shot = await session.screenshot({ format: 'png' });
    * ```
    */
-  screenshot(options?: ScreenshotOptions): Promise<Screenshot>;
+  readonly screenshot: (options?: ScreenshotOptions) => Promise<Screenshot>;
 
   /**
-   * Ends the session and releases the device or browser. Safe to call twice.
+   * Ends the session and releases the device or browser. In-flight and
+   * queued calls reject with `cancelled`; later calls reject with
+   * `session-not-found`. Safe to call twice.
    *
    * @example
    * ```ts
    * await session.close();
    * ```
    */
-  close(options?: CallOptions): Promise<void>;
+  readonly close: (options?: CallOptions) => Promise<void>;
 
   /**
    * Resolves a locator in the driver (agent-side on native, browser-side for
@@ -267,7 +297,7 @@ export interface DriverSession {
    * const result = await session.find?.({ kind: 'testId', value: 'sign_in' }, { ancestors: true });
    * ```
    */
-  find?(locator: ResolvedLocator, options?: FindOptions): Promise<FindResult>;
+  readonly find?: (locator: ResolvedLocator, options?: FindOptions) => Promise<FindResult>;
 
   /**
    * Types text into the target, or into the focused element when `target` is
@@ -278,7 +308,11 @@ export interface DriverSession {
    * await session.type?.({ node: emailRef }, 'ada@example.com', { mode: 'replace' });
    * ```
    */
-  type?(target: Target | undefined, text: string, options?: TypeOptions): Promise<TypeResult>;
+  readonly type?: (
+    target: Target | undefined,
+    text: string,
+    options?: TypeOptions,
+  ) => Promise<TypeResult>;
 
   /**
    * Opens a URL in the current page (web sessions).
@@ -288,7 +322,7 @@ export interface DriverSession {
    * await session.navigate?.('https://example.com/login');
    * ```
    */
-  navigate?(url: string, options?: CallOptions): Promise<void>;
+  readonly navigate?: (url: string, options?: CallOptions) => Promise<void>;
 
   /**
    * Double-taps a target.
@@ -298,7 +332,19 @@ export interface DriverSession {
    * await session.doubleTap?.({ node: imageRef });
    * ```
    */
-  doubleTap?(target: Target, options?: ActionOptions): Promise<ActionResult>;
+  readonly doubleTap?: (target: Target, options?: ActionOptions) => Promise<ActionResult>;
+
+  /**
+   * Moves the pointer over a target without pressing (web only; there is no
+   * agent command, so native drivers leave it out). Runs the same one-shot
+   * checks as `tap`.
+   *
+   * @example
+   * ```ts
+   * await session.hover?.({ locator: { kind: 'role', role: 'menuitem', name: { text: 'Account' } } });
+   * ```
+   */
+  readonly hover?: (target: Target, options?: ActionOptions) => Promise<ActionResult>;
 
   /**
    * Presses and holds a target.
@@ -308,7 +354,7 @@ export interface DriverSession {
    * await session.longPress?.({ node: rowRef }, { durationMs: 1_000 });
    * ```
    */
-  longPress?(target: Target, options?: LongPressOptions): Promise<ActionResult>;
+  readonly longPress?: (target: Target, options?: LongPressOptions) => Promise<ActionResult>;
 
   /**
    * Clears an editable target.
@@ -318,7 +364,7 @@ export interface DriverSession {
    * await session.clear?.({ node: searchRef });
    * ```
    */
-  clear?(target: Target, options?: ActionOptions): Promise<ActionResult>;
+  readonly clear?: (target: Target, options?: ElementActionOptions) => Promise<ActionResult>;
 
   /**
    * Sets a slider, spin button or picker wheel: a number for ranges, a string
@@ -329,7 +375,11 @@ export interface DriverSession {
    * await session.setValue?.({ node: volumeRef }, 0.5);
    * ```
    */
-  setValue?(target: Target, value: number | string, options?: ActionOptions): Promise<ActionResult>;
+  readonly setValue?: (
+    target: Target,
+    value: number | string,
+    options?: ElementActionOptions,
+  ) => Promise<ActionResult>;
 
   /**
    * Swipes on a target, from a point target, or across the screen when
@@ -340,7 +390,7 @@ export interface DriverSession {
    * await session.swipe?.({ node: carouselRef }, { direction: 'left' });
    * ```
    */
-  swipe?(target: Target | undefined, options: SwipeOptions): Promise<ActionResult>;
+  readonly swipe?: (target: Target | undefined, options: SwipeOptions) => Promise<ActionResult>;
 
   /**
    * Scrolls a container, optionally until a locator matches an on-screen node.
@@ -350,7 +400,7 @@ export interface DriverSession {
    * await session.scroll?.({ node: listRef }, { direction: 'down', until: { kind: 'text', text: 'Order #1041' } });
    * ```
    */
-  scroll?(target: Target, options: ScrollOptions): Promise<ScrollResult>;
+  readonly scroll?: (target: Target, options: ScrollOptions) => Promise<ScrollResult>;
 
   /**
    * Scrolls the nearest scrollable ancestor until the target is on screen.
@@ -360,7 +410,10 @@ export interface DriverSession {
    * await session.scrollIntoView?.({ node: ref });
    * ```
    */
-  scrollIntoView?(target: Target, options?: ScrollIntoViewOptions): Promise<ScrollIntoViewResult>;
+  readonly scrollIntoView?: (
+    target: Target,
+    options?: ScrollIntoViewOptions,
+  ) => Promise<ScrollIntoViewResult>;
 
   /**
    * Drags from one target to another.
@@ -370,7 +423,7 @@ export interface DriverSession {
    * await session.drag?.({ node: cardRef }, { point: { x: 300, y: 100 } });
    * ```
    */
-  drag?(from: Target, to: Target, options?: DragOptions): Promise<ActionResult>;
+  readonly drag?: (from: Target, to: Target, options?: DragOptions) => Promise<ActionResult>;
 
   /**
    * Pinches on a target, or on the screen centre when `target` is `undefined`.
@@ -380,7 +433,7 @@ export interface DriverSession {
    * await session.pinch?.({ node: mapRef }, { scale: 2 });
    * ```
    */
-  pinch?(target: Target | undefined, options: PinchOptions): Promise<ActionResult>;
+  readonly pinch?: (target: Target | undefined, options: PinchOptions) => Promise<ActionResult>;
 
   /**
    * Presses a key.
@@ -390,7 +443,7 @@ export interface DriverSession {
    * await session.pressKey?.('enter');
    * ```
    */
-  pressKey?(key: Key, options?: CallOptions): Promise<void>;
+  readonly pressKey?: (key: Key, options?: CallOptions) => Promise<void>;
 
   /**
    * Presses the system back button (Android) or goes back in history (web).
@@ -400,7 +453,7 @@ export interface DriverSession {
    * await session.back?.();
    * ```
    */
-  back?(options?: CallOptions): Promise<void>;
+  readonly back?: (options?: CallOptions) => Promise<void>;
 
   /**
    * Goes to the home screen (native).
@@ -410,7 +463,7 @@ export interface DriverSession {
    * await session.home?.();
    * ```
    */
-  home?(options?: CallOptions): Promise<void>;
+  readonly home?: (options?: CallOptions) => Promise<void>;
 
   /**
    * Returns the topmost node at a point, for "obscured by …" diagnostics.
@@ -420,7 +473,7 @@ export interface DriverSession {
    * const top = await session.hitTest?.({ x: 180, y: 524 });
    * ```
    */
-  hitTest?(point: Point, options?: CallOptions): Promise<HitTestResult>;
+  readonly hitTest?: (point: Point, options?: CallOptions) => Promise<HitTestResult>;
 
   /**
    * Waits until the UI is quiet, up to `maxWaitMs`. Not settled is not an error.
@@ -430,7 +483,7 @@ export interface DriverSession {
    * const idle = await session.waitForIdle?.({ maxWaitMs: 1_000, quietMs: 100 });
    * ```
    */
-  waitForIdle?(options: WaitForIdleOptions): Promise<Idle>;
+  readonly waitForIdle?: (options: WaitForIdleOptions) => Promise<Idle>;
 }
 
 /**
@@ -462,7 +515,7 @@ export interface Driver<TOptions extends object = Record<never, never>> {
   /** Platforms this driver can start sessions on. */
   readonly platforms: readonly Platform[];
   /**
-   * Starts a session. Rejects with a {@link PrismError}, for example
+   * Starts a session. Rejects with a `PrismError`, for example
    * `version-mismatch`, `app-not-running` or `timeout`, whose message says how
    * to fix the setup.
    *
@@ -471,5 +524,5 @@ export interface Driver<TOptions extends object = Record<never, never>> {
    * const session = await driver.launch({ app: { id: 'com.example.shop' } });
    * ```
    */
-  launch(options?: DriverLaunchOptions & TOptions): Promise<DriverSession>;
+  readonly launch: (options?: DriverLaunchOptions & TOptions) => Promise<DriverSession>;
 }

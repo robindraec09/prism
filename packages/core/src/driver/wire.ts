@@ -4,6 +4,7 @@ import type { Rect, Rotation } from './geometry.js';
 import type { OpenString } from './open-string.js';
 import type { ImageFormat } from './screenshot.js';
 import type { DeviceInfo } from './driver.js';
+import type { Platform } from './tree.js';
 
 /**
  * The host↔agent protocol version these types implement
@@ -20,15 +21,49 @@ export const PROTOCOL_VERSION = '1.0.0';
 
 /**
  * A `MAJOR.MINOR` protocol version, as negotiated in `hello` and sent as `v`.
+ * Both parts are integers, so a full `MAJOR.MINOR.PATCH` version such as
+ * {@link PROTOCOL_VERSION} does not fit; convert it with {@link toWireVersion}.
  *
  * @example
  * ```ts
  * import type { ProtocolVersion } from '@prismtest/core';
  *
  * const v: ProtocolVersion = '1.0';
+ * // const bad: ProtocolVersion = '1.0.0'; // type error
  * ```
  */
-export type ProtocolVersion = `${number}.${number}`;
+export type ProtocolVersion = `${bigint}.${bigint}`;
+
+const versionPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$/;
+
+/**
+ * Converts a protocol version to the `MAJOR.MINOR` form used on the wire.
+ * The patch number is dropped, because patch changes are ignored in
+ * negotiation (protocol.md §5.1).
+ *
+ * @param version - `MAJOR.MINOR` or `MAJOR.MINOR.PATCH`, non-negative integers without leading zeros.
+ * @returns The `MAJOR.MINOR` version.
+ * @throws {@link RangeError}
+ * Thrown if `version` has another shape.
+ *
+ * @example
+ * ```ts
+ * import { PROTOCOL_VERSION, toWireVersion } from '@prismtest/core';
+ *
+ * toWireVersion(PROTOCOL_VERSION); // '1.0'
+ * toWireVersion('1.3'); // '1.3'
+ * ```
+ */
+export function toWireVersion(version: string): ProtocolVersion {
+  const match = versionPattern.exec(version);
+  if (match === null) {
+    throw new RangeError(
+      `toWireVersion() expected a protocol version like "1.0" or "1.0.0", but got ${JSON.stringify(version)}. ` +
+        'Use the version from protocol.md or GET /version, not an npm package version with a pre-release tag.',
+    );
+  }
+  return `${match[1]}.${match[2]}` as ProtocolVersion;
+}
 
 /**
  * A supported version range (wire type `ProtocolRange`).
@@ -60,7 +95,7 @@ export interface ProtocolRange {
 export interface AgentInfo {
   readonly name: string;
   readonly version: string;
-  readonly platform?: string;
+  readonly platform?: Platform;
   /** 8 lower-case base32 characters; changes when the agent restarts. */
   readonly instanceId: string;
 }
@@ -171,7 +206,20 @@ export interface WireFailure {
 export type WireResponse<R = Readonly<Record<string, unknown>>> = WireSuccess<R> | WireFailure;
 
 /**
- * Event sources defined by protocol 1.0.
+ * Event sources defined by protocol 1.0. Kept in sync with
+ * `KnownEventSource` in `protocol.schema.json` by a unit test.
+ *
+ * @example
+ * ```ts
+ * import { KNOWN_EVENT_SOURCES } from '@prismtest/core';
+ *
+ * KNOWN_EVENT_SOURCES; // ['agent', 'host']
+ * ```
+ */
+export const KNOWN_EVENT_SOURCES = ['agent', 'host'] as const;
+
+/**
+ * An event source defined by protocol 1.0.
  *
  * @example
  * ```ts
@@ -180,7 +228,7 @@ export type WireResponse<R = Readonly<Record<string, unknown>>> = WireSuccess<R>
  * const s: KnownEventSource = 'agent';
  * ```
  */
-export type KnownEventSource = 'agent' | 'host';
+export type KnownEventSource = (typeof KNOWN_EVENT_SOURCES)[number];
 
 /**
  * An agent→host event frame (protocol.md §8).
@@ -273,7 +321,7 @@ export interface HelloParams {
  */
 export interface HelloResult {
   readonly protocol: ProtocolRange & { readonly selected: ProtocolVersion };
-  readonly agent: AgentInfo & { readonly platform: string };
+  readonly agent: AgentInfo & { readonly platform: Platform };
   readonly capabilities: readonly Capability[];
   readonly device: DeviceInfo;
 }
@@ -316,7 +364,7 @@ export interface HealthBody {
 
 /**
  * A screenshot in wire form: base64 `data` or an `artifactId`, never both.
- * Host drivers convert it to a {@link Screenshot} with decoded bytes.
+ * Host drivers convert it to a `Screenshot` with decoded bytes.
  *
  * @example
  * ```ts

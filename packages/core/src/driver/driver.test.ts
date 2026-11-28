@@ -10,6 +10,8 @@ import {
   type DriverSession,
   type FindResult,
   type Locator,
+  type NodeTarget,
+  type RoleLocator,
   type ResolvedLocator,
   type Screenshot,
   type Target,
@@ -154,6 +156,36 @@ describe('Driver / DriverSession contract', () => {
   it('types launch options as the platform-neutral set plus driver options', () => {
     type LaunchArg = Parameters<Driver<FakeOptions>['launch']>[0];
     expectTypeOf<LaunchArg>().toEqualTypeOf<(DriverLaunchOptions & FakeOptions) | undefined>();
+  });
+
+  it('rejects implementations that accept fewer inputs than the contract', () => {
+    // Members are readonly function properties, so parameters are checked
+    // contravariantly: a driver cannot quietly handle only some targets.
+    const narrowTap = async (target: NodeTarget): Promise<ActionResult> => ({
+      at: { x: target.node.nodeId.length, y: 0 },
+      durationMs: 0,
+    });
+    const narrowFind = async (_locator: RoleLocator): Promise<FindResult> => ({
+      snapshotId: 'fake0001.s-1',
+      matches: [],
+      total: 0,
+      truncated: false,
+      searched: 0,
+    });
+    // @ts-expect-error -- tap must accept every Target, not just node targets
+    const tapOnlyNodes: Pick<DriverSession, 'tap'> = { tap: narrowTap };
+    // @ts-expect-error -- find must accept every ResolvedLocator, not just role locators
+    const findOnlyRoles: Pick<DriverSession, 'find'> = { find: narrowFind };
+    expect([tapOnlyNodes, findOnlyRoles]).toHaveLength(2);
+  });
+
+  it('accepts implementations that take wider inputs', () => {
+    const wideTap = async (target: Target | string): Promise<ActionResult> => ({
+      at: typeof target === 'string' ? { x: 0, y: 0 } : { x: 1, y: 1 },
+      durationMs: 0,
+    });
+    const ok: Pick<DriverSession, 'tap'> = { tap: wideTap };
+    expect(ok.tap).toBe(wideTap);
   });
 
   it('only accepts resolved locators in find', () => {

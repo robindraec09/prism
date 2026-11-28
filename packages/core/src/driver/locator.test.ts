@@ -127,6 +127,18 @@ describe('locator types', () => {
     expect(none).toBeDefined();
   });
 
+  it('closes the role set in locators, because core sends them', () => {
+    // @ts-expect-error -- 'treeitem' is not a protocol 1.0 role
+    const unknownRole: Locator = { kind: 'role', role: 'treeitem' };
+    expect(unknownRole).toBeDefined();
+  });
+
+  it('closes the native engine set', () => {
+    // @ts-expect-error -- 'xpath2' is not a protocol 1.0 native engine
+    const unknownEngine: Locator = { kind: 'native', engine: 'xpath2', query: '//a' };
+    expect(unknownEngine).toBeDefined();
+  });
+
   it('keeps platform overrides out of driver-bound locators', () => {
     // @ts-expect-error -- drivers never receive the platform kind
     const forDriver: ResolvedLocator = platform;

@@ -13,6 +13,7 @@ export { formatDuration } from './format-duration.js';
 
 export type { OpenString } from './driver/open-string.js';
 
+export { KNOWN_ORIENTATIONS } from './driver/geometry.js';
 export type {
   Insets,
   KnownOrientation,
@@ -26,6 +27,7 @@ export type {
 export {
   KNOWN_PLATFORMS,
   KNOWN_ROLES,
+  isContextId,
   isKnownRole,
   isWebContext,
   normaliseRole,
@@ -50,7 +52,12 @@ export type {
   UiSnapshot,
 } from './driver/tree.js';
 
-export { isPlatformLocator, isRegexTextMatch, isResolvedLocator } from './driver/locator.js';
+export {
+  KNOWN_NATIVE_ENGINES,
+  isPlatformLocator,
+  isRegexTextMatch,
+  isResolvedLocator,
+} from './driver/locator.js';
 export type {
   AndLocator,
   CssLocator,
@@ -60,7 +67,6 @@ export type {
   LocatorFilter,
   LocatorKind,
   LocatorOptions,
-  NativeEngine,
   NativeLocator,
   OrLocator,
   PlainTextMatch,
@@ -80,12 +86,14 @@ export type {
 export { isLocatorTarget, isNodeTarget, isPointTarget } from './driver/actions.js';
 export type {
   ActedOn,
+  ActionMatch,
   ActionOptions,
   ActionResult,
   CallOptions,
   Checks,
   Direction,
   DragOptions,
+  ElementActionOptions,
   HitTestResult,
   Key,
   KnownTypeMethod,
@@ -107,6 +115,7 @@ export type {
   TypeResult,
 } from './driver/actions.js';
 
+export { KNOWN_IMAGE_FORMATS } from './driver/screenshot.js';
 export type {
   ImageFormat,
   KnownImageFormat,
@@ -118,6 +127,7 @@ export {
   KNOWN_ERROR_CODES,
   NOT_INTERACTABLE_REASONS,
   PrismError,
+  STATELESS_COMMANDS,
   defaultRetryable,
   isKnownErrorCode,
   isPrismError,
@@ -128,6 +138,7 @@ export type {
   KnownNotInteractableReason,
   NotInteractableReason,
   PrismErrorOptions,
+  RetryContext,
   WireError,
 } from './driver/errors.js';
 
@@ -146,7 +157,7 @@ export type {
   WaitForIdleOptions,
 } from './driver/driver.js';
 
-export { PROTOCOL_VERSION } from './driver/wire.js';
+export { KNOWN_EVENT_SOURCES, PROTOCOL_VERSION, toWireVersion } from './driver/wire.js';
 export type {
   AgentInfo,
   GapFrame,

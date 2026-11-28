@@ -69,7 +69,20 @@ export interface Insets {
 export type Rotation = 0 | 90 | 180 | 270;
 
 /**
- * Orientation values defined by protocol 1.0.
+ * Orientation values defined by protocol 1.0. Kept in sync with
+ * `KnownOrientation` in `protocol.schema.json` by a unit test.
+ *
+ * @example
+ * ```ts
+ * import { KNOWN_ORIENTATIONS } from '@prismtest/core';
+ *
+ * KNOWN_ORIENTATIONS; // ['portrait', 'landscape']
+ * ```
+ */
+export const KNOWN_ORIENTATIONS = ['portrait', 'landscape'] as const;
+
+/**
+ * An orientation value defined by protocol 1.0.
  *
  * @example
  * ```ts
@@ -78,7 +91,7 @@ export type Rotation = 0 | 90 | 180 | 270;
  * const o: KnownOrientation = 'portrait';
  * ```
  */
-export type KnownOrientation = 'portrait' | 'landscape';
+export type KnownOrientation = (typeof KNOWN_ORIENTATIONS)[number];
 
 /**
  * Screen orientation, derived from width vs height; for readability only.

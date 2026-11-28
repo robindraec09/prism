@@ -127,6 +127,48 @@ export function isKnownErrorCode(code: string): code is KnownErrorCode {
   return knownErrorCodes.has(code);
 }
 
+/**
+ * Commands that change no state. A `timeout` on one of them is retryable;
+ * on any other command it is not, because the effect may already have
+ * happened (protocol.md §6.3, `timeout` row).
+ *
+ * @example
+ * ```ts
+ * import { STATELESS_COMMANDS } from '@prismtest/core';
+ *
+ * STATELESS_COMMANDS.includes('tree.get'); // true
+ * ```
+ */
+export const STATELESS_COMMANDS = [
+  'tree.get',
+  'element.find',
+  'element.hitTest',
+  'screen.screenshot',
+  'device.info',
+  'alert.get',
+  'keyboard.state',
+  'idle.wait',
+] as const;
+
+const statelessCommands: ReadonlySet<string> = new Set(STATELESS_COMMANDS);
+
+/**
+ * What {@link defaultRetryable} needs besides the code.
+ *
+ * @example
+ * ```ts
+ * import type { RetryContext } from '@prismtest/core';
+ *
+ * const ctx: RetryContext = { cmd: 'tree.get' };
+ * ```
+ */
+export interface RetryContext {
+  /** The `not-interactable` reason, if any. */
+  readonly reason?: NotInteractableReason;
+  /** The protocol command that failed, for example `tree.get`; decides `timeout`. */
+  readonly cmd?: string;
+}
+
 const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
   'busy',
   'element-not-found',
@@ -139,12 +181,12 @@ const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
 
 /**
  * The `retryable` value protocol.md §6.3 prescribes for an error that a host
- * driver raises itself (agents send their own flag). `timeout` depends on the
- * command and returns `false` here: pass `retryable: true` explicitly for
- * commands that change no state. Unknown codes return `false`.
+ * driver raises itself (agents send their own flag). `timeout` is retryable
+ * only for {@link STATELESS_COMMANDS}, so pass `cmd`; without it, `timeout`
+ * is not retryable. Unknown codes return `false`.
  *
  * @param code - The error code.
- * @param reason - The `not-interactable` reason, if any.
+ * @param context - The `not-interactable` reason and the failed command, if known.
  * @returns Whether the host may retry.
  *
  * @example
@@ -152,13 +194,17 @@ const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
  * import { defaultRetryable } from '@prismtest/core';
  *
  * defaultRetryable('element-not-found'); // true
- * defaultRetryable('not-interactable', 'keyboard-unavailable'); // false
- * defaultRetryable('ambiguous'); // false
+ * defaultRetryable('not-interactable', { reason: 'keyboard-unavailable' }); // false
+ * defaultRetryable('timeout', { cmd: 'tree.get' }); // true
+ * defaultRetryable('timeout', { cmd: 'action.tap' }); // false
  * ```
  */
-export function defaultRetryable(code: ErrorCode, reason?: NotInteractableReason): boolean {
-  if (code === 'not-interactable' && reason === 'keyboard-unavailable') {
+export function defaultRetryable(code: ErrorCode, context: RetryContext = {}): boolean {
+  if (code === 'not-interactable' && context.reason === 'keyboard-unavailable') {
     return false;
+  }
+  if (code === 'timeout') {
+    return context.cmd !== undefined && statelessCommands.has(context.cmd);
   }
   return retryableByDefault.has(code);
 }
@@ -205,8 +251,10 @@ export interface PrismErrorOptions {
    * What was tried, what was found and what to do next (PRD principle 4).
    */
   readonly message: string;
-  /** Default: {@link defaultRetryable} for `code` and `reason`. */
+  /** Default: {@link defaultRetryable} for `code`, `reason` and `cmd`. */
   readonly retryable?: boolean;
+  /** The protocol command that failed; only used for the default `retryable`. */
+  readonly cmd?: string;
   /** For `not-interactable`. Default: `details.reason` when it is a string. */
   readonly reason?: NotInteractableReason;
   /** Structured context, for example `locator`, `nearest`, `expected`/`actual`. */
@@ -263,7 +311,12 @@ export class PrismError extends Error {
     this.details = options.details ?? {};
     const detailReason = this.details['reason'];
     this.reason = options.reason ?? (typeof detailReason === 'string' ? detailReason : undefined);
-    this.retryable = options.retryable ?? defaultRetryable(this.code, this.reason);
+    this.retryable =
+      options.retryable ??
+      defaultRetryable(this.code, {
+        ...(this.reason === undefined ? {} : { reason: this.reason }),
+        ...(options.cmd === undefined ? {} : { cmd: options.cmd }),
+      });
   }
 
   /**
@@ -296,7 +349,10 @@ export class PrismError extends Error {
   }
 
   /**
-   * Converts the error back to its wire shape, for traces and reports.
+   * Converts the error back to its wire shape, for traces and reports. A
+   * `reason` given in the constructor options is written to
+   * `details.reason`, so `PrismError.fromWire(err.toJSON())` gives back an
+   * equivalent error.
    *
    * @returns The wire error.
    *
@@ -313,7 +369,10 @@ export class PrismError extends Error {
       code: this.code,
       message: this.message,
       retryable: this.retryable,
-      details: this.details,
+      details:
+        this.reason === undefined || this.details['reason'] === this.reason
+          ? this.details
+          : { ...this.details, reason: this.reason },
     };
   }
 }

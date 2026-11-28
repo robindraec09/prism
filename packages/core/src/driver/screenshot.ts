@@ -3,7 +3,20 @@ import type { Rect, Rotation } from './geometry.js';
 import type { OpenString } from './open-string.js';
 
 /**
- * Image formats defined by protocol 1.0.
+ * Image formats defined by protocol 1.0. Kept in sync with
+ * `KnownImageFormat` in `protocol.schema.json` by a unit test.
+ *
+ * @example
+ * ```ts
+ * import { KNOWN_IMAGE_FORMATS } from '@prismtest/core';
+ *
+ * KNOWN_IMAGE_FORMATS; // ['png', 'jpeg']
+ * ```
+ */
+export const KNOWN_IMAGE_FORMATS = ['png', 'jpeg'] as const;
+
+/**
+ * An image format defined by protocol 1.0.
  *
  * @example
  * ```ts
@@ -12,7 +25,7 @@ import type { OpenString } from './open-string.js';
  * const f: KnownImageFormat = 'png';
  * ```
  */
-export type KnownImageFormat = 'png' | 'jpeg';
+export type KnownImageFormat = (typeof KNOWN_IMAGE_FORMATS)[number];
 
 /**
  * The format of a received image. Open string.

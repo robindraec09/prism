@@ -1,5 +1,4 @@
-import type { OpenString } from './open-string.js';
-import type { Role } from './tree.js';
+import type { KnownRole } from './tree.js';
 
 /**
  * A regular expression in wire form. Only flag `i` is portable
@@ -117,7 +116,9 @@ export interface LocatorOptions {
 }
 
 /**
- * Matches by role and, optionally, accessible name (`by.role`).
+ * Matches by role and, optionally, accessible name (`by.role`). `role` is a
+ * protocol 1.0 role: core sends locators, so the set is closed (an unknown
+ * role would match nothing, protocol.md §2.3 rule 2).
  *
  * @example
  * ```ts
@@ -128,7 +129,7 @@ export interface LocatorOptions {
  */
 export interface RoleLocator extends LocatorOptions {
   readonly kind: 'role';
-  readonly role: Role;
+  readonly role: KnownRole;
   readonly name?: TextMatch;
 }
 
@@ -205,7 +206,21 @@ export interface XPathLocator extends LocatorOptions {
 }
 
 /**
- * Native query engines defined by protocol 1.0.
+ * Native query engines defined by protocol 1.0. Kept in sync with
+ * `KnownNativeEngine` in `protocol.schema.json` by a unit test.
+ *
+ * @example
+ * ```ts
+ * import { KNOWN_NATIVE_ENGINES } from '@prismtest/core';
+ *
+ * KNOWN_NATIVE_ENGINES; // ['uiautomator', 'nspredicate', 'classchain']
+ * ```
+ */
+export const KNOWN_NATIVE_ENGINES = ['uiautomator', 'nspredicate', 'classchain'] as const;
+
+/**
+ * A native query engine defined by protocol 1.0. Core sends it, so the set is
+ * closed.
  *
  * @example
  * ```ts
@@ -214,19 +229,7 @@ export interface XPathLocator extends LocatorOptions {
  * const engine: KnownNativeEngine = 'nspredicate';
  * ```
  */
-export type KnownNativeEngine = 'uiautomator' | 'nspredicate' | 'classchain';
-
-/**
- * A native query engine name. Open string.
- *
- * @example
- * ```ts
- * import type { NativeEngine } from '@prismtest/core';
- *
- * const engine: NativeEngine = 'uiautomator';
- * ```
- */
-export type NativeEngine = OpenString<KnownNativeEngine>;
+export type KnownNativeEngine = (typeof KNOWN_NATIVE_ENGINES)[number];
 
 /**
  * A platform-native query, resolved only by the on-device agent.
@@ -240,7 +243,7 @@ export type NativeEngine = OpenString<KnownNativeEngine>;
  */
 export interface NativeLocator extends LocatorOptions {
   readonly kind: 'native';
-  readonly engine: NativeEngine;
+  readonly engine: KnownNativeEngine;
   readonly query: string;
 }
 

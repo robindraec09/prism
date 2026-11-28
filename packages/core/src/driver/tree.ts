@@ -158,7 +158,9 @@ export type Platform = OpenString<KnownPlatform>;
 /**
  * Where a node lives (protocol.md §2.8): `native` for the app's native UI, or
  * `web:<target>` / `web:<target>/<frameId>` for a browser page, WebView or
- * iframe. Web context IDs are assigned by the host.
+ * iframe. Web context IDs are assigned by the host. The type cannot express
+ * the full schema pattern; use {@link isContextId} to validate untrusted
+ * strings.
  *
  * @example
  * ```ts
@@ -170,8 +172,13 @@ export type Platform = OpenString<KnownPlatform>;
  */
 export type ContextId = 'native' | `web:${string}`;
 
+/** `context` pattern of `NodeBase` in protocol.schema.json, web branch only. */
+const webContextPattern = /^web:[^/]+(\/.+)?$/;
+
 /**
- * Tells whether a context ID names web content (a page, WebView or frame).
+ * Tells whether a context ID names web content (a page, WebView or frame),
+ * using the web branch of the schema's pattern: `web:<target>` or
+ * `web:<target>/<frameId>`, where `<target>` is non-empty and has no `/`.
  *
  * @param context - A context ID from a node or a context list.
  * @returns `true` for `web:*` contexts.
@@ -181,11 +188,33 @@ export type ContextId = 'native' | `web:${string}`;
  * import { isWebContext } from '@prismtest/core';
  *
  * isWebContext('web:9A3F'); // true
+ * isWebContext('web:9A3F/frame-2'); // true
  * isWebContext('native'); // false
+ * isWebContext('web:9A3F/'); // false: empty frame ID
  * ```
  */
 export function isWebContext(context: string): context is `web:${string}` {
-  return context.startsWith('web:') && context.length > 'web:'.length;
+  return webContextPattern.test(context);
+}
+
+/**
+ * Tells whether a string is a valid context ID, using the schema's pattern
+ * `^(native|web:[^/]+(/.+)?)$`.
+ *
+ * @param context - Any string.
+ * @returns `true` for `native` and well-formed `web:*` IDs.
+ *
+ * @example
+ * ```ts
+ * import { isContextId } from '@prismtest/core';
+ *
+ * isContextId('native'); // true
+ * isContextId('web:9A3F/frame-2'); // true
+ * isContextId('web:/frame-2'); // false: no target
+ * ```
+ */
+export function isContextId(context: string): context is ContextId {
+  return context === 'native' || webContextPattern.test(context);
 }
 
 /**
@@ -288,7 +317,10 @@ export interface UiNode extends UiNodeBase {
  * const isLeaf = (node: MatchedNode) => node.childCount === 0;
  * ```
  */
-export type MatchedNode = Omit<UiNodeBase, 'childCount'> & { readonly childCount: number };
+export type MatchedNode = Omit<UiNodeBase, 'childCount'> & {
+  readonly childCount: number;
+  readonly children?: never;
+};
 
 /**
  * Idle signal: whether the UI was quiet when the driver captured or acted

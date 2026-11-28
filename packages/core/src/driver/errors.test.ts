@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   KNOWN_ERROR_CODES,
   PrismError,
+  STATELESS_COMMANDS,
   defaultRetryable,
   isKnownErrorCode,
   isPrismError,
   type KnownErrorCode,
+  type WireError,
 } from '../index.js';
 
 const message =
@@ -29,13 +31,39 @@ describe('defaultRetryable', () => {
   });
 
   it('treats keyboard-unavailable as final', () => {
-    expect(defaultRetryable('not-interactable', 'keyboard-unavailable')).toBe(false);
-    expect(defaultRetryable('not-interactable', 'obscured')).toBe(true);
+    expect(defaultRetryable('not-interactable', { reason: 'keyboard-unavailable' })).toBe(false);
+    expect(defaultRetryable('not-interactable', { reason: 'obscured' })).toBe(true);
   });
 
-  it('does not retry unknown codes or timeouts by default', () => {
+  it.each([...STATELESS_COMMANDS])('retries a timeout of the stateless command %s', (cmd) => {
+    expect(defaultRetryable('timeout', { cmd })).toBe(true);
+  });
+
+  it.each(['action.tap', 'action.type', 'app.launch', 'alert.accept', 'session.start'])(
+    'does not retry a timeout of %s, whose effect may already have happened',
+    (cmd) => {
+      expect(defaultRetryable('timeout', { cmd })).toBe(false);
+    },
+  );
+
+  it('does not retry unknown codes, or timeouts of an unknown command', () => {
     expect(defaultRetryable('quota-exceeded')).toBe(false);
     expect(defaultRetryable('timeout')).toBe(false);
+  });
+
+  it('lists exactly the stateless commands of protocol.md §6.3', () => {
+    expect([...STATELESS_COMMANDS].sort()).toEqual(
+      [
+        'tree.get',
+        'element.find',
+        'element.hitTest',
+        'screen.screenshot',
+        'device.info',
+        'alert.get',
+        'keyboard.state',
+        'idle.wait',
+      ].sort(),
+    );
   });
 });
 
@@ -56,6 +84,11 @@ describe('PrismError', () => {
     expect(err.retryable).toBe(true);
     expect(err.reason).toBeUndefined();
     expect(err.details).toEqual({});
+  });
+
+  it('uses cmd for the default retryable of a timeout', () => {
+    expect(new PrismError({ code: 'timeout', message, cmd: 'tree.get' }).retryable).toBe(true);
+    expect(new PrismError({ code: 'timeout', message, cmd: 'action.tap' }).retryable).toBe(false);
   });
 
   it('lets an explicit retryable override the default', () => {
@@ -103,6 +136,35 @@ describe('PrismError', () => {
     });
     expect(withReason.reason).toBe('keyboard-covering');
     expect(withReason.details['locator']).toEqual({ kind: 'text', text: 'Sign in' });
+  });
+
+  it('writes a constructor reason into details on serialise', () => {
+    const err = new PrismError({
+      code: 'not-interactable',
+      reason: 'disabled',
+      message,
+      details: { locator: { kind: 'text', text: 'Pay' } },
+    });
+    expect(err.toJSON().details).toEqual({
+      locator: { kind: 'text', text: 'Pay' },
+      reason: 'disabled',
+    });
+    expect(err.details).toEqual({ locator: { kind: 'text', text: 'Pay' } });
+  });
+
+  it('round-trips through toJSON and fromWire', () => {
+    const original = new PrismError({
+      code: 'not-interactable',
+      reason: 'keyboard-unavailable',
+      message,
+      details: { found: 1 },
+    });
+    const copy = PrismError.fromWire(JSON.parse(JSON.stringify(original)) as WireError);
+    expect(copy.code).toBe(original.code);
+    expect(copy.message).toBe(original.message);
+    expect(copy.retryable).toBe(false);
+    expect(copy.reason).toBe('keyboard-unavailable');
+    expect(copy.toJSON()).toEqual(original.toJSON());
   });
 
   it('accepts codes from newer protocol versions', () => {

@@ -2,6 +2,7 @@ import { describe, expect, expectTypeOf, it } from 'vitest';
 
 import {
   KNOWN_ROLES,
+  isContextId,
   isKnownRole,
   isWebContext,
   normaliseRole,
@@ -37,16 +38,43 @@ describe('normaliseRole', () => {
   });
 });
 
+// The schema's pattern for NodeBase.context: ^(native|web:[^/]+(/.+)?)$
+const validWeb = ['web:9A3F', 'web:9A3F/frame-2', 'web:9A3F/frame/nested', 'web:a b'];
+const invalid = [
+  '',
+  'webview',
+  'web:',
+  'web:/frame-2',
+  'web:9A3F/',
+  'Native',
+  'native:x',
+  ' native',
+];
+
 describe('isWebContext', () => {
-  it('recognises page and frame contexts', () => {
-    expect(isWebContext('web:9A3F')).toBe(true);
-    expect(isWebContext('web:9A3F/frame-2')).toBe(true);
+  it.each(validWeb)('accepts %j', (context) => {
+    expect(isWebContext(context)).toBe(true);
   });
 
-  it('rejects native and malformed contexts', () => {
-    expect(isWebContext('native')).toBe(false);
-    expect(isWebContext('web:')).toBe(false);
-    expect(isWebContext('webview')).toBe(false);
+  it.each(['native', ...invalid])('rejects %j', (context) => {
+    expect(isWebContext(context)).toBe(false);
+  });
+});
+
+describe('isContextId', () => {
+  it.each(['native', ...validWeb])('accepts %j', (context) => {
+    expect(isContextId(context)).toBe(true);
+  });
+
+  it.each(invalid)('rejects %j', (context) => {
+    expect(isContextId(context)).toBe(false);
+  });
+
+  it('agrees with the schema pattern', () => {
+    const schemaPattern = /^(native|web:[^/]+(\/.+)?)$/;
+    for (const context of ['native', ...validWeb, ...invalid]) {
+      expect(isContextId(context)).toBe(schemaPattern.test(context));
+    }
   });
 });
 
@@ -68,8 +96,10 @@ describe('tree types', () => {
   it('gives find matches childCount instead of children', () => {
     expectTypeOf<MatchedNode['childCount']>().toEqualTypeOf<number>();
     expectTypeOf<UiNode['children']>().toEqualTypeOf<readonly UiNode[]>();
-    const node = {} as MatchedNode;
+    expectTypeOf<MatchedNode['children']>().toEqualTypeOf<undefined>();
+    const node = { childCount: 0 } as MatchedNode;
     // @ts-expect-error -- matches carry no children
-    expect(node.children).toBeUndefined();
+    const withChildren: MatchedNode = { ...node, children: [] };
+    expect(withChildren.childCount).toBe(0);
   });
 });

@@ -1,7 +1,7 @@
 import type { Point } from './geometry.js';
 import type { ResolvedLocator } from './locator.js';
 import type { OpenString } from './open-string.js';
-import type { Idle, NodeMatch, NodeRef, Role, Settle } from './tree.js';
+import type { Ancestor, Idle, NodeMatch, NodeRef, Role, Settle } from './tree.js';
 
 /**
  * Options every driver call accepts.
@@ -17,11 +17,11 @@ import type { Idle, NodeMatch, NodeRef, Role, Settle } from './tree.js';
 export interface CallOptions {
   /**
    * Budget for this one call in milliseconds; the driver rejects with a
-   * `timeout` {@link PrismError} when it runs out. Defaults per command are in
+   * `PrismError` with code `timeout` when it runs out. Defaults per command are in
    * protocol.md §9.5. This is not the auto-wait timeout, which core owns.
    */
   readonly timeoutMs?: number;
-  /** Aborts the call; the driver rejects with a `cancelled` {@link PrismError}. */
+  /** Aborts the call; the driver rejects with a `PrismError` with code `cancelled`. */
   readonly signal?: AbortSignal;
 }
 
@@ -171,24 +171,44 @@ export interface Checks {
 }
 
 /**
- * Options for element actions (tap, double tap, long press, clear, set value).
+ * Options for element actions that act on the whole element: long press,
+ * clear and set value. They take no `offset`, because protocol.md §7.1 does
+ * not define one for them.
+ *
+ * @example
+ * ```ts
+ * import type { ElementActionOptions } from '@prismtest/core';
+ *
+ * const opts: ElementActionOptions = {
+ *   settle: { maxWaitMs: 200, quietMs: 50 },
+ *   checks: { visible: true, enabled: true, onScreen: true, unobscured: true },
+ * };
+ * ```
+ */
+export interface ElementActionOptions extends CallOptions {
+  readonly checks?: Checks;
+  /** Wait for idle before running checks; the result then carries `idle`. */
+  readonly settle?: Settle;
+}
+
+/**
+ * Options for pointer actions at a point of an element: tap, double tap and
+ * hover.
  *
  * @example
  * ```ts
  * import type { ActionOptions } from '@prismtest/core';
  *
  * const opts: ActionOptions = {
+ *   offset: { x: 8, y: 8 },
  *   settle: { maxWaitMs: 200, quietMs: 50 },
  *   checks: { visible: true, enabled: true, onScreen: true, unobscured: true, stableMs: 50 },
  * };
  * ```
  */
-export interface ActionOptions extends CallOptions {
+export interface ActionOptions extends ElementActionOptions {
   /** Action point relative to the node's top-left, in DIP. Default: centre of its on-screen part. */
   readonly offset?: Point;
-  readonly checks?: Checks;
-  /** Wait for idle before running checks; the result then carries `idle`. */
-  readonly settle?: Settle;
 }
 
 /**
@@ -209,6 +229,22 @@ export interface ActedOn {
 }
 
 /**
+ * The node a locator target matched, as returned in an action result. Unlike
+ * a find match, `ancestors` is always present (protocol.md §10.1), so the
+ * healing fingerprint (HEAL-1) needs no extra round trip.
+ *
+ * @example
+ * ```ts
+ * import type { ActionMatch } from '@prismtest/core';
+ *
+ * const parentRole = (m: ActionMatch) => m.ancestors.at(-1)?.role;
+ * ```
+ */
+export interface ActionMatch extends NodeMatch {
+  readonly ancestors: readonly Ancestor[];
+}
+
+/**
  * Result of an action, returned after the gesture finished (touch-up), not
  * after the app reacted (wire type `ActionResult`).
  *
@@ -224,7 +260,7 @@ export interface ActionResult {
   readonly at: Point;
   readonly durationMs: number;
   /** The node a locator target matched (feeds healing fingerprints, HEAL-1). */
-  readonly match?: NodeMatch;
+  readonly match?: ActionMatch;
   /** The retargeted ancestor, when retargeting applied. */
   readonly actedOn?: ActedOn;
   readonly idle?: Idle;
@@ -278,7 +314,7 @@ export type TypeMethod = OpenString<KnownTypeMethod>;
  * const opts: TypeOptions = { mode: 'replace', secret: true };
  * ```
  */
-export interface TypeOptions extends Omit<ActionOptions, 'offset'> {
+export interface TypeOptions extends ElementActionOptions {
   /** Default `append`. */
   readonly mode?: TypeMode;
   /** Mask the text (`***`) in logs, traces and reports. Password nodes are always masked. */
@@ -309,7 +345,7 @@ export interface TypeResult extends ActionResult {
  * const opts: LongPressOptions = { durationMs: 1200 };
  * ```
  */
-export interface LongPressOptions extends ActionOptions {
+export interface LongPressOptions extends ElementActionOptions {
   /** Default 800. */
   readonly durationMs?: number;
 }

@@ -1,6 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 
-import { isLocatorTarget, isNodeTarget, isPointTarget, type Target } from '../index.js';
+import {
+  isLocatorTarget,
+  isNodeTarget,
+  isPointTarget,
+  type ActionMatch,
+  type ActionResult,
+  type ElementActionOptions,
+  type LongPressOptions,
+  type NodeMatch,
+  type Target,
+} from '../index.js';
 
 const node: Target = { node: { snapshotId: 'k7q2xm4p.s-4', nodeId: 'n5' } };
 const locator: Target = { locator: { kind: 'testId', value: 'sign_in' } };
@@ -50,5 +60,22 @@ describe('target types', () => {
     // @ts-expect-error -- drivers receive ResolvedLocator only
     const unresolved: Target = { locator: byPlatform };
     expect(unresolved).toBeDefined();
+  });
+
+  it('give offset only to actions that define it (tap, double tap, hover)', () => {
+    const offset = { x: 1, y: 1 };
+    // @ts-expect-error -- long press, clear and set value take no offset (protocol.md §7.1)
+    const forClear: ElementActionOptions = { offset };
+    // @ts-expect-error -- long press takes no offset
+    const forLongPress: LongPressOptions = { durationMs: 900, offset };
+    expect([forClear, forLongPress]).toHaveLength(2);
+  });
+
+  it('require ancestors on action matches (protocol.md §10.1)', () => {
+    expectTypeOf<ActionResult['match']>().toEqualTypeOf<ActionMatch | undefined>();
+    const findMatch = {} as NodeMatch;
+    // @ts-expect-error -- a find match may lack ancestors; an action match may not
+    const actionMatch: ActionMatch = findMatch;
+    expect(actionMatch).toBeDefined();
   });
 });
