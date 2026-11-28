@@ -175,6 +175,15 @@ export interface HttpClientOptions {
    */
   maskHeaders?: readonly string[];
   /**
+   * When to re-send a request whose reused keep-alive connection failed
+   * (`ECONNRESET`/`EPIPE`) before any response byte. Usually the server
+   * closed the idle connection and never saw the request, but a server can
+   * also read and process a request and then reset the connection, so
+   * re-sending a non-idempotent request may submit it twice. Default
+   * `idempotent`. See {@link StaleConnectionRetry}.
+   */
+  retryStaleConnections?: StaleConnectionRetry;
+  /**
    * Connection pools to use. By default each client creates keep-alive agents
    * on first use (idle sockets closed after 4 s) and destroys them on
    * {@link HttpClient.close}. Pass your own to tune `maxSockets`,
@@ -183,6 +192,26 @@ export interface HttpClientOptions {
    */
   agents?: { http?: HttpAgent; https?: HttpsAgent };
 }
+
+/**
+ * Re-send policy for requests whose reused keep-alive connection failed
+ * before any response byte arrived. Failures on a fresh connection are never
+ * re-sent.
+ *
+ * - `idempotent` (default): up to 3 re-sends for `GET`, `HEAD`, `OPTIONS`,
+ *   `TRACE`, `PUT` and `DELETE`, and for any other method (`POST`, `PATCH`)
+ *   only when the request has an `Idempotency-Key` header.
+ * - `all`: as `idempotent`, plus at most 1 re-send for every other method.
+ *   For load tests that accept a rare duplicate submit in exchange for no
+ *   spurious connection errors; choose it knowingly.
+ * - `none`: never re-send.
+ *
+ * @example
+ * ```ts
+ * const load = createHttpClient({ baseURL, retryStaleConnections: 'all' });
+ * ```
+ */
+export type StaleConnectionRetry = 'idempotent' | 'all' | 'none';
 
 /**
  * A request after defaults, base URL, query and body have been applied: what
@@ -313,6 +342,13 @@ export interface RequestMetrics {
    * includes the failed attempt.
    */
   socketReused: boolean;
+  /**
+   * How many times the request was re-sent because a reused keep-alive
+   * connection failed before any response byte (see
+   * {@link StaleConnectionRetry}). Failed attempts emit no record of their
+   * own; their time is part of `timings.queued` and `timings.total`.
+   */
+  retries: number;
   tags: Readonly<Record<string, string>>;
 }
 

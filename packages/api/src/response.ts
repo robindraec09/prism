@@ -163,14 +163,17 @@ export class HttpResponse {
     const text = this.text();
     try {
       return JSON.parse(text) as T;
-    } catch {
+    } catch (err) {
       // Neither the body nor V8's parse error are attached: V8's message quotes the body,
       // bodies can hold tokens (an OAuth form response, say), and `console.log(err)`
       // prints `cause`. Call `res.text()` to look at the body.
+      // V8 sometimes reports a position ("... at position 8"); that much is safe to keep.
+      const position = /at position (\d+)/.exec((err as Error).message)?.[1];
       throw new SyntaxError(
         `Response body of ${this.#request.method} ${maskUrl(this.url)} (status ${this.status}, ` +
           `content-type ${this.#rawHeaders['content-type'] ?? 'not set'}, ${this.body.length} bytes) ` +
-          'is not valid JSON. Call res.text() to inspect the body.',
+          `is not valid JSON${position === undefined ? '' : ` (parse error at character ${position})`}. ` +
+          'Call res.text() to inspect the body.',
       );
     }
   }

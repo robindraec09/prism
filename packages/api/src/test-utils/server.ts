@@ -120,6 +120,12 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  if (path === '/bad-json') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"a":1} x');
+    return;
+  }
+
   if (path === '/large') {
     const size = Number(url.searchParams.get('bytes') ?? '1000000');
     res.writeHead(200, { 'content-type': 'application/octet-stream' });
@@ -141,7 +147,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
  *
  * Routes: `/echo` (and `/api/*`) echo the request as JSON; `/status/<code>`;
  * `/redirect?status=&to=`; `/slow-redirect?ms=&to=`; `/loop`; `/slow-headers?ms=`; `/slow-body?ms=`;
- * `/latin1`; `/cookies`; `/not-json`; `/large?bytes=`; `/reset` destroys the socket.
+ * `/latin1`; `/cookies`; `/not-json`; `/bad-json`; `/large?bytes=`; `/reset` destroys the socket.
  */
 export async function startTestServer(): Promise<TestServer> {
   let connections = 0;

@@ -183,6 +183,14 @@ describe('responses', () => {
     );
   });
 
+  it('names the parse position when V8 reports one, without the body', async () => {
+    const res = await api.get('/bad-json');
+    expect(() => res.json()).toThrow(
+      /9 bytes\) is not valid JSON \(parse error at character 8\)\./,
+    );
+    expect(() => res.json()).not.toThrow(/"a"/);
+  });
+
   it('offers json() and text() on the response promise', async () => {
     expect(await api.get('/status/200').text()).toBe('status 200');
     expect(await api.get('/echo').json<Echo>()).toMatchObject({ method: 'GET' });
@@ -707,22 +715,129 @@ describe('review fixes: stale keep-alive sockets', () => {
     };
   }
 
-  it('re-sends a request whose reused socket was closed by the server', async () => {
+  it('re-sends idempotent requests whose reused socket was closed by the server', async () => {
     const closing = await startClosingServer();
     const records: RequestMetrics[] = [];
     const client = createHttpClient({ baseURL: closing.url, onMetrics: (m) => records.push(m) });
     try {
       expect((await client.get('/a')).text()).toBe('ok');
-      expect((await client.post('/b', { json: { n: 1 } })).text()).toBe('ok');
+      expect((await client.put('/b', { json: { n: 1 } })).text()).toBe('ok');
       expect((await client.get('/c')).text()).toBe('ok');
       expect(closing.connections()).toBe(3);
       // Each request was answered exactly once, on a fresh connection.
-      expect(closing.requests).toEqual(['GET', 'POST', 'GET']);
-      expect(records.map((m) => [m.status, m.error])).toEqual([
-        [200, undefined],
-        [200, undefined],
-        [200, undefined],
+      expect(closing.requests).toEqual(['GET', 'PUT', 'GET']);
+      expect(records.map((m) => [m.status, m.error, m.retries])).toEqual([
+        [200, undefined, 0],
+        [200, undefined, 1],
+        [200, undefined, 1],
       ]);
+    } finally {
+      await client.close();
+      await closing.close();
+    }
+  });
+
+  // A raw server that, on the second request of a connection, reads and "commits" the
+  // request and then resets the connection without answering: re-sending would submit
+  // the request twice.
+  async function startCommittingServer(): Promise<{
+    url: string;
+    commits: () => number;
+    close: () => Promise<void>;
+  }> {
+    const sockets = new Set<Socket>();
+    let commits = 0;
+    const server = createNetServer((socket) => {
+      sockets.add(socket);
+      let requests = 0;
+      socket.on('error', () => undefined);
+      socket.on('data', (chunk: Buffer) => {
+        if (!chunk.toString('latin1').includes('\r\n\r\n')) {
+          return;
+        }
+        requests++;
+        commits++;
+        if (requests === 1) {
+          socket.write('HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\nok');
+        } else {
+          setTimeout(() => {
+            socket.resetAndDestroy();
+          }, 20);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const { port } = server.address() as { port: number };
+    return {
+      url: `http://127.0.0.1:${port}`,
+      commits: () => commits,
+      close: () =>
+        new Promise<void>((resolve) => {
+          for (const socket of sockets) socket.destroy();
+          server.close(() => {
+            resolve();
+          });
+        }),
+    };
+  }
+
+  async function postAfterWarmUp(
+    options: Parameters<typeof createHttpClient>[0],
+    headers?: Record<string, string>,
+  ): Promise<{ result: unknown; commits: number; records: RequestMetrics[] }> {
+    const committing = await startCommittingServer();
+    const records: RequestMetrics[] = [];
+    const client = createHttpClient({
+      ...options,
+      baseURL: committing.url,
+      onMetrics: (m) => records.push(m),
+    });
+    try {
+      await client.get('/warm');
+      const before = committing.commits();
+      let result: unknown;
+      try {
+        result = (await client.post('/orders', { json: { sku: 1 }, headers })).text();
+      } catch (err) {
+        result = err;
+      }
+      return { result, commits: committing.commits() - before, records: records.slice(1) };
+    } finally {
+      await client.close();
+      await committing.close();
+    }
+  }
+
+  it('does not re-send a POST by default, so it is never submitted twice', async () => {
+    const { result, commits, records } = await postAfterWarmUp({});
+    expect(result).toBeInstanceOf(HttpRequestError);
+    expect((result as HttpRequestError).code).toBe('NETWORK');
+    expect(commits).toBe(1);
+    expect(records.map((m) => [m.error?.code, m.retries])).toEqual([['NETWORK', 0]]);
+  });
+
+  it('re-sends a POST that has an Idempotency-Key header', async () => {
+    const { result, commits, records } = await postAfterWarmUp({}, { 'Idempotency-Key': 'k1' });
+    expect(result).toBe('ok');
+    expect(commits).toBe(2);
+    expect(records.map((m) => [m.status, m.retries])).toEqual([[200, 1]]);
+  });
+
+  it("re-sends a POST once with retryStaleConnections: 'all'", async () => {
+    const { result, commits, records } = await postAfterWarmUp({ retryStaleConnections: 'all' });
+    expect(result).toBe('ok');
+    expect(commits).toBe(2);
+    expect(records.map((m) => [m.status, m.retries])).toEqual([[200, 1]]);
+  });
+
+  it("never re-sends with retryStaleConnections: 'none'", async () => {
+    const closing = await startClosingServer();
+    const client = createHttpClient({ baseURL: closing.url, retryStaleConnections: 'none' });
+    try {
+      await client.get('/a');
+      expect((await rejection(client.get('/b'))).code).toBe('NETWORK');
     } finally {
       await client.close();
       await closing.close();
@@ -750,6 +865,12 @@ describe('review fixes: validation and URLs', () => {
     const client = api.extend({ baseURL: `${server.url}/api?api-version=2024-01-01` });
     const echo = await client.get('/items?page=2', { query: { q: 'x' } }).json<Echo>();
     expect(echo.url).toBe('/api/items?api-version=2024-01-01&page=2&q=x');
+  });
+
+  it('joins the base URL query and the path query without re-encoding either', async () => {
+    const client = api.extend({ baseURL: `${server.url}/api?filter=a%20b` });
+    const echo = await client.get('/items?q=c%20d&x=*').json<Echo>();
+    expect(echo.url).toBe('/api/items?filter=a%20b&q=c%20d&x=*');
   });
 
   it('treats only scheme:// as absolute, so colon paths join the base URL', async () => {

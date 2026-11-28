@@ -13,12 +13,14 @@ import type {
   PreparedRequest,
   RequestHandler,
   RequestMetrics,
+  StaleConnectionRetry,
 } from './types.js';
 
 /** @internal Shared state of one client's transport. */
 export interface TransportContext {
   hooks: readonly MetricsHook[];
   maskNames: ReadonlySet<string> | undefined;
+  retryStale: StaleConnectionRetry;
   agentFor(protocol: string): http.Agent;
 }
 
@@ -36,10 +38,39 @@ const BODY_HEADERS = [
 // Credentials that must not follow a redirect to another origin (as in the Fetch standard).
 const CREDENTIAL_HEADERS = ['authorization', 'proxy-authorization', 'cookie'];
 
-// How many times a request is re-sent after a reused keep-alive socket turned out to be
-// closed by the server. Each failed socket is destroyed, so the pool drains stale sockets.
-const MAX_STALE_SOCKET_RETRIES = 3;
+// Re-sends after a reused keep-alive socket failed before any response byte. Each failed
+// socket is destroyed, so the pool drains stale sockets.
+const MAX_STALE_RETRIES = 3;
+// Non-idempotent requests without an Idempotency-Key under `retryStaleConnections: 'all'`.
+const MAX_STALE_RETRIES_UNSAFE = 1;
 const STALE_SOCKET_CODES: ReadonlySet<string> = new Set(['ECONNRESET', 'EPIPE']);
+const IDEMPOTENT_METHODS: ReadonlySet<string> = new Set([
+  'GET',
+  'HEAD',
+  'OPTIONS',
+  'TRACE',
+  'PUT',
+  'DELETE',
+]);
+
+/**
+ * How many times a request may be re-sent after a stale-socket failure. A server may
+ * have processed the request before resetting the connection, so non-idempotent
+ * requests are re-sent only with an Idempotency-Key or when the user opted in.
+ */
+function staleRetryLimit(
+  policy: StaleConnectionRetry,
+  method: string,
+  headers: Readonly<Record<string, string>>,
+): number {
+  if (policy === 'none') {
+    return 0;
+  }
+  if (IDEMPOTENT_METHODS.has(method) || headers['idempotency-key'] !== undefined) {
+    return MAX_STALE_RETRIES;
+  }
+  return policy === 'all' ? MAX_STALE_RETRIES_UNSAFE : 0;
+}
 
 /** One completed HTTP exchange with the data needed for its metrics record. */
 interface Exchange {
@@ -52,6 +83,7 @@ interface Exchange {
   bytesSent: number;
   bytesReceived: number;
   socketReused: boolean;
+  retries: number;
 }
 
 interface Marks {
@@ -124,6 +156,7 @@ function reportExchange(
     bytesSent: ex.bytesSent,
     bytesReceived: ex.bytesReceived,
     socketReused: ex.socketReused,
+    retries: ex.retries,
     tags: req.tags,
   });
 }
@@ -189,6 +222,7 @@ function exchange(
           bytesSent: bytesSent(),
           bytesReceived: bytesReceived(),
           socketReused,
+          retries: staleRetries,
           tags: req.tags,
         });
       }
@@ -214,6 +248,7 @@ function exchange(
 
     const headers = wireHeaders(req);
     const isHttps = req.url.protocol === 'https:';
+    const retryLimit = staleRetryLimit(ctx.retryStale, req.method, headers);
 
     const send = (): void => {
       phase = 'queue';
@@ -317,6 +352,7 @@ function exchange(
             bytesSent: bytesSent(),
             bytesReceived: bytesReceived(),
             socketReused,
+            retries: staleRetries,
           });
         });
         res.on('error', (cause: Error) => {
@@ -331,16 +367,17 @@ function exchange(
           return;
         }
         // A reused keep-alive socket that the server closed while it sat idle fails with
-        // ECONNRESET/EPIPE before any response byte. The server never saw the request, so
-        // it is safe to send it again (as browsers do); the body is a replayable Buffer.
-        // Failures on a fresh connection are never retried.
+        // ECONNRESET/EPIPE before any response byte. Usually the server never saw the
+        // request, but it may have processed it and then reset, so how often a request is
+        // re-sent depends on its method and the retryStaleConnections policy. Failures on
+        // a fresh connection are never re-sent.
         const code = (cause as NodeJS.ErrnoException).code;
         if (
           socketReused &&
           marks.firstByte === 0 &&
           code !== undefined &&
           STALE_SOCKET_CODES.has(code) &&
-          staleRetries < MAX_STALE_SOCKET_RETRIES
+          staleRetries < retryLimit
         ) {
           staleRetries++;
           cr.destroy();

@@ -181,6 +181,7 @@ function buildClient(
   const transport = createTransport({
     hooks: hooks.length === 0 ? NO_HOOKS : hooks,
     maskNames,
+    retryStale: options.retryStaleConnections ?? 'idempotent',
     agentFor(protocol) {
       if (protocol === 'https:') {
         return (

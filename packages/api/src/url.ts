@@ -27,12 +27,9 @@ export function resolveUrl(input: string | URL, base: URL | undefined): URL {
     prefix.hash = '';
     url = new URL(`${prefix.href.replace(/\/+$/, '')}/${input.replace(/^\/+/, '')}`);
     if (baseQuery !== '') {
-      // Keep the base URL's query (for example `?api-version=2024-01-01`) ahead of the path's own.
-      const merged = new URLSearchParams(baseQuery);
-      for (const [key, value] of url.searchParams) {
-        merged.append(key, value);
-      }
-      url.search = merged.toString();
+      // Keep the base URL's query (for example `?api-version=2024-01-01`) ahead of the
+      // path's own. Raw strings are joined so neither part is re-encoded.
+      url.search = url.search === '' ? baseQuery : `${baseQuery}&${url.search.slice(1)}`;
     }
   } else {
     throw new TypeError(

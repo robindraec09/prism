@@ -43,4 +43,5 @@ export type {
   RequestMetrics,
   RequestOptions,
   SerializedRequest,
+  StaleConnectionRetry,
 } from './types.js';
