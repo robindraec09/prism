@@ -40,7 +40,7 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | P0-17 | Enforce ≥ 85% unit-test coverage on `core` in CI | PRD quality | core-engineer | P0-01 | todo |
 | P0-18 | User-facing `launch()` from config and a driver registry (CORE-1 entry point) | CORE-1, RUN-6 | core-engineer | P0-03, P0-04, P0-05 | todo |
 | P0-19 | CI job for the Gradle project (`testDebugUnitTest`, `lintDebug`, assemble) and Gradle wrapper validation + `distributionSha256Sum` | AND-1 | android-engineer | P0-09 | todo |
-| P0-20 | Android agent licence: replace AndroidJUnitRunner (pulls EPL-1.0 junit) with a plain `Instrumentation` subclass in one APK, or accept EPL-1.0 for the test binary. **Needs a maintainer decision**; option (b) needs a protocol §4.3 patch | AND-1 | android-engineer | P0-09 | blocked |
+| P0-20 | Android agent licence (decided 2026-11-29): replace AndroidJUnitRunner (pulls EPL-1.0 junit) with a plain `Instrumentation` subclass in one APK. First patch protocol §4.3 (start command), then the agent and launcher | AND-1 | android-engineer | P0-09 | todo |
 | P0-21 | Run the P0-09 device procedure on an emulator (API 34 and 29) and record results in `docs/design/android-agent.md` §5. **Needs a human** | AND-1, AND-2, AND-3 | human | P0-09 | todo |
 | P0-22 | Re-run the load benchmark on an 8-core machine with the target on a separate host; decide the < 1 ms overhead target. **Needs a human** | PERF-5 | human | P0-12 | todo |
 | P0-23 | Cloud experiment E1: short AWS Device Farm and Google DDP trial running the P0-09 agent (`am instrument`, `adb forward`, hello/tree.get, latency). **Needs a human** for accounts and secrets | CLD-1 | android-engineer | P0-09, P0-11 | todo |
@@ -61,7 +61,7 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 - [x] Answer the protocol open questions (recorded in `docs/design/protocol.md` §14).
 - [x] Merge P0-02 (PR #2) and the roadmap update (PR #3).
 - [ ] Open and merge the PRs for P0-03, P0-09, P0-11, P0-12 and P0-13 once CI passes.
-- [ ] Decide the Android agent licence approach (P0-20).
+- [x] Decide the Android agent licence approach: replace the runner (P0-20).
 - [ ] Run the Android device procedure (P0-21), the 8-core benchmark (P0-22) and, later, cloud experiment E1 (P0-23).
 - [ ] P0-01a: commit `pnpm-lock.yaml` and switch CI to frozen installs.
 - [ ] Claim the npm organisation `prismtest`.
