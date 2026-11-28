@@ -384,7 +384,9 @@ the in-flight cap (`maxVUs`) while the generator signals above are healthy. The 
 to raise `maxVUs` or accept that the system under test is saturated.
 
 Also warn at the end of a run when completed throughput or arrivals fell short of the requested
-rate, or when `unfinished > 0`. Report warnings in the console, the HTML report and as a flag in
+rate, or when arrivals were still queued or never generated at the end of the window. Requests
+merely in flight when the window closes are normal (3–12 in every healthy run here), so
+`unfinished` alone warns only above about 0.1 % of arrivals. Report warnings in the console, the HTML report and as a flag in
 exported metrics. The one 10k/s run that crossed the lag threshold on host 2 (lag p99 36.7 ms,
 corrected p99 102 ms) is a run that should warn.
 
