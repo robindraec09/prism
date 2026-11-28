@@ -115,8 +115,10 @@ class Dispatcher(
         }
 
         if (cmd == "session.stop") {
-            // Answered on the server thread, never waits for the executor (protocol.md 4.2). The
-            // spike has no cancellation: a command still running finishes and its result is dropped.
+            // Answered on the server thread, never waits for the executor (protocol.md 4.2). A
+            // command still running cannot be interrupted (UiAutomation calls are not
+            // cancellable); it runs to the end, and its waiter gets `cancelled` instead of the
+            // result because the session it belonged to has ended.
             session = null
             return linkedMapOf("v" to v, "id" to id, "ok" to true, "result" to emptyMap<String, Any?>(), "timing" to timing())
         }
@@ -153,9 +155,21 @@ class Dispatcher(
             running.compareAndSet(me, null)
             return fail(ProtocolError("internal", "Executor rejected the command: $e", false))
         }
+        val requestSession = if (cmd in NO_SESSION_COMMANDS) null else Params(req).string("session")
         return try {
             val result = future.get(timeoutMs, TimeUnit.MILLISECONDS)
-            linkedMapOf("v" to v, "id" to id, "ok" to true, "result" to result, "timing" to timing())
+            if (requestSession != null && session != requestSession) {
+                fail(
+                    ProtocolError(
+                        "cancelled",
+                        "Command '$cmd' finished after its session $requestSession was stopped or replaced; the result was discarded.",
+                        false,
+                        mapOf("session" to requestSession),
+                    ),
+                )
+            } else {
+                linkedMapOf("v" to v, "id" to id, "ok" to true, "result" to result, "timing" to timing())
+            }
         } catch (e: TimeoutException) {
             fail(
                 ProtocolError(
@@ -323,6 +337,9 @@ class Dispatcher(
         result["root"] = root
         result["nodeCount"] = builder.nodeCount
         result["truncated"] = builder.truncated
+        // Debug field (consumers ignore unknown fields, protocol.md 5.2): 2 means the UI changed
+        // during the first traversal and the snapshot was taken again (9.1 guarantee 1).
+        result["captureAttempts"] = attempt
         return result
     }
 

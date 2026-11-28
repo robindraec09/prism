@@ -179,7 +179,8 @@
       ]
     },
     "nodeCount": 6,
-    "truncated": false
+    "truncated": false,
+    "captureAttempts": 1
   },
   "timing": { "startedAt": "2026-11-27T10:15:02.114Z", "durationMs": 3 }
 }

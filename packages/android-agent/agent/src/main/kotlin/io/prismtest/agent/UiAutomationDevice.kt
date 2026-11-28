@@ -46,7 +46,12 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
                 AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
                 AccessibilityEvent.TYPE_WINDOWS_CHANGED,
                 AccessibilityEvent.TYPE_VIEW_SCROLLED,
-                -> lastChangeMs = SystemClock.uptimeMillis()
+                // getEventTime() is on the uptimeMillis() clock, like the traversal start time, so
+                // an event raised during a traversal but delivered after it still counts.
+                -> {
+                    val t = e.eventTime
+                    if (t > lastChangeMs) lastChangeMs = t
+                }
             }
         }
     }
@@ -99,8 +104,20 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
     }
 
     private fun inject(action: Int, downTime: Long, eventTime: Long, x: Float, y: Float) {
-        val ev = MotionEvent.obtain(downTime, eventTime, action, x, y, 1f, 1f, 0, 1f, 1f, 0, 0)
-        ev.source = InputDevice.SOURCE_TOUCHSCREEN
+        val props = MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        }
+        val coords = MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = 1f
+            size = 1f
+        }
+        val ev = MotionEvent.obtain(
+            downTime, eventTime, action, 1, arrayOf(props), arrayOf(coords),
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+        )
         try {
             if (!ua.injectInputEvent(ev, true)) {
                 throw IllegalStateException("UiAutomation.injectInputEvent returned false for action $action")

@@ -38,9 +38,15 @@ class JsonTest {
 
     @Test
     fun rejectsMalformedInput() {
-        for (bad in listOf("", "{", "{\"a\":}", "[1,]", "{\"a\":1} x", "tru", "\"\u0001\"", "-")) {
-            assertThrows(Json.ParseException::class.java) { Json.parse(bad) }
+        val bad = listOf(
+            "", "{", "{\"a\":}", "[1,]", "{\"a\":1} x", "tru", "\"\u0001\"", "-",
+            "01", "-01", "+1", "1.", "1e", ".5", "1.5e+", "\"\\u+123\"", "\"\\u-123\"", "\"\\u12g4\"",
+        )
+        for (b in bad) {
+            assertThrows(b, Json.ParseException::class.java) { Json.parse(b) }
         }
+        assertEquals(listOf(0L, -0.5, 1.0e3, 120L), Json.parse("[0,-0.5,1e3,120]"))
+        assertEquals("\u00ff", Json.parse("\"\\u00FF\""))
     }
 
     @Test

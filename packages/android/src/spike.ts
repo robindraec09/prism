@@ -102,7 +102,10 @@ async function main(): Promise<void> {
     device: agent.hello.device,
     agent: agent.hello.agent,
     capabilities: agent.hello.capabilities,
-    launchMs: Math.round(launchMs),
+    // Spawn of `am instrument` to hello answered, without installs (design note §5).
+    startupMs: Math.round(agent.startupMs),
+    // Including APK installs and the force-stop of an old agent, for reference.
+    launchWithInstallMs: Math.round(launchMs),
     iterations: n,
   };
   try {

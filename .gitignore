@@ -13,6 +13,7 @@ prism-report/
 .gradle/
 local.properties
 packages/android-agent/**/build/
+packages/android/.spike-out/
 .idea/
 *.iml
 # iOS

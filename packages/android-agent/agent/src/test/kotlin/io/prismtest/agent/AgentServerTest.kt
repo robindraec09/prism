@@ -8,23 +8,37 @@ import org.junit.Test
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.Socket
+import java.net.SocketException
+import java.util.concurrent.atomic.AtomicReference
 
 /** Real sockets on the JVM: exercises section 11 checks and keep-alive end to end. */
 class AgentServerTest {
     private val token = "tok_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
     private lateinit var server: AgentServer
     private var port = 0
+    private val device = loginScreen()
+    private val uncaught = AtomicReference<Throwable?>(null)
+    private var previousHandler: Thread.UncaughtExceptionHandler? = null
 
     @Before
     fun setUp() {
-        server = AgentServer(0, token, Dispatcher(loginScreen(), "k7q2xm4p", SilentLog()), SilentLog())
+        previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> uncaught.set(e) }
+        server = AgentServer(0, token, Dispatcher(device, "k7q2xm4p", SilentLog()), SilentLog(), headerTimeoutMs = 400)
         port = server.start()
     }
 
     @After
     fun tearDown() {
         server.stop("test done")
+        Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+        assertEquals("uncaught exception on a server thread", null, uncaught.get())
     }
+
+    private fun post(body: String) =
+        "POST /v1/command HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $token\r\nContent-Length: ${body.toByteArray().size}\r\n\r\n$body"
+
+    private fun health(): String = get("/v1/health", "Host: 127.0.0.1\r\nAuthorization: Bearer $token")
 
     private fun raw(request: String): String = Socket("127.0.0.1", port).use { s ->
         s.getOutputStream().write(request.toByteArray())
@@ -94,5 +108,71 @@ class AgentServerTest {
                 assertEquals('}', String(body).last())
             }
         }
+    }
+
+    @Test
+    fun survivesAHostThatDisconnectsMidCommand() {
+        raw(post("""{"v":"1.0","id":"a","cmd":"session.start","params":{}}"""))
+        device.tapDelayMs = 300
+        val tap = """{"v":"1.0","id":"b","cmd":"action.tap","session":"k7q2xm4p.sess-1","params":{"target":{"point":{"x":1,"y":1}}}}"""
+        repeat(3) {
+            val s = Socket("127.0.0.1", port)
+            s.setSoLinger(true, 0) // close with RST, so the agent's write fails
+            s.getOutputStream().write(post(tap).toByteArray())
+            s.getOutputStream().flush()
+            Thread.sleep(50)
+            s.close()
+        }
+        Thread.sleep(1500)
+        val h = health()
+        assertTrue(h, h.startsWith("HTTP/1.1 200") && h.contains("\"running\":null"))
+    }
+
+    @Test
+    fun idleUnauthorisedConnectionsCannotLockTheHostOut() {
+        val idle = (1..AgentServer.MAX_CONNECTIONS + 2).map { Socket("127.0.0.1", port) }
+        Thread.sleep(100)
+        val h = health() // must evict an idle connection rather than wait for its timeout
+        assertTrue(h, h.startsWith("HTTP/1.1 200"))
+        idle.forEach { it.close() }
+    }
+
+    @Test
+    fun unauthorisedConnectionsTimeOutAndAreClosedAfterADenial() {
+        Socket("127.0.0.1", port).use { s ->
+            s.soTimeout = 3000
+            assertEquals(-1, s.getInputStream().read()) // closed by the agent after headerTimeoutMs
+        }
+        Socket("127.0.0.1", port).use { s ->
+            s.soTimeout = 3000
+            s.getOutputStream().write("GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray())
+            val text = String(s.getInputStream().readBytes())
+            assertTrue(text, text.startsWith("HTTP/1.1 401") && text.contains("Connection: close"))
+            // The agent closed the connection: a second request gets no answer.
+            try {
+                s.getOutputStream().write("GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray())
+                assertEquals(-1, s.getInputStream().read())
+            } catch (_: SocketException) {
+            }
+        }
+    }
+
+    @Test
+    fun advertisesTheKeepAliveTimeout() {
+        Socket("127.0.0.1", port).use { s ->
+            s.getOutputStream().write("GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $token\r\n\r\n".toByteArray())
+            val head = StringBuilder()
+            val input = s.getInputStream()
+            while (!head.endsWith("\r\n\r\n")) head.append(input.read().toChar())
+            assertTrue(head.toString(), head.contains("Keep-Alive: timeout=120"))
+        }
+    }
+
+    @Test
+    fun stopIsIdempotentAndSafeBeforeStart() {
+        val fresh = AgentServer(0, token, Dispatcher(loginScreen(), "k7q2xm4p", SilentLog()), SilentLog())
+        fresh.stop("never started")
+        fresh.stop("again")
+        assertEquals("never started", fresh.stopReason)
     }
 }

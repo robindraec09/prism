@@ -34,10 +34,13 @@ adb shell am start -a android.settings.SETTINGS
 node packages/android/dist/spike.js \
   --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk \
   --test-apk packages/android-agent/agent/build/outputs/apk/androidTest/debug/agent-debug-androidTest.apk \
-  --iterations 30 --dump-tree tree.json --out p0-09-results.json
+  --iterations 30 --dump-tree packages/android/.spike-out/tree.json \
+  --out packages/android/.spike-out/p0-09-results.json
 ```
 
-`scripts/run-spike.sh` runs steps 2, 3 and 5. Add `--find-tap <testId>` to measure find + tap end to end. Pick a `testId` from `tree.json` whose tap does not change the screen (for example a static title). Add `--tap x,y` to measure bare taps at a point in DIP, and `--serial <serial>` when more than one device is attached.
+`packages/android/.spike-out/` is gitignored, so tree dumps (which contain whatever is on screen) are never committed by accident. Leave out `--agent-apk` and `--test-apk` to skip installing. `startupMs` in the report covers `am instrument` to the `hello` answer only; `launchWithInstallMs` includes the installs.
+
+`scripts/run-spike.sh` runs steps 2, 3 and 5. Add `--find-tap <testId>` to measure find + tap end to end. Pick a `testId` from `.spike-out/tree.json` whose tap does not change the screen (for example a static title). Add `--tap x,y` to measure bare taps at a point in DIP, and `--serial <serial>` when more than one device is attached.
 
 ## Start the agent by hand
 

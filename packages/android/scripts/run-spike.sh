@@ -8,7 +8,10 @@ cd "$ROOT/packages/android-agent"
 cd "$ROOT"
 pnpm --filter @prismtest/android build
 OUT="$ROOT/packages/android-agent/agent/build/outputs/apk"
+# Results go to a gitignored directory so tree dumps never get committed by accident.
+RESULTS="$ROOT/packages/android/.spike-out"
+mkdir -p "$RESULTS"
 node packages/android/dist/spike.js \
   --agent-apk "$OUT/debug/agent-debug.apk" \
   --test-apk "$OUT/androidTest/debug/agent-debug-androidTest.apk" \
-  --dump-tree tree.json --out p0-09-results.json "$@"
+  --dump-tree "$RESULTS/tree.json" --out "$RESULTS/p0-09-results.json" "$@"

@@ -88,6 +88,38 @@ export function waitForReady(
   });
 }
 
+/**
+ * Splits a byte stream into lines and masks secrets per whole line, carrying partial lines over
+ * between chunks so a secret split across two chunks is still masked.
+ *
+ * @example
+ * ```ts
+ * const masker = createLineMasker([token], (line) => console.log(line));
+ * child.stdout.on('data', (c) => masker.push(c));
+ * child.stdout.on('end', () => masker.flush());
+ * ```
+ */
+export function createLineMasker(
+  secrets: readonly string[],
+  onLine: (line: string) => void,
+): { push(chunk: Buffer | string): void; flush(): void } {
+  let carry = '';
+  return {
+    push(chunk) {
+      carry += chunk.toString();
+      let nl: number;
+      while ((nl = carry.indexOf('\n')) >= 0) {
+        onLine(maskSecrets(carry.slice(0, nl).replace(/\r$/, ''), secrets));
+        carry = carry.slice(nl + 1);
+      }
+    },
+    flush() {
+      if (carry) onLine(maskSecrets(carry, secrets));
+      carry = '';
+    },
+  };
+}
+
 export interface LaunchOptions {
   adb: Adb;
   /** Agent APK (`agent-debug.apk`). Installed when given together with `testApk`. */
@@ -106,6 +138,11 @@ export interface RunningAgent {
   hostPort: number;
   ready: ReadyLine;
   hello: HelloResult;
+  /**
+   * Agent start-up time in ms: from spawning `am instrument` to the `hello` answer. Excludes APK
+   * installs and the force-stop of an old agent (docs/design/android-agent.md §5).
+   */
+  startupMs: number;
   /** Tears down: session, forward, agent process. Safe to call twice. */
   stop(): Promise<void>;
 }
@@ -139,8 +176,11 @@ export async function launchAgent(opts: LaunchOptions): Promise<RunningAgent> {
 
   const args = buildInstrumentArgs({ token, devicePort });
   log(maskSecrets(`adb ${adb.argsFor(args).join(' ')}`, [token]));
+  const spawnedAt = performance.now();
   const child = adb.spawn(args);
-  child.stderr.on('data', (d: Buffer) => log(maskSecrets(d.toString().trimEnd(), [token])));
+  const stderr = createLineMasker([token], log);
+  child.stderr.on('data', (d: Buffer) => stderr.push(d));
+  child.stderr.on('end', () => stderr.flush());
 
   let hostPort: number | undefined;
   let client: AgentClient | undefined;
@@ -161,8 +201,10 @@ export async function launchAgent(opts: LaunchOptions): Promise<RunningAgent> {
 
   try {
     const ready = await waitForReady(child.stdout, opts.readyTimeoutMs ?? 30_000, [token], log);
-    // Keep draining output so the pipe never fills up.
-    child.stdout.on('data', (d: Buffer) => log(maskSecrets(d.toString().trimEnd(), [token])));
+    // Keep draining output so the pipe never fills up; mask line by line.
+    const stdout = createLineMasker([token], log);
+    child.stdout.on('data', (d: Buffer) => stdout.push(d));
+    child.stdout.on('end', () => stdout.flush());
     hostPort = await adb.forward(ready.port);
     log(`agent ${ready.instanceId} ready on device port ${ready.port}, host port ${hostPort}`);
     client = new AgentClient({ hostPort, token });
@@ -172,8 +214,9 @@ export async function launchAgent(opts: LaunchOptions): Promise<RunningAgent> {
         `hello came from agent ${hello.agent.instanceId}, expected ${ready.instanceId}`,
       );
     }
+    const startupMs = performance.now() - spawnedAt;
     if (adb.serial !== undefined) hello.device.serial = adb.serial;
-    return { client, hostPort, ready, hello, stop };
+    return { client, hostPort, ready, hello, startupMs, stop };
   } catch (e) {
     await stop();
     throw e;

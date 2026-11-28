@@ -26,7 +26,7 @@ Code structure. Everything above the `DeviceBackend` interface is plain Kotlin w
 
 | File | Role |
 | --- | --- |
-| `AgentServer.kt` | HTTP/1.1 server on `java.net.ServerSocket`: keep-alive, gzip responses, 1 MiB body limit, at most 8 connections, idle shutdown. Applies the §11 checks before routing |
+| `AgentServer.kt` | HTTP/1.1 server on `java.net.ServerSocket`: keep-alive (`Keep-Alive: timeout=120`), gzip responses, 1 MiB body limit, at most 8 connections, idle shutdown. Applies the §11 checks to the headers **before** reading the body. No exception can escape a server thread (each thread body catches `Throwable` and logs it), because an uncaught exception would kill the instrumentation process. A host that disconnects mid-command only loses its answer. Unauthorised connections get 5 s for their headers, are closed after a 401/403, and the oldest one is evicted when all slots are taken, so other apps cannot lock the host out. Only an authorised connection gets the 120 s keep-alive. `accept()` failures back off up to 1 s |
 | `Http.kt` | Request parser and response writer; `Security.hostAllowed` (Host hostname must be `127.0.0.1`, `localhost` or `[::1]`, any port) and `Security.tokenMatches` (constant time, `MessageDigest.isEqual`) |
 | `Json.kt` | Minimal JSON reader/writer. Always writes `null` explicitly; depth limit 64 |
 | `Protocol.kt` | Version parsing and negotiation (§5.1), `ProtocolError`, instance IDs (8 lower-case base32 characters), timestamps, typed parameter access that answers `invalid-request` naming the parameter (§5.2) |
@@ -43,8 +43,8 @@ Code structure. Everything above the `DeviceBackend` interface is plain Kotlin w
 | §11 security | Token on every request (401 with an empty body on mismatch); 403 for any `Origin` header and for non-loopback `Host` hostnames; binds 127.0.0.1 only; password values never sent; idle shutdown; no outbound connections |
 | `hello` | Implemented: negotiation, `version-mismatch` with both ranges, capabilities `idle.signal`, `idle.noImplicit`, `state.focused`, `device` |
 | `device.info` | Implemented (the host fills `serial`) |
-| `session.start` / `session.stop` | Implemented without `app` (`app` answers `unsupported`; the host starts the app with adb in the spike). `session.stop` runs on the server thread but cannot cancel a running command |
-| `tree.get` | Implemented: `maxDepth`, `maxNodes`, `filter.visibleOnly`, `include.raw` (default true), `webContent` (`prune` default / `include`), `settle`, consistent-snapshot retry (§9.1 guarantee 1). `root`, `since` and `delivery: "artifact"` answer `unsupported` |
+| `session.start` / `session.stop` | Implemented without `app` (`app` answers `unsupported`; the host starts the app with adb in the spike). `session.stop` (and `session.start { replace: true }`) answers at once on the server thread. A command still running cannot be interrupted, but its waiter gets `cancelled` instead of the result (§4.2) |
+| `tree.get` | Implemented: `maxDepth`, `maxNodes`, `filter.visibleOnly`, `include.raw` (default true), `webContent` (`prune` default / `include`), `settle`, consistent-snapshot retry (§9.1 guarantee 1, reported in the debug field `captureAttempts`). `filter.visibleOnly` drops an invisible node **with its subtree**. `root`, `since` and `delivery: "artifact"` answer `unsupported` |
 | `action.tap` | **Point targets only**, with optional `settle`. `node` and `locator` targets and `checks.within` answer `unsupported`. Element checks do not apply to point targets (§7.1), so the other `checks` are accepted and ignored. Points outside the screen answer `invalid-request` |
 | Other 1.0 commands | Answer `unsupported` (known in 1.0 but not implemented); names outside 1.0 answer `unknown-command` |
 | `/v1/events`, `/v1/artifacts` | Not implemented (404) |
@@ -68,7 +68,9 @@ The driver interface (P0-03) and the locator engine (P0-04) do not exist yet, so
 5. **Fallback roles for unknown classes.** An editable node of an unknown class becomes `textbox`; a checkable plain `View` becomes `switch` (§2.4 row for Compose `Role.Switch`). Classes are matched by simple name, so AndroidX and Material variants map like the platform class.
 6. **`expanded`** comes from the node's actions (`collapse` → true, `expand` → false); otherwise the field is omitted (it is optional).
 7. **Window classification** (§2.7): `TYPE_INPUT_METHOD` → `keyboard`; application windows of `com.android.systemui`, the permission controller or the package installer → `window` with `raw.windowType: "system"`; an application window that does not cover the screen and sits above another application window → `dialog`; system, split-screen divider and magnification windows → `window` / `system`; accessibility overlays → `window` / `accessibilityOverlay`.
-8. **Tap gesture**: down, 50 ms, up, both injected synchronously (`injectInputEvent(ev, true)`), matching the ~50 ms in the §9.4 budget. The response comes after touch-up (§9.1 guarantee 3).
+8. **Tap gesture**: down, 50 ms, up (one finger pointer, `TOOL_TYPE_FINGER`, source touchscreen), both injected synchronously (`injectInputEvent(ev, true)`), matching the ~50 ms in the §9.4 budget. The response comes after touch-up (§9.1 guarantee 3).
+
+9. **Change detection for the consistent snapshot** uses each event's own `getEventTime()` (the `uptimeMillis` clock, the same one as the traversal start). An event raised during the traversal but delivered after it still triggers the retry.
 
 ## 3. Points for protocol follow-up (no change made)
 
@@ -76,10 +78,10 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 
 | # | Point | Proposal |
 | --- | --- | --- |
-| F1 | The agent adds two `raw` keys not listed in §2.9: `layer` on window nodes and `webContentPruned: true` on `webview` nodes whose children were pruned | Add both to the §2.9 Android row (patch) |
+| F1 | The agent adds fields the note does not list: `raw.layer` on window nodes, `raw.webContentPruned: true` on `webview` nodes whose children were pruned, and `captureAttempts` (1 or 2) on `tree.get` results | Add the two `raw` keys to the §2.9 Android row, and either define `captureAttempts` as an optional Snapshot field or move it into `timing` (minor) |
 | F2 | §2.2 says `text` is "normalised as in §3.4". The agent normalises `text` only; `name`, `value` and `hint` are sent as the platform reports them (blank strings become `null`, except an empty editable `value`, which stays `""`) | Confirm that only `text` is normalised on the wire and that matching normalises everything (patch) |
-| F3 | `AndroidJUnitRunner` brings `junit:junit` (EPL 1.0) and the androidx.test runner (Apache 2.0) into the instrumentation APK that Prism would ship. EPL 1.0 is not on the CLAUDE.md list (MIT, BSD, Apache 2.0, ISC) | Either a human accepts EPL 1.0 for this test-only binary, or a design note proposes a plain `android.app.Instrumentation` subclass (`io.prismtest.agent.test/io.prismtest.agent.PrismInstrumentation`). That needs no JUnit, starts faster, and changes only the §4.3 start command |
-| F4 | `session.stop` cannot cancel a running command on Android in the spike; the result is dropped when it finishes | Fine for phase 0; phase 1 adds interruption where the platform call allows it |
+| F3 | `AndroidJUnitRunner` brings `junit:junit` (EPL 1.0) and the androidx.test runner (Apache 2.0) into the instrumentation APK that Prism would ship. EPL 1.0 is not on the CLAUDE.md list (MIT, BSD, Apache 2.0, ISC). **For the maintainer to decide; the spike keeps the runner from §4.3** | (a) Accept EPL 1.0 for the unmodified, test-only junit binary inside the instrumentation APK, with its licence notice. (b) Replace the runner with a plain `android.app.Instrumentation` subclass in a single APK (no JUnit, faster start). That changes the §4.3 start command and needs a protocol patch first |
+| F4 | A command still running when its session stops cannot be interrupted on Android (UiAutomation calls are not cancellable). The executor stays busy until it returns | Implemented as §4.2 says for the waiter: it gets `cancelled`, never the result. Phase 1 may add interruption where a platform call allows it |
 
 ## 4. Known gaps (spike scope)
 
@@ -95,10 +97,11 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 
 | Measurement | How | Report |
 | --- | --- | --- |
-| Agent start | `launchMs`: from `am instrument` to `hello` answered, APKs already installed (second run) | Value; target < 30 s (§9.5), expect 1–3 s |
+| Agent start | `startupMs`: measured inside `launchAgent` from spawning `am instrument` to the `hello` answer, without installs (`launchWithInstallMs` includes them) | Value; target < 30 s (§9.5), expect 1–3 s |
 | `tree.get` size | `treeGet.*.nodeCount`, `jsonBytes`, `wireBytes` (gzip) for: default, `include.raw: false`, `webContent: "include"` | Median per variant on (a) Settings home, (b) a long `RecyclerView` (Settings → Apps → See all apps), (c) a WebView page, (d) a Compose screen if available |
 | `tree.get` time | `agentMs` (agent `timing.durationMs`) and `roundTripMs` (host) | Median and p95. Compare with the full-traversal budget F = 150 ms for ≤ 1,000 nodes (§9.4) |
 | Settle cost | `treeGet.settle50` minus `treeGet.default` on a quiet screen | Median; budget S = 50 ms |
+| Snapshot retry rate | Share of `tree.get` results with `captureAttempts: 2` (in `tree.json` and in a short script over repeated calls), on a quiet screen and on a screen with a spinner | Percentage per screen |
 | Tap latency | `--tap x,y` → `tap.agentMs` (includes the 50 ms gesture) and `tap.roundTripMs` | Median, p95; budget A = 120 ms (without re-resolve and checks, so it should come in well below) |
 | Transport | `roundTripMs − agentMs` on `tap` | Median; budget T = 5 ms |
 | Phase 0 find + tap | `--find-tap <testId>`: `tree.get` with settle, host-side match, tap the centre | Median and p95 of `findTap.totalMs` against the PRD target (median < 300 ms). Phase 0 has no formal budget (§9.4), but this is the number that tells whether the phase 1 one-round-trip path is needed early |
@@ -117,11 +120,11 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 | Check | Result | Method |
 | --- | --- | --- |
 | Pure Kotlin agent code compiles | Yes | Kotlin 2.0.21 compiler embedded in the local Gradle 8.14.3 distribution (same Kotlin version as the build), JVM target 17 |
-| Agent JVM unit tests (40) | All pass | Compiled with the same compiler and run by a minimal JUnit-compatible runner written for this check (real JUnit could not be downloaded). Gradle must re-run them with real JUnit: `./gradlew :agent:testDebugUnitTest` |
+| Agent JVM unit tests (47) | All pass | Compiled with the same compiler and run by a minimal JUnit-compatible runner written for this check (real JUnit could not be downloaded). Gradle must re-run them with real JUnit: `./gradlew :agent:testDebugUnitTest` |
 | Android-facing Kotlin (`UiAutomationDevice.kt`, `PrismAgentEntry.kt`) compiles | Yes, **against hand-written stubs** of the Android and androidx.test classes it uses, written from the documented API. This catches Kotlin errors and inconsistencies, **not** wrong signatures or API levels. The real `android.jar`, AGP and Android Lint have not seen this code |
 | Agent output matches the protocol schema | Yes | `hello`, `session.start`, `tree.get` (login screen; and a screen with a WebView, a list, a slider and a keyboard window), `action.tap`, an error response, `/version` and `/v1/health` produced by the real `Dispatcher` validated against `protocol.schema.json` (Draft 2020-12, Python `jsonschema`) |
 | TypeScript typecheck | Clean | `tsc` 7.0 (the project pins ^5.6; no TS 7-only features used) with the repo's strict base config |
-| TypeScript tests (32) | All pass | Run through a minimal Vitest-compatible shim (Vitest could not be installed). CI runs them with real Vitest |
+| TypeScript tests (33) | All pass | Run through a minimal Vitest-compatible shim (Vitest could not be installed). CI runs them with real Vitest |
 | Prettier | Clean | `prettier --check .` (3.8) |
 | ESLint | **Not run** | `typescript-eslint` is not installed in this environment; CI runs it |
 | Gradle build, Android Lint, APK install, on-device behaviour, all timings | **Not verified** | No Android SDK, emulator or network |
@@ -132,7 +135,7 @@ The TypeScript fixtures in `packages/android/src/fixtures` are real `Dispatcher`
 
 Steps (details and commands in `packages/android/README.md`):
 
-1. `cd packages/android-agent && ./gradlew :agent:testDebugUnitTest :agent:lintDebug :agent:assembleDebug :agent:assembleDebugAndroidTest`. Expect: the build succeeds, the 40 unit tests pass and Lint reports no `NewApi` errors. Fix any compile errors in `UiAutomationDevice.kt` or `PrismAgentEntry.kt` from API signatures the stubs got wrong.
+1. `cd packages/android-agent && ./gradlew :agent:testDebugUnitTest :agent:lintDebug :agent:assembleDebug :agent:assembleDebugAndroidTest`. Expect: the build succeeds, the 47 unit tests pass and Lint reports no `NewApi` errors. Fix any compile errors in `UiAutomationDevice.kt` or `PrismAgentEntry.kt` from API signatures the stubs got wrong.
 2. Boot an emulator with API 34 (main) and one with API 29 (minimum, AND-3).
 3. Run `packages/android/scripts/run-spike.sh --iterations 30` with Settings open. Expect: the ready line appears, `hello` returns `apiLevel` and `emulator: true`, and `tree.json` shows `screen` → windows (status bar and navigation bar as `system`, Settings as `application`) → views with sensible roles and `testId`s.
 4. Open a password field (for example Settings → Network → add Wi-Fi network → password). Run `tree.get` and confirm `value` and `text` are `null` and the typed characters appear nowhere in the JSON.
@@ -141,11 +144,16 @@ Steps (details and commands in `packages/android/README.md`):
 7. Security: `curl` without the token gets 401; with `-H 'Origin: http://x'` gets 403; with `-H 'Host: evil.com'` gets 403. From the device, `adb shell netstat -tln` (or `ss -tln`) shows `127.0.0.1:7100`, not `0.0.0.0`.
 8. Copy the measurements from `p0-09-results.json` into §5 of this note (or a results table in the PR), plus `--find-tap` on a static element and the Chromium procedure.
 9. Leave the agent running for 30 minutes with `tree.get` every 2 s (`--hold-seconds 1800 --hold-tree-every-ms 2000`) and record the agent process memory (`adb shell dumpsys meminfo io.prismtest.agent`) at the start and end. Separately, start the agent by hand (README) with `-e prismIdleTimeoutMs 60000`, send one request, and confirm the instrumentation exits about a minute later.
-10. Decide F3 (EPL 1.0 in the instrumentation APK).
+10. **Robustness:** start a long `tree.get` (a big screen, with `webContent: "include"`) with curl and press Ctrl-C before it answers; repeat 5 times. The agent must keep running (`/v1/health` answers, `PRISM_AGENT_READY` is not printed again, no crash in `adb logcat -d | grep -i -A5 FATAL`).
+11. **Token never on the device log:** `adb logcat -d | grep -F "$TOKEN"` prints nothing (the host's own output is masked too).
+12. **API 29:** repeat steps 3–7 on an API 29 emulator (AND-3).
+13. **Wrapper integrity:** compare `sha256sum packages/android-agent/gradle/wrapper/gradle-wrapper.jar` (`7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172` when generated) with https://services.gradle.org/distributions/gradle-8.14.3-wrapper.jar.sha256. Add `distributionSha256Sum` from https://services.gradle.org/distributions/gradle-8.14.3-bin.zip.sha256 to `gradle-wrapper.properties`, replacing the TODO comment. Neither could be fetched offline.
+14. **Snapshot retry rate:** record the `captureAttempts: 2` share on a quiet screen and on a spinner screen (§5).
+15. Decide F3 (EPL 1.0 in the instrumentation APK).
 
 ## 8. Open questions and unknowns
 
 - **Prefetch cost.** On API 29–32 each cache miss in `getChild()` prefetches up to about 50 descendants per IPC. Large trees (2,000+ nodes) may miss the §9.4 traversal budget. API 33+ offers `getRoot(FLAG_PREFETCH_DESCENDANTS_HYBRID)` with larger batches. Try it if the API 34 numbers are over budget.
 - **`FLAG_INCLUDE_NOT_IMPORTANT_VIEWS`** roughly doubles node counts on view-based screens, but locators and healing need the layout nodes. Compare node counts and time with and without it in step 3, and decide in phase 1.
-- **Consistent-snapshot retry**: any content-change event during traversal triggers one retry. A screen with a constant animation (a spinner) will always retry once and report `idle.settled: false`, doubling `tree.get` time. Measure on such a screen. If it is costly, ignore events from nodes outside the captured windows or limit the retry to structural changes.
+- **Consistent-snapshot retry**: any content-change event raised during traversal (by its event time) triggers one retry; `captureAttempts` shows when. A screen with a constant animation (a spinner) will always retry once and report `idle.settled: false`, doubling `tree.get` time. Measure on such a screen. If it is costly, ignore events from nodes outside the captured windows or limit the retry to structural changes.
 - **Whether `UiAutomation` turns on Chromium's accessibility tree at all**: §5, step 2.

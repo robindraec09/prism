@@ -24,6 +24,19 @@ class HttpRequest(
         }
 }
 
+/** Request line and headers, before the body is read. Header names are lower-cased. */
+class HttpHead(
+    val method: String,
+    val path: String,
+    val version: String,
+    val headers: Map<String, String>,
+    val contentLength: Int,
+) {
+    fun header(name: String): String? = headers[name.lowercase()]
+
+    fun withBody(body: ByteArray) = HttpRequest(method, path, version, headers, body)
+}
+
 /** A request that must be answered with a bare status (no protocol envelope), then closed. */
 class HttpError(val status: Int, message: String) : Exception(message)
 
@@ -37,8 +50,11 @@ object HttpCodec {
     private const val MAX_HEADERS = 100
     private const val GZIP_MIN_BYTES = 1024
 
-    /** Reads one request, or returns null when the peer closed the connection between requests. */
-    fun readRequest(input: InputStream, maxBody: Int = MAX_BODY_BYTES): HttpRequest? {
+    /**
+     * Reads the request line and headers only, so the caller can authorise the request before
+     * allocating a body buffer. Returns null when the peer closed the connection between requests.
+     */
+    fun readHead(input: InputStream, maxBody: Int = MAX_BODY_BYTES): HttpHead? {
         val requestLine = readLine(input, allowEof = true) ?: return null
         val parts = requestLine.split(' ')
         if (parts.size != 3 || !parts[2].startsWith("HTTP/1.")) throw HttpError(400, "Bad request line")
@@ -60,6 +76,11 @@ object HttpCodec {
             it.toIntOrNull()?.takeIf { n -> n >= 0 } ?: throw HttpError(400, "Bad Content-Length")
         } ?: 0
         if (length > maxBody) throw HttpError(413, "Body larger than $maxBody bytes")
+        return HttpHead(parts[0], parts[1].substringBefore('?'), parts[2], headers, length)
+    }
+
+    /** Reads exactly [length] body bytes. */
+    fun readBody(input: InputStream, length: Int): ByteArray {
         val body = ByteArray(length)
         var read = 0
         while (read < length) {
@@ -67,9 +88,13 @@ object HttpCodec {
             if (n < 0) throw HttpError(400, "Body shorter than Content-Length")
             read += n
         }
-        val target = parts[1]
-        val path = target.substringBefore('?')
-        return HttpRequest(parts[0], path, parts[2], headers, body)
+        return body
+    }
+
+    /** Reads one whole request, or returns null on a clean EOF between requests. */
+    fun readRequest(input: InputStream, maxBody: Int = MAX_BODY_BYTES): HttpRequest? {
+        val head = readHead(input, maxBody) ?: return null
+        return head.withBody(readBody(input, head.contentLength))
     }
 
     private fun readLine(input: InputStream, allowEof: Boolean): String? {
@@ -97,6 +122,7 @@ object HttpCodec {
         contentType: String? = "application/json; charset=utf-8",
         gzip: Boolean = false,
         keepAlive: Boolean = true,
+        keepAliveSeconds: Int = 0,
     ) {
         var payload = body
         var encoded = false
@@ -112,7 +138,12 @@ object HttpCodec {
         if (encoded) sb.append("Content-Encoding: gzip\r\n")
         sb.append("Content-Length: ").append(payload.size).append("\r\n")
         sb.append("Cache-Control: no-store\r\n")
-        sb.append(if (keepAlive) "Connection: keep-alive\r\n" else "Connection: close\r\n")
+        if (keepAlive) {
+            sb.append("Connection: keep-alive\r\n")
+            if (keepAliveSeconds > 0) sb.append("Keep-Alive: timeout=").append(keepAliveSeconds).append("\r\n")
+        } else {
+            sb.append("Connection: close\r\n")
+        }
         sb.append("\r\n")
         out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
         out.write(payload)

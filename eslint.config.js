@@ -6,7 +6,16 @@ import tseslint from 'typescript-eslint';
 
 export default defineConfig(
   {
-    ignores: ['**/dist/', '**/coverage/', '**/node_modules/', 'prism-report/', 'test-results/'],
+    ignores: [
+      '**/dist/',
+      '**/coverage/',
+      '**/node_modules/',
+      'prism-report/',
+      'test-results/',
+      // Gradle project: its build output contains generated JavaScript (lint reports).
+      'packages/android-agent/**',
+      'packages/android/.spike-out/',
+    ],
   },
   eslint.configs.recommended,
   tseslint.configs.strict,

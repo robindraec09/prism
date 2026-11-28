@@ -173,4 +173,28 @@ class DispatcherTest {
         assertEquals(null, ProtocolVersion.parse("01.0"))
         assertEquals(ProtocolVersion(1, 12), ProtocolVersion.parse("1.12"))
     }
+
+    @Test
+    fun commandStillRunningWhenItsSessionStopsAnswersCancelled() {
+        val device = loginScreen().apply { tapDelayMs = 300 }
+        val d = dispatcher(device)
+        val s = d.call("session.start")["result"].obj()["session"] as String
+        val tap = mapOf("target" to mapOf("point" to mapOf("x" to 10, "y" to 10)))
+        val running = CompletableFuture.supplyAsync { d.call("action.tap", tap, session = s) }
+        Thread.sleep(100)
+        assertEquals(true, d.call("session.stop", session = s)["ok"]) // never waits for the executor
+        val r = running.get()
+        assertEquals("cancelled", r.errorCode())
+        assertEquals(false, r["error"].obj()["retryable"])
+    }
+
+    @Test
+    fun treeGetReportsCaptureAttempts() {
+        val d = dispatcher()
+        val s = d.call("session.start")["result"].obj()["session"] as String
+        assertEquals(1, d.call("tree.get", session = s)["result"].obj()["captureAttempts"])
+        val busy = dispatcher(loginScreen().apply { changeDuringCapture = true })
+        val s2 = busy.call("session.start")["result"].obj()["session"] as String
+        assertEquals(2, busy.call("tree.get", session = s2)["result"].obj()["captureAttempts"])
+    }
 }

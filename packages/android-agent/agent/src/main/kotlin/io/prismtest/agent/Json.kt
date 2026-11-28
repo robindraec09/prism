@@ -13,6 +13,9 @@ package io.prismtest.agent
 object Json {
     private const val MAX_DEPTH = 64
 
+    /** RFC 8259 number grammar: no leading zeros, no leading '+', digits required after '.' and 'e'. */
+    private val NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
+
     class ParseException(message: String) : Exception(message)
 
     fun parse(text: String): Any? {
@@ -207,7 +210,9 @@ object Json {
                             't' -> sb.append('\t')
                             'u' -> {
                                 if (pos + 4 > s.length) fail("Bad unicode escape")
-                                val code = s.substring(pos, pos + 4).toIntOrNull(16) ?: fail("Bad unicode escape")
+                                val hex = s.substring(pos, pos + 4)
+                                if (!hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) fail("Bad unicode escape")
+                                val code = hex.toInt(16)
                                 sb.append(code.toChar())
                                 pos += 4
                             }
@@ -236,7 +241,7 @@ object Json {
                 }
             }
             val t = s.substring(start, pos)
-            if (t == "-" || t.isEmpty()) fail("Invalid number")
+            if (!NUMBER.matches(t)) fail("Invalid number '$t'")
             if (isInt) t.toLongOrNull()?.let { return it }
             return t.toDoubleOrNull() ?: fail("Invalid number '$t'")
         }

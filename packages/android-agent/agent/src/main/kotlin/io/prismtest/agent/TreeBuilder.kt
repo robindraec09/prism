@@ -4,6 +4,11 @@ data class TreeOptions(
     /** Depth limit counted from the synthetic `screen` root (depth 0). Null means unlimited. */
     val maxDepth: Int? = null,
     val maxNodes: Int = 5000,
+    /**
+     * `filter.visibleOnly`: drops nodes with `isVisibleToUser() == false` **with their whole
+     * subtree**, even if a descendant reports itself visible (Android clips visibility to the
+     * parent, so this is rare).
+     */
     val visibleOnly: Boolean = false,
     val includeRaw: Boolean = true,
     /** `webContent: "include"`; default `prune` (protocol.md 2.8 rule 4). */

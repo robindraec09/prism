@@ -7,17 +7,25 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketException
-import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * The agent's HTTP/1.1 server (protocol.md 4.1, 11), on `java.net.ServerSocket` with no
  * third-party code. Binds 127.0.0.1 only. Connections are handled on a small thread pool; commands
  * are serialised by [Dispatcher].
+ *
+ * Robustness rules:
+ * - No exception may escape a server thread: under instrumentation an uncaught exception kills
+ *   the agent process. Every thread body catches `Throwable` and logs it.
+ * - Unauthorised connections are cheap to drop. They get [HEADER_TIMEOUT_MS] (by default) to send their headers,
+ *   are closed after a 401/403, and the oldest one is evicted when all slots are taken, so other
+ *   apps on the device cannot lock the host out by opening idle connections. Only connections that
+ *   have sent one authorised request get the long keep-alive timeout.
  */
 class AgentServer(
     private val port: Int,
@@ -25,12 +33,18 @@ class AgentServer(
     private val dispatcher: Dispatcher,
     private val log: AgentLog,
     private val idleTimeoutMs: Long = 30 * 60_000L,
+    private val headerTimeoutMs: Int = HEADER_TIMEOUT_MS,
 ) {
     private val tokenBytes = token.toByteArray(Charsets.UTF_8)
     private val connections = Executors.newCachedThreadPool { r -> Thread(r, "prism-http").apply { isDaemon = true } }
     private val slots = Semaphore(MAX_CONNECTIONS)
+
+    /** Connections that have not yet sent an authorised request, oldest first. */
+    private val pending = ConcurrentLinkedDeque<Socket>()
     private val stopped = CountDownLatch(1)
-    private lateinit var server: ServerSocket
+    private val stopping = AtomicBoolean(false)
+
+    @Volatile private var server: ServerSocket? = null
 
     @Volatile private var lastRequestMs = System.currentTimeMillis()
 
@@ -39,29 +53,39 @@ class AgentServer(
 
     /** Binds the socket and starts accepting. Returns the bound port. */
     fun start(): Int {
+        check(!stopping.get()) { "AgentServer was stopped" }
         val s = ServerSocket()
         s.reuseAddress = true
         s.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 16)
         server = s
-        Thread({ acceptLoop() }, "prism-accept").apply { isDaemon = true }.start()
-        Thread({ idleWatch() }, "prism-idle").apply { isDaemon = true }.start()
+        Thread({ guarded("accept loop") { acceptLoop(s) } }, "prism-accept").apply { isDaemon = true }.start()
+        Thread({ guarded("idle watch") { idleWatch() } }, "prism-idle").apply { isDaemon = true }.start()
         return s.localPort
     }
 
     /** Blocks until [stop] is called or the idle timeout fires. */
     fun awaitStop() = stopped.await()
 
+    /** Stops once; safe to call from any thread, more than once, and before [start]. */
     fun stop(reason: String) {
-        if (stopped.count == 0L) return
+        if (!stopping.compareAndSet(false, true)) return
         stopReason = reason
         log.info("Prism agent stopping: $reason")
         try {
-            server.close()
+            server?.close()
         } catch (_: IOException) {
         }
         connections.shutdownNow()
         dispatcher.shutdown()
         stopped.countDown()
+    }
+
+    private inline fun guarded(what: String, block: () -> Unit) {
+        try {
+            block()
+        } catch (t: Throwable) {
+            if (!stopping.get()) log.warn("Prism agent $what failed", t)
+        }
     }
 
     private fun idleWatch() {
@@ -72,85 +96,136 @@ class AgentServer(
         }
     }
 
-    private fun acceptLoop() {
-        while (!server.isClosed) {
+    private fun acceptLoop(s: ServerSocket) {
+        var failures = 0
+        while (!s.isClosed && !stopping.get()) {
             val socket = try {
-                server.accept()
+                s.accept().also { failures = 0 }
             } catch (e: IOException) {
-                if (!server.isClosed) log.warn("accept failed", e)
+                if (s.isClosed || stopping.get()) return
+                failures++
+                log.warn("accept failed ($failures in a row)", e)
+                // Back off on persistent failures (for example file descriptor exhaustion).
+                Thread.sleep(minOf(1000L, 50L shl minOf(failures, 5)))
                 continue
             }
-            if (!slots.tryAcquire()) {
-                socket.close() // too many connections; the host uses one or two
-                continue
-            }
-            try {
-                connections.execute {
-                    try {
-                        serve(socket)
-                    } finally {
-                        slots.release()
-                    }
-                }
-            } catch (e: Exception) {
-                slots.release()
-                socket.close()
-            }
+            guarded("connection setup") { admit(socket) }
         }
     }
 
-    private fun serve(socket: Socket) {
-        socket.use { s ->
-            s.tcpNoDelay = true
-            s.soTimeout = KEEP_ALIVE_MS
-            val input = BufferedInputStream(s.getInputStream())
-            val output = BufferedOutputStream(s.getOutputStream())
-            while (true) {
-                val req = try {
-                    HttpCodec.readRequest(input) ?: return
-                } catch (e: HttpError) {
-                    HttpCodec.writeResponse(output, e.status, ByteArray(0), keepAlive = false)
-                    return
-                } catch (_: SocketTimeoutException) {
-                    return
-                } catch (_: SocketException) {
-                    return
+    private fun admit(socket: Socket) {
+        if (!slots.tryAcquire()) {
+            // All slots busy: evict the oldest connection that never authorised, then retry briefly.
+            pending.pollFirst()?.let { closeQuietly(it) }
+            if (!slots.tryAcquire(200, TimeUnit.MILLISECONDS)) {
+                closeQuietly(socket)
+                return
+            }
+        }
+        pending.addLast(socket)
+        try {
+            connections.execute {
+                try {
+                    guarded("connection") { serve(socket) }
+                } finally {
+                    pending.remove(socket)
+                    closeQuietly(socket)
+                    slots.release()
                 }
-                val keepAlive = req.keepAlive
-                val (status, body) = route(req)
+            }
+        } catch (t: Throwable) {
+            pending.remove(socket)
+            closeQuietly(socket)
+            slots.release()
+            throw t
+        }
+    }
+
+    private fun serve(s: Socket) {
+        s.tcpNoDelay = true
+        val input = BufferedInputStream(s.getInputStream())
+        val output = BufferedOutputStream(s.getOutputStream())
+        var authorised = false
+        while (!stopping.get()) {
+            s.soTimeout = if (authorised) KEEP_ALIVE_MS else headerTimeoutMs
+            val head = try {
+                HttpCodec.readHead(input) ?: return
+            } catch (e: HttpError) {
+                HttpCodec.writeResponse(output, e.status, ByteArray(0), keepAlive = false)
+                return
+            } catch (_: IOException) {
+                return // timeout, reset or EOF mid-request
+            }
+            val denied = checkAccess(head)
+            if (denied != null) {
+                HttpCodec.writeResponse(output, denied, ByteArray(0), keepAlive = false)
+                return
+            }
+            if (!authorised) {
+                authorised = true
+                pending.remove(s)
+            }
+            lastRequestMs = System.currentTimeMillis()
+            s.soTimeout = headerTimeoutMs
+            val body = try {
+                HttpCodec.readBody(input, head.contentLength)
+            } catch (_: IOException) {
+                return
+            }
+            val req = head.withBody(body)
+            val keepAlive = req.keepAlive
+            val (status, payload) = dispatch(req)
+            try {
                 HttpCodec.writeResponse(
                     output,
                     status,
-                    body,
+                    payload,
                     gzip = HttpCodec.acceptsGzip(req),
                     keepAlive = keepAlive,
+                    keepAliveSeconds = KEEP_ALIVE_MS / 1000,
                 )
-                if (!keepAlive) return
+            } catch (_: IOException) {
+                return // the host went away while we answered; the agent carries on
             }
+            if (!keepAlive) return
         }
     }
 
-    /** Applies the section 11 checks, then routes. Returns status and body. */
-    internal fun route(req: HttpRequest): Pair<Int, ByteArray> {
+    /** Section 11 checks. Returns the HTTP status to answer with, or null when the request may pass. */
+    internal fun checkAccess(head: HttpHead): Int? {
         // Browsers always send Origin on cross-origin requests; the host never does.
-        if (req.header("origin") != null) return 403 to EMPTY
-        if (!Security.hostAllowed(req.header("host"))) return 403 to EMPTY
-        if (!Security.tokenMatches(req.header("authorization"), tokenBytes)) return 401 to EMPTY
-        lastRequestMs = System.currentTimeMillis()
-        return when (req.path) {
-            "/version" -> if (req.method == "GET") 200 to json(dispatcher.versionBody()) else 405 to EMPTY
-            "/v1/health" -> if (req.method == "GET") 200 to json(dispatcher.healthBody()) else 405 to EMPTY
-            "/v1/command" -> if (req.method == "POST") 200 to json(dispatcher.handle(req.body)) else 405 to EMPTY
-            // /v1/events and /v1/artifacts are not part of the P0-09 spike.
-            else -> 404 to EMPTY
-        }
+        if (head.header("origin") != null) return 403
+        if (!Security.hostAllowed(head.header("host"))) return 403
+        if (!Security.tokenMatches(head.header("authorization"), tokenBytes)) return 401
+        return null
+    }
+
+    /** Routes an authorised request. Returns status and body. */
+    internal fun dispatch(req: HttpRequest): Pair<Int, ByteArray> = when (req.path) {
+        "/version" -> if (req.method == "GET") 200 to json(dispatcher.versionBody()) else 405 to EMPTY
+        "/v1/health" -> if (req.method == "GET") 200 to json(dispatcher.healthBody()) else 405 to EMPTY
+        "/v1/command" -> if (req.method == "POST") 200 to json(dispatcher.handle(req.body)) else 405 to EMPTY
+        // /v1/events and /v1/artifacts are not part of the P0-09 spike.
+        else -> 404 to EMPTY
     }
 
     private fun json(m: Map<String, Any?>) = Json.write(m).toByteArray(Charsets.UTF_8)
 
+    private fun closeQuietly(s: Socket) {
+        try {
+            s.close()
+        } catch (_: IOException) {
+        }
+    }
+
     companion object {
         private val EMPTY = ByteArray(0)
         const val MAX_CONNECTIONS = 8
+
+        /** Time an unauthorised connection gets to send its request line and headers, and any body. */
+        const val HEADER_TIMEOUT_MS = 5_000
+
+        /** Idle time allowed between requests on an authorised connection. */
         const val KEEP_ALIVE_MS = 120_000
     }
 }
