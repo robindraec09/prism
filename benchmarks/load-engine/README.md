@@ -10,7 +10,7 @@ on Node 22.12–22.17 add `--experimental-strip-types`.
 | File                | Purpose                                                                                        |
 | ------------------- | ---------------------------------------------------------------------------------------------- |
 | `histogram.ts`      | Log-linear (HDR-style) latency histogram, µs, 3 significant digits                             |
-| `histogram.test.ts` | `node --test benchmarks/load-engine/histogram.test.ts`                                         |
+| `histogram.test.ts` | Vitest tests, run by the root `pnpm test` |
 | `server.ts`         | Target: `raw` (minimal node:net responder) or `http` (node:http), optional stalls              |
 | `clients.ts`        | Clients under test: `http` (node:http Agent), `fetch` (bundled undici), `raw` (reference only) |
 | `load.ts`           | Closed model (VUs + think time) and open model (arrival rate, CO-corrected latency)            |

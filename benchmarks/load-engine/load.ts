@@ -52,9 +52,28 @@ export interface ThreadResult {
   eldP99Ms: number;
   eldMaxMs: number;
   maxQueue: number;
+  /** open only: arrivals whose intended time fell inside the measurement window */
+  arrivals: number;
+  /**
+   * open only: in-window arrivals that had not completed by the end of the window (queued or in
+   * flight). They are recorded in `corrected` as (window end - intended time), a lower bound.
+   */
+  unfinished: number;
 }
 
-export async function runLoad(o: LoadOptions): Promise<ThreadResult> {
+export interface LoadHooks {
+  onMeasureStart?: () => void;
+  onMeasureEnd?: () => void;
+}
+
+/** Wait for `p` or `ms`, whichever comes first, without leaving a timer behind. */
+async function settle(p: Promise<unknown>, ms: number): Promise<void> {
+  const ac = new AbortController();
+  await Promise.race([p, sleep(ms, undefined, { signal: ac.signal }).catch(() => undefined)]);
+  ac.abort();
+}
+
+export async function runLoad(o: LoadOptions, hooks: LoadHooks = {}): Promise<ThreadResult> {
   const client = createClient(o.client, o.url, Math.max(1, o.vus));
   const latency = new Histogram();
   const corrected = new Histogram();
@@ -66,6 +85,9 @@ export async function runLoad(o: LoadOptions): Promise<ThreadResult> {
   let measuring = false;
   let stopped = false;
   let maxQueue = 0;
+  let arrivals = 0;
+  let unfinished = 0;
+  const stop: { censorPending?: () => void } = {};
   const perSecond: number[] = [];
 
   // Measurement window: starts when the warm-up timer actually fires (it can fire late on a
@@ -98,14 +120,15 @@ export async function runLoad(o: LoadOptions): Promise<ThreadResult> {
     eluStart = performance.eventLoopUtilization();
     eld.reset();
     measuring = true;
+    hooks.onMeasureStart?.();
     await sleep(Math.max(0, mEnd - performance.now()));
     measuring = false;
     stopped = true;
     elu = performance.eventLoopUtilization(eluStart).utilization;
     eld.disable();
+    hooks.onMeasureEnd?.();
+    stop.censorPending?.();
   })();
-
-  const inflight = new Set<Promise<void>>();
 
   if (o.model === 'closed') {
     const vu = async (i: number): Promise<void> => {
@@ -128,30 +151,45 @@ export async function runLoad(o: LoadOptions): Promise<ThreadResult> {
     };
     const users = Array.from({ length: o.vus }, (_, i) => vu(i));
     await phases;
-    await Promise.race([Promise.all(users), sleep(5000)]);
+    await settle(Promise.all(users), 5000);
   } else {
+    // Samples are selected by INTENDED time inside [mStart, mEnd], so warm-up arrivals are
+    // excluded and arrivals that never completed in the window are not silently dropped.
+    interface Arrival {
+      intended: number;
+      censored: boolean;
+    }
+    const inWindow = (t: number): boolean => t >= mStart && t <= mEnd;
+    const censor = (a: Arrival): void => {
+      a.censored = true;
+      unfinished++;
+      corrected.record((mEnd - a.intended) * 1000);
+    };
     const interval = 1000 / o.rate;
     let next = performance.now();
-    let active = 0;
-    const queue: number[] = [];
+    const queue: Arrival[] = [];
     let qHead = 0;
-    const launch = (intended: number): void => {
-      active++;
+    const active = new Set<Arrival>();
+    const finished = new Set<Promise<void>>();
+    const launch = (a: Arrival): void => {
+      active.add(a);
       const start = performance.now();
-      if (measuring) schedLag.record((start - intended) * 1000);
+      if (inWindow(a.intended)) schedLag.record((Math.min(start, mEnd) - a.intended) * 1000);
       const p = client.send().then(
-        (status) => done(intended, start, true, status),
-        () => done(intended, start, false, 0),
+        (status) => done(a, start, true, status),
+        () => done(a, start, false, 0),
       );
-      inflight.add(p);
-      void p.finally(() => inflight.delete(p));
+      finished.add(p);
+      void p.finally(() => finished.delete(p));
     };
-    const done = (intended: number, start: number, ok: boolean, status: number): void => {
-      active--;
+    const done = (a: Arrival, start: number, ok: boolean, status: number): void => {
+      active.delete(a);
       const end = performance.now();
-      if (measuring && end <= mEnd) {
-        latency.record((end - start) * 1000);
-        corrected.record((end - intended) * 1000);
+      if (inWindow(a.intended) && !a.censored) {
+        if (end <= mEnd) {
+          latency.record((end - start) * 1000);
+          corrected.record((end - a.intended) * 1000);
+        } else censor(a);
       }
       count(end, ok, status);
       const queued = queue[qHead];
@@ -160,13 +198,32 @@ export async function runLoad(o: LoadOptions): Promise<ThreadResult> {
         launch(queued);
       }
     };
+    stop.censorPending = () => {
+      for (const a of active) if (inWindow(a.intended) && !a.censored) censor(a);
+      for (let i = qHead; i < queue.length; i++) {
+        const a = queue[i];
+        if (a && inWindow(a.intended)) {
+          schedLag.record((mEnd - a.intended) * 1000);
+          censor(a);
+        }
+      }
+      // arrivals the (late) scheduler never got to generate before the window closed
+      for (; next <= mEnd; next += interval) {
+        if (!inWindow(next)) continue;
+        arrivals++;
+        schedLag.record((mEnd - next) * 1000);
+        censor({ intended: next, censored: false });
+      }
+    };
     const tick = (): void => {
       if (stopped) return;
       const now = performance.now();
       while (next <= now) {
-        if (active < o.vus) launch(next);
+        const a: Arrival = { intended: next, censored: false };
+        if (inWindow(next)) arrivals++;
+        if (active.size < o.vus) launch(a);
         else {
-          queue.push(next);
+          queue.push(a);
           const q = queue.length - qHead;
           if (measuring && q > maxQueue) maxQueue = q;
         }
@@ -182,7 +239,7 @@ export async function runLoad(o: LoadOptions): Promise<ThreadResult> {
     };
     tick();
     await phases;
-    await Promise.race([Promise.all(inflight), sleep(5000)]);
+    await settle(Promise.all(finished), 5000);
   }
 
   client.close();
@@ -200,5 +257,7 @@ export async function runLoad(o: LoadOptions): Promise<ThreadResult> {
     eldP99Ms: Math.max(0, eld.percentile(99) / 1e6 - ELD_RESOLUTION_MS),
     eldMaxMs: Math.max(0, eld.max / 1e6 - ELD_RESOLUTION_MS),
     maxQueue,
+    arrivals,
+    unfinished,
   };
 }

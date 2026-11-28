@@ -59,6 +59,7 @@ export interface HistogramSnapshot {
   max: number;
   sum: number;
   clamped: number;
+  invalid: number;
 }
 
 export class Histogram {
@@ -68,13 +69,21 @@ export class Histogram {
   max = 0;
   sum = 0;
   clamped = 0;
+  invalid = 0;
 
   constructor(counts?: Float64Array) {
     this.counts = counts ?? new Float64Array(COUNTS_LENGTH);
   }
 
-  /** Record one value in microseconds (fractions are rounded, negatives become 0). */
+  /**
+   * Record one value in microseconds. Fractions are rounded, negatives become 0, values above the
+   * range are clamped (counted in `clamped`), and NaN/Infinity are rejected (counted in `invalid`).
+   */
   record(valueUs: number): void {
+    if (!Number.isFinite(valueUs)) {
+      this.invalid++;
+      return;
+    }
     let v = Math.round(valueUs);
     if (v < 0) v = 0;
     if (v > MAX_VALUE) {
@@ -96,6 +105,7 @@ export class Histogram {
     this.max = 0;
     this.sum = 0;
     this.clamped = 0;
+    this.invalid = 0;
   }
 
   /** Add another histogram's counters into this one. */
@@ -106,14 +116,20 @@ export class Histogram {
     this.total += other.total;
     this.sum += other.sum;
     this.clamped += other.clamped;
+    this.invalid += other.invalid;
     if (other.min < this.min) this.min = other.min;
     if (other.max > this.max) this.max = other.max;
   }
 
-  /** Value (µs) at percentile `p` in [0, 100]. Returns 0 for an empty histogram. */
+  /**
+   * Value (µs) at percentile `p` in [0, 100]. Returns 0 for an empty histogram; p <= 0 returns the
+   * minimum, p >= 100 the maximum, and a NaN percentile throws.
+   */
   percentile(p: number): number {
+    if (Number.isNaN(p)) throw new RangeError('percentile must be a number');
     if (this.total === 0) return 0;
     if (p >= 100) return this.max;
+    if (p <= 0) return this.min;
     const rank = Math.max(1, Math.ceil((p / 100) * this.total));
     let seen = 0;
     const c = this.counts;
@@ -136,6 +152,7 @@ export class Histogram {
       max: this.max,
       sum: this.sum,
       clamped: this.clamped,
+      invalid: this.invalid,
     };
   }
 
@@ -146,6 +163,7 @@ export class Histogram {
     h.max = s.max;
     h.sum = s.sum;
     h.clamped = s.clamped;
+    h.invalid = s.invalid;
     return h;
   }
 }

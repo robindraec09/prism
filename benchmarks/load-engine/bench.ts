@@ -15,7 +15,12 @@ import { parseArgs } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import type { ClientKind } from './clients.ts';
 import { Histogram, summarize, type LatencySummary } from './histogram.ts';
-import { runLoad, type LoadOptions, type ThreadResult } from './load.ts';
+import { runLoad, type LoadHooks, type LoadOptions, type ThreadResult } from './load.ts';
+
+type WorkerMessage =
+  | { type: 'measure-start' }
+  | { type: 'measure-end' }
+  | { type: 'result'; result: ThreadResult };
 
 const { values: a } = parseArgs({
   options: {
@@ -50,22 +55,33 @@ function share(total: number, n: number, i: number): number {
   return Math.floor(total / n) + (i < total % n ? 1 : 0);
 }
 
+// CPU and wall time are sampled when the first thread starts measuring and when the last one
+// stops, so worker start-up and warm-up are excluded. The MEASURE_* lines let suite.ts sample the
+// target's CPU over the same window.
 let cpuStart = process.cpuUsage();
 let cpuEnd = cpuStart;
 let wallStart = performance.now();
 let wallEnd = wallStart;
-setTimeout(() => {
-  cpuStart = process.cpuUsage();
-  wallStart = performance.now();
-}, base.warmupMs);
-setTimeout(() => {
-  cpuEnd = process.cpuUsage();
-  wallEnd = performance.now();
-}, base.warmupMs + base.durationMs);
+let started = 0;
+let ended = 0;
+const hooks: LoadHooks = {
+  onMeasureStart: () => {
+    if (started++ > 0) return;
+    cpuStart = process.cpuUsage();
+    wallStart = performance.now();
+    process.stdout.write('MEASURE_START\n');
+  },
+  onMeasureEnd: () => {
+    if (++ended < Math.max(1, threads)) return;
+    cpuEnd = process.cpuUsage();
+    wallEnd = performance.now();
+    process.stdout.write('MEASURE_END\n');
+  },
+};
 
 let results: ThreadResult[];
 if (threads <= 0) {
-  results = [await runLoad(base)];
+  results = [await runLoad(base, hooks)];
 } else {
   results = await Promise.all(
     Array.from({ length: threads }, (_, i) => {
@@ -76,7 +92,11 @@ if (threads <= 0) {
       };
       return new Promise<ThreadResult>((resolve, reject) => {
         const w = new Worker(new URL('./worker.ts', import.meta.url), { workerData: opts });
-        w.once('message', (r: ThreadResult) => resolve(r));
+        w.on('message', (m: WorkerMessage) => {
+          if (m.type === 'measure-start') hooks.onMeasureStart?.();
+          else if (m.type === 'measure-end') hooks.onMeasureEnd?.();
+          else resolve(m.result);
+        });
         w.once('error', reject);
       });
     }),
@@ -88,6 +108,8 @@ const corrected = new Histogram();
 const schedLag = new Histogram();
 const perSecond: number[] = [];
 let requests = 0;
+let arrivals = 0;
+let unfinished = 0;
 let errors = 0;
 let non2xx = 0;
 for (const r of results) {
@@ -95,6 +117,8 @@ for (const r of results) {
   corrected.merge(r.corrected);
   schedLag.merge(r.schedLag);
   requests += r.requests;
+  arrivals += r.arrivals;
+  unfinished += r.unfinished;
   errors += r.errors;
   non2xx += r.non2xx;
   r.perSecond.forEach((c, i) => (perSecond[i] = (perSecond[i] ?? 0) + (c ?? 0)));
@@ -118,6 +142,8 @@ interface Result {
   corrected: LatencySummary | null;
   schedLag: LatencySummary | null;
   maxQueue: number;
+  arrivals: number | null;
+  unfinished: number | null;
   cpuPctOfOneCore: number;
   cpuUsPerRequest: number;
   eluMax: number;
@@ -140,6 +166,8 @@ const out: Result = {
   corrected: base.model === 'open' ? summarize(corrected) : null,
   schedLag: base.model === 'open' ? summarize(schedLag) : null,
   maxQueue: Math.max(...results.map((r) => r.maxQueue)),
+  arrivals: base.model === 'open' ? arrivals : null,
+  unfinished: base.model === 'open' ? unfinished : null,
   cpuPctOfOneCore: Math.round((cpuUs / 1000 / wallMs) * 1000) / 10,
   cpuUsPerRequest: requests ? Math.round((cpuUs / requests) * 10) / 10 : 0,
   eluMax: Math.round(Math.max(...results.map((r) => r.elu)) * 1000) / 1000,

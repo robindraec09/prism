@@ -1,6 +1,4 @@
-// Runs with the built-in runner (no dependencies): node --test benchmarks/load-engine/histogram.test.ts
-import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { describe, expect, test } from 'vitest';
 import {
   COUNTS_LENGTH,
   Histogram,
@@ -9,76 +7,105 @@ import {
   lowestEquivalent,
 } from './histogram.ts';
 
-test('values below 2048 µs are exact', () => {
-  for (let v = 0; v < 2048; v++) {
-    assert.equal(indexOf(v), v);
-    assert.equal(lowestEquivalent(v), v);
-    assert.equal(highestEquivalent(v), v);
-  }
+describe('bucket layout', () => {
+  test('values below 2048 µs are exact', () => {
+    for (let v = 0; v < 2048; v++) {
+      expect(indexOf(v)).toBe(v);
+      expect(lowestEquivalent(v)).toBe(v);
+      expect(highestEquivalent(v)).toBe(v);
+    }
+  });
+
+  test('buckets are contiguous, monotonic and within 1/1024 relative width', () => {
+    let prevHigh = -1;
+    for (let i = 0; i < COUNTS_LENGTH; i++) {
+      const lo = lowestEquivalent(i);
+      const hi = highestEquivalent(i);
+      expect(lo).toBe(prevHigh + 1);
+      expect(indexOf(lo)).toBe(i);
+      expect(indexOf(hi)).toBe(i);
+      if (lo >= 2048) expect((hi - lo + 1) / lo).toBeLessThanOrEqual(1 / 1024 + 1e-12);
+      prevHigh = hi;
+    }
+    expect(prevHigh).toBe(0xffffffff);
+  });
 });
 
-test('buckets are contiguous, monotonic and within 1/1024 relative width', () => {
-  let prevHigh = -1;
-  for (let i = 0; i < COUNTS_LENGTH; i++) {
-    const lo = lowestEquivalent(i);
-    const hi = highestEquivalent(i);
-    assert.equal(lo, prevHigh + 1, `gap before index ${i}`);
-    assert.equal(indexOf(lo), i);
-    assert.equal(indexOf(hi), i);
-    if (lo >= 2048) assert.ok((hi - lo + 1) / lo <= 1 / 1024 + 1e-12);
-    prevHigh = hi;
-  }
-  assert.equal(prevHigh, 0xffffffff);
-});
+describe('Histogram', () => {
+  test('percentiles match an exact sort within one bucket width, never below', () => {
+    let seed = 42;
+    const rnd = (): number => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed / 2 ** 31;
+    };
+    const h = new Histogram();
+    const values: number[] = [];
+    for (let i = 0; i < 100_000; i++) {
+      // log-spread from ~50 µs to seconds
+      const v = Math.round(Math.exp(4 + rnd() * 10));
+      values.push(v);
+      h.record(v);
+    }
+    values.sort((a, b) => a - b);
+    for (const p of [50, 90, 95, 99, 99.9]) {
+      const exact = values[Math.ceil((p / 100) * values.length) - 1] ?? Number.NaN;
+      const got = h.percentile(p);
+      expect(got).toBeGreaterThanOrEqual(exact);
+      expect(got - exact).toBeLessThanOrEqual(Math.max(1, exact / 1024));
+    }
+    expect(h.percentile(100)).toBe(values[values.length - 1]);
+    expect(h.min).toBe(values[0]);
+  });
 
-test('percentiles match an exact sort within one bucket width', () => {
-  let seed = 42;
-  const rnd = (): number => {
-    seed = (seed * 1103515245 + 12345) % 2 ** 31;
-    return seed / 2 ** 31;
-  };
-  const h = new Histogram();
-  const values: number[] = [];
-  for (let i = 0; i < 100_000; i++) {
-    // log-normal-ish spread from ~50 µs to seconds
-    const v = Math.round(Math.exp(4 + rnd() * 10));
-    values.push(v);
-    h.record(v);
-  }
-  values.sort((a, b) => a - b);
-  for (const p of [50, 90, 95, 99, 99.9]) {
-    const exact = values[Math.ceil((p / 100) * values.length) - 1] ?? Number.NaN;
-    const got = h.percentile(p);
-    assert.ok(got >= exact, `p${p}: ${got} < exact ${exact}`);
-    assert.ok(got - exact <= Math.max(1, exact / 1024), `p${p}: ${got} vs ${exact}`);
-  }
-  assert.equal(h.percentile(100), values[values.length - 1]);
-  assert.equal(h.min, values[0]);
-});
+  test('p <= 0 returns the minimum, p >= 100 the maximum, NaN throws', () => {
+    const h = new Histogram();
+    for (const v of [300, 5, 70_000]) h.record(v);
+    expect(h.percentile(0)).toBe(5);
+    expect(h.percentile(-10)).toBe(5);
+    expect(h.percentile(100)).toBe(70_000);
+    expect(h.percentile(150)).toBe(70_000);
+    expect(() => h.percentile(Number.NaN)).toThrow(RangeError);
+  });
 
-test('merge equals recording into one histogram', () => {
-  const a = new Histogram();
-  const b = new Histogram();
-  const all = new Histogram();
-  for (let i = 1; i <= 5000; i++) {
-    (i % 2 ? a : b).record(i * 7);
-    all.record(i * 7);
-  }
-  const m = Histogram.from(a.snapshot());
-  m.merge(b.snapshot());
-  assert.deepEqual([...m.counts], [...all.counts]);
-  assert.equal(m.total, all.total);
-  assert.equal(m.min, all.min);
-  assert.equal(m.max, all.max);
-  assert.equal(m.percentile(95), all.percentile(95));
-});
+  test('merge equals recording into one histogram', () => {
+    const a = new Histogram();
+    const b = new Histogram();
+    const all = new Histogram();
+    for (let i = 1; i <= 5000; i++) {
+      (i % 2 ? a : b).record(i * 7);
+      all.record(i * 7);
+    }
+    const m = Histogram.from(a.snapshot());
+    m.merge(b.snapshot());
+    expect([...m.counts]).toEqual([...all.counts]);
+    expect(m.total).toBe(all.total);
+    expect(m.min).toBe(all.min);
+    expect(m.max).toBe(all.max);
+    expect(m.percentile(95)).toBe(all.percentile(95));
+  });
 
-test('clamps out-of-range and negative values', () => {
-  const h = new Histogram();
-  h.record(-5);
-  h.record(2 ** 40);
-  assert.equal(h.min, 0);
-  assert.equal(h.max, 0xffffffff);
-  assert.equal(h.clamped, 1);
-  assert.equal(new Histogram().percentile(99), 0);
+  test('clamps out-of-range and negative values', () => {
+    const h = new Histogram();
+    h.record(-5);
+    h.record(2 ** 40);
+    expect(h.min).toBe(0);
+    expect(h.max).toBe(0xffffffff);
+    expect(h.clamped).toBe(1);
+    expect(new Histogram().percentile(99)).toBe(0);
+  });
+
+  test('rejects NaN and Infinity without corrupting the counters', () => {
+    const h = new Histogram();
+    h.record(Number.NaN);
+    h.record(Number.POSITIVE_INFINITY);
+    h.record(Number.NEGATIVE_INFINITY);
+    h.record(10);
+    expect(h.invalid).toBe(3);
+    expect(h.total).toBe(1);
+    expect(h.sum).toBe(10);
+    expect(h.percentile(50)).toBe(10);
+    const m = new Histogram();
+    m.merge(h.snapshot());
+    expect(m.invalid).toBe(3);
+  });
 });

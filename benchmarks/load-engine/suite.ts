@@ -14,6 +14,7 @@ import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -63,11 +64,20 @@ async function startTarget(port: number, impl: string, cpus: string, extra: stri
   });
   const t: Target = {
     proc,
+    // resolves NaN if the target does not answer within 2 s
     cpu: () =>
       new Promise((resolve) => {
-        proc.once('message', (m: { usage: NodeJS.CpuUsage }) =>
-          resolve(m.usage.user + m.usage.system),
-        );
+        const timer = setTimeout(() => {
+          proc.off('message', onMessage);
+          resolve(Number.NaN);
+        }, 2000);
+        const onMessage = (m: { type?: string; usage?: NodeJS.CpuUsage }): void => {
+          if (m.type !== 'cpu' || !m.usage) return;
+          clearTimeout(timer);
+          proc.off('message', onMessage);
+          resolve(m.usage.user + m.usage.system);
+        };
+        proc.on('message', onMessage);
         proc.send({ cmd: 'cpu' });
       }),
     stop: () => proc.kill(),
@@ -106,20 +116,32 @@ async function runOne(r: Run, target: Target, port: number): Promise<Outcome> {
   ]);
   const [cmd = process.execPath, ...rest] = argv;
   const child = spawn(cmd, rest, { stdio: ['ignore', 'pipe', 'inherit'] });
+  // Sample the target's CPU when the generator reports the start and end of its measurement
+  // window (MEASURE_START / MEASURE_END lines on stdout).
   let stdout = '';
-  child.stdout.on('data', (d: Buffer) => (stdout += d.toString()));
-  const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
-  // approximate the generator's measurement window (process start-up is ~100-200 ms)
-  await sleep(200 + WARMUP);
-  const c0 = await target.cpu();
-  await sleep(DURATION);
-  const c1 = await target.cpu();
-  await exited;
+  let c0: Promise<number> | null = null;
+  let c1: Promise<number> | null = null;
+  let t0 = 0;
+  let t1 = 0;
+  child.stdout.on('data', (d: Buffer) => {
+    stdout += d.toString();
+    if (!c0 && stdout.includes('MEASURE_START')) {
+      t0 = performance.now();
+      c0 = target.cpu();
+    }
+    if (!c1 && stdout.includes('MEASURE_END')) {
+      t1 = performance.now();
+      c1 = target.cpu();
+    }
+  });
+  await new Promise<void>((resolve) => child.once('exit', () => resolve()));
+  const targetCpuUs = (await (c1 ?? Number.NaN)) - (await (c0 ?? Number.NaN));
   const line = stdout.split('\n').find((s) => s.startsWith('RESULT '));
   if (!line) throw new Error(`no result for ${r.label}:\n${stdout}`);
   const res = JSON.parse(line.slice(7)) as Record<string, unknown>;
-  const targetCpuPct = Math.round(((c1 - c0) / 1000 / DURATION) * 1000) / 10;
-  console.log(`${stdout.split('\n')[0]} | target cpu ${targetCpuPct}%`);
+  const targetCpuPct = Math.round((targetCpuUs / 1000 / (t1 - t0)) * 1000) / 10;
+  const summary = stdout.split('\n').find((s) => !s.startsWith('MEASURE_')) ?? '';
+  console.log(`${summary} | target cpu ${targetCpuPct}%`);
   return { ...res, group: r.group, target: r.target, genCpus: r.genCpus, targetCpuPct };
 }
 
