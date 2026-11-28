@@ -176,8 +176,10 @@ export interface HttpClientOptions {
   maskHeaders?: readonly string[];
   /**
    * Connection pools to use. By default each client creates keep-alive agents
-   * on first use and destroys them on {@link HttpClient.close}. Agents you
-   * pass here are never destroyed by the client.
+   * on first use (idle sockets closed after 4 s) and destroys them on
+   * {@link HttpClient.close}. Pass your own to tune `maxSockets`,
+   * `maxFreeSockets` or the idle timeout; they are never destroyed by the
+   * client.
    */
   agents?: { http?: HttpAgent; https?: HttpsAgent };
 }
@@ -272,8 +274,10 @@ export interface HttpTimings {
 
 /**
  * What a metrics hook receives after each network exchange. A request that
- * follows redirects produces one record per hop; a failed exchange produces a
- * record with `error` set and `status` undefined.
+ * follows redirects produces one record per hop. A failed request produces
+ * exactly one record with `error` set: `status` is `undefined` when no
+ * response arrived (timeout, network, abort), or the 3xx status when a
+ * redirect could not be followed (`TOO_MANY_REDIRECTS`, `REDIRECT_BLOCKED`).
  *
  * @example
  * ```ts
@@ -289,11 +293,11 @@ export interface RequestMetrics {
   method: string;
   /** Request URL with secrets masked. */
   url: string;
-  /** Response status, or `undefined` when the exchange failed. */
+  /** Response status, or `undefined` when no response arrived. */
   status: number | undefined;
-  /** The failure, when the exchange failed. */
+  /** The failure, when the request failed at this exchange. */
   error: HttpRequestError | undefined;
-  /** `true` when this response is a redirect that the engine is following. */
+  /** `true` when this response is a redirect that the engine followed. */
   redirect: boolean;
   /** Wall-clock start of the exchange in epoch milliseconds (fractional). */
   startTime: number;
@@ -302,7 +306,12 @@ export interface RequestMetrics {
   bytesSent: number;
   /** Bytes read from the socket for this exchange (HTTP/1.1, after TLS). */
   bytesReceived: number;
-  /** `true` when a keep-alive connection was reused. */
+  /**
+   * `true` when a keep-alive connection was reused. If a reused connection
+   * had been closed by the server and the request was re-sent on another
+   * one, this describes the connection that answered, and `timings.queued`
+   * includes the failed attempt.
+   */
   socketReused: boolean;
   tags: Readonly<Record<string, string>>;
 }

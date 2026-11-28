@@ -44,16 +44,17 @@ client.post(url, options)
 
 ## 4. Semantics
 
-- **URLs.** Relative paths are appended to `baseURL`'s path (`http://h/api` + `/users` → `http://h/api/users`), unlike `new URL(path, base)`, which would drop `/api`. Absolute URLs bypass `baseURL`. Only `http:` and `https:`.
+- **URLs.** Relative paths are appended to `baseURL`'s path (`http://h/api` + `/users` → `http://h/api/users`), unlike `new URL(path, base)`, which would drop `/api`. A query in `baseURL` is kept and the path's query appended (`http://h/api?api-version=2024` + `/x?y=1` → `/api/x?api-version=2024&y=1`). Only `scheme://…` is absolute and bypasses `baseURL`, so colon paths such as `files:batchDelete` are joined. Only `http:` and `https:`.
 - **Query.** `query` is appended to any query already in the URL; arrays repeat the key; `null`/`undefined` are skipped. `URLSearchParams` is accepted.
-- **Headers.** Names are lower-cased. Request headers override defaults; `undefined`/`null` removes a default.
+- **Headers.** Names are lower-cased. Request headers override defaults; `undefined`/`null` removes a default. Middleware may write mixed-case names (`req.headers.Authorization = …`); the transport lower-cases all names again before sending and before applying redirect rules, so credential stripping and the automatic `content-length` cannot be bypassed or duplicated.
 - **Bodies.** `json` → `JSON.stringify`, `content-type: application/json`. `body: string` → UTF-8, `text/plain;charset=utf-8`. `body: Uint8Array` → `application/octet-stream`. An explicit content type always wins. `json` and `body` together are a `TypeError`. `content-length` is set by the transport from the final body, so middleware can change the body safely.
 - **Methods.** Any method token, sent upper-cased.
 - **Timeouts.** `timeout` (default 30 000 ms, `0` = none) bounds the whole logical request: queueing for a socket, connect, send, all redirect hops and reading the body. On expiry the socket is destroyed and the promise rejects with `HttpTimeoutError` naming the phase (`queue`, `connect`, `send`, `response`, `body`), for example: `GET http://127.0.0.1:4000/slow timed out after 50 ms while waiting for the response headers. Raise \`timeout\` for this request, or in createHttpClient({ timeout }), if the server is expected to be this slow.` A retry middleware gets a fresh budget per `next` call.
 - **Abort.** `signal` rejects with code `ABORTED`, also when already aborted.
-- **Redirects.** `follow` (default, up to `maxRedirects` = 20), `manual` (return the 3xx), `error` (reject with `REDIRECT_BLOCKED`). As in the Fetch standard: 303 (except HEAD) and 301/302 on POST become GET without body or body headers; 307/308 keep method and body; `authorization`, `proxy-authorization` and `cookie` are dropped on a cross-origin hop. `res.redirects` lists the URLs that redirected.
+- **Redirects.** `follow` (default, up to `maxRedirects` = 20, an integer ≥ 0; anything else is a `RangeError`), `manual` (return the 3xx), `error` (reject with `REDIRECT_BLOCKED`). As in the Fetch standard: 303 (except HEAD) and 301/302 on POST become GET without body or body headers; 307/308 keep method and body; `authorization`, `proxy-authorization` and `cookie` are dropped on a cross-origin hop. `res.redirects` lists the URLs that redirected.
 - **Errors.** HTTP error statuses are responses, never exceptions (tests assert on them). `HttpRequestError` with `code` `TIMEOUT` | `ABORTED` | `NETWORK` | `TOO_MANY_REDIRECTS` | `REDIRECT_BLOCKED` | `INVALID_REQUEST` is thrown only when there is no usable response. It carries the masked request and the original error as `cause`.
-- **Responses.** The body is read whole into a `Buffer` (v0). `status`, `statusText`, `ok`, `url`, `headers` (lower-case, repeated values joined with `", "`), `header(name)`, `getSetCookie()`, `text()` (charset from `content-type`, UTF-8 by default), `json<T>()` (a `SyntaxError` that names the request, status, content type and the first 200 characters of the body), `timings`, `elapsed` (all hops), `redirects`, `request` (masked). `text()` and `json()` are synchronous because the body is already in memory.
+- **Responses.** The body is read whole into a `Buffer` (v0). `status`, `statusText`, `ok`, `url`, `headers` (lower-case, repeated values joined with `", "`), `header(name)`, `getSetCookie()`, `text()` (charset from `content-type`, UTF-8 by default), `json<T>()` (a `SyntaxError` that names the request, status, content type and body size; neither the body nor V8's parse error, which quotes the body, is included, because bodies can hold tokens), `timings`, `elapsed` (all hops), `redirects`, `request` (masked). `text()` and `json()` are synchronous because the body is already in memory.
+- **Stale keep-alive sockets.** A server may close an idle keep-alive socket at the moment the client reuses it; the request then fails with `ECONNRESET`/`EPIPE` before any response byte, and the server never saw it. The transport re-sends such a request on another socket within the same timeout budget, up to 3 times (each failed socket is destroyed, so the pool drains). Only reused sockets qualify; failures on a fresh connection, and failures after the first response byte, are never retried. All methods qualify because the body is a replayable `Buffer` and the request never reached the server (the same rule browsers apply). To make this rare, the default agents close idle sockets after 4 s (`timeout` agent option), before Node servers (5 s) and most proxies close them; Node also honours a server's `Keep-Alive: timeout=N`. A review probe against a server that closes idle sockets after 50 ms went from 21/200 failures to 0/200.
 - **Compression.** v0 sends no `accept-encoding` and does not decompress; see follow-ups.
 
 ## 5. Metrics hooks (interface for `perf-engineer`)
@@ -65,9 +66,9 @@ interface RequestMetrics {
   name: string | undefined;          // request `name` option: the PERF-3 grouping key
   method: string;
   url: string;                       // masked
-  status: number | undefined;        // undefined when the exchange failed
+  status: number | undefined;        // undefined when no response arrived
   error: HttpRequestError | undefined;
-  redirect: boolean;                 // a 3xx being followed
+  redirect: boolean;                 // a 3xx that was followed
   startTime: number;                 // epoch ms, fractional (performance.timeOrigin + now)
   timings: HttpTimings;              // queued, dns, connect, tls, send, wait, receive, ttfb, total (ms)
   bytesSent: number;                 // socket deltas, HTTP/1.1 bytes before TLS
@@ -78,11 +79,14 @@ interface RequestMetrics {
 ```
 
 - Registered with `createHttpClient({ onMetrics })` or added with `extend({ onMetrics })`.
-- Called **synchronously, once per network exchange**: each redirect hop and each failure produce a record. A logical request with two redirects produces three records; the load engine can count only `redirect === false` records as requests, or all of them as exchanges.
+- Called **synchronously, once per network exchange**: each redirect hop produces a record. A logical request with two redirects produces three records; the load engine can count only `redirect === false` records as requests, or all of them as exchanges.
+- **Every failed request produces exactly one record with `error` set.** `status` is `undefined` when no response arrived (`TIMEOUT`, `NETWORK`, `ABORTED`, `INVALID_REQUEST`), and is the 3xx status when a redirect could not be followed (`TOO_MANY_REDIRECTS`, `REDIRECT_BLOCKED`, including `redirect: 'error'`); in that case `redirect` is `false`. The record for a redirect is emitted only after the policy decision, so a blocked 302 is never reported as a success.
+- A request re-sent after a stale keep-alive socket produces one record; `socketReused` describes the connection that answered and `timings.queued` includes the failed attempt.
 - **Zero cost when unused.** With no hooks the record is never built (one `length` check). Phase marks are always taken because `res.timings` needs them; they are a handful of `performance.now()` calls, and socket listeners are attached only to new connections and removed once they fire.
 - Hooks must be cheap and must not do I/O: record into a histogram or a shared buffer and aggregate elsewhere (PERF-5 workers will post aggregates, not records, to the main thread). A hook that throws does not fail the request; it raises a process warning with code `PRISM_METRICS_HOOK`.
 - Timings come from `performance.now()` (monotonic, sub-millisecond). `ttfb` = start → response headers; `wait` = request written → response headers (server time).
-- The load engine reuses the whole pipeline: `loadTest({ scenario: async ({ api }) => … })` gets an `HttpClient` made with `extend({ onMetrics, tags: { scenario, vu } })` from a per-worker root client. Pass `agents` to tune pooling (`maxSockets`) per worker.
+- The load engine reuses the whole pipeline: `loadTest({ scenario: async ({ api }) => … })` gets an `HttpClient` made with `extend({ onMetrics, tags: { scenario, vu } })` from a per-worker root client. Each worker should pass its own `agents` to tune pooling: `maxSockets` (concurrency per origin), `maxFreeSockets` (default 256; raise it to the number of virtual users per worker so keep-alive sockets are not closed and reopened between iterations) and `timeout` (idle socket lifetime).
+- v0 always buffers the whole body. A body-discard mode (count bytes, keep nothing) and a max body size for load tests remain follow-ups (§8).
 
 Open for `perf-engineer`: whether `RequestMetrics` objects should be pooled or replaced by positional arguments if P0-12 finds allocation pressure at 5 000 req/s; the hook signature can change before the package is published.
 
@@ -90,7 +94,7 @@ Open for `perf-engineer`: whether `RequestMetrics` objects should be pooled or r
 
 `packages/api/bench/overhead.mjs` (run with `pnpm --filter @prismtest/api build && pnpm --filter @prismtest/api bench`) sends 20 000 sequential keep-alive requests per row, 5 rounds, against a local server in the same process, and prints the median per request next to a bare `node:http` request that also reads and parses the body.
 
-Measured on the agents' Linux container (2 vCPUs, Node 22.23):
+Measured on the agents' Linux container (2 vCPUs, Node 22.23), before the review fixes:
 
 | Row | Median per request | Added |
 | --- | --- | --- |
@@ -98,13 +102,13 @@ Measured on the agents' Linux container (2 vCPUs, Node 22.23):
 | `client.get('/x').json()` | 38–44 µs | **+2 to +4 µs** |
 | `client.post('/x', { json })` with a middleware, an `authorization` header and a metrics hook | 47–59 µs | +10 to +18 µs (includes the request body the server reads) |
 
-That is three orders of magnitude below the 5 ms budget. A rough concurrent run (50 in flight, same process) was within noise of bare `node:http`; the real throughput target belongs to P0-12.
+After the review fixes (header normalisation, retry bookkeeping), three runs gave bare 29–30 µs, `get().json()` +5 to +8 µs, POST with middleware and hook +8 to +17 µs. That is still three orders of magnitude below the 5 ms budget. A rough concurrent run (50 in flight, same process) was within noise of bare `node:http`; the real throughput target belongs to P0-12.
 
 ## 7. Secret masking
 
 - `maskHeaders`, `maskUrl` and `serializeRequest` are exported for logging middleware and reporters.
 - Masked headers: `authorization` and `proxy-authorization` (scheme kept: `Bearer ***`), `cookie`, `set-cookie`, common API-key and token headers, any header whose name contains `token`, `secret`, `password`/`passwd`, `api-key`/`api_key`, `session`, `signature` or `credential`, and names from `maskHeaders` in the client options.
-- Masked URL parts: the password in `user:password@`, and the values of query parameters whose names match the same pattern (`?api_key=***`).
+- Masked URL parts: all user info (`***:***@`, including a token used as the user name such as `https://ghp_…@github.com`), and the values of query parameters whose names match the same pattern or are exactly `key`, `sig`, `code`, `auth` or `jwt` (`?api_key=***`, `?key=***`). `res.url` and `res.redirects` stay raw for test code; log them with `maskUrl()` or `JSON.stringify(res)`.
 - Where masking applies: `HttpRequestError.request` and messages, `RequestMetrics.url`, `res.request`, `JSON.stringify(res)` and `console.log(res)`, and `JSON.stringify` / `console.log` of the `PreparedRequest` middleware receives. Serialised responses and requests leave bodies out (they may hold tokens); only `bodyBytes` is reported. Reporters that want bodies will need a body-masking policy (follow-up).
 
 ## 8. Scope against API-1 and follow-ups
@@ -121,10 +125,10 @@ API-1 reads "REST client: all methods, headers, query, JSON/form/multipart, cook
 | `expect(res).toHaveStatus()`, header, JSON-path and response-time matchers with retry | API-3 |
 | `toMatchSchema()` (JSON Schema, OpenAPI 3.x) | API-4 |
 | `api` fixture and `api.session` export for UI tests, with `core-engineer` | API-8 |
-| Streaming responses and a max body size; HTTP/2 transport; proxy support (`HTTPS_PROXY`) | API-1, API-6 |
+| Streaming responses, a max body size and a body-discard mode for load tests; HTTP/2 transport; proxy support (`HTTPS_PROXY`) | API-1, API-6, PERF-5 |
 | HTTPS test in CI with a generated self-signed certificate (v0 verified HTTPS manually; CI tests use plain HTTP only) | API-1 |
 | CommonJS build (P0-16) | PRD runtime |
 
 ## 9. Testing
 
-Vitest tests in `packages/api/src/*.test.ts` start a local `node:http` server on `127.0.0.1:0` (`src/test-utils/server.ts`); no external network. They cover every method, base URL joining, query encoding, header merging, JSON/text/bytes bodies, charset decoding, large bodies, keep-alive reuse, refused and reset connections, timeouts in the response and body phases, abort, all redirect rules, middleware order and retries, metrics records (per hop, failures, masking, throwing hooks), and masking in responses, errors, logs and prepared requests.
+Vitest tests in `packages/api/src/*.test.ts` start a local `node:http` server on `127.0.0.1:0` (`src/test-utils/server.ts`); no external network. They cover every method, base URL joining (base query, colon paths), query encoding, header merging, JSON/text/bytes bodies, charset decoding, large bodies, keep-alive reuse, refused and reset connections, timeouts in the response and body phases, abort, one timeout budget across redirect hops, no abort listeners or timers left behind, all redirect rules (301/302/303 POST→GET, 303 HEAD stays HEAD, 307/308, cross-origin credential stripping including mixed-case headers set by middleware), stale keep-alive socket retry (a raw `node:net` server that closes a connection when it is reused), `maxRedirects` validation, middleware order and retries, metrics records (per hop, failures, redirect failures, masking, throwing hooks), and masking in responses, errors, logs, prepared requests and redirect hops.

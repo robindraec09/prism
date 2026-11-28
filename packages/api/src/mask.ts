@@ -20,6 +20,14 @@ const SENSITIVE_HEADERS: ReadonlySet<string> = new Set([
 // Header names and query keys that look like they carry a secret.
 const SENSITIVE_NAME = /token|secret|passw(?:or)?d|api[-_]?key|session|signature|credential/i;
 
+// Short query keys that carry secrets in common APIs (`?key=` Google, `?sig=` signed URLs,
+// `?code=` OAuth). Matched exactly so that `keyword=` or `zipcode=` stay readable.
+const SENSITIVE_QUERY_KEY = /^(?:key|sig|code|auth|jwt)$/i;
+
+function isSensitiveQueryKey(key: string): boolean {
+  return SENSITIVE_NAME.test(key) || SENSITIVE_QUERY_KEY.test(key);
+}
+
 // Authorization schemes are kept so logs still show how a request authenticated.
 const AUTH_SCHEME = /^([A-Za-z][A-Za-z0-9!#$%&'*+.^_`|~-]*)\s+\S/;
 
@@ -73,9 +81,11 @@ export function maskHeaders(
 }
 
 /**
- * Returns `url` as a string with secrets replaced by `***`: the password in
- * `user:password@` and the values of query parameters whose names look
- * secret (`token`, `api_key`, `access_token`, `password`, `signature`, ...).
+ * Returns `url` as a string with secrets replaced by `***`: all user info
+ * (`user:password@`, including a token used as the user name, as in
+ * `https://ghp_xxx@github.com`), and the values of query parameters whose
+ * names look secret (`token`, `api_key`, `access_token`, `password`,
+ * `signature`, ...) or are exactly `key`, `sig`, `code`, `auth` or `jwt`.
  *
  * @param url - The URL to mask.
  * @returns The masked URL.
@@ -85,32 +95,36 @@ export function maskHeaders(
  * import { maskUrl } from '@prismtest/api';
  *
  * maskUrl('https://bob:hunter2@api.test/v1?api_key=abc&page=2');
- * // 'https://bob:***@api.test/v1?api_key=***&page=2'
+ * // 'https://***:***@api.test/v1?api_key=***&page=2'
  * ```
  */
 export function maskUrl(url: string | URL): string {
   const parsed = typeof url === 'string' ? new URL(url) : url;
-  if (parsed.password === '' && parsed.search === '') {
+  const userInfo = parsed.username !== '' || parsed.password !== '';
+  if (!userInfo && parsed.search === '') {
     return parsed.href;
   }
   let sensitiveQuery = false;
   for (const key of parsed.searchParams.keys()) {
-    if (SENSITIVE_NAME.test(key)) {
+    if (isSensitiveQueryKey(key)) {
       sensitiveQuery = true;
       break;
     }
   }
-  if (parsed.password === '' && !sensitiveQuery) {
+  if (!userInfo && !sensitiveQuery) {
     return parsed.href;
   }
   const copy = new URL(parsed.href);
+  if (copy.username !== '') {
+    copy.username = MASK;
+  }
   if (copy.password !== '') {
     copy.password = MASK;
   }
   if (sensitiveQuery) {
     const params = new URLSearchParams();
     for (const [key, value] of copy.searchParams) {
-      params.append(key, SENSITIVE_NAME.test(key) ? MASK : value);
+      params.append(key, isSensitiveQueryKey(key) ? MASK : value);
     }
     copy.search = params.toString();
   }

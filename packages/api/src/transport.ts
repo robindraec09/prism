@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 
 import { HttpRequestError, HttpTimeoutError, type TimeoutPhase } from './errors.js';
 import { maskUrl, serializeRequest } from './mask.js';
+import { lowerCaseHeaders, withChanges } from './request.js';
 import { HttpResponse } from './response.js';
 import type {
   HttpTimings,
@@ -35,12 +36,22 @@ const BODY_HEADERS = [
 // Credentials that must not follow a redirect to another origin (as in the Fetch standard).
 const CREDENTIAL_HEADERS = ['authorization', 'proxy-authorization', 'cookie'];
 
+// How many times a request is re-sent after a reused keep-alive socket turned out to be
+// closed by the server. Each failed socket is destroyed, so the pool drains stale sockets.
+const MAX_STALE_SOCKET_RETRIES = 3;
+const STALE_SOCKET_CODES: ReadonlySet<string> = new Set(['ECONNRESET', 'EPIPE']);
+
+/** One completed HTTP exchange with the data needed for its metrics record. */
 interface Exchange {
   status: number;
   statusText: string;
   headers: http.IncomingHttpHeaders;
   body: Buffer;
   timings: HttpTimings;
+  startTime: number;
+  bytesSent: number;
+  bytesReceived: number;
+  socketReused: boolean;
 }
 
 interface Marks {
@@ -52,6 +63,10 @@ interface Marks {
   sent: number;
   firstByte: number;
   end: number;
+}
+
+function newMarks(start: number): Marks {
+  return { start, socket: 0, lookup: 0, connect: 0, secure: 0, sent: 0, firstByte: 0, end: 0 };
 }
 
 function computeTimings(m: Marks): HttpTimings {
@@ -86,58 +101,67 @@ function emit(hooks: readonly MetricsHook[], metrics: RequestMetrics): void {
   }
 }
 
-/** Performs one HTTP exchange (no redirects) and reads the whole body. */
+/** Reports a completed exchange; `error` is set when its redirect could not be followed. */
+function reportExchange(
+  ctx: TransportContext,
+  req: PreparedRequest,
+  ex: Exchange,
+  redirect: boolean,
+  error: HttpRequestError | undefined,
+): void {
+  if (ctx.hooks.length === 0) {
+    return;
+  }
+  emit(ctx.hooks, {
+    name: req.name,
+    method: req.method,
+    url: maskUrl(req.url),
+    status: ex.status,
+    error,
+    redirect,
+    startTime: ex.startTime,
+    timings: ex.timings,
+    bytesSent: ex.bytesSent,
+    bytesReceived: ex.bytesReceived,
+    socketReused: ex.socketReused,
+    tags: req.tags,
+  });
+}
+
+/** Headers as sent: lower-case names, `content-length` from the body. */
+function wireHeaders(req: PreparedRequest): Record<string, string> {
+  const headers = lowerCaseHeaders(req.headers);
+  return req.body === undefined
+    ? headers
+    : { ...headers, 'content-length': String(req.body.length) };
+}
+
+/**
+ * Performs one HTTP exchange (no redirects) and reads the whole body. Reports
+ * failures to the metrics hooks; the caller reports successes, because only
+ * it knows whether a redirect will be followed.
+ */
 function exchange(
   req: PreparedRequest,
   deadline: number,
   ctx: TransportContext,
 ): Promise<Exchange> {
   return new Promise<Exchange>((resolve, reject) => {
-    const marks: Marks = {
-      start: performance.now(),
-      socket: 0,
-      lookup: 0,
-      connect: 0,
-      secure: 0,
-      sent: 0,
-      firstByte: 0,
-      end: 0,
-    };
-    const hooks = ctx.hooks;
+    const start = performance.now();
+    const signal = req.signal;
+    let marks = newMarks(start);
     let phase: TimeoutPhase = 'queue';
     let settled = false;
     let socketRef: Socket | undefined;
     let written0 = 0;
     let read0 = 0;
     let socketReused = false;
+    let staleRetries = 0;
     let timer: NodeJS.Timeout | undefined;
-    let clientRequest: http.ClientRequest | undefined;
-    const signal = req.signal;
+    let current: http.ClientRequest | undefined;
 
-    const report = (
-      status: number | undefined,
-      error: HttpRequestError | undefined,
-      redirect: boolean,
-      timings: HttpTimings,
-    ): void => {
-      if (hooks.length === 0) {
-        return;
-      }
-      emit(hooks, {
-        name: req.name,
-        method: req.method,
-        url: maskUrl(req.url),
-        status,
-        error,
-        redirect,
-        startTime: performance.timeOrigin + marks.start,
-        timings,
-        bytesSent: socketRef ? socketRef.bytesWritten - written0 : 0,
-        bytesReceived: socketRef ? socketRef.bytesRead - read0 : 0,
-        socketReused,
-        tags: req.tags,
-      });
-    };
+    const bytesSent = (): number => (socketRef ? socketRef.bytesWritten - written0 : 0);
+    const bytesReceived = (): number => (socketRef ? socketRef.bytesRead - read0 : 0);
 
     const cleanup = (): void => {
       settled = true;
@@ -152,8 +176,23 @@ function exchange(
         return;
       }
       cleanup();
-      report(undefined, error, false, computeTimings(marks));
-      clientRequest?.destroy();
+      if (ctx.hooks.length > 0) {
+        emit(ctx.hooks, {
+          name: req.name,
+          method: req.method,
+          url: maskUrl(req.url),
+          status: undefined,
+          error,
+          redirect: false,
+          startTime: performance.timeOrigin + start,
+          timings: computeTimings(marks),
+          bytesSent: bytesSent(),
+          bytesReceived: bytesReceived(),
+          socketReused,
+          tags: req.tags,
+        });
+      }
+      current?.destroy();
       reject(error);
     };
 
@@ -173,29 +212,147 @@ function exchange(
       return;
     }
 
-    const headers =
-      req.body === undefined
-        ? req.headers
-        : { ...req.headers, 'content-length': String(req.body.length) };
+    const headers = wireHeaders(req);
+    const isHttps = req.url.protocol === 'https:';
 
-    try {
-      clientRequest = (req.url.protocol === 'https:' ? https : http).request(req.url, {
-        method: req.method,
-        headers,
-        agent: ctx.agentFor(req.url.protocol),
+    const send = (): void => {
+      phase = 'queue';
+      socketRef = undefined;
+      socketReused = false;
+      let cr: http.ClientRequest;
+      try {
+        cr = (isHttps ? https : http).request(req.url, {
+          method: req.method,
+          headers,
+          agent: ctx.agentFor(req.url.protocol),
+        });
+      } catch (cause) {
+        fail(
+          new HttpRequestError(
+            `${req.method} ${maskUrl(req.url)} could not be sent: ${(cause as Error).message}`,
+            'INVALID_REQUEST',
+            serializeRequest(req, ctx.maskNames),
+            { cause },
+          ),
+        );
+        return;
+      }
+      current = cr;
+      // Events of an attempt that was abandoned for a retry are ignored.
+      const active = (): boolean => !settled && current === cr;
+
+      cr.on('socket', (socket: Socket) => {
+        if (!active()) {
+          return;
+        }
+        marks.socket = performance.now();
+        socketRef = socket;
+        written0 = socket.bytesWritten;
+        read0 = socket.bytesRead;
+        socketReused = cr.reusedSocket;
+        if (socket.connecting) {
+          // Listeners are added once per new connection and removed when they are done, so
+          // pooled sockets do not collect closures.
+          phase = 'connect';
+          const onLookup = (): void => {
+            marks.lookup = performance.now();
+          };
+          socket.once('lookup', onLookup);
+          socket.once('connect', () => {
+            marks.connect = performance.now();
+            socket.removeListener('lookup', onLookup);
+            if (!isHttps && phase === 'connect') {
+              phase = 'send';
+            }
+          });
+          if (isHttps) {
+            socket.once('secureConnect', () => {
+              marks.secure = performance.now();
+              if (phase === 'connect') {
+                phase = 'send';
+              }
+            });
+          }
+        } else {
+          phase = 'send';
+        }
       });
-    } catch (cause) {
-      fail(
-        new HttpRequestError(
-          `${req.method} ${maskUrl(req.url)} could not be sent: ${(cause as Error).message}`,
-          'INVALID_REQUEST',
-          serializeRequest(req, ctx.maskNames),
-          { cause },
-        ),
-      );
-      return;
-    }
-    const cr = clientRequest;
+
+      cr.on('finish', () => {
+        if (!active()) {
+          return;
+        }
+        marks.sent = performance.now();
+        if (phase === 'send' || phase === 'connect' || phase === 'queue') {
+          phase = 'response';
+        }
+      });
+
+      cr.on('response', (res: http.IncomingMessage) => {
+        if (!active()) {
+          res.resume();
+          return;
+        }
+        marks.firstByte = performance.now();
+        phase = 'body';
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on('data', (chunk: Buffer) => {
+          chunks.push(chunk);
+          size += chunk.length;
+        });
+        res.on('end', () => {
+          if (!active()) {
+            return;
+          }
+          marks.end = performance.now();
+          cleanup();
+          resolve({
+            status: res.statusCode ?? 0,
+            statusText: res.statusMessage ?? '',
+            headers: res.headers,
+            body: chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, size),
+            timings: computeTimings(marks),
+            startTime: performance.timeOrigin + start,
+            bytesSent: bytesSent(),
+            bytesReceived: bytesReceived(),
+            socketReused,
+          });
+        });
+        res.on('error', (cause: Error) => {
+          if (active()) {
+            fail(networkError(req, ctx, cause));
+          }
+        });
+      });
+
+      cr.on('error', (cause: Error) => {
+        if (!active()) {
+          return;
+        }
+        // A reused keep-alive socket that the server closed while it sat idle fails with
+        // ECONNRESET/EPIPE before any response byte. The server never saw the request, so
+        // it is safe to send it again (as browsers do); the body is a replayable Buffer.
+        // Failures on a fresh connection are never retried.
+        const code = (cause as NodeJS.ErrnoException).code;
+        if (
+          socketReused &&
+          marks.firstByte === 0 &&
+          code !== undefined &&
+          STALE_SOCKET_CODES.has(code) &&
+          staleRetries < MAX_STALE_SOCKET_RETRIES
+        ) {
+          staleRetries++;
+          cr.destroy();
+          marks = newMarks(start);
+          send();
+          return;
+        }
+        fail(networkError(req, ctx, cause));
+      });
+
+      cr.end(req.body);
+    };
 
     signal?.addEventListener('abort', onAbort, { once: true });
     if (deadline !== Infinity) {
@@ -203,92 +360,10 @@ function exchange(
         () => {
           fail(new HttpTimeoutError(serializeRequest(req, ctx.maskNames), req.timeout, phase));
         },
-        Math.max(0, deadline - marks.start),
+        Math.max(0, deadline - start),
       );
     }
-
-    cr.on('socket', (socket: Socket) => {
-      marks.socket = performance.now();
-      socketRef = socket;
-      written0 = socket.bytesWritten;
-      read0 = socket.bytesRead;
-      socketReused = cr.reusedSocket;
-      if (socket.connecting) {
-        // Listeners are added once per new connection and removed when they are done, so
-        // pooled sockets do not collect closures.
-        phase = 'connect';
-        const isHttps = req.url.protocol === 'https:';
-        const onLookup = (): void => {
-          marks.lookup = performance.now();
-        };
-        socket.once('lookup', onLookup);
-        socket.once('connect', () => {
-          marks.connect = performance.now();
-          socket.removeListener('lookup', onLookup);
-          if (!isHttps && phase === 'connect') {
-            phase = 'send';
-          }
-        });
-        if (isHttps) {
-          socket.once('secureConnect', () => {
-            marks.secure = performance.now();
-            if (phase === 'connect') {
-              phase = 'send';
-            }
-          });
-        }
-      } else {
-        phase = 'send';
-      }
-    });
-
-    cr.on('finish', () => {
-      marks.sent = performance.now();
-      if (phase === 'send' || phase === 'connect' || phase === 'queue') {
-        phase = 'response';
-      }
-    });
-
-    cr.on('response', (res: http.IncomingMessage) => {
-      marks.firstByte = performance.now();
-      phase = 'body';
-      const chunks: Buffer[] = [];
-      let size = 0;
-      res.on('data', (chunk: Buffer) => {
-        chunks.push(chunk);
-        size += chunk.length;
-      });
-      res.on('end', () => {
-        if (settled) {
-          return;
-        }
-        marks.end = performance.now();
-        cleanup();
-        const status = res.statusCode ?? 0;
-        const timings = computeTimings(marks);
-        const redirect =
-          req.redirect === 'follow' &&
-          REDIRECT_STATUSES.has(status) &&
-          res.headers.location !== undefined;
-        report(status, undefined, redirect, timings);
-        resolve({
-          status,
-          statusText: res.statusMessage ?? '',
-          headers: res.headers,
-          body: chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, size),
-          timings,
-        });
-      });
-      res.on('error', (cause: Error) => {
-        fail(networkError(req, ctx, cause));
-      });
-    });
-
-    cr.on('error', (cause: Error) => {
-      fail(networkError(req, ctx, cause));
-    });
-
-    cr.end(req.body);
+    send();
   });
 }
 
@@ -304,7 +379,9 @@ function networkError(req: PreparedRequest, ctx: TransportContext, cause: Error)
 
 /** Builds the request for the next redirect hop. */
 function redirectRequest(req: PreparedRequest, status: number, location: URL): PreparedRequest {
-  const headers = { ...req.headers };
+  // Names must be lower-case before the rules below look them up: middleware may have
+  // set `Authorization` with a capital letter.
+  const headers = { ...lowerCaseHeaders(req.headers) };
   let method = req.method;
   let body = req.body;
   if (
@@ -322,16 +399,53 @@ function redirectRequest(req: PreparedRequest, status: number, location: URL): P
       Reflect.deleteProperty(headers, name);
     }
   }
-  return Object.assign(
-    Object.create(Object.getPrototypeOf(req) as object) as PreparedRequest,
-    req,
-    {
-      method,
-      url: location,
-      headers,
-      body,
-    },
-  );
+  return withChanges(req, { method, url: location, headers, body });
+}
+
+/** Decides whether a redirect can be followed; returns the target or the reason it cannot. */
+function redirectTarget(
+  original: PreparedRequest,
+  req: PreparedRequest,
+  status: number,
+  location: string,
+  hops: number,
+  ctx: TransportContext,
+): URL | HttpRequestError {
+  let target: URL;
+  try {
+    target = new URL(location, req.url);
+  } catch (cause) {
+    return new HttpRequestError(
+      `${req.method} ${maskUrl(req.url)} answered ${status} with an invalid Location header.`,
+      'REDIRECT_BLOCKED',
+      serializeRequest(req, ctx.maskNames),
+      { cause },
+    );
+  }
+  if (req.redirect === 'error') {
+    return new HttpRequestError(
+      `${req.method} ${maskUrl(req.url)} answered ${status} with a redirect to ${maskUrl(target)}, ` +
+        "but the request uses redirect: 'error'. Use redirect: 'manual' to inspect the redirect, or 'follow' to follow it.",
+      'REDIRECT_BLOCKED',
+      serializeRequest(req, ctx.maskNames),
+    );
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    return new HttpRequestError(
+      `${req.method} ${maskUrl(req.url)} redirected to the unsupported protocol "${target.protocol}".`,
+      'REDIRECT_BLOCKED',
+      serializeRequest(req, ctx.maskNames),
+    );
+  }
+  if (hops >= req.maxRedirects) {
+    return new HttpRequestError(
+      `${original.method} ${maskUrl(original.url)} was redirected more than ${req.maxRedirects} times ` +
+        `(last hop: ${maskUrl(req.url)} -> ${maskUrl(target)}). Raise maxRedirects if this is expected.`,
+      'TOO_MANY_REDIRECTS',
+      serializeRequest(original, ctx.maskNames),
+    );
+  }
+  return target;
 }
 
 /**
@@ -354,6 +468,7 @@ export function createTransport(ctx: TransportContext): RequestHandler {
         !REDIRECT_STATUSES.has(ex.status) ||
         location === undefined
       ) {
+        reportExchange(ctx, req, ex, false, undefined);
         return new HttpResponse({
           status: ex.status,
           statusText: ex.statusText,
@@ -367,40 +482,12 @@ export function createTransport(ctx: TransportContext): RequestHandler {
           maskNames: ctx.maskNames,
         });
       }
-      let target: URL;
-      try {
-        target = new URL(location, req.url);
-      } catch (cause) {
-        throw new HttpRequestError(
-          `${req.method} ${maskUrl(req.url)} answered ${ex.status} with an invalid Location header.`,
-          'REDIRECT_BLOCKED',
-          serializeRequest(req, ctx.maskNames),
-          { cause },
-        );
+      const target = redirectTarget(request, req, ex.status, location, redirects.length, ctx);
+      if (target instanceof HttpRequestError) {
+        reportExchange(ctx, req, ex, false, target);
+        throw target;
       }
-      if (req.redirect === 'error') {
-        throw new HttpRequestError(
-          `${req.method} ${maskUrl(req.url)} answered ${ex.status} with a redirect to ${maskUrl(target)}, ` +
-            "but the request uses redirect: 'error'. Use redirect: 'manual' to inspect the redirect, or 'follow' to follow it.",
-          'REDIRECT_BLOCKED',
-          serializeRequest(req, ctx.maskNames),
-        );
-      }
-      if (target.protocol !== 'http:' && target.protocol !== 'https:') {
-        throw new HttpRequestError(
-          `${req.method} ${maskUrl(req.url)} redirected to the unsupported protocol "${target.protocol}".`,
-          'REDIRECT_BLOCKED',
-          serializeRequest(req, ctx.maskNames),
-        );
-      }
-      if (redirects.length >= req.maxRedirects) {
-        throw new HttpRequestError(
-          `${request.method} ${maskUrl(request.url)} was redirected more than ${req.maxRedirects} times ` +
-            `(last hop: ${maskUrl(req.url)} -> ${maskUrl(target)}). Raise maxRedirects if this is expected.`,
-          'TOO_MANY_REDIRECTS',
-          serializeRequest(request, ctx.maskNames),
-        );
-      }
+      reportExchange(ctx, req, ex, true, undefined);
       redirects.push(req.url.href);
       req = redirectRequest(req, ex.status, target);
     }

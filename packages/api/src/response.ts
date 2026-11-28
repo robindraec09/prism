@@ -18,8 +18,6 @@ export interface HttpResponseInit {
   maskNames: ReadonlySet<string> | undefined;
 }
 
-const JSON_SNIPPET_LENGTH = 200;
-
 /**
  * A response with its body fully read. HTTP error statuses (4xx, 5xx) are
  * normal responses; check `status` or `ok`.
@@ -43,13 +41,19 @@ export class HttpResponse {
   readonly statusText: string;
   /** The raw body bytes. */
   readonly body: Buffer;
-  /** Final URL, after redirects. */
+  /**
+   * Final URL, after redirects. Not masked: it may contain secrets such as
+   * `?api_key=`. Log `maskUrl(res.url)` or `JSON.stringify(res)` instead.
+   */
   readonly url: string;
   /** Phase timings of the final exchange (the last redirect hop). */
   readonly timings: HttpTimings;
   /** Milliseconds from the first exchange's start to the final body byte, redirects included. */
   readonly elapsed: number;
-  /** URLs that answered with a redirect, in order. Empty when there was none. */
+  /**
+   * URLs that answered with a redirect, in order. Empty when there was none.
+   * Not masked; use `maskUrl()` or `toJSON()` before logging them.
+   */
   readonly redirects: readonly string[];
 
   readonly #rawHeaders: IncomingHttpHeaders;
@@ -146,7 +150,9 @@ export class HttpResponse {
    * @typeParam T - The expected shape. Not checked at run time; use schema
    * validation for that.
    * @throws {@link SyntaxError} If the body is not valid JSON. The message
-   * names the request, status, content type and the start of the body.
+   * names the request, status, content type and body size, but not the body
+   * or the parser's message (which quotes the body), since bodies may hold
+   * secrets.
    *
    * @example
    * ```ts
@@ -157,14 +163,14 @@ export class HttpResponse {
     const text = this.text();
     try {
       return JSON.parse(text) as T;
-    } catch (cause) {
-      const snippet =
-        text.length > JSON_SNIPPET_LENGTH ? `${text.slice(0, JSON_SNIPPET_LENGTH)}...` : text;
+    } catch {
+      // Neither the body nor V8's parse error are attached: V8's message quotes the body,
+      // bodies can hold tokens (an OAuth form response, say), and `console.log(err)`
+      // prints `cause`. Call `res.text()` to look at the body.
       throw new SyntaxError(
         `Response body of ${this.#request.method} ${maskUrl(this.url)} (status ${this.status}, ` +
-          `content-type ${this.#rawHeaders['content-type'] ?? 'not set'}) is not valid JSON: ` +
-          `${(cause as Error).message}. Body starts with: ${JSON.stringify(snippet)}`,
-        { cause },
+          `content-type ${this.#rawHeaders['content-type'] ?? 'not set'}, ${this.body.length} bytes) ` +
+          'is not valid JSON. Call res.text() to inspect the body.',
       );
     }
   }

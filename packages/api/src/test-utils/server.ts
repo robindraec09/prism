@@ -57,6 +57,18 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  // /slow-redirect?ms=1000&to=/echo waits, then redirects.
+  if (path === '/slow-redirect') {
+    const ms = Number(url.searchParams.get('ms') ?? '1000');
+    setTimeout(() => {
+      if (!res.destroyed) {
+        res.writeHead(302, { location: url.searchParams.get('to') ?? '/echo' });
+        res.end();
+      }
+    }, ms).unref();
+    return;
+  }
+
   // /loop redirects to itself forever.
   if (path === '/loop') {
     res.writeHead(302, { location: '/loop' });
@@ -128,7 +140,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
  * Starts a local test server on a random port of 127.0.0.1.
  *
  * Routes: `/echo` (and `/api/*`) echo the request as JSON; `/status/<code>`;
- * `/redirect?status=&to=`; `/loop`; `/slow-headers?ms=`; `/slow-body?ms=`;
+ * `/redirect?status=&to=`; `/slow-redirect?ms=&to=`; `/loop`; `/slow-headers?ms=`; `/slow-body?ms=`;
  * `/latin1`; `/cookies`; `/not-json`; `/large?bytes=`; `/reset` destroys the socket.
  */
 export async function startTestServer(): Promise<TestServer> {

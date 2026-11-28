@@ -1,12 +1,16 @@
 import type { QueryParams } from './types.js';
 
-const ABSOLUTE_URL = /^[a-z][a-z\d+.-]*:/i;
+// Only `scheme://...` counts as absolute, so paths such as `files:batchDelete` (Google
+// APIs style custom methods) are joined to the base URL instead of parsed as a scheme.
+const ABSOLUTE_URL = /^[a-z][a-z\d+.-]*:\/\//i;
 
 /**
  * Resolves a request URL against an optional base URL. Unlike `new URL(path,
  * base)`, a path is appended to the base path: `http://h/api` + `/users`
- * gives `http://h/api/users`, not `http://h/users`. Absolute URLs are used as
- * they are. Only `http:` and `https:` are accepted.
+ * gives `http://h/api/users`, not `http://h/users`. A query in the base URL
+ * is kept and the path's query is appended to it. Only `scheme://...` is
+ * absolute and used as it is; `files:batchDelete` is a path. Only `http:` and
+ * `https:` are accepted.
  *
  * @internal
  */
@@ -18,9 +22,18 @@ export function resolveUrl(input: string | URL, base: URL | undefined): URL {
     url = new URL(input);
   } else if (base !== undefined) {
     const prefix = new URL(base.href);
+    const baseQuery = prefix.search;
     prefix.search = '';
     prefix.hash = '';
     url = new URL(`${prefix.href.replace(/\/+$/, '')}/${input.replace(/^\/+/, '')}`);
+    if (baseQuery !== '') {
+      // Keep the base URL's query (for example `?api-version=2024-01-01`) ahead of the path's own.
+      const merged = new URLSearchParams(baseQuery);
+      for (const [key, value] of url.searchParams) {
+        merged.append(key, value);
+      }
+      url.search = merged.toString();
+    }
   } else {
     throw new TypeError(
       `Cannot request the relative URL "${input}" without a base URL. ` +

@@ -1,8 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
-import { inspect } from 'node:util';
 
-import { serializeRequest } from './mask.js';
+import { PreparedRequestImpl } from './request.js';
 import type { HttpResponse } from './response.js';
 import { createTransport } from './transport.js';
 import type {
@@ -11,8 +10,6 @@ import type {
   HttpMethod,
   MetricsHook,
   Middleware,
-  PreparedRequest,
-  RedirectPolicy,
   RequestHandler,
   RequestOptions,
 } from './types.js';
@@ -99,48 +96,12 @@ export interface HttpClient {
 
 const DEFAULT_TIMEOUT = 30_000;
 const DEFAULT_MAX_REDIRECTS = 20;
+// Idle keep-alive sockets are closed after this long, before most servers and proxies
+// close them (Node 5 s, many load balancers 5-60 s), to avoid reusing a socket the
+// server is closing. Servers that send `Keep-Alive: timeout=N` are honoured by Node too.
+const FREE_SOCKET_TIMEOUT = 4_000;
 const EMPTY_TAGS: Readonly<Record<string, string>> = Object.freeze({});
 const NO_HOOKS: readonly MetricsHook[] = Object.freeze([]);
-
-/**
- * The prepared request the client hands to middleware. A class only so that
- * logging it masks secrets.
- */
-class PreparedRequestImpl implements PreparedRequest {
-  method: string;
-  url: URL;
-  headers: Record<string, string>;
-  body: Buffer | undefined;
-  timeout: number;
-  redirect: RedirectPolicy;
-  maxRedirects: number;
-  signal: AbortSignal | undefined;
-  name: string | undefined;
-  tags: Readonly<Record<string, string>>;
-  readonly #maskNames: ReadonlySet<string> | undefined;
-
-  constructor(init: PreparedRequest, maskNames: ReadonlySet<string> | undefined) {
-    this.method = init.method;
-    this.url = init.url;
-    this.headers = init.headers;
-    this.body = init.body;
-    this.timeout = init.timeout;
-    this.redirect = init.redirect;
-    this.maxRedirects = init.maxRedirects;
-    this.signal = init.signal;
-    this.name = init.name;
-    this.tags = init.tags;
-    this.#maskNames = maskNames;
-  }
-
-  toJSON(): unknown {
-    return serializeRequest(this, this.#maskNames);
-  }
-
-  [inspect.custom](depth: number, options: object, inspectFn: typeof inspect): string {
-    return `PreparedRequest ${inspectFn(this.toJSON(), { ...options, depth })}`;
-  }
-}
 
 function mergeHeaders(target: Record<string, string>, input: HeaderInput | undefined): void {
   if (input === undefined) {
@@ -171,6 +132,14 @@ function checkTimeout(value: number | undefined, where: string): void {
   }
 }
 
+function checkMaxRedirects(value: number | undefined, where: string): void {
+  if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+    throw new RangeError(
+      `${where} maxRedirects must be an integer >= 0 (0 follows no redirect), but got ${String(value)}.`,
+    );
+  }
+}
+
 function toResponsePromise(promise: Promise<HttpResponse>): ResponsePromise {
   return Object.assign(promise, {
     json: <T>() => promise.then((res) => res.json<T>()),
@@ -194,6 +163,7 @@ function buildClient(
   owner: boolean,
 ): HttpClient {
   checkTimeout(options.timeout, 'createHttpClient()');
+  checkMaxRedirects(options.maxRedirects, 'createHttpClient()');
   const baseURL =
     options.baseURL === undefined ? undefined : resolveUrl(options.baseURL, undefined);
   const defaultHeaders: Record<string, string> = {};
@@ -213,9 +183,15 @@ function buildClient(
     maskNames,
     agentFor(protocol) {
       if (protocol === 'https:') {
-        return userAgents.https ?? (pools.https ??= new https.Agent({ keepAlive: true }));
+        return (
+          userAgents.https ??
+          (pools.https ??= new https.Agent({ keepAlive: true, timeout: FREE_SOCKET_TIMEOUT }))
+        );
       }
-      return userAgents.http ?? (pools.http ??= new http.Agent({ keepAlive: true }));
+      return (
+        userAgents.http ??
+        (pools.http ??= new http.Agent({ keepAlive: true, timeout: FREE_SOCKET_TIMEOUT }))
+      );
     },
   });
 
@@ -230,6 +206,7 @@ function buildClient(
 
   function prepare(url: string | URL, opts: RequestOptions, method: string): PreparedRequestImpl {
     checkTimeout(opts.timeout, 'Request');
+    checkMaxRedirects(opts.maxRedirects, 'Request');
     if (opts.json !== undefined && opts.body !== undefined) {
       throw new TypeError(
         'A request cannot have both `json` and `body`. Use `json` for a value to serialise, or `body` for a string or bytes.',

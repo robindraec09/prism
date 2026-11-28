@@ -1,3 +1,5 @@
+import { getEventListeners } from 'node:events';
+import { createServer as createNetServer, type Socket } from 'node:net';
 import { inspect } from 'node:util';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -175,8 +177,9 @@ describe('responses', () => {
   it('explains a body that is not JSON', async () => {
     const res = await api.get('/not-json');
     expect(() => res.json()).toThrow(SyntaxError);
+    expect(() => res.json()).not.toThrow(/oops/);
     expect(() => res.json()).toThrow(
-      /GET http:\/\/127\.0\.0\.1:\d+\/not-json \(status 200, content-type text\/html\) is not valid JSON.*Body starts with: "<html>oops<\/html>"/,
+      /GET http:\/\/127\.0\.0\.1:\d+\/not-json \(status 200, content-type text\/html, 17 bytes\) is not valid JSON\. Call res\.text\(\)/,
     );
   });
 
@@ -225,26 +228,26 @@ describe('connections', () => {
 
 describe('timeouts and abort', () => {
   it('times out while waiting for headers, with a clear message', async () => {
-    const err = await rejection(api.get('/slow-headers', { query: { ms: 2000 }, timeout: 50 }));
+    const err = await rejection(api.get('/slow-headers', { query: { ms: 5000 }, timeout: 500 }));
     expect(err).toBeInstanceOf(HttpTimeoutError);
     expect(err.code).toBe('TIMEOUT');
     const timeout = err as HttpTimeoutError;
     expect(timeout.phase).toBe('response');
-    expect(timeout.timeout).toBe(50);
+    expect(timeout.timeout).toBe(500);
     expect(err.message).toMatch(
-      /^GET http:\/\/127\.0\.0\.1:\d+\/slow-headers\?ms=2000 timed out after 50 ms while waiting for the response headers\. Raise `timeout`/,
+      /^GET http:\/\/127\.0\.0\.1:\d+\/slow-headers\?ms=5000 timed out after 500 ms while waiting for the response headers\. Raise `timeout`/,
     );
   });
 
   it('times out while reading the body', async () => {
-    const err = await rejection(api.get('/slow-body', { query: { ms: 2000 }, timeout: 100 }));
+    const err = await rejection(api.get('/slow-body', { query: { ms: 5000 }, timeout: 500 }));
     expect((err as HttpTimeoutError).phase).toBe('body');
   });
 
   it('uses the client default timeout', async () => {
-    const quick = api.extend({ timeout: 50 });
-    const err = await rejection(quick.get('/slow-headers', { query: { ms: 2000 } }));
-    expect((err as HttpTimeoutError).timeout).toBe(50);
+    const quick = api.extend({ timeout: 500 });
+    const err = await rejection(quick.get('/slow-headers', { query: { ms: 5000 } }));
+    expect((err as HttpTimeoutError).timeout).toBe(500);
   });
 
   it('timeout 0 disables the limit', async () => {
@@ -259,7 +262,7 @@ describe('timeouts and abort', () => {
 
   it('aborts with a signal', async () => {
     const controller = new AbortController();
-    const pending = api.get('/slow-headers', { query: { ms: 2000 }, signal: controller.signal });
+    const pending = api.get('/slow-headers', { query: { ms: 5000 }, signal: controller.signal });
     setTimeout(() => {
       controller.abort();
     }, 20);
@@ -283,8 +286,8 @@ describe('redirects', () => {
     ]);
   });
 
-  it('turns POST into GET without a body on 302 and 303', async () => {
-    for (const status of [302, 303]) {
+  it('turns POST into GET without a body on 301, 302 and 303', async () => {
+    for (const status of [301, 302, 303]) {
       const echo = await api
         .post('/redirect', { query: { status, to: '/echo' }, json: { a: 1 } })
         .json<Echo>();
@@ -455,7 +458,7 @@ describe('metrics hooks', () => {
     await rejection(
       api
         .extend({ onMetrics: (m) => records.push(m) })
-        .get('/slow-headers', { query: { ms: 2000 }, timeout: 30 }),
+        .get('/slow-headers', { query: { ms: 5000 }, timeout: 500 }),
     );
     expect(records).toHaveLength(1);
     expect(records[0]?.status).toBeUndefined();
@@ -543,7 +546,7 @@ describe('secret masking', () => {
 
   it('masks errors', async () => {
     const err = await rejection(
-      secretClient().get('/slow-headers', { query: { ms: 2000, password: 'pw' }, timeout: 20 }),
+      secretClient().get('/slow-headers', { query: { ms: 5000, password: 'pw' }, timeout: 500 }),
     );
     expect(err.request.headers.authorization).toBe('Bearer ***');
     expect(err.message).toContain('password=***');
@@ -561,6 +564,248 @@ describe('extend and close', () => {
     await child.close();
     await root.get('/echo');
     expect(server.connections() - before).toBe(1);
+    await root.close();
+  });
+});
+
+describe('review fixes: headers on redirects', () => {
+  it('drops a mixed-case Authorization set by middleware on a cross-origin redirect', async () => {
+    const other = await startTestServer();
+    try {
+      const auth: Middleware = (req, next) => {
+        req.headers.Authorization = 'Bearer LEAK';
+        req.headers.Cookie = 'sid=LEAK';
+        return next(req);
+      };
+      const echo = await api
+        .extend({ middleware: [auth] })
+        .get('/redirect', { query: { to: `${other.url}/echo` } })
+        .json<Echo>();
+      expect(echo.headers.authorization).toBeUndefined();
+      expect(echo.headers.cookie).toBeUndefined();
+    } finally {
+      await other.close();
+    }
+  });
+
+  it('sends mixed-case headers from middleware once, lower-cased, with the right content-length', async () => {
+    const mw: Middleware = (req, next) => {
+      req.headers['Content-Length'] = '999';
+      req.headers['X-Mixed'] = 'm';
+      return next(req);
+    };
+    const echo = await api
+      .extend({ middleware: [mw] })
+      .post('/echo', { body: 'x' })
+      .json<Echo>();
+    expect(echo.body).toBe('x');
+    expect(echo.headers['content-length']).toBe('1');
+    expect(echo.headers['x-mixed']).toBe('m');
+  });
+
+  it('keeps HEAD on a 303 redirect', async () => {
+    const methods: string[] = [];
+    const res = await api
+      .extend({ onMetrics: (m) => methods.push(m.method) })
+      .head('/redirect', { query: { status: 303, to: '/echo' } });
+    expect(res.status).toBe(200);
+    expect(methods).toEqual(['HEAD', 'HEAD']);
+  });
+
+  it('keeps custom masked header names on redirect hops', async () => {
+    const res = await api
+      .extend({ headers: { 'x-custom': 'secret-value' }, maskHeaders: ['x-custom'] })
+      .get('/redirect', { query: { to: '/echo' } });
+    expect(res.request.headers['x-custom']).toBe('***');
+    expect(inspect(res, { depth: 5 })).not.toContain('secret-value');
+  });
+});
+
+describe('review fixes: metrics for redirect failures', () => {
+  const collect = (): { records: RequestMetrics[]; client: HttpClient } => {
+    const records: RequestMetrics[] = [];
+    return { records, client: api.extend({ onMetrics: (m) => records.push(m) }) };
+  };
+  const summary = (records: RequestMetrics[]): unknown[] =>
+    records.map((m) => [m.status, m.redirect, m.error?.code ?? null]);
+
+  it('reports TOO_MANY_REDIRECTS on the last hop', async () => {
+    const { records, client } = collect();
+    await rejection(client.get('/loop', { maxRedirects: 2 }));
+    expect(summary(records)).toEqual([
+      [302, true, null],
+      [302, true, null],
+      [302, false, 'TOO_MANY_REDIRECTS'],
+    ]);
+  });
+
+  it("reports redirect: 'error' as a failure, not a successful 302", async () => {
+    const { records, client } = collect();
+    await rejection(client.get('/redirect', { redirect: 'error' }));
+    expect(summary(records)).toEqual([[302, false, 'REDIRECT_BLOCKED']]);
+  });
+
+  it('reports a redirect to an unsupported protocol', async () => {
+    const { records, client } = collect();
+    const err = await rejection(client.get('/redirect', { query: { to: 'ftp://127.0.0.1/x' } }));
+    expect(err.code).toBe('REDIRECT_BLOCKED');
+    expect(summary(records)).toEqual([[302, false, 'REDIRECT_BLOCKED']]);
+  });
+
+  it('reports an invalid Location header', async () => {
+    const { records, client } = collect();
+    const err = await rejection(client.get('/redirect', { query: { to: 'http://[bad' } }));
+    expect(err.code).toBe('REDIRECT_BLOCKED');
+    expect(err.message).toMatch(/invalid Location header/);
+    expect(summary(records)).toEqual([[302, false, 'REDIRECT_BLOCKED']]);
+  });
+});
+
+describe('review fixes: stale keep-alive sockets', () => {
+  // A raw server that answers the first request on each connection and then closes the
+  // connection when the next request arrives, as a server does when it closes an idle
+  // keep-alive socket at the moment the client reuses it.
+  async function startClosingServer(): Promise<{
+    url: string;
+    connections: () => number;
+    requests: string[];
+    close: () => Promise<void>;
+  }> {
+    const sockets = new Set<Socket>();
+    const requests: string[] = [];
+    let connections = 0;
+    const server = createNetServer((socket) => {
+      connections++;
+      sockets.add(socket);
+      let answered = false;
+      socket.on('error', () => undefined);
+      socket.on('data', (chunk: Buffer) => {
+        if (answered) {
+          socket.destroy();
+          return;
+        }
+        answered = true;
+        requests.push(chunk.toString('latin1').split(' ', 1)[0] ?? '');
+        socket.write('HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: keep-alive\r\n\r\nok');
+      });
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const { port } = server.address() as { port: number };
+    return {
+      url: `http://127.0.0.1:${port}`,
+      connections: () => connections,
+      requests,
+      close: () =>
+        new Promise<void>((resolve) => {
+          for (const socket of sockets) socket.destroy();
+          server.close(() => {
+            resolve();
+          });
+        }),
+    };
+  }
+
+  it('re-sends a request whose reused socket was closed by the server', async () => {
+    const closing = await startClosingServer();
+    const records: RequestMetrics[] = [];
+    const client = createHttpClient({ baseURL: closing.url, onMetrics: (m) => records.push(m) });
+    try {
+      expect((await client.get('/a')).text()).toBe('ok');
+      expect((await client.post('/b', { json: { n: 1 } })).text()).toBe('ok');
+      expect((await client.get('/c')).text()).toBe('ok');
+      expect(closing.connections()).toBe(3);
+      // Each request was answered exactly once, on a fresh connection.
+      expect(closing.requests).toEqual(['GET', 'POST', 'GET']);
+      expect(records.map((m) => [m.status, m.error])).toEqual([
+        [200, undefined],
+        [200, undefined],
+        [200, undefined],
+      ]);
+    } finally {
+      await client.close();
+      await closing.close();
+    }
+  });
+});
+
+describe('review fixes: validation and URLs', () => {
+  it.each([Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY])(
+    'rejects maxRedirects %s',
+    async (value: number) => {
+      await expect(api.get('/echo', { maxRedirects: value })).rejects.toThrow(RangeError);
+      expect(() => createHttpClient({ maxRedirects: value })).toThrow(
+        /maxRedirects must be an integer/,
+      );
+    },
+  );
+
+  it('maxRedirects 0 follows no redirect', async () => {
+    const err = await rejection(api.get('/redirect', { maxRedirects: 0 }));
+    expect(err.code).toBe('TOO_MANY_REDIRECTS');
+  });
+
+  it('keeps the base URL query and appends the path query', async () => {
+    const client = api.extend({ baseURL: `${server.url}/api?api-version=2024-01-01` });
+    const echo = await client.get('/items?page=2', { query: { q: 'x' } }).json<Echo>();
+    expect(echo.url).toBe('/api/items?api-version=2024-01-01&page=2&q=x');
+  });
+
+  it('treats only scheme:// as absolute, so colon paths join the base URL', async () => {
+    const client = api.extend({ baseURL: `${server.url}/api/v1` });
+    const echo = await client.post('files:batchDelete').json<Echo>();
+    expect(echo.url).toBe('/api/v1/files:batchDelete');
+  });
+});
+
+describe('review fixes: timeouts, listeners and timers', () => {
+  it('applies one timeout budget across redirect hops', async () => {
+    const err = await rejection(
+      api.get('/slow-redirect', {
+        query: { ms: 1000, to: '/slow-redirect?ms=1000&to=/echo' },
+        timeout: 1500,
+      }),
+    );
+    expect(err).toBeInstanceOf(HttpTimeoutError);
+    expect((err as HttpTimeoutError).phase).toBe('response');
+    expect(err.request.url).toMatch(/\/slow-redirect\?ms=1000&to=\/echo$/);
+  });
+
+  it('leaves no abort listeners or timers behind', async () => {
+    const timers = (): number =>
+      process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+    const before = timers();
+
+    const ok = new AbortController();
+    await api.get('/echo', { signal: ok.signal, timeout: 60_000 });
+    expect(getEventListeners(ok.signal, 'abort')).toHaveLength(0);
+
+    const slow = new AbortController();
+    await rejection(
+      api.get('/slow-headers', { query: { ms: 5000 }, timeout: 500, signal: slow.signal }),
+    );
+    expect(getEventListeners(slow.signal, 'abort')).toHaveLength(0);
+
+    const aborted = new AbortController();
+    const pending = api.get('/slow-headers', { query: { ms: 5000 }, signal: aborted.signal });
+    setTimeout(() => {
+      aborted.abort();
+    }, 20);
+    await rejection(pending);
+    expect(getEventListeners(aborted.signal, 'abort')).toHaveLength(0);
+
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(timers()).toBe(before);
+  });
+
+  it('lets an extended client send after the root was closed', async () => {
+    const root = createHttpClient({ baseURL: server.url });
+    const child = root.extend({ headers: { 'x-child': '1' } });
+    await root.get('/echo');
+    await root.close();
+    const echo = await child.get('/echo').json<Echo>();
+    expect(echo.headers['x-child']).toBe('1');
     await root.close();
   });
 });

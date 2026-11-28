@@ -53,9 +53,9 @@ describe('maskHeaders', () => {
 });
 
 describe('maskUrl', () => {
-  it('masks the password and secret query values, keeping the rest', () => {
+  it('masks user info and secret query values, keeping the rest', () => {
     expect(maskUrl('https://bob:hunter2@api.test/v1?api_key=abc&page=2&access_token=t')).toBe(
-      'https://bob:***@api.test/v1?api_key=***&page=2&access_token=***',
+      'https://***:***@api.test/v1?api_key=***&page=2&access_token=***',
     );
   });
 
@@ -83,5 +83,21 @@ describe('serializeRequest', () => {
       headers: { authorization: 'Bearer ***' },
       name: 'login',
     });
+  });
+});
+
+describe('maskUrl (review fixes)', () => {
+  it('masks a token used as the user name', () => {
+    expect(maskUrl('https://ghp_SECRET@github.com/x.git')).toBe('https://***@github.com/x.git');
+  });
+
+  it('masks all user info', () => {
+    expect(maskUrl('http://bob:pw@h/')).toBe('http://***:***@h/');
+  });
+
+  it('masks the exact short keys key, sig, code, auth and jwt, but not longer names', () => {
+    expect(maskUrl('https://h/x?key=A&sig=B&code=C&auth=D&jwt=E&keyword=shoes&zipcode=1')).toBe(
+      'https://h/x?key=***&sig=***&code=***&auth=***&jwt=***&keyword=shoes&zipcode=1',
+    );
   });
 });
