@@ -65,6 +65,24 @@
     "KnownImageFormat": { "enum": ["png", "jpeg"] },
     "KnownEventSource": { "enum": ["agent", "host"] },
     "KnownNativeEngine": { "enum": ["uiautomator", "nspredicate", "classchain"] },
+    "KnownCapability": {
+      "description": "Capabilities defined in 1.0 (protocol.md 5.4). Capability strings on the wire stay open.",
+      "enum": [
+        "find.agent",
+        "find.regex",
+        "scroll.until",
+        "action.pinch",
+        "locator.native.uiautomator",
+        "locator.native.nspredicate",
+        "locator.native.classchain",
+        "alerts.system",
+        "idle.signal",
+        "idle.noImplicit",
+        "state.focused",
+        "tree.persistentIds",
+        "tree.diff"
+      ]
+    },
     "KnownErrorCode": {
       "enum": [
         "invalid-request",
@@ -416,7 +434,10 @@
         "onScreen": { "type": "boolean" },
         "unobscured": { "type": "boolean" },
         "stableMs": { "type": "integer", "minimum": 0 },
-        "within": { "$ref": "#/$defs/NodeRef" }
+        "within": {
+          "$ref": "#/$defs/NodeRef",
+          "description": "Point targets only. Revalidated like a node target; refreshed by the host from context.list (protocol.md 7.1)."
+        }
       }
     },
     "Ancestor": {
@@ -524,7 +545,11 @@
           "properties": { "name": { "type": "string" }, "version": { "type": "string" } }
         },
         "protocol": { "$ref": "#/$defs/ProtocolRange" },
-        "want": { "type": "array", "items": { "type": "string" } }
+        "want": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Informational; known values: KnownCapability."
+        }
       }
     },
     "HelloResult": {
@@ -537,7 +562,12 @@
           "properties": { "selected": { "$ref": "#/$defs/Version" } }
         },
         "agent": { "allOf": [{ "$ref": "#/$defs/AgentInfo" }], "required": ["platform"] },
-        "capabilities": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "capabilities": {
+          "type": "array",
+          "items": { "type": "string" },
+          "uniqueItems": true,
+          "description": "Open strings; known values: KnownCapability (protocol.md 5.4)."
+        },
         "device": { "$ref": "#/$defs/DeviceInfo" }
       }
     },
@@ -687,10 +717,31 @@
                 "required": ["target"],
                 "properties": {
                   "target": { "$ref": "#/$defs/Target" },
-                  "offset": { "$ref": "#/$defs/Point" },
                   "checks": { "$ref": "#/$defs/Checks" },
                   "settle": { "$ref": "#/$defs/Settle" }
                 }
+              }
+            }
+          }
+        },
+        {
+          "description": "offset exists only on tap and doubleTap (protocol.md 7.1); other actions ignore it as an unknown name.",
+          "if": { "properties": { "cmd": { "pattern": "^action\\.(tap|doubleTap)$" } } },
+          "then": {
+            "properties": {
+              "params": { "properties": { "offset": { "$ref": "#/$defs/Point" } } }
+            }
+          }
+        },
+        {
+          "description": "direction: up | down | left | right. Finger movement for swipe, viewport movement for scroll (protocol.md 7.3).",
+          "if": { "properties": { "cmd": { "pattern": "^action\\.(swipe|scroll)$" } } },
+          "then": {
+            "properties": {
+              "params": {
+                "type": "object",
+                "required": ["direction"],
+                "properties": { "direction": { "type": "string" } }
               }
             }
           }
