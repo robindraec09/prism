@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <title>Fixture page</title>
+    <style>
+      body {
+        margin: 0;
+        font: 16px sans-serif;
+      }
+      .spacer {
+        height: 900px;
+      }
+      .fixed {
+        position: fixed;
+        right: 0;
+        top: 0;
+        width: 120px;
+        height: 30px;
+      }
+      .scroller {
+        height: 40px;
+        overflow: auto;
+      }
+    </style>
+    <script>
+      window.addEventListener('DOMContentLoaded', () => {
+        const host = document.getElementById('host');
+        const root = host.attachShadow({ mode: 'open' });
+        root.innerHTML = '<button data-testid="shadow-btn">In shadow</button>';
+      });
+    </script>
+  </head>
+  <body>
+    <header class="fixed"><a href="#top" data-testid="home">Home</a></header>
+    <div class="spacer"></div>
+    <main>
+      <h2>Account <span>settings</span></h2>
+      <label for="email">Email</label>
+      <input id="email" data-testid="email" placeholder="you@example.com" value="ada@example.com" />
+      <input id="pw" type="password" aria-label="Password" value="hunter2" />
+      <button data-testid="save" disabled>Save <b>now</b></button>
+      <button aria-hidden="true">Hidden from AT</button>
+      <button style="display: none">Not rendered</button>
+      <button style="visibility: hidden">Invisible</button>
+      <input type="checkbox" id="news" checked /><label for="news">Newsletter</label>
+      <div role="checkbox" aria-checked="mixed" aria-label="Some">Some</div>
+      <ul>
+        <li>First</li>
+        <li>Second <em>item</em></li>
+      </ul>
+      <div role="tablist">
+        <button>Tab one</button><button aria-selected="true" role="tab">Tab two</button>
+      </div>
+      <div class="scroller">
+        <p>Line 1</p>
+        <p>Line 2</p>
+        <p>Line 3</p>
+      </div>
+      <div id="host"></div>
+      <select>
+        <option>Red</option>
+        <option selected>Green</option>
+      </select>
+      <p>Plain text &nbsp; with spaces</p>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,316 @@
+import { readFileSync } from 'node:fs';
+
+import { KNOWN_ROLES, type UiNode } from '@prismtest/core';
+import { describe, expect, it } from 'vitest';
+
+import {
+  buildSnapshot,
+  fingerprintOf,
+  mapAxRole,
+  type BuildSnapshotInput,
+  type CdpAxNode,
+  type CdpCaptureSnapshot,
+  type Viewport,
+} from './tree.js';
+
+/** Recorded by scripts/record-fixture.mjs from scripts/fixture-page.html (scrolled by 627 px). */
+const fixture = JSON.parse(
+  readFileSync(new URL('./fixtures/fixture-page.cdp.json', import.meta.url), 'utf8'),
+) as { viewport: Viewport; dom: CdpCaptureSnapshot; ax: CdpAxNode[] };
+
+function build(extra: Partial<BuildSnapshotInput> = {}) {
+  const built = buildSnapshot({
+    dom: fixture.dom,
+    ax: fixture.ax,
+    viewport: fixture.viewport,
+    snapshotId: 'abcdefgh.s-1',
+    capturedAt: '2026-11-30T10:00:00.000Z',
+    context: 'web:TARGET1',
+    ...extra,
+  });
+  if (built === undefined) throw new Error('no snapshot');
+  return built;
+}
+
+function all(node: UiNode): UiNode[] {
+  return [node, ...node.children.flatMap(all)];
+}
+
+function find(root: UiNode, predicate: (n: UiNode) => boolean): UiNode {
+  const node = all(root).find(predicate);
+  if (node === undefined) throw new Error('node not found');
+  return node;
+}
+
+describe('buildSnapshot on a recorded Chromium capture', () => {
+  const { snapshot, entries } = build();
+  const nodes = all(snapshot.root);
+  const byTestId = (id: string) => find(snapshot.root, (n) => n.testId === id);
+  const byText = (text: string) => find(snapshot.root, (n) => n.text === text);
+
+  it('fills the snapshot header for platform web (protocol.md §2.1)', () => {
+    expect(snapshot).toMatchObject({
+      snapshotId: 'abcdefgh.s-1',
+      capturedAt: '2026-11-30T10:00:00.000Z',
+      platform: 'web',
+      screen: { width: 800, height: 600, scale: 1, rotation: 0, orientation: 'landscape' },
+      truncated: false,
+    });
+    expect(snapshot.nodeCount).toBe(nodes.length);
+    expect(snapshot.idle).toBeUndefined();
+  });
+
+  it('roots the tree at a document node named after the page title', () => {
+    expect(snapshot.root).toMatchObject({
+      id: 'n0',
+      role: 'document',
+      name: 'Fixture page',
+      nativeType: '#document',
+      bounds: { x: 0, y: 0, width: 800, height: 600 },
+      scrollable: true,
+      context: 'web:TARGET1',
+    });
+    expect(snapshot.root.children.map((n) => n.nativeType)).toEqual(['html']);
+  });
+
+  it('numbers nodes in pre-order and indexes every node', () => {
+    expect(nodes.map((n) => n.id)).toEqual(nodes.map((_, i) => `n${i}`));
+    expect(entries.size).toBe(nodes.length);
+    for (const node of nodes) expect(entries.get(node.id)?.node).toBe(node);
+  });
+
+  it('gives every node the required fields, known roles and its context', () => {
+    for (const node of nodes) {
+      expect((KNOWN_ROLES as readonly string[]).includes(node.role)).toBe(true);
+      expect(node.context).toBe('web:TARGET1');
+      expect(node.webContent).toBe(false);
+      for (const key of [
+        'visible',
+        'onScreen',
+        'enabled',
+        'focused',
+        'selected',
+        'scrollable',
+        'password',
+      ] as const) {
+        expect(typeof node[key]).toBe('boolean');
+      }
+      expect(node.raw).toBeUndefined();
+    }
+  });
+
+  it('leaves out head, script and style, and keeps hidden elements', () => {
+    const tags = new Set(nodes.map((n) => n.nativeType));
+    for (const tag of ['head', 'script', 'style', 'title', 'meta'])
+      expect(tags.has(tag)).toBe(false);
+    const notRendered = find(
+      snapshot.root,
+      (n) => n.nativeType === 'button' && n.bounds.width === 0,
+    );
+    expect(notRendered).toMatchObject({ visible: false, onScreen: false, text: null });
+  });
+
+  it('maps roles from the accessibility tree, with list and tablist context rules', () => {
+    expect(byTestId('home').role).toBe('link');
+    expect(byTestId('email').role).toBe('textbox');
+    expect(byTestId('save').role).toBe('button');
+    expect(find(snapshot.root, (n) => n.nativeType === 'h2')).toMatchObject({
+      role: 'heading',
+      level: 2,
+    });
+    expect(find(snapshot.root, (n) => n.nativeType === 'ul').role).toBe('list');
+    expect(byText('First').role).toBe('listitem');
+    expect(byText('Tab one').role).toBe('tab'); // a button inside a tablist
+    expect(find(snapshot.root, (n) => n.nativeType === 'select').role).toBe('combobox');
+    expect(find(snapshot.root, (n) => n.name === 'Red').role).toBe('option');
+    expect(find(snapshot.root, (n) => n.nativeType === 'main').role).toBe('generic');
+    expect(find(snapshot.root, (n) => n.nativeType === 'label').role).toBe('generic');
+  });
+
+  it('falls back to the implicit role for nodes hidden from assistive technology', () => {
+    const hidden = byText('Hidden from AT');
+    expect(hidden.role).toBe('button');
+    expect(hidden.name).toBeNull();
+  });
+
+  it('takes text from direct text nodes, or the whole subtree for name-from-content roles (D2)', () => {
+    expect(byTestId('save').text).toBe('Save now');
+    expect(find(snapshot.root, (n) => n.nativeType === 'b').text).toBe('now');
+    expect(find(snapshot.root, (n) => n.nativeType === 'h2').text).toBe('Account settings');
+    expect(byText('Second').nativeType).toBe('li'); // listitem is not name-from-content
+    expect(find(snapshot.root, (n) => n.nativeType === 'main').text).toBeNull();
+  });
+
+  it('normalises text and names (§3.4)', () => {
+    expect(byText('Plain text with spaces').nativeType).toBe('p');
+  });
+
+  it('reads values, hints and names of form fields', () => {
+    expect(byTestId('email')).toMatchObject({
+      name: 'Email',
+      value: 'ada@example.com',
+      hint: 'you@example.com',
+      text: null,
+      focused: true,
+    });
+    expect(find(snapshot.root, (n) => n.nativeType === 'select').value).toBe('Green');
+    expect(find(snapshot.root, (n) => n.name === 'Green').selected).toBe(true);
+  });
+
+  it('never exposes the value of a password field (§2.9, §11)', () => {
+    const pw = find(snapshot.root, (n) => n.password);
+    expect(pw).toMatchObject({ role: 'textbox', name: 'Password', value: null, text: null });
+    const raw = build({ includeRaw: true }).snapshot;
+    const rawPw = find(raw.root, (n) => n.password);
+    expect(JSON.stringify(rawPw)).not.toContain('hunter2');
+    expect(JSON.stringify(raw)).not.toContain('hunter2');
+  });
+
+  it('reports states: disabled, checked (including mixed), selected tab', () => {
+    expect(byTestId('save').enabled).toBe(false);
+    expect(byTestId('email').enabled).toBe(true);
+    expect(
+      find(snapshot.root, (n) => n.name === 'Newsletter' && n.role === 'checkbox').checked,
+    ).toBe(true);
+    expect(find(snapshot.root, (n) => n.name === 'Some').checked).toBe('mixed');
+    expect(byTestId('email').checked).toBeNull();
+    expect(byText('Tab two').selected).toBe(true);
+    expect(byText('Tab one').selected).toBe(false);
+  });
+
+  it('gives bounds relative to the viewport after scrolling, fixed elements included (§2.6)', () => {
+    const header = find(snapshot.root, (n) => n.nativeType === 'header');
+    expect(header.bounds).toEqual({ x: 680, y: 0, width: 120, height: 30 });
+    const spacer = find(snapshot.root, (n) => n.nativeType === 'div' && n.bounds.height === 900);
+    expect(spacer.bounds.y).toBeLessThan(0);
+    expect(spacer.onScreen).toBe(true);
+  });
+
+  it('tells visible from on-screen and hidden (§2.6.1)', () => {
+    const invisible = byText('Invisible');
+    expect(invisible).toMatchObject({ visible: false, onScreen: false });
+    expect(invisible.bounds.width).toBeGreaterThan(0);
+    expect(byTestId('save')).toMatchObject({ visible: true, onScreen: true });
+  });
+
+  it('marks overflowing scroll containers as scrollable', () => {
+    const scroller = find(snapshot.root, (n) => n.children.some((c) => c.text === 'Line 1'));
+    expect(scroller.scrollable).toBe(true);
+    expect(byTestId('save').scrollable).toBe(false);
+  });
+
+  it('inlines open shadow trees under their host', () => {
+    const inShadow = byTestId('shadow-btn');
+    expect(inShadow).toMatchObject({ role: 'button', name: 'In shadow', text: 'In shadow' });
+    const host = entries.get(entries.get(inShadow.id)?.parentId ?? '')?.node;
+    expect(host?.nativeType).toBe('div');
+  });
+
+  it('records each node’s backend node id, parent and path', () => {
+    const save = byTestId('save');
+    const entry = entries.get(save.id);
+    expect(entry?.backendNodeId).toBeGreaterThan(0);
+    let node: UiNode = snapshot.root;
+    for (const index of entry?.path ?? []) node = node.children[index] as UiNode;
+    expect(node).toBe(save);
+    expect(entries.get(entry?.parentId ?? '')?.node.nativeType).toBe('main');
+  });
+
+  it('adds raw platform attributes on request (§2.9)', () => {
+    const raw = build({ includeRaw: true }).snapshot;
+    const link = find(raw.root, (n) => n.testId === 'home');
+    expect(link.raw).toMatchObject({ tag: 'a', href: '#top', axRole: 'link' });
+    expect(typeof link.raw?.['backendNodeId']).toBe('number');
+    expect(find(raw.root, (n) => n.testId === 'email').raw).toMatchObject({ domId: 'email' });
+    expect(find(raw.root, (n) => n.raw?.['shadowHost'] === true).nativeType).toBe('div');
+  });
+
+  it('reads a configured test id attribute', () => {
+    const custom = build({ testIdAttribute: 'id' }).snapshot;
+    expect(find(custom.root, (n) => n.testId === 'email').nativeType).toBe('input');
+  });
+
+  it('builds a fingerprint from role, testId, nativeType, text and name (§7.2)', () => {
+    expect(fingerprintOf(byTestId('save'))).toEqual({
+      role: 'button',
+      testId: 'save',
+      nativeType: 'button',
+      text: 'Save now',
+      name: 'Save now',
+    });
+  });
+});
+
+describe('buildSnapshot options', () => {
+  it('stops at maxNodes and reports truncation', () => {
+    const { snapshot } = build({ maxNodes: 5 });
+    expect(snapshot.nodeCount).toBe(5);
+    expect(snapshot.truncated).toBe(true);
+  });
+
+  it('stops at maxDepth and reports truncation', () => {
+    const { snapshot } = build({ maxDepth: 2 });
+    expect(all(snapshot.root).map((n) => n.nativeType)).toEqual(['#document', 'html', 'body']);
+    expect(snapshot.truncated).toBe(true);
+  });
+
+  it('drops invisible nodes but keeps their visible descendants with visibleOnly', () => {
+    const { snapshot } = build({ visibleOnly: true });
+    expect(all(snapshot.root).every((n) => n.visible)).toBe(true);
+    expect(all(snapshot.root).some((n) => n.text === 'Invisible')).toBe(false);
+    expect(all(snapshot.root).some((n) => n.testId === 'save')).toBe(true);
+  });
+
+  it('captures only a subtree when given a root', () => {
+    const full = build();
+    const save = [...full.entries.values()].find((e) => e.node.testId === 'save');
+    const sub = build({ rootBackendNodeId: save?.backendNodeId ?? -1 });
+    expect(sub.snapshot.root).toMatchObject({ id: 'n0', testId: 'save', role: 'button' });
+    expect(sub.snapshot.nodeCount).toBe(2);
+  });
+
+  it('returns undefined when the root node is gone', () => {
+    const built = buildSnapshot({
+      dom: fixture.dom,
+      ax: fixture.ax,
+      viewport: fixture.viewport,
+      snapshotId: 'abcdefgh.s-2',
+      capturedAt: '2026-11-30T10:00:00.000Z',
+      context: 'web:TARGET1',
+      rootBackendNodeId: 999_999,
+    });
+    expect(built).toBeUndefined();
+  });
+
+  it('passes the idle signal through', () => {
+    expect(build({ idle: { settled: true, waitedMs: 50 } }).snapshot.idle).toEqual({
+      settled: true,
+      waitedMs: 50,
+    });
+  });
+});
+
+describe('mapAxRole (protocol.md §2.4, web)', () => {
+  it.each([
+    ['RootWebArea', 'document'],
+    ['button', 'button'],
+    ['searchbox', 'searchbox'],
+    ['menuitemcheckbox', 'menuitem'],
+    ['menuitemradio', 'menuitem'],
+    ['table', 'grid'],
+    ['treegrid', 'grid'],
+    ['columnheader', 'cell'],
+    ['gridcell', 'cell'],
+    ['alertdialog', 'dialog'],
+    ['img', 'image'],
+    ['image', 'image'],
+    ['figure', 'group'],
+    ['StaticText', 'text'],
+    ['paragraph', 'generic'],
+    ['none', 'generic'],
+    ['Iframe', 'generic'],
+    ['navigation', 'generic'],
+  ])('maps %s to %s', (axRole, role) => {
+    expect(mapAxRole(axRole)).toBe(role);
+  });
+});
