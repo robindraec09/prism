@@ -117,6 +117,7 @@
         "zero-size",
         "keyboard-covering",
         "keyboard-unavailable",
+        "outside-within",
         "system-alert"
       ]
     },
@@ -436,7 +437,7 @@
         "stableMs": { "type": "integer", "minimum": 0 },
         "within": {
           "$ref": "#/$defs/NodeRef",
-          "description": "Point targets only; with a node or locator target the agent answers invalid-request. Revalidated during re-resolution, before any actionability check (stale-node, stale-snapshot, not-interactable unstable or off-screen, all with details.param checks.within); the host then refreshes from context.list (protocol.md 7.1)."
+          "description": "Point targets only; with a node or locator target the agent answers invalid-request. Revalidated during re-resolution, before any actionability check (stale-node, stale-snapshot or not-interactable unstable, all with details.param checks.within, which the host handles by refreshing from context.list; not-interactable outside-within when the point is outside the node, not retryable) (protocol.md 7.1)."
         }
       }
     },

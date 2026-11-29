@@ -61,8 +61,11 @@ export type ErrorCode = OpenString<KnownErrorCode>;
 
 /**
  * Reasons for `not-interactable`, in the precedence order drivers use when
- * several checks fail (protocol.md §9.2), followed by `keyboard-unavailable`,
- * which only typing produces.
+ * several checks fail (protocol.md §9.2), followed by two reasons outside that
+ * list: `outside-within` (the point of a hybrid web action lies outside its
+ * `checks.within` node; reported before the list and not retryable, because
+ * the host converted the point wrongly, protocol.md §7.1) and
+ * `keyboard-unavailable`, which only typing produces (not retryable).
  *
  * @example
  * ```ts
@@ -80,6 +83,7 @@ export const NOT_INTERACTABLE_REASONS = [
   'system-alert',
   'obscured',
   'unstable',
+  'outside-within',
   'keyboard-unavailable',
 ] as const;
 
@@ -181,7 +185,9 @@ const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
 
 /**
  * The `retryable` value protocol.md §6.3 prescribes for an error that a host
- * driver raises itself (agents send their own flag). `timeout` is retryable
+ * driver raises itself (agents send their own flag). `not-interactable` is
+ * retryable except for the reasons `keyboard-unavailable` and `outside-within`.
+ * `timeout` is retryable
  * only for {@link STATELESS_COMMANDS}, so pass `cmd`; without it, `timeout`
  * is not retryable. Unknown codes return `false`.
  *
@@ -195,12 +201,16 @@ const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
  *
  * defaultRetryable('element-not-found'); // true
  * defaultRetryable('not-interactable', { reason: 'keyboard-unavailable' }); // false
+ * defaultRetryable('not-interactable', { reason: 'outside-within' }); // false
  * defaultRetryable('timeout', { cmd: 'tree.get' }); // true
  * defaultRetryable('timeout', { cmd: 'action.tap' }); // false
  * ```
  */
 export function defaultRetryable(code: ErrorCode, context: RetryContext = {}): boolean {
-  if (code === 'not-interactable' && context.reason === 'keyboard-unavailable') {
+  if (
+    code === 'not-interactable' &&
+    (context.reason === 'keyboard-unavailable' || context.reason === 'outside-within')
+  ) {
     return false;
   }
   if (code === 'timeout') {

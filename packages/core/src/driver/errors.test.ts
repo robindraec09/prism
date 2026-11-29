@@ -35,6 +35,10 @@ describe('defaultRetryable', () => {
     expect(defaultRetryable('not-interactable', { reason: 'obscured' })).toBe(true);
   });
 
+  it('treats outside-within as final (a host conversion error, protocol.md §7.1)', () => {
+    expect(defaultRetryable('not-interactable', { reason: 'outside-within' })).toBe(false);
+  });
+
   it.each([...STATELESS_COMMANDS])('retries a timeout of the stateless command %s', (cmd) => {
     expect(defaultRetryable('timeout', { cmd })).toBe(true);
   });
