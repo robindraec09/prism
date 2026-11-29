@@ -436,7 +436,7 @@
         "stableMs": { "type": "integer", "minimum": 0 },
         "within": {
           "$ref": "#/$defs/NodeRef",
-          "description": "Point targets only. Revalidated like a node target; refreshed by the host from context.list (protocol.md 7.1)."
+          "description": "Point targets only; with a node or locator target the agent answers invalid-request. Revalidated during re-resolution, before any actionability check (stale-node, stale-snapshot, not-interactable unstable or off-screen, all with details.param checks.within); the host then refreshes from context.list (protocol.md 7.1)."
         }
       }
     },

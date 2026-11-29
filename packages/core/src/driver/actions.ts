@@ -167,9 +167,11 @@ export interface Checks {
   /** Bounds unchanged over this many ms. Satisfied without sampling when `settle` reached idle. */
   readonly stableMs?: number;
   /**
-   * With a point target: the point must lie inside this node and nothing may
-   * cover it (hybrid web actions). Revalidated like a node target; a stale ref
-   * or a moved node fails, and the driver refreshes it (protocol.md §7.1).
+   * Point targets only (node or locator targets give `invalid-request`): the
+   * point must lie inside this node and nothing may cover it (hybrid web
+   * actions). Revalidated before any other check; a stale ref, a moved node or
+   * a point outside it fails with `details.param: 'checks.within'`, and the
+   * caller refreshes the ref from `context.list` (protocol.md §7.1).
    */
   readonly within?: NodeRef;
 }
