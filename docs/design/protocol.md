@@ -2,10 +2,10 @@
 
 | | |
 | --- | --- |
-| Task | P0-02 |
+| Task | P0-02, P0-02a |
 | Requirements | CORE-2, CORE-3, CORE-4, CORE-5, CORE-9, AND-2, IOS-1, IOS-4, HYB-1, HYB-2, HEAL-1, VIS-1..3, PERF-9 |
-| Protocol version | **1.0.0** (draft: changes before human approval do not bump the version) |
-| Status | Accepted, revision 3. Reviewer approved; open questions answered by the maintainer on 2026-11-27 (§14) |
+| Protocol version | **1.0.0** (draft: changes before human approval do not bump the version). Changes are logged in §15 |
+| Status | Proposed, revision 4 (P0-02a follow-ups, §15), pending human merge. Revision 3 was accepted: reviewer approved; open questions answered by the maintainer on 2026-11-27 (§14) |
 | Machine-readable schema | [`protocol.schema.json`](./protocol.schema.json) (JSON Schema 2020-12) |
 | Consumers | `@prismtest/core`, `web`, `android`, `android-agent`, `ios`, `ios-runner`, `heal`, `visual`, `perf` |
 
@@ -376,7 +376,7 @@ The web driver talks to browsers directly and **does not use this transport, env
 - iOS: apps built with the iOS 16.4+ SDK must set `WKWebView.isInspectable = true`. Apps built with older SDKs are inspectable only in development-signed builds.
 - If neither holds, the WebView's native accessibility children (§2.8) are the only access, with reduced fidelity and no `css`/`xpath`.
 
-**Actions in web contexts of hybrid apps are injected natively by the agent** (Decision D7). The web backend resolves the element and checks it inside the page. It scrolls the element into view in the page (`scrollIntoViewIfNeeded`), reads the element's rect, checks `enabled` and hit-tests in the page (`elementFromPoint` through shadow roots). The host then converts the action point to screen DIP using the `webview` node's bounds and the page zoom. The agent injects a real touch with `action.<verb> { target: { point }, checks: { within: <webview NodeRef>, unobscured: true } }`. With a point target, the agent checks that the point lies inside the `within` node and that no native window, system alert, keyboard or other native view covers it (§9.2). Text goes in through `action.type` without a target, after the tap has focused the field. Why: WIP has no usable input domain, so CDP-only injection would split the platforms; native touches are also what users produce, and they keep native alert and keyboard checks in the path. A standalone browser (no app) keeps using its backend's input APIs.
+**Actions in web contexts of hybrid apps are injected natively by the agent** (Decision D7). The web backend resolves the element and checks it inside the page. It scrolls the element into view in the page only if it is not already fully inside the viewport, with `element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })` (the explicit `behavior: 'instant'` overrides page CSS `scroll-behavior: smooth`; the settle step absorbs any remaining layout movement). It then **waits for the page to settle before reading anything**: it reads the element's rect once per animation frame (`requestAnimationFrame`) until two consecutive frames give the same rect. If no animation frame fires within 50 ms (hidden or throttled WebViews may not run rAF), it samples with a 16 ms timer instead. This in-page settle has **its own budget**, 100 ms by default (host configuration), separate from the agent's `settle.maxWaitMs` on the native action, so the two waits do not add up to twice the action's settle time. If the rect never repeats within the budget, the attempt fails as `not-interactable` with reason `unstable` and auto-wait retries (§9.3). Only then does it take the settled rect, check `enabled` and hit-test in the page (`elementFromPoint` through shadow roots) at the action point. Reading earlier would measure a rect that the scroll, a CSS transition or a layout shift is still moving, and the touch would land beside the element. The host then converts the action point to screen DIP using the `webview` node's bounds and the page zoom; the bounds and the `within` reference come from the latest `context.list`, refreshed as described under **Checks** in §7.1. The agent injects a real touch with `action.<verb> { target: { point }, checks: { within: <webview NodeRef>, unobscured: true } }`. With a point target, the agent checks that the point lies inside the `within` node and that no native window, system alert, keyboard or other native view covers it (§9.2). Text goes in through `action.type` without a target, after the tap has focused the field. Why: WIP has no usable input domain, so CDP-only injection would split the platforms; native touches are also what users produce, and they keep native alert and keyboard checks in the path. A standalone browser (no app) keeps using its backend's input APIs.
 
 ## 5. Versioning and identity
 
@@ -386,7 +386,7 @@ The web driver talks to browsers directly and **does not use this transport, env
 - **Major** is in the URL (`/v1/`). A host learns an unknown agent's range from `GET /version` before using a versioned path.
 - **Minor** is negotiated in `hello`. Both sides declare `{ min, max }` as `MAJOR.MINOR`; the selected version is the highest that both support. If there is no overlap, the answer is `version-mismatch` with both ranges.
 - **Patch** changes are clarifications only and are ignored in negotiation.
-- **Capabilities** (string list in `hello`) gate optional features that some platforms cannot implement (`action.pinch`, `tree.diff`, `state.focused`). A capability can be added in a minor version, never removed without a major.
+- **Capabilities** (string list in `hello`) gate optional features that some platforms cannot implement (`action.pinch`, `tree.diff`, `state.focused`). The normative list is in §5.4. A capability can be added in a minor version, never removed without a major.
 
 | Change | Version bump |
 | --- | --- |
@@ -414,6 +414,30 @@ At start-up each agent process generates an `instanceId`: 8 random characters, l
 - reject IDs from a previous agent process locally;
 - know that a restart in event `seq` numbering comes with a new session ID.
 
+### 5.4 Capabilities
+
+This list is normative for 1.0; the schema lists the same names in `KnownCapability`. Rules:
+
+1. An agent (or the web driver) MUST advertise a capability only if it implements the whole feature, and only if the capability exists in the selected version.
+2. A host MUST NOT use a gated feature that was not advertised. For capabilities that gate a command, a parameter or a locator kind (`find.agent`, `find.regex`, `scroll.until`, `action.pinch`, `locator.native.*`, `tree.diff`), the agent answers such a request with `unsupported` naming the feature. The other capabilities (`alerts.system`, `idle.signal`, `idle.noImplicit`, `state.focused`, `tree.persistentIds`) describe behaviour, not requests, so there is nothing to refuse; the host reads them as the "Without it" column says.
+3. Capability names are open strings (§5.2 rule 3): receivers ignore names they do not know. `hello.want` is informational; agents MAY ignore it.
+
+| Capability | Gates | Without it |
+| --- | --- | --- |
+| `find.agent` | `element.find` and `{ locator }` targets, resolved by the agent (§3.2) | The host resolves on a `tree.get` snapshot and sends `{ node }` or `{ point }` targets |
+| `find.regex` | Regex `TextMatch` in the portable subset, resolved by the agent (§3.4) | The host resolves regex locators |
+| `scroll.until` | `action.scroll { until }` (§7.3) | The host loops `action.scroll` and `element.find` |
+| `action.pinch` | `action.pinch` | No pinch |
+| `locator.native.uiautomator` | `native` locators with engine `uiautomator` (Android) | `native` locators with that engine give `unsupported` |
+| `locator.native.nspredicate` | `native` locators with engine `nspredicate` (iOS) | As above |
+| `locator.native.classchain` | `native` locators with engine `classchain` (iOS) | As above |
+| `alerts.system` | System alerts (Android permission controller, iOS springboard) appear in the tree (§2.7), in the `alert.*` commands and in `alert.appeared` events (IOS-4) | Only in-app alerts are visible |
+| `idle.signal` | `settle` and `idle.wait` report a real idle signal (§9.1) | The host does not trust `idle.settled` and always samples `checks.stableMs` |
+| `idle.noImplicit` | The platform's implicit waits are switched off (§9.1) | Forced waits are reported in `timing.implicitWaitMs` and `agent.warning` |
+| `state.focused` | `focused` is reliable (§2.5) | `focused` is always `false` |
+| `tree.persistentIds` | Node IDs are stable across snapshots (§2.2) | IDs are meaningful only with their `snapshotId` |
+| `tree.diff` | `tree.get { since }` returns diffs (§7.2). Requires `tree.persistentIds` | Full snapshots only |
+
 ## 6. Message envelope
 
 ### 6.1 Request
@@ -439,7 +463,7 @@ At start-up each agent process generates an `instanceId`: 8 random characters, l
 
 HTTP status is `200` for every protocol-level response, including errors. Non-200 means transport or auth trouble: `401` unauthorized, `403` rejected `Origin`/`Host`, `404` unknown major, `413` body too large, `500` agent bug with no JSON.
 
-**Error object:** `code` (string, §6.3); `message` (one human sentence covering what was tried, what was found and what to do next); `retryable` (boolean); optional `details` (object, for example: `locator`, `found`, `searched`, `truncated`, `nearest` candidates with scores, `reason`, `expected`/`actual` fingerprints or versions, `runningId`, native exception class and message).
+**Error object:** `code` (string, §6.3); `message` (one human sentence covering what was tried, what was found and what to do next); `retryable` (boolean); optional `details` (object, for example: `locator`, `found`, `searched`, `truncated`, `nearest` candidates with scores, `reason`, `param` (the request parameter the error is about, for example `checks.within`), `feature` (the unsupported feature, §5.4), `expected`/`actual` fingerprints or versions, `runningId`, native exception class and message).
 
 ### 6.3 Error codes
 
@@ -460,7 +484,7 @@ HTTP status is `200` for every protocol-level response, including errors. Non-20
 | `ambiguous` | An action's locator matched more than one node | false | Strictness error; fail listing the matches |
 | `stale-node` | The node no longer exists, or its fingerprint changed (§7.2) | true | Re-resolve the locator, then retry |
 | `stale-snapshot` | Snapshot evicted from the agent cache, or from another `instanceId` | true | Take a new snapshot / re-find |
-| `not-interactable` | Found but failed an actionability check. `details.reason` (precedence in §9.2): `off-screen`, `not-visible`, `zero-size`, `disabled`, `keyboard-covering`, `system-alert`, `obscured`, `unstable`, `keyboard-unavailable` | true, except `keyboard-unavailable` (false) | Auto-wait retries; `off-screen` → `element.scrollIntoView` first (§9.3) |
+| `not-interactable` | Found but failed an actionability check. `details.reason` (precedence in §9.2): `off-screen`, `not-visible`, `zero-size`, `disabled`, `keyboard-covering`, `system-alert`, `obscured`, `unstable`, `outside-within`, `keyboard-unavailable` | true, except `outside-within` and `keyboard-unavailable` (false) | Auto-wait retries; `off-screen` → `element.scrollIntoView` first (§9.3) |
 | `context-not-found` | Web context missing or gone | true | WebViews appear late; retry until timeout |
 | `timeout` | The command exceeded `timeoutMs` | per command: `true` for commands that do not change state (`tree.get`, `element.find`, `element.hitTest`, `screen.screenshot`, `device.info`, `alert.get`, `keyboard.state`, `idle.wait`); `false` for everything else (`action.*`, `app.*`, `alert.accept`, …), because the effect may already have happened | Retry at most once, and only when `retryable` is true |
 | `app-not-running` | Target app not in the foreground or not launched | false | Fail; suggest `app.launch` |
@@ -484,15 +508,15 @@ Commands are namespaced `area.verb`. **Phase** is when the command must work: **
 | `action.tap` | `target`, `offset?`, `checks?`, `settle?` → ActionResult | Agent | 0 (including `checks` and `settle`) |
 | `screen.screenshot` | `format? png\|jpeg`, `quality?`, `region?` (DIP rect), `delivery? inline\|artifact` → Screenshot (§10.2) | Agent | 0 |
 | `element.find` | `locator`, `scope? NodeRef`, `max?` (default 20), `ancestors?`, `settle? {maxWaitMs, quietMs}` → `{ snapshotId, matches[], total, truncated, searched, idle? }` | Agent | 1 |
-| `element.scrollIntoView` | `target` (node or locator), `maxSwipes?` → `{ scrolled, direction?, onScreen }`. Android: `ACTION_SHOW_ON_SCREEN` (API 23+) on the node; if the node is still not on screen, swipe the nearest scrollable ancestor in the direction computed from the node's bounds vs the ancestor's. iOS: coordinate drag inside the nearest scrollable ancestor (`XCUICoordinate` press-and-drag), direction from the element's frame vs the ancestor's | Agent | 1 |
+| `element.scrollIntoView` | `target` (node or locator), `maxSwipes?` → `{ scrolled, direction?, onScreen }`; `direction` is the scroll direction as defined in §7.3 (the injected finger moves the opposite way). Android: `ACTION_SHOW_ON_SCREEN` (API 23+) on the node; if the node is still not on screen, swipe the nearest scrollable ancestor in the direction computed from the node's bounds vs the ancestor's. iOS: coordinate drag inside the nearest scrollable ancestor (`XCUICoordinate` press-and-drag), direction from the element's frame vs the ancestor's | Agent | 1 |
 | `element.hitTest` | `point` → `{ snapshotId, match }`: topmost node at the point, computed as in §9.2; for diagnostics ("obscured by …") | Agent | 1 |
 | `action.doubleTap` | `target`, `offset?`, `checks?`, `settle?` | Agent | 1 |
-| `action.longPress` | `target`, `durationMs?` (default 800), `checks?`, `settle?` | Agent | 1 |
+| `action.longPress` | `target`, `durationMs?` (default 800), `checks?`, `settle?` (no `offset`) | Agent | 1 |
 | `action.type` | `target?`, `text`, `mode? append\|replace` (default `append`), `secret?` → ActionResult + `method: keys\|setText\|typeText` (§7.4) | Agent | 1 |
-| `action.clear` | `target`, `checks?`, `settle?` | Agent | 1 |
-| `action.setValue` | `target` (`slider`, `spinbutton`, or another range node), `value` (**required**; number for ranges via Android `ACTION_SET_PROGRESS` / iOS `adjust(toNormalizedSliderPosition:)`, string for picker wheels via `adjust(toPickerWheelValue:)`) | Agent | 1 |
-| `action.swipe` | `target?` or `from` point, `direction`, `distance?` (DIP, or 0..1 of target size), `durationMs?` | Agent | 1 |
-| `action.scroll` | `target` (scroll container), `direction`, `distance?`, `until? Locator`, `maxSwipes?` → `{ found, swipes, reachedEnd }` | Agent (`until` needs `scroll.until`; otherwise the host loops) | 1 |
+| `action.clear` | `target`, `checks?`, `settle?` (no `offset`) | Agent | 1 |
+| `action.setValue` | `target` (`slider`, `spinbutton`, or another range node), `value` (**required**; number for ranges via Android `ACTION_SET_PROGRESS` / iOS `adjust(toNormalizedSliderPosition:)`, string for picker wheels via `adjust(toPickerWheelValue:)`), `checks?`, `settle?` (no `offset`) | Agent | 1 |
+| `action.swipe` | `target?` or `from` point, `direction` (finger movement, §7.3), `distance?` (DIP, or 0..1 of target size), `durationMs?` | Agent | 1 |
+| `action.scroll` | `target` (scroll container), `direction` (scroll direction, §7.3), `distance?`, `until? Locator`, `maxSwipes?` → `{ found, swipes, reachedEnd }` | Agent (`until` needs `scroll.until`; otherwise the host loops) | 1 |
 | `action.drag` | `from`, `to` (target or point), `holdMs?`, `durationMs?` | Agent | 1 |
 | `action.pinch` | `target?`, `scale` (<1 zooms out, >1 zooms in), `durationMs?` | Agent | 1 |
 | `action.pressKey` | `key`: `enter`, `backspace`, `delete`, `tab`, `escape`, `search`, `volumeUp`, `volumeDown`, `power`, or `{ androidKeyCode }` | Agent | 1 |
@@ -519,11 +543,21 @@ Commands are namespaced `area.verb`. **Phase** is when the command must work: **
 | --- | --- |
 | `{ "node": { "snapshotId", "nodeId" } }` | A node from a snapshot or `find` result. Revalidated per §7.2 |
 | `{ "locator": Locator }` | Agent resolves; exactly one match is required (`ambiguous` otherwise). Needs `find.agent`. The result includes `match`, so the host can record the HEAL-1 fingerprint without another round trip |
-| `{ "point": { "x", "y" } }` | Raw DIP coordinates. Element checks do not apply. With `checks.within: NodeRef`, the agent checks that the point lies inside that node and is not covered by another window, alert, keyboard or native view (used for hybrid web actions, §4.5) |
+| `{ "point": { "x", "y" } }` | Raw DIP coordinates. Element checks do not apply. With `checks.within: NodeRef`, the agent checks that the point lies inside that node and is not covered by another window, alert, keyboard or native view (used for hybrid web actions, §4.5). The `within` node is revalidated as described under **Checks** below |
 
-`offset` is a DIP point relative to the node's top-left; the default is the centre of the node's on-screen part. **ActionResult** is `{ at: Point, durationMs, match?, actedOn? }`. `match` is the node the locator matched; `actedOn` is the retargeted ancestor when retargeting applied (§9.2), as `{ nodeId, role, nativeType, path }`.
+`offset` (only on `action.tap` and `action.doubleTap`) is a DIP point relative to the node's top-left; the default is the centre of the node's on-screen part. `action.longPress`, `action.clear` and `action.setValue` act on the whole node and take no `offset`; receivers ignore one if sent (§5.2 rule 1). **ActionResult** is `{ at: Point, durationMs, match?, actedOn? }`. `match` is the node the locator matched; `actedOn` is the retargeted ancestor when retargeting applied (§9.2), as `{ nodeId, role, nativeType, path }`.
 
-**Checks** (`checks` on tap, double tap, long press, clear, and on `type` when it has a target): `{ visible?, enabled?, onScreen?, unobscured?, stableMs?, within? }`. The agent evaluates them **once** just before injecting, as defined in §9.2, and answers `not-interactable` with the failing `reason` instead of acting. It never retries.
+**Checks** (`checks` on tap, double tap, long press, clear, set value, and on `type` when it has a target): `{ visible?, enabled?, onScreen?, unobscured?, stableMs?, within? }`. The agent evaluates them **once** just before injecting, as defined in §9.2, and answers `not-interactable` with the failing `reason` instead of acting. It never retries.
+
+**`checks.within` revalidation and refresh.** `within` is valid only with a point target; with a node or locator target the agent answers `invalid-request` naming `checks.within`. `within` is a NodeRef and is revalidated **as part of re-resolution, before any §9.2 check runs**. The steps run in this order; the first failure is answered, and nothing further is checked or injected. Every failure carries `details.param: "checks.within"`:
+
+1. Re-resolve the node and compare its fingerprint (§7.2): `stale-node` or `stale-snapshot`.
+2. Compare the node's current bounds with its bounds in the referenced snapshot. If they differ: `not-interactable` with reason `unstable`, because the host converted the point with the old bounds. Agents therefore keep each cached node's bounds next to its fingerprint.
+3. Check that P lies inside the node's current bounds. If not: `not-interactable` with reason `outside-within`, `retryable: false`. The message and `details` name the point (`details.point`) and the node's current bounds (`details.withinBounds`), so a conversion bug can be diagnosed. The bounds have just been confirmed unchanged, so P is outside because the host converted it wrongly or the in-page element is not inside the WebView's visible area; retrying cannot help.
+
+Only after these steps do the point checks of §9.2 (`keyboard-covering`, `system-alert`, `obscured`) run, so they never judge a point computed from stale bounds. For example, the host never sends `keyboard.hide` because a stale point happened to fall on the keyboard.
+
+**Refresh rule (host).** The host takes the `within` ref, and the `webview` bounds it converts with, from `context.list`. The cache keeps only `snapshotRetain` snapshots (default 4), and every `tree.get`, `element.find` and `context.list` adds one. So the host SHOULD call `context.list` again before the action whenever `snapshotRetain - 1` or more snapshot-producing commands have run since it took the ref. A command is snapshot-producing when its response carries a new `snapshotId`. The three retryable outcomes above, `stale-node`, `stale-snapshot` and `not-interactable` with reason `unstable`, each with `details.param: "checks.within"`, are handled the same way: call `context.list` again (if the WebView is gone, that gives `context-not-found`, retried per §6.3), repeat the in-page steps of §4.5 and retry inside the same auto-wait budget (§9.3 step 3). These errors take this path instead of the special cases of §9.3 step 3. `outside-within` is **not** retried: the host fails the action at once with the agent's message, as for any non-retryable error. 1.0 has no locator form of `within`; one may be added in a minor version behind a capability.
 
 **Settle on actions:** `settle { maxWaitMs, quietMs }` makes the agent wait for idle (§9.1) before running checks. If idle is reached (`settled: true`), `checks.stableMs` counts as satisfied without a second bounds sample, because nothing moved during the quiet period. The result carries `idle`.
 
@@ -545,6 +579,14 @@ IDs with a different `instanceId` prefix, or from evicted snapshots, give `stale
 ### 7.3 Scrolling
 
 `action.scroll { until }` swipes the container until the locator matches an `onScreen` node, `maxSwipes` is reached (default 20), or the end is reached. The end is detected when the container's descendants are identical before and after a swipe. The result reports `found`, `swipes` and `reachedEnd`. See §9.3 for when the host calls it.
+
+**Direction.** `direction` is `up`, `down`, `left` or `right` in screen coordinates as currently drawn (§2.6), regardless of layout direction (RTL) or device rotation. What moves depends on the command:
+
+| Where | `direction` names | Example |
+| --- | --- | --- |
+| `action.swipe` | The **finger's** movement, from start point to end point | `swipe left` on a carousel moves the finger from right to left, which usually shows the next page |
+| `action.scroll`, and `direction` in the `element.scrollIntoView` result | The **viewport's** movement over the content, as with a mouse wheel or `window.scrollBy` | `scroll down` reveals content further down; the agent's finger moves **up** |
+
 
 ### 7.4 Typing
 
@@ -607,18 +649,25 @@ The iOS private-API dependency is risk R1 (§13), accepted by the maintainer (§
 
 The host owns the retry loop; the agent owns the checks, because only the agent can run them without extra round trips and full traversals. Checks exist from phase 0 for `action.tap` (P0-05 needs `unobscured`), and from phase 1 for the other actions.
 
-**Retargeting (one rule on both platforms).** Before checks run, a resolved node whose role is not actionable (`text`, `image`, `generic`, `heading`) is retargeted to its **nearest actionable ancestor**: one whose role is a control (`button`, `link`, `textbox`, `searchbox`, `checkbox`, `radio`, `switch`, `slider`, `spinbutton`, `combobox`, `tab`, `menuitem`, `option`, `listitem`, `cell`), or that is `raw.clickable` on Android. If no such ancestor exists, the node itself is the target. All checks then run on the retargeted node. The tap point stays at the original node's centre, which lies inside the ancestor. The result returns both `match` (the original node, for HEAL-1) and `actedOn`. This is required because iOS `isHittable` on a `StaticText` inside a `Button` fails (the hit test resolves to the button), and it keeps Android consistent.
+**Retargeting (one rule on both platforms).** Before checks run, a resolved node whose role is not actionable (`text`, `image`, `generic`, `heading`) is retargeted to its **nearest actionable ancestor**: one whose role is a control (`button`, `link`, `textbox`, `searchbox`, `checkbox`, `radio`, `switch`, `slider`, `spinbutton`, `combobox`, `tab`, `menuitem`, `option`, `listitem`, `cell`), or that is `raw.clickable` on Android. If no such ancestor exists, the node itself is the target. All checks then run on the retargeted node. The tap point stays at the original node's centre, which lies inside the ancestor. The result returns both `match` (the original node, for HEAL-1) and `actedOn`. This is required because on iOS the element that receives a touch on a `StaticText` inside a `Button` is the button (XCTest's own `isHittable` fails on the text for that reason), and it keeps Android consistent.
+
+**iOS hit test at a point P** (used by `unobscured`, `within` and `element.hitTest`). **Provisional until P0-10:** the assumption that z-order equals snapshot order is not verified yet, and P0-10 confirms or replaces this rule on a simulator. In the per-action app snapshot (§7.2), with a grafted springboard alert in front of the app (§2.7), walk the elements in reverse pre-order (z-order = snapshot order: later siblings and descendants are in front) and return the first whose **visible frame** contains P. The visible frame is the element's frame clipped to the frames of all its scrollable ancestors (§2.5 `scrollable`), so rows scrolled out of a table or scroll view do not catch the point. Skip transparent containers: elements whose role is `application`, `window`, `generic` or `group` and that have neither a `label` nor an `identifier`. The agent MUST NOT use `isHittable` for these checks. `isHittable` tests the element's own hit point (the centre of its visible frame), not P: after retargeting or with an `offset`, P can be elsewhere in a large element, so `isHittable` can pass while P is covered, or fail while P is free. It also costs a second app snapshot (R2), and point targets have no element to ask. Known gaps:
+
+- Unlabelled overlays (for example a dimming view without a label) are skipped, so they are not reported as `obscured`.
+- Views outside the accessibility tree are invisible, as on Android (R4).
+- Apps that reorder `accessibilityElements` change the snapshot order without changing the drawing order, so the frontmost element can be wrong.
+- Translucent navigation and tab bars: content under a bar is correctly reported `obscured` when the bar comes after it in snapshot order. If the bar comes **before** the content in snapshot order (it is drawn on top but listed earlier), the content is wrongly reported **unobscured** and the touch goes to the bar. P0-10 MUST verify the snapshot order of these bars.
 
 | Check | Android | iOS |
 | --- | --- | --- |
 | `visible`, `onScreen` | §2.6.1 on the re-resolved node | §2.6.1 on the re-resolved element |
 | `enabled` | The node **and every ancestor** are enabled (`getParent()` chain) | `isEnabled` on the element and its ancestors, walked in the per-action app snapshot (§7.2). An element snapshot has no public parent link, so this costs the full app snapshot (R2); the private parent accessor is not used |
 | `stableMs` | Bounds read at t0 and at t0 + `stableMs` are equal; otherwise `unstable`. Counts as satisfied when the action's `settle` reached `settled: true` | Same, with two element snapshots |
-| `unobscured` (node target) | At the action point P: (a) the topmost window containing P (by layer) is the target's window, otherwise `obscured` (or `system-alert` for permission/system windows), naming the window; (b) within the window, the last-drawn (`getDrawingOrder`, API 24+) clickable or focusable node containing P is the target, its descendant or its ancestor. Views without accessibility nodes are invisible to this check (known false negative) | `isHittable` on the retargeted element (public XCTest API: an accessibility hit test at the hit point; it takes a full app snapshot, R2), plus no springboard alert present (otherwise `system-alert`) |
-| `unobscured` + `within` (point target) | P lies inside the `within` node; the topmost window at P is that node's window; no IME window and no later-drawn node outside the `within` subtree contains P | P lies inside the `within` element; no springboard alert; P is outside the keyboard frame; the frontmost element in the per-action app snapshot whose frame contains P (z-order = snapshot order) is the `within` element or its descendant |
+| `unobscured` (node target) | At the action point P: (a) the topmost window containing P (by layer) is the target's window, otherwise `obscured` (or `system-alert` for permission/system windows), naming the window; (b) within the window, the last-drawn (`getDrawingOrder`, API 24+) clickable or focusable node containing P is the target, its descendant or its ancestor. Views without accessibility nodes are invisible to this check (known false negative) | At the action point P: (a) no springboard alert is present, otherwise `system-alert`; (b) the iOS hit test at P (above) returns the retargeted element, its descendant or its ancestor, otherwise `obscured`, naming the element found. Uses the same app snapshot as re-resolution, so no extra traversal |
+| `unobscured` + `within` (point target) | After the `within` revalidation of §7.1 (which also checks that P lies inside the node): the topmost window at P is that node's window; no IME window contains P; and no clickable or focusable node outside the `within` subtree (other than its ancestors) that is drawn after it contains P. **Drawn after** is decided at the lowest common ancestor L of the two nodes: compare `getDrawingOrder` (API 24+; child index before that, and to break ties) of L's two children on the paths to each node; the node on the higher branch is drawn later. The clickable/focusable filter is the same as in (b) above, so layout containers drawn over the WebView do not count as covering it. Known gap: a non-clickable, non-focusable overlay (for example a translucent banner) is ignored, so it is not reported as `obscured` (false negative, R4) | After the `within` revalidation of §7.1: no springboard alert; P is outside the keyboard frame; the iOS hit test at P (above) returns the `within` element or its descendant |
 | `keyboard-covering` | P falls inside the `keyboard` window's bounds | P falls inside `XCUIElementTypeKeyboard`'s frame |
 
-**Reason precedence.** The agent reports the first failing reason in this order:
+**Reason precedence.** Re-resolution failures (§7.2), including the `checks.within` revalidation of §7.1, are answered before any check below runs. Then the agent reports the first failing reason in this order:
 
 1. `off-screen`: the node exists but is clipped. Either a scrollable ancestor's bounds do not contain the node's bounds (Android reports such nodes as `visible: false` with clipped or empty bounds, so this test comes first), or the node is outside the screen.
 2. `not-visible`
@@ -629,6 +678,8 @@ The host owns the retry loop; the agent owns the checks, because only the agent 
 7. `obscured`
 8. `unstable`
 
+`outside-within` comes from the `checks.within` revalidation (§7.1, step 3), which runs before this list, so it takes precedence over every reason in it. `keyboard-unavailable` comes only from typing (§7.4).
+
 The web driver applies the same rules inside the browser (retargeting, hit test with `elementFromPoint` through shadow roots).
 
 ### 9.3 Host auto-wait (CORE-5) and scroll-into-view (CORE-4)
@@ -637,12 +688,13 @@ Auto-wait is implemented once in `core` (P0-05). For each action, until the acti
 
 1. **One-round-trip path (phase 1+, `find.agent`, agent-resolvable locator):** `action.<verb> { target: { locator }, settle: { maxWaitMs: 200, quietMs: 50 }, checks: { visible, enabled, onScreen, unobscured, stableMs: 50 } }`. When settle succeeds, `stableMs` costs nothing extra (§7.1). The agent's `match` feeds HEAL-1.
 2. **Two-round-trip path** (phase 0, or the locator is host-only): resolve with `element.find { settle }` (or `tree.get { settle }` + local match), then `action.<verb> { target: { node }, checks }` with `stableMs: 0` if the resolving response had `idle.settled: true`, else `50`.
-3. **Retry** on `element-not-found`, `stale-*`, `context-not-found` or `not-interactable` (except `keyboard-unavailable`): back off 0, 50, 100, 250, 500 ms, then every 500 ms, and go to step 1. Special cases:
+3. **Retry** on `element-not-found`, `stale-*`, `context-not-found` or `not-interactable` (except `keyboard-unavailable` and `outside-within`): back off 0, 50, 100, 250, 500 ms, then every 500 ms, and go to step 1. Special cases:
+   - `checks.within` outcomes (this case takes precedence over the others): `stale-node`, `stale-snapshot`, or `not-interactable` with reason `unstable`, each with `details.param: "checks.within"`, refresh per §7.1 (`context.list`, then the in-page steps of §4.5). `not-interactable` with reason `outside-within` fails at once (§7.1).
    - `off-screen`: first `element.scrollIntoView` on the node (or the locator).
    - `keyboard-covering`: `keyboard.hide`.
    - `busy`: poll `/v1/health` until `running` is null instead of backing off (§6.3).
 4. **Scroll-search** (the element is not in the tree at all; Decision D5): the host does **not** scroll automatically, because unrequested scrolling changes app state. It does so when the test asks: `app.scrollTo(locator, { in? })` maps to `action.scroll { until }` in the given container, or in the first `scrollable` `list`/`grid` on screen. The final `element-not-found` message suggests `scrollTo` when a scrollable container exists.
-5. **Hybrid web contexts:** resolution and in-page checks go through the web backend, then the action is injected natively (§4.5, D7).
+5. **Hybrid web contexts:** resolution and in-page checks go through the web backend, after the page has settled, then the action is injected natively (§4.5, D7).
 
 Every skipped or shortened wait is reported (principle 5). On timeout the error lists the last failed check, the locator and the `nearest` candidates.
 
@@ -663,7 +715,7 @@ Every skipped or shortened wait is reported (principle 5). On timeout the error 
 | Two round trips, find not settled (tap samples `stableMs: 50`) | 10 + 10 + 0 + 60 + 120 + 50 | **250 ms** |
 | One round trip, fast path misses (full traversal) | 10 + 5 + 50 + 150 + 120 | 335 ms (over budget; testIds avoid it) |
 
-Both normal paths leave about 50 ms of headroom under the 300 ms PRD target. A busy UI that does not settle adds up to `maxWaitMs` (200 ms), which counts as auto-wait time, not driver overhead. Phase 0 has no budget (host-side matching on full trees); spikes P0-09/P0-10 MUST report measured numbers against this table. On iOS, app snapshots (fast-path queries, re-resolution, `isHittable`, ancestor walk) dominate (risk R2); P0-10 measures them, and the iOS budget is set from that data.
+Both normal paths leave about 50 ms of headroom under the 300 ms PRD target. A busy UI that does not settle adds up to `maxWaitMs` (200 ms), which counts as auto-wait time, not driver overhead. Phase 0 has no budget (host-side matching on full trees); spikes P0-09/P0-10 MUST report measured numbers against this table. On iOS, app snapshots (fast-path queries, re-resolution, hit test, ancestor walk) dominate (risk R2); P0-10 measures them, and the iOS budget is set from that data.
 
 ### 9.5 Timeouts
 
@@ -994,16 +1046,16 @@ The host retries the first until the auto-wait timeout, then raises a test failu
 | D5 | No automatic scroll-search for elements that are not in the tree; explicit `scrollTo`. Elements in the tree but clipped or off-screen (`off-screen` reason, §9.2) are scrolled into view automatically with `element.scrollIntoView` | Unrequested scrolling changes app state and hides real bugs; CORE-4 "scroll into view" is still met |
 | D6 | One session per agent; `session.start` while active needs `replace: true` | XCTest and UiAutomation are single-user per process anyway |
 | D7 | Actions in web contexts of hybrid apps are resolved and checked through the web backend, then **injected natively** by the agent at converted screen coordinates, with `checks.within` the `webview` node (§4.5) | WIP has no usable input domain, so this is the only approach that works on both platforms; it produces real touches and keeps native alert, keyboard and overlay checks in the path |
-| D8 | Retargeting to the nearest actionable ancestor before checks, on all platforms (§9.2) | iOS `isHittable` fails on inner `StaticText`; one rule keeps Android, iOS and web consistent |
+| D8 | Retargeting to the nearest actionable ancestor before checks, on all platforms (§9.2) | On iOS the touch on an inner `StaticText` goes to its button (`isHittable` fails on the text); one rule keeps Android, iOS and web consistent |
 
 **Risks**
 
 | ID | Risk | Mitigation |
 | --- | --- | --- |
 | R1 | The iOS runner depends on private XCTest API to switch off quiescence waits and read `hasKeyboardFocus`. Xcode releases can break it | Public-API fallback with `timing.implicitWaitMs` reporting; CI on each Xcode beta; document supported Xcode versions; isolate private calls in one Swift file |
-| R2 | iOS needs full app snapshots: `XCUIElementQuery` resolution (so fast paths save serialisation, not traversal), re-resolution by index path, the ancestor `enabled` walk, and `isHittable`. The iOS find + tap may exceed the 300 ms budget | Measure in P0-10; take **one** app snapshot per command and reuse it for re-resolution, ancestors and the `within` hit test; call `isHittable` only when `unobscured` is requested |
+| R2 | iOS needs full app snapshots: `XCUIElementQuery` resolution (so fast paths save serialisation, not traversal), re-resolution by index path, the ancestor `enabled` walk, and the hit test. The iOS find + tap may exceed the 300 ms budget | Measure in P0-10; take **one** app snapshot per command and reuse it for re-resolution, ancestors and the hit test (§9.2), which never uses `isHittable` |
 | R3 | iOS hybrid needs a third web backend (WebKit Inspector Protocol + injected role/name script), on the simulator through `webinspectord` | Plan it as a separate phase-2 task for `web-driver-engineer`; reuse the injected accessibility script for the BiDi backend. Real devices (IOS-3) also need the lockdown `com.apple.webinspector` service over usbmux; that is a separate P1 task, not covered by R3 |
-| R4 | Android unobscured check misses overlays that have no accessibility node | Document; visual diffs and the `system-alert` window check cover the common cases |
+| R4 | Android unobscured check misses overlays that have no accessibility node, and (for `within`) overlays that are neither clickable nor focusable | Document; visual diffs and the `system-alert` window check cover the common cases |
 | R5 | Locator semantics drift between the TypeScript, Kotlin and Swift implementations | Shared conformance fixtures (§14) run in all three test suites |
 
 ## 14. Resolved questions
@@ -1025,3 +1077,14 @@ Answered by the maintainer on 2026-11-27.
 | Q11 | iOS metrics source (PERF-9) | **Host-side sampling (Instruments / `xctrace`)**, evaluated in phase 3. PERF-9 is P1, so this does not block v1. |
 | Q12 | Cloud farms without a tunnel | **Use the Appium/WebDriver compatibility fallback**; no remote agent binding. Input to P0-11. |
 | Q13 | Conformance fixtures | **Accepted:** shared test vectors in `docs/design/protocol-fixtures/`, run in the Kotlin, Swift and TypeScript suites (R5). |
+
+## 15. Changelog
+
+| Date | Revision | Version | Changes |
+| --- | --- | --- | --- |
+| 2026-11-27 | 3 | 1.0.0 | Accepted (PR #2) |
+| 2026-11-30 | 4 (P0-02a), proposed | 1.0.0, not bumped (see below) | 1. iOS `unobscured` and `within` use a hit test at the action point in the per-action app snapshot, with frames clipped to scrollable ancestors, never `isHittable`; provisional until P0-10 (§9.2). 2. The Android `within` rule counts only clickable or focusable nodes drawn over the WebView, with "drawn after" decided at the lowest common ancestor (§9.2). 3. `checks.within` stays a NodeRef, valid only with point targets (`invalid-request` otherwise). It is revalidated during re-resolution, before any §9.2 check: `stale-*`, `unstable` when the WebView moved, and the new reason `outside-within` (non-retryable, names the point and the WebView bounds) when P is outside it. The host's `context.list` refresh rule covers the three retryable outcomes; `outside-within` fails at once (§7.1, §9.2, §9.3). Adding the reason `outside-within` is a minor addition (§5.1), made under the same draft exemption. 4. The web backend waits for the element's rect to settle before reading it in hybrid actions, with its own budget and a timer fallback when rAF does not fire (§4.5, §9.3). 5. `direction` is the finger's movement for `action.swipe` and the viewport's movement for `action.scroll` and `element.scrollIntoView` (§7.3). 6. Normative capability list, including `locator.native.nspredicate` and `locator.native.classchain` (§5.4, schema `KnownCapability`). 7. `offset` only on `action.tap` and `action.doubleTap`, as the §7.1 table already said; the schema no longer defines it on `longPress`, `clear` and `setValue`, and the table now lists `checks`/`settle` on `setValue`, as the schema already did (§7.1) |
+
+**Why revision 4 keeps 1.0.0.** The header still marks 1.0.0 as a draft whose changes before human approval do not bump the version, and no released host or agent implements anything changed here: the P0-09 Android agent answers `checks.within` with `unsupported`, implements none of swipe, scroll, long press, clear or set value, and advertises only `idle.signal`, `idle.noImplicit` and `state.focused`; the iOS runner does not exist yet. Judged by §5.1 alone, items 1 and 2 change the meaning of a check and items 3 and 6 add check outcomes and capability names, so a frozen 1.0.0 would need a bump.
+
+**Open item: end of the draft period (needs maintainer sign-off).** The note does not yet say when 1.0.0 stops being a draft. **Proposal**, not decided: end it at the first published release of a host driver or agent (npm package, APK or runner). From then on §5.1 applies to every change, and revision 4 would be the last change made without a version bump.

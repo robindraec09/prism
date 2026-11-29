@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
+  KNOWN_CAPABILITIES,
   KNOWN_ERROR_CODES,
   KNOWN_EVENT_SOURCES,
   KNOWN_IMAGE_FORMATS,
@@ -73,8 +74,28 @@ describe('protocol schema sync', () => {
     ['KnownImageFormat', KNOWN_IMAGE_FORMATS],
     ['KnownEventSource', KNOWN_EVENT_SOURCES],
     ['KnownNativeEngine', KNOWN_NATIVE_ENGINES],
+    ['KnownCapability', KNOWN_CAPABILITIES],
   ])('lists the same values as %s, in the same order', (name, values) => {
     expect([...values]).toEqual(knownValues(name));
+  });
+
+  it('lists every capability in the normative table of protocol.md §5.4', () => {
+    const section = protocolMd.slice(
+      protocolMd.indexOf('### 5.4 Capabilities'),
+      protocolMd.indexOf('## 6. Message envelope'),
+    );
+    const names = [...section.matchAll(/^\| `([a-z]+\.[A-Za-z.]+)` \|/gm)].map((m) => m[1]);
+    expect(names).toEqual([...KNOWN_CAPABILITIES]);
+  });
+
+  it('allows offset only on tap and double tap, as the §7.1 table says', () => {
+    const request = schema.$defs['Request'] as { allOf: { if?: unknown; then?: unknown }[] };
+    const withOffset = request.allOf
+      .filter((rule) => JSON.stringify(rule.then).includes('"offset"'))
+      .map((rule) => rule.if);
+    expect(withOffset).toEqual([
+      { properties: { cmd: { pattern: String.raw`^action\.(tap|doubleTap)$` } } },
+    ]);
   });
 
   it('lists the same not-interactable reasons as KnownNotInteractableReason', () => {

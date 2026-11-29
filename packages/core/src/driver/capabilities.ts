@@ -1,10 +1,10 @@
 import type { OpenString } from './open-string.js';
 
 /**
- * Capabilities named by protocol 1.0. A session advertises the ones it
- * supports; core uses them to pick a fast path or a fallback. protocol.md has
- * no normative capability list yet; this one collects the names it uses
- * (P0-02a will add the list to the protocol and schema).
+ * Capabilities defined by protocol 1.0 (protocol.md §5.4, schema
+ * `KnownCapability`). A session advertises the ones it supports; core uses
+ * them to pick a fast path or a fallback. A unit test keeps this list in step
+ * with the schema.
  *
  * | Capability | Meaning |
  * | --- | --- |
@@ -12,8 +12,8 @@ import type { OpenString } from './open-string.js';
  * | `find.regex` | Regex text matches in the portable subset are resolved by the driver |
  * | `scroll.until` | `scroll({ until })` runs in the driver; otherwise core loops |
  * | `action.pinch` | `pinch` is available |
- * | `locator.native.uiautomator` | `native` locators with engine `uiautomator` are available |
- * | `locator.native.nspredicate`, `locator.native.classchain` | **Provisional**, pending P0-02a: named by analogy with `locator.native.uiautomator`; the protocol does not list them yet |
+ * | `locator.native.uiautomator` | `native` locators with engine `uiautomator` are available (Android) |
+ * | `locator.native.nspredicate`, `locator.native.classchain` | `native` locators with engine `nspredicate` / `classchain` are available (iOS) |
  * | `alerts.system` | System alerts (permission prompts) are visible in the tree and to alert commands |
  * | `idle.signal` | `settle` and `waitForIdle` report a real idle signal |
  * | `idle.noImplicit` | The platform's implicit waits are switched off (protocol.md §9.1) |
@@ -34,9 +34,7 @@ export const KNOWN_CAPABILITIES = [
   'scroll.until',
   'action.pinch',
   'locator.native.uiautomator',
-  /** Provisional until protocol.md lists it (P0-02a). */
   'locator.native.nspredicate',
-  /** Provisional until protocol.md lists it (P0-02a). */
   'locator.native.classchain',
   'alerts.system',
   'idle.signal',

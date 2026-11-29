@@ -166,14 +166,20 @@ export interface Checks {
   readonly unobscured?: boolean;
   /** Bounds unchanged over this many ms. Satisfied without sampling when `settle` reached idle. */
   readonly stableMs?: number;
-  /** With a point target: the point must lie inside this node (hybrid web actions). */
+  /**
+   * Point targets only (node or locator targets give `invalid-request`): the
+   * point must lie inside this node and nothing may cover it (hybrid web
+   * actions). Revalidated before any other check; a stale ref, a moved node or
+   * a point outside it fails with `details.param: 'checks.within'`, and the
+   * caller refreshes the ref from `context.list` (protocol.md §7.1).
+   */
   readonly within?: NodeRef;
 }
 
 /**
  * Options for element actions that act on the whole element: long press,
- * clear and set value. They take no `offset`, because protocol.md §7.1 does
- * not define one for them.
+ * clear and set value. They take no `offset`: protocol.md §7.1 defines it
+ * only for tap and double tap.
  *
  * @example
  * ```ts
@@ -351,9 +357,12 @@ export interface LongPressOptions extends ElementActionOptions {
 }
 
 /**
- * A swipe or scroll direction. Sent by core, so closed. Protocol 1.0 does not
- * yet say whether it names the finger's or the content's movement; see
- * `docs/design/driver-interface.md` (open points).
+ * A swipe or scroll direction, in screen coordinates as currently drawn
+ * (not flipped for right-to-left layouts). Sent by core, so closed.
+ * protocol.md §7.3 defines what moves: for `swipe` it is the finger; for
+ * `scroll` and the `scrollIntoView` result it is the viewport over the
+ * content, so `scroll` with `'down'` reveals content further down while the
+ * finger moves up.
  *
  * @example
  * ```ts
@@ -375,6 +384,7 @@ export type Direction = 'up' | 'down' | 'left' | 'right';
  * ```
  */
 export interface SwipeOptions extends CallOptions {
+  /** The direction the finger moves (protocol.md §7.3). */
   readonly direction: Direction;
   /** DIP, or 0..1 as a fraction of the target's size. */
   readonly distance?: number;
@@ -392,6 +402,7 @@ export interface SwipeOptions extends CallOptions {
  * ```
  */
 export interface ScrollOptions extends CallOptions {
+  /** The direction the viewport moves over the content; `'down'` reveals content below (protocol.md §7.3). */
   readonly direction: Direction;
   readonly distance?: number;
   /** Stop once this locator matches an on-screen node. */
@@ -442,6 +453,7 @@ export interface ScrollIntoViewOptions extends CallOptions {
  */
 export interface ScrollIntoViewResult {
   readonly scrolled: boolean;
+  /** The scroll direction (viewport over content, protocol.md §7.3), when it scrolled. */
   readonly direction?: OpenString<Direction>;
   readonly onScreen: boolean;
 }
