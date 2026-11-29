@@ -3,8 +3,10 @@
  * runner and driver interface.
  *
  * So far this package holds the platform-neutral driver contract (P0-03) that
- * the web, Android, iOS and cloud drivers implement, and the `formatDuration`
- * helper used for timings. See `docs/design/driver-interface.md`.
+ * the web, Android, iOS and cloud drivers implement, the locator engine
+ * (`by.*`, platform overrides, matching on the normalised tree; P0-04), and
+ * the `formatDuration` helper used for timings. See
+ * `docs/design/driver-interface.md` and `docs/design/locator-engine.md`.
  *
  * @packageDocumentation
  */
@@ -82,6 +84,16 @@ export type {
   WithinLocator,
   XPathLocator,
 } from './driver/locator.js';
+
+export { by } from './locator/by.js';
+export type { PlatformBranches, RoleOptions, TextOptions, TextQuery } from './locator/by.js';
+export { compileTextMatch, foldCase, normaliseText } from './locator/text.js';
+export type { TextMatcher } from './locator/text.js';
+export { platformBranchFor, resolvePlatform } from './locator/platform.js';
+export type { PlatformBranch } from './locator/platform.js';
+export { describeLocator, findInSnapshot, isHostResolvable } from './locator/match.js';
+export type { SnapshotFindOptions } from './locator/match.js';
+export { findElements } from './locator/find.js';
 
 export { isLocatorTarget, isNodeTarget, isPointTarget } from './driver/actions.js';
 export type {

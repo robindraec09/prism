@@ -92,7 +92,7 @@ Required members are what phase 0 needs from every driver: `info`, `capabilities
 Everything else is optional, because agents add it in phase 1 or a platform cannot do it (`back` on iOS, `pinch` without `action.pinch`, `hover` and `navigate` on native). Core's rule:
 
 - **Missing method:** fall back if a fallback exists (`find` → `tree` + host-side matching, §3.2; `scroll { until }` → host loop), else fail with `unsupported` naming the feature and the driver.
-- **Present but `unsupported` for this input:** same fallback (for example an agent's `find` for a regex outside the portable subset, or `css` in a native context).
+- **Present but `unsupported` for this input:** same fallback (for example an agent's `find` for a regex outside the portable subset). `css` in a native context has no fallback: core fails with `unsupported` before calling the driver ([`locator-engine.md`](./locator-engine.md) §3).
 
 Optional methods (not one `execute(cmd, params)` entry point) keep each call typed and let a driver declare exactly what it implements.
 
@@ -100,7 +100,7 @@ Optional methods (not one `execute(cmd, params)` entry point) keep each call typ
 
 | Not here | Where |
 | --- | --- |
-| Locator engine: `by.*` builders, platform branch selection, matching on a snapshot, text normalisation, innermost rule, XPath projection | P0-04 |
+| Locator engine: `by.*` builders, platform branch selection, matching on a snapshot, text normalisation, innermost rule ([`locator-engine.md`](./locator-engine.md)); XPath projection is a follow-up | P0-04 |
 | Auto-wait and retrying `expect`: retry loop, back-off, `stableMs` choice, `scrollIntoView` on `off-screen`, timeouts per action | P0-05 |
 | User-facing `launch()` (CORE-1): config schema, choosing a driver for `browser` / `android` / `ios` / `cloud`, driver registration | Not yet a roadmap task; proposed as a follow-up (it needs P0-04/P0-05 to be useful and the plugin API for driver registration, RUN-6) |
 | Hybrid contexts: `context.list`, WebView attach, `webview(name)`, automatic context switching (HYB-1..3) | Phase 1. `FindOptions` has no `context` option yet on purpose |
