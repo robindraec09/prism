@@ -2,6 +2,9 @@ node_modules/
 dist/
 coverage/
 .turbo/
+# Lockfiles from other package managers (this repo uses pnpm-lock.yaml)
+package-lock.json
+yarn.lock
 *.log
 .DS_Store
 .env
