@@ -12,6 +12,7 @@ import type { AddressInfo } from 'node:net';
 import { isPrismError, type DriverSession, type NodeRef, type UiNode } from '@prismtest/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import type { CdpConnection } from './cdp/connection.js';
 import { chromium } from './driver.js';
 import { imageSize } from './image.js';
 import { findChromium } from './launcher.js';
@@ -68,6 +69,7 @@ const PAGE = `<!doctype html>
   <p id="out" data-testid="out">Not paid</p>
   <input type="checkbox" data-testid="agree" aria-label="Agree">
   <input data-testid="locked" readonly value="fixed" aria-label="Locked">
+  <input type="foo" data-testid="odd" aria-label="Odd">
   <ul id="list" data-testid="list"><li data-testid="row">Order 1</li></ul>
   <button data-testid="rename" onclick="document.querySelector('[data-testid=row]').textContent = 'Order 2'">Rename</button>
   <button data-testid="remove" onclick="document.querySelector('[data-testid=row]').remove()">Remove</button>
@@ -80,7 +82,21 @@ const REDIRECTING = (afterMs: number) => `<!doctype html><title>Leaving</title>
 <button data-testid="leave">Leaving soon</button>
 <script>setTimeout(() => location.replace('/landed'), ${afterMs});</script>`;
 
+/** DOM domain events; any of them arriving means the DOM agent is enabled. */
+const DOM_EVENTS = [
+  'DOM.attributeModified',
+  'DOM.attributeRemoved',
+  'DOM.characterDataModified',
+  'DOM.childNodeCountUpdated',
+  'DOM.childNodeInserted',
+  'DOM.childNodeRemoved',
+  'DOM.documentUpdated',
+  'DOM.setChildNodes',
+];
+
 const PAGES: Record<string, string> = {
+  '/busy': `<!doctype html><title>Busy</title><button data-testid="tick" data-n="0">Tick</button>
+<script>setInterval(() => { const b = document.querySelector('button'); b.dataset.n = String(+b.dataset.n + 1); }, 5);</script>`,
   '/redirect': REDIRECTING(250),
   '/landed': '<!doctype html><title>Landed</title><p data-testid="landed">Landed</p>',
 };
@@ -302,6 +318,10 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
       retryable: true,
     });
     expect((await ref('locked')).node.value).toBe('fixed');
+    // An unknown type behaves as a text field in browsers, and so here.
+    const odd = await ref('odd');
+    await session.type?.({ node: odd.ref }, 'ok');
+    expect((await ref('odd')).node.value).toBe('ok');
   });
 
   it('finds below a scope with css, xpath and testId', async () => {
@@ -341,11 +361,41 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   });
 
   it('reports an unreachable server as app-not-running and a bad scheme as invalid-request', async () => {
-    const refused = await session.navigate?.('http://127.0.0.1:1/').catch((e: unknown) => e);
+    // A port that was free a moment ago: connection refused (port 1 would be an unsafe port).
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+    const freePort = (probe.address() as AddressInfo).port;
+    await new Promise((resolve) => probe.close(resolve));
+    const refused = await session
+      .navigate?.(`http://127.0.0.1:${freePort}/`)
+      .catch((e: unknown) => e);
     expect(refused).toMatchObject({ code: 'app-not-running' });
     expect((refused as { details: { errorText: string } }).details.errorText).toMatch(/^net::ERR_/);
     const invalid = await session.navigate?.('http://exa mple:abc/').catch((e: unknown) => e);
     expect(invalid).toMatchObject({ code: 'invalid-request' });
+    const unsafe = await session.navigate?.('http://127.0.0.1:1/').catch((e: unknown) => e);
+    expect(unsafe).toMatchObject({
+      code: 'invalid-request',
+      details: { errorText: 'net::ERR_UNSAFE_PORT' },
+    });
+  });
+
+  it('does not leave the DOM agent streaming events after find and tap', async () => {
+    await session.navigate?.(`${url}busy`);
+    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    let domEvents = 0;
+    const offs = DOM_EVENTS.map((name) => cdp.on(name, () => domEvents++));
+    try {
+      await session.find?.({ kind: 'css', selector: 'button' });
+      await session.find?.({ kind: 'xpath', expr: '//button' });
+      await session.tap({ locator: { kind: 'css', selector: 'button' } });
+      domEvents = 0;
+      // The page changes an attribute every few ms; with the DOM agent on, each one is an event.
+      await session.waitForIdle?.({ maxWaitMs: 300, quietMs: 300 });
+      expect(domEvents).toBe(0);
+    } finally {
+      for (const off of offs) off();
+    }
   });
 
   it('settles before acting and reports the idle signal', async () => {

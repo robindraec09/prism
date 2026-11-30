@@ -175,7 +175,7 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
  * `what` describes the element for error messages.
  */
 export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
-  const TEXT_TYPES = ['', 'text', 'search', 'email', 'url', 'tel', 'password', 'number',
+  const TEXT_TYPES = ['text', 'search', 'email', 'url', 'tel', 'password', 'number',
     'date', 'datetime-local', 'month', 'time', 'week'];
   let el = this;
   if (el === document || el === undefined || el === null) {
@@ -183,8 +183,9 @@ export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
   }
   if (!el || el === document.body) return { status: 'not-editable', selected: false, what: null };
-  const type = (el.getAttribute('type') || '').toLowerCase();
-  const what = el.localName + (type ? '[type=' + type + ']' : '');
+  // el.type is normalised: a missing or unknown type attribute (type=foo) reads as 'text'.
+  const type = el.localName === 'input' ? String(el.type).toLowerCase() : '';
+  const what = el.localName + (type && type !== 'text' ? '[type=' + type + ']' : '');
   const isField = el.localName === 'textarea' ||
     (el.localName === 'input' && TEXT_TYPES.includes(type));
   if (isField) {
