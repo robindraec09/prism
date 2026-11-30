@@ -22,11 +22,14 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | P0-01 | Monorepo tooling: pnpm workspaces, TypeScript strict, ESLint, Prettier, Vitest, CI on Linux/macOS/Windows | — | core-engineer | — | done |
 | P0-01a | Commit `pnpm-lock.yaml` and switch CI to `pnpm install --frozen-lockfile` with pnpm caching. **Needs a human** (package installs are blocked in the agents' environment) | — | human | P0-01 | done |
 | P0-02 | Design note: normalised UI tree and versioned host↔agent JSON protocol (`docs/design/protocol.md`) | CORE-2, AND-2, IOS-1 | core-engineer | — | done |
-| P0-02a | Protocol follow-ups from final review: iOS hit test at the tap point (not `isHittable`); clickable/focusable filter in the Android `within` rule; let `checks.within` take a locator or define the refresh rule; settle before reading in-page rects; define swipe/scroll `direction` (finger vs content); add a normative capability list (incl. `locator.native.nspredicate`/`classchain`); resolve the §7.1 table vs schema conflict on `offset` for longPress/clear/setValue | CORE-5, HYB-2 | core-engineer | P0-02 | review |
+| P0-02a | Protocol follow-ups from final review: iOS hit test at the tap point (not `isHittable`); clickable/focusable filter in the Android `within` rule; let `checks.within` take a locator or define the refresh rule; settle before reading in-page rects; define swipe/scroll `direction` (finger vs content); add a normative capability list (incl. `locator.native.nspredicate`/`classchain`); resolve the §7.1 table vs schema conflict on `offset` for longPress/clear/setValue | CORE-5, HYB-2 | core-engineer | P0-02 | done |
 | P0-03 | Driver interface types in `@prismtest/core` (session, find, actions, screenshot, tree) | CORE-1 | core-engineer | P0-01, P0-02 | done |
-| P0-04 | Locator engine v0: `by.role`, `by.text`, `by.testId`, `by.css`, platform overrides, on the normalised tree | CORE-2, CORE-3 | core-engineer | P0-03 | todo |
+| P0-02b | Write the protocol decisions approved on 2026-11-30 into `docs/design/protocol.md` and `driver-interface.md`: locator rules L3 (innermost rule inside `and`/`or`, per-intersection text→name fallback) and L4 (no match → empty result on the host API; wire unchanged) from `locator-engine.md` P1–P3, with shared fixtures; web drivers MUST implement `find` for css and web xpath; new error code `navigation-failed` and `not-interactable` reason `not-editable` (schema, §6, core `errors.ts`) | CORE-2, CORE-3, WEB-1 | core-engineer | P0-04 | todo |
+| P0-04 | Locator engine v0: `by.role`, `by.text`, `by.testId`, `by.css`, platform overrides, on the normalised tree | CORE-2, CORE-3 | core-engineer | P0-03 | done |
 | P0-05 | Auto-wait (visible, stable, enabled, unobscured) and retrying `expect` v0. Phase 0 cannot act on `off-screen` (scrollIntoView is phase 1): retry until timeout and say so in the error | CORE-5, CORE-6 | core-engineer | P0-03 | todo |
-| P0-06 | Chromium driver over CDP: launch, navigate, find, click, type, screenshot, headless | WEB-1 | web-driver-engineer | P0-03 | todo |
+| P0-06 | Chromium driver over CDP: launch, navigate, find, click, type, screenshot, headless | WEB-1 | web-driver-engineer | P0-03 | done |
+| P0-06a | Chromium driver: switch the interim error codes to `navigation-failed` (network navigation errors) and `not-editable` (typing into a non-field) once P0-02b lands | WEB-1 | web-driver-engineer | P0-06, P0-02b | todo |
+| P0-06b | Chromium `find`/`tree` speed on large pages: avoid or cache `Accessibility.getFullAXTree` and the full snapshot for css/testId finds (find+tap is 48–58 ms on a 406-node page vs the < 50 ms PRD target; ~500 ms on an 8,000-node page) | WEB-1 | web-driver-engineer | P0-06 | todo |
 | P0-07 | Runner skeleton: `test()`, fixtures, hooks, retries, parallel workers; HTML + JUnit reporters | RUN-1, RUN-3 | core-engineer | P0-01 | todo |
 | P0-08 | CLI skeleton: `prism test`, `prism doctor` | EMU-5 | core-engineer | P0-07 | todo |
 | P0-09 | Spike: Android agent — instrumentation APK that dumps the UI tree and taps by coordinates over ADB | AND-1, AND-2 | android-engineer | P0-02 | done |
@@ -64,7 +67,10 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 - [x] Decide the Android agent licence approach: replace the runner (P0-20).
 - [ ] Run the Android device procedure (P0-21), the 8-core benchmark (P0-22) and, later, cloud experiment E1 (P0-23).
 - [x] P0-01a: commit `pnpm-lock.yaml` and switch CI to frozen installs (PR #11).
-- [ ] Sign off keeping protocol 1.0.0 for revision 4 and decide when the draft period ends (PR #12, `protocol.md` §15).
+- [x] Keep protocol 1.0.0 for revision 4 (PR #12 merged). Still open: decide when the 1.0.0 draft period ends (`protocol.md` §15).
+- [x] Approve locator rules L3/L4, required web `find`, and codes `navigation-failed`/`not-editable` (2026-11-30; written up in P0-02b).
+- [x] Merge P0-04 (PR #16) and P0-06 (PR #17).
+- [ ] Merge the P0-04/P0-06 follow-ups (PRs #20, #19): their final review commits landed after #16/#17 were merged; #19 fixes a DOM-event regression.
 - [ ] Claim the npm organisation `prismtest`.
 - [ ] Register the domain prism.dev (or a fallback such as prismtest.dev).
 - [ ] Provide a macOS machine with Xcode for iOS work (P0-10).
@@ -80,3 +86,4 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | 2026-11-29 | P0-02 merged (PR #2). P0-03, P0-09, P0-11, P0-12, P0-13 in review (reviewer approved). Added P0-18 to P0-26 from review follow-ups; extended P0-02a. |
 | 2026-11-30 | Weekly check. P0-03 (PR #4), P0-13 (PR #5), P0-11 (PR #6), P0-09 (PR #8) and P0-12 (PR #9) merged; set to done. Roadmap PR #7 merged. CI on `main` green. No open issues to triage. Status report: `docs/status/2026-11-30.md`. |
 | 2026-11-30 | P0-01a merged by the maintainer (PR #11). P0-02a in review (PR #12, reviewer approved with nits); P0-10 acceptance extended with the iOS hit-test z-order checks from that review. |
+| 2026-11-30 | P0-02a merged (PR #12). P0-04 (PR #16) and P0-06 (PR #17) merged after two review rounds; their last review commits follow in PRs #20 and #19. Maintainer approved locator rules L3/L4, required web `find`, and codes `navigation-failed`/`not-editable`; added P0-02b to write them into the protocol, P0-06a to adopt the codes, P0-06b for find speed on large pages. |
