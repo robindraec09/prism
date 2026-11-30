@@ -4,7 +4,7 @@ import type { ResolvedLocator } from '@prismtest/core';
 import { describe, expect, it } from 'vitest';
 
 import {
-  browserQueryExpression,
+  BROWSER_QUERY_SOURCE,
   buildMatch,
   locatorStrategy,
   matchTestId,
@@ -60,14 +60,43 @@ describe('locatorStrategy', () => {
   });
 });
 
-describe('browserQueryExpression', () => {
-  it('quotes selectors safely', () => {
-    expect(browserQueryExpression({ kind: 'css', selector: 'a[title="x\'y"]' })).toBe(
-      'Array.from(document.querySelectorAll("a[title=\\"x\'y\\"]"))',
-    );
-    expect(browserQueryExpression({ kind: 'xpath', expr: '//a' })).toContain(
-      'document.evaluate("//a"',
-    );
+describe('BROWSER_QUERY_SOURCE', () => {
+  const query = new Function(`return (${BROWSER_QUERY_SOURCE});`)() as (
+    this: unknown,
+    kind: string,
+    q: string,
+  ) => unknown[];
+
+  it('runs css with querySelectorAll on its context (document or scope element)', () => {
+    const seen: string[] = [];
+    const scope = {
+      querySelectorAll: (q: string) => {
+        seen.push(q);
+        return ['a', 'b'];
+      },
+    };
+    expect(query.call(scope, 'css', 'li > a')).toEqual(['a', 'b']);
+    expect(seen).toEqual(['li > a']);
+  });
+
+  it('runs xpath with the context as the context node', () => {
+    const calls: unknown[] = [];
+    const doc = {
+      evaluate: (...args: unknown[]) => {
+        calls.push(args);
+        return { snapshotLength: 1, snapshotItem: () => 'hit' };
+      },
+    };
+    const scope = { ownerDocument: doc };
+    const xpathResult = { ORDERED_NODE_SNAPSHOT_TYPE: 7 };
+    Object.assign(globalThis, { XPathResult: xpathResult });
+    try {
+      expect(query.call(scope, 'xpath', './/a')).toEqual(['hit']);
+    } finally {
+      delete (globalThis as Record<string, unknown>)['XPathResult'];
+    }
+    expect((calls[0] as unknown[])[0]).toBe('.//a');
+    expect((calls[0] as unknown[])[1]).toBe(scope);
   });
 });
 

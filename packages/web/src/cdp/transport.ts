@@ -6,7 +6,7 @@ import type { Readable, Writable } from 'node:stream';
  *
  * @example
  * ```ts
- * import type { CdpTransport } from '@prismtest/web';
+ * import type { CdpTransport } from './transport.js'; // internal module
  *
  * const echo: CdpTransport = {
  *   send(message) { this.onMessage?.(message); },
@@ -34,7 +34,7 @@ export interface CdpTransport {
  * ```ts
  * import { spawn } from 'node:child_process';
  * import type { Readable, Writable } from 'node:stream';
- * import { PipeTransport } from '@prismtest/web';
+ * import { PipeTransport } from './transport.js'; // internal module
  *
  * const child = spawn('/usr/bin/google-chrome', ['--headless=new', '--remote-debugging-pipe'], {
  *   stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
@@ -65,8 +65,8 @@ export class PipeTransport implements CdpTransport {
 
   send(message: string): void {
     if (this.closed) return;
-    this.toBrowser.write(message);
-    this.toBrowser.write('\0');
+    // One write per message, so a message and its terminator never interleave with another.
+    this.toBrowser.write(`${message}\0`);
   }
 
   close(): void {

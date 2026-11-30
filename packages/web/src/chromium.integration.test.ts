@@ -1,7 +1,8 @@
 /**
  * Integration tests against a real Chromium-family browser (WEB-1). They use the browser that
- * `findChromium()` finds ($PRISM_CHROMIUM_PATH, else a standard install location) and are
- * skipped, with a message, only when there is none.
+ * `findChromium()` finds ($PRISM_CHROMIUM_PATH, else a standard install location). Without a
+ * browser they are skipped with a message, except in CI (`CI` set) or with
+ * `PRISM_REQUIRE_BROWSER=1`, where a missing browser fails the run.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -17,12 +18,21 @@ import { findChromium } from './launcher.js';
 import type { ChromiumSession } from './session.js';
 
 const browserPath = findChromium().path;
-if (browserPath === undefined) {
+const browserRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_BROWSER'] === '1';
+if (browserPath === undefined && !browserRequired) {
   console.warn(
     '[@prismtest/web] Skipping Chromium integration tests: no Chrome, Chromium or Edge found. ' +
       'Install one or set PRISM_CHROMIUM_PATH.',
   );
 }
+
+describe.skipIf(browserPath !== undefined || !browserRequired)('Chromium availability', () => {
+  it('finds a browser, which CI and PRISM_REQUIRE_BROWSER=1 require', () => {
+    throw new Error(
+      `No Chrome, Chromium or Edge found, and CI or PRISM_REQUIRE_BROWSER=1 requires one. Looked in: ${findChromium().searched.join(', ')}. Set PRISM_CHROMIUM_PATH.`,
+    );
+  });
+});
 /**
  * Processes of a process group that are still running (POSIX). Zombies do not count: in
  * containers whose PID 1 does not reap orphans, exited renderers stay as zombies.
@@ -56,12 +66,24 @@ const PAGE = `<!doctype html>
   <button data-testid="off" disabled>Disabled</button>
   <button data-testid="cover" onclick="document.getElementById('overlay').style.display = 'block'">Show overlay</button>
   <p id="out" data-testid="out">Not paid</p>
-  <ul id="list"><li data-testid="row">Order 1</li></ul>
+  <input type="checkbox" data-testid="agree" aria-label="Agree">
+  <input data-testid="locked" readonly value="fixed" aria-label="Locked">
+  <ul id="list" data-testid="list"><li data-testid="row">Order 1</li></ul>
   <button data-testid="rename" onclick="document.querySelector('[data-testid=row]').textContent = 'Order 2'">Rename</button>
   <button data-testid="remove" onclick="document.querySelector('[data-testid=row]').remove()">Remove</button>
   <div id="overlay" data-testid="overlay"></div>
   <button class="far" data-testid="far">Far away</button>
 </body></html>`;
+
+/** A page that replaces itself with /landed shortly after loading. */
+const REDIRECTING = (afterMs: number) => `<!doctype html><title>Leaving</title>
+<button data-testid="leave">Leaving soon</button>
+<script>setTimeout(() => location.replace('/landed'), ${afterMs});</script>`;
+
+const PAGES: Record<string, string> = {
+  '/redirect': REDIRECTING(250),
+  '/landed': '<!doctype html><title>Landed</title><p data-testid="landed">Landed</p>',
+};
 
 describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', () => {
   let server: Server;
@@ -69,9 +91,9 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   let session: DriverSession;
 
   beforeAll(async () => {
-    server = createServer((_req, res) => {
+    server = createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(PAGE);
+      res.end(PAGES[req.url ?? '/'] ?? PAGE);
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
@@ -264,6 +286,66 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     await session.tap({ locator: { kind: 'testId', value: 'remove' } });
     const gone = await session.tap({ node: renamed.ref }).catch((e: unknown) => e);
     expect(isPrismError(gone, 'stale-node')).toBe(true);
+  });
+
+  it('refuses to type into a checkbox (final) and a read-only field (retryable)', async () => {
+    await fresh();
+    const agree = await ref('agree');
+    const checkbox = await session.type?.({ node: agree.ref }, 'x').catch((e: unknown) => e);
+    expect(checkbox).toMatchObject({ code: 'not-interactable', retryable: false });
+    expect((checkbox as Error).message).toContain('input[type=checkbox]');
+    const locked = await ref('locked');
+    const readonly = await session.type?.({ node: locked.ref }, 'x').catch((e: unknown) => e);
+    expect(readonly).toMatchObject({
+      code: 'not-interactable',
+      reason: 'disabled',
+      retryable: true,
+    });
+    expect((await ref('locked')).node.value).toBe('fixed');
+  });
+
+  it('finds below a scope with css, xpath and testId', async () => {
+    await fresh();
+    // Each find takes a snapshot, so take the scope ref right before each scoped find.
+    const below = async (
+      scopeTestId: string,
+      locator: Parameters<NonNullable<DriverSession['find']>>[0],
+    ) => session.find?.(locator, { scope: (await ref(scopeTestId)).ref });
+    const css = await below('list', { kind: 'css', selector: 'li' });
+    expect(css?.matches.map((m) => m.node.testId)).toEqual(['row']);
+    expect((await below('list', { kind: 'xpath', expr: './/li' }))?.total).toBe(1);
+    // An absolute path still only returns matches below the scope.
+    expect((await below('list', { kind: 'xpath', expr: '//button' }))?.total).toBe(0);
+    expect((await below('out', { kind: 'testId', value: 'row' }))?.total).toBe(0);
+    expect((await below('list', { kind: 'testId', value: 'row' }))?.total).toBe(1);
+  });
+
+  it('answers tree() and waitForIdle() for the new page when the page redirects itself', async () => {
+    await session.navigate?.(`${url}redirect`);
+    const snapshot = await session.tree({ settle: { maxWaitMs: 3_000, quietMs: 600 } });
+    expect(snapshot.root.name).toBe('Landed');
+    await session.navigate?.(`${url}redirect`);
+    await expect(session.waitForIdle?.({ maxWaitMs: 3_000, quietMs: 600 })).resolves.toMatchObject({
+      settled: true,
+    });
+    expect((await session.tree()).root.name).toBe('Landed');
+  });
+
+  it('reports a redirect during an action’s checks as retryable stale-node', async () => {
+    await session.navigate?.(`${url}redirect`);
+    const leave = await ref('leave');
+    const err = await session
+      .tap({ node: leave.ref }, { checks: { stableMs: 1_000 } })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'stale-node', retryable: true });
+  });
+
+  it('reports an unreachable server as app-not-running and a bad scheme as invalid-request', async () => {
+    const refused = await session.navigate?.('http://127.0.0.1:1/').catch((e: unknown) => e);
+    expect(refused).toMatchObject({ code: 'app-not-running' });
+    expect((refused as { details: { errorText: string } }).details.errorText).toMatch(/^net::ERR_/);
+    const invalid = await session.navigate?.('http://exa mple:abc/').catch((e: unknown) => e);
+    expect(invalid).toMatchObject({ code: 'invalid-request' });
   });
 
   it('settles before acting and reports the idle signal', async () => {

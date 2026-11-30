@@ -14,11 +14,14 @@ function setup() {
 }
 
 describe('PipeTransport', () => {
-  it('writes each message NUL-terminated', () => {
+  it('writes each message NUL-terminated, one write per message', () => {
     const { toBrowser, transport } = setup();
+    // Collect 'data' events: how many chunks one read() returns differs between Node versions.
+    const chunks: string[] = [];
+    toBrowser.on('data', (chunk: Buffer) => chunks.push(chunk.toString()));
     transport.send('{"id":1}');
     transport.send('{"id":2}');
-    expect(toBrowser.read()?.toString()).toBe('{"id":1}\0{"id":2}\0');
+    expect(chunks).toEqual(['{"id":1}\0', '{"id":2}\0']);
   });
 
   it('splits incoming data on NUL, across and within chunks', async () => {
@@ -51,8 +54,10 @@ describe('PipeTransport', () => {
 
   it('drops sends after close', () => {
     const { toBrowser, transport } = setup();
+    const chunks: string[] = [];
+    toBrowser.on('data', (chunk: Buffer) => chunks.push(chunk.toString()));
     transport.close();
     transport.send('{"id":1}');
-    expect(toBrowser.read()).toBeNull();
+    expect(chunks).toEqual([]);
   });
 });

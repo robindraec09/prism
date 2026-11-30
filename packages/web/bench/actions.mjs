@@ -54,6 +54,7 @@ try {
   await measure('tree()', () => session.tree());
   await measure('find(css)', () => session.find({ kind: 'css', selector: 'button' }));
   await measure('find(testId)', () => session.find({ kind: 'testId', value: 'go' }));
+  await measure('find(css, 200 matches)', () => session.find({ kind: 'css', selector: 'li' }));
   const found = await session.find({ kind: 'testId', value: 'go' });
   const ref = { snapshotId: found.snapshotId, nodeId: found.matches[0].node.id };
   const tapNode = await measure('tap(node) with all checks', () =>

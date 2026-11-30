@@ -9,12 +9,9 @@
 // captured styles, and review the snapshot test diff.
 import { readFileSync, writeFileSync } from 'node:fs';
 
-import {
-  CdpConnection,
-  SNAPSHOT_STYLES,
-  findChromium,
-  launchBrowserProcess,
-} from '../dist/index.js';
+import { CdpConnection } from '../dist/cdp/connection.js';
+import { findChromium, launchBrowserProcess } from '../dist/launcher.js';
+import { SNAPSHOT_STYLES } from '../dist/tree.js';
 
 const here = new URL('.', import.meta.url);
 const html = readFileSync(new URL('fixture-page.html', here), 'utf8');

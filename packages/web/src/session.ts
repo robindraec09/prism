@@ -32,9 +32,9 @@ import {
 } from '@prismtest/core';
 
 import { CallGate } from './call-gate.js';
-import type { CdpConnection } from './cdp/connection.js';
+import { CdpError, type CdpConnection } from './cdp/connection.js';
 import {
-  browserQueryExpression,
+  BROWSER_QUERY_SOURCE,
   buildMatch,
   locatorStrategy,
   matchTestId,
@@ -53,7 +53,9 @@ import {
   SNAPSHOT_STYLES,
   buildSnapshot,
   fingerprintOf,
+  implicitRole,
   isNameFromContent,
+  mapAxRole,
   type BuiltSnapshot,
   type CdpAxNode,
   type CdpCaptureSnapshot,
@@ -85,6 +87,52 @@ const ACTIONABLE_ROLES: ReadonlySet<string> = new Set([
 
 /** Roles that are retargeted to their nearest actionable ancestor (protocol.md §9.2). */
 const RETARGETED_ROLES: ReadonlySet<string> = new Set(['text', 'image', 'generic', 'heading']);
+
+/** CDP messages meaning the page's JavaScript context went away (navigation, reload, close). */
+const CONTEXT_LOST_MESSAGES = [
+  'Inspected target navigated or closed',
+  'Execution context was destroyed',
+  'Cannot find context with specified id',
+];
+
+/**
+ * Tells whether a CDP failure means the page navigated (or reloaded) under a running command.
+ *
+ * @param err - What a CDP command rejected with.
+ * @returns `true` for the "context destroyed" family of errors.
+ *
+ * @example
+ * ```ts
+ * isContextLost(new CdpError('Runtime.evaluate', -32000, 'Execution context was destroyed.')); // true
+ * ```
+ */
+export function isContextLost(err: unknown): boolean {
+  return err instanceof CdpError && CONTEXT_LOST_MESSAGES.some((text) => err.detail.includes(text));
+}
+
+/** Roles the snapshot derives from context (protocol.md §2.3); the AX tree reports the base. */
+function rolesMatch(expected: string, actual: string): boolean {
+  return (
+    expected === actual ||
+    (expected === 'listitem' && actual === 'generic') ||
+    (expected === 'tab' && actual === 'button')
+  );
+}
+
+/** True when `entry` is a descendant (not the node itself) of the node `ancestorId`. */
+function isBelow(built: BuiltSnapshot, entry: NodeEntry, ancestorId: string): boolean {
+  for (let id = entry.parentId; id !== undefined; id = built.entries.get(id)?.parentId) {
+    if (id === ancestorId) return true;
+  }
+  return false;
+}
+
+/** `Page.navigate` error texts that mean the URL itself is wrong, not the network. */
+const BAD_URL_ERRORS = [
+  'net::ERR_INVALID_URL',
+  'net::ERR_UNKNOWN_URL_SCHEME',
+  'net::ERR_DISALLOWED_URL_SCHEME',
+];
 
 /** Capabilities of a Chromium session (protocol.md §5.4). */
 export const CHROMIUM_CAPABILITIES: readonly Capability[] = [
@@ -119,7 +167,7 @@ const NAMED_KEYS: Readonly<Record<string, KeyDefinition>> = {
  *
  * @example
  * ```ts
- * import { keyForChar } from '@prismtest/web';
+ * import { keyForChar } from './session.js'; // internal module
  *
  * keyForChar('a'); // { key: 'a', code: 'KeyA', keyCode: 65, text: 'a' }
  * ```
@@ -165,7 +213,13 @@ interface Inspection {
   readonly obscured?: boolean;
   readonly obscuredBy?: string | null;
   readonly stable?: boolean;
-  readonly fingerprint?: { nativeType: string; testId: string | null; text: string | null };
+  readonly fingerprint?: {
+    nativeType: string;
+    testId: string | null;
+    text: string | null;
+    /** Attributes the implicit role depends on, for nodes hidden from the AX tree. */
+    roleAttrs?: [string, string][];
+  };
 }
 
 interface ResolvedTarget {
@@ -270,22 +324,27 @@ export class ChromiumSession implements DriverSession {
     this.gate.run('tree.get', options, TIMEOUTS.call, async (signal) => {
       const rootBackendNodeId =
         options?.root === undefined ? undefined : this.lookup(options.root).entry.backendNodeId;
-      const built = await this.capture(signal, {
-        ...(options?.settle === undefined ? {} : { settle: options.settle }),
-        ...(options?.maxDepth === undefined ? {} : { maxDepth: options.maxDepth }),
-        ...(options?.maxNodes === undefined ? {} : { maxNodes: options.maxNodes }),
-        ...(options?.filter?.visibleOnly === undefined
-          ? {}
-          : { visibleOnly: options.filter.visibleOnly }),
-        ...(options?.include?.raw === undefined ? {} : { includeRaw: options.include.raw }),
-        ...(rootBackendNodeId === undefined ? {} : { rootBackendNodeId }),
-      });
+      const built = await this.untilDocumentStable(signal, () =>
+        this.capture(signal, {
+          ...(options?.settle === undefined ? {} : { settle: options.settle }),
+          ...(options?.maxDepth === undefined ? {} : { maxDepth: options.maxDepth }),
+          ...(options?.maxNodes === undefined ? {} : { maxNodes: options.maxNodes }),
+          ...(options?.filter?.visibleOnly === undefined
+            ? {}
+            : { visibleOnly: options.filter.visibleOnly }),
+          ...(options?.include?.raw === undefined ? {} : { includeRaw: options.include.raw }),
+          ...(rootBackendNodeId === undefined ? {} : { rootBackendNodeId }),
+        }),
+      );
       return built.snapshot;
     });
 
   readonly find = (locator: ResolvedLocator, options?: FindOptions): Promise<FindResult> =>
     this.gate.run('element.find', options, TIMEOUTS.call, async (signal) => {
-      const { built, candidates } = await this.resolveLocator(locator, signal, options);
+      const { built, candidates } = await this.resolveLocator(locator, signal, {
+        ...(options?.settle === undefined ? {} : { settle: options.settle }),
+        ...(options?.scope === undefined ? {} : { scope: options.scope }),
+      });
       return toFindResult(built, candidates, locator, options ?? {});
     });
 
@@ -321,20 +380,39 @@ export class ChromiumSession implements DriverSession {
           );
           objectId = this.lastTarget?.objectId;
         }
-        const prepared = await this.callOn<{ editable: boolean; selected: boolean }>(
-          objectId,
-          PREPARE_TYPING_SOURCE,
-          [mode],
-          signal,
-        );
-        if (!prepared.editable) {
+        let prepared: {
+          status: 'ok' | 'readonly' | 'not-editable';
+          selected: boolean;
+          what?: string;
+        };
+        try {
+          prepared = await this.callOn(objectId, PREPARE_TYPING_SOURCE, [mode], signal);
+        } catch (err) {
+          if (!isContextLost(err)) throw err;
+          throw new PrismError({
+            code: 'stale-node',
+            message: 'The page navigated before typing could start. Find the field again.',
+            cause: err,
+          });
+        }
+        if (prepared.status === 'readonly') {
           throw new PrismError({
             code: 'not-interactable',
             reason: 'disabled',
+            message: `The text field (${prepared.what ?? 'element'}) is disabled or read-only. Wait for it to become editable, or check the test data.`,
+          });
+        }
+        if (prepared.status !== 'ok') {
+          // Interim code: the protocol has no `not-editable` reason yet. Not retryable,
+          // because waiting does not turn a checkbox into a text field.
+          throw new PrismError({
+            code: 'not-interactable',
+            retryable: false,
             message:
               target === undefined
-                ? 'Typing needs a focused text field, but the focused element is not editable. Tap the field first, or pass it as the target.'
-                : 'The target is not an editable text field (or it is read-only), so typing would go nowhere. Target the input, textarea or contenteditable element.',
+                ? `Typing needs a focused text field, but the focused element (${prepared.what ?? 'none'}) is not one. Tap the field first, or pass it as the target.`
+                : `The target (${prepared.what ?? 'element'}) is not a text field, so typing would go nowhere. Target an input, textarea or contenteditable element.`,
+            details: { notEditable: prepared.what ?? null },
           });
         }
         if (mode === 'replace' && prepared.selected) {
@@ -376,16 +454,32 @@ export class ChromiumSession implements DriverSession {
         onLoad?.();
       });
       try {
-        const result = await this.send<{ loaderId?: string; errorText?: string }>(
-          'Page.navigate',
-          { url },
-          signal,
-        );
-        if (result.errorText !== undefined && result.errorText !== '') {
+        let result: { loaderId?: string; errorText?: string };
+        try {
+          result = await this.send('Page.navigate', { url }, signal);
+        } catch (err) {
+          if (err instanceof CdpError && /invalid URL/i.test(err.detail)) {
+            throw new PrismError({
+              code: 'invalid-request',
+              message: `Cannot open ${JSON.stringify(url)}: it is not a valid URL.`,
+              details: { url, errorText: err.detail },
+              cause: err,
+            });
+          }
+          throw err;
+        }
+        const errorText = result.errorText;
+        if (errorText !== undefined && errorText !== '') {
+          // Interim codes until the protocol has `navigation-failed`: a malformed URL or
+          // unsupported scheme is the caller's mistake; anything else (DNS, refused, TLS) means
+          // the site under test is not reachable.
+          const badUrl = BAD_URL_ERRORS.some((text) => errorText.startsWith(text));
           throw new PrismError({
-            code: 'invalid-request',
-            message: `Could not open ${url}: ${result.errorText}. Check the URL and that the server is running.`,
-            details: { url, errorText: result.errorText },
+            code: badUrl ? 'invalid-request' : 'app-not-running',
+            message: badUrl
+              ? `Cannot open ${JSON.stringify(url)}: ${errorText}. Check the URL and its scheme.`
+              : `Could not load ${url}: ${errorText}. Check that the server is running and reachable.`,
+            details: { url, errorText },
           });
         }
         const loaderId = result.loaderId;
@@ -430,7 +524,9 @@ export class ChromiumSession implements DriverSession {
           scale: 1,
         };
       }
-      const viewport = await this.evaluate<{ scale: number }>(VIEWPORT_SOURCE, signal);
+      const viewport = await this.untilDocumentStable(signal, () =>
+        this.evaluate<{ scale: number }>(VIEWPORT_SOURCE, signal),
+      );
       const { data } = await this.send<{ data: string }>('Page.captureScreenshot', params, signal);
       const bytes = new Uint8Array(Buffer.from(data, 'base64'));
       const size = imageSize(bytes) ?? { width: 0, height: 0 };
@@ -448,12 +544,14 @@ export class ChromiumSession implements DriverSession {
 
   readonly waitForIdle = (options: WaitForIdleOptions): Promise<Idle> =>
     this.gate.run('idle.wait', options, options.maxWaitMs + TIMEOUTS.call, (signal) =>
-      this.settle(
-        {
-          maxWaitMs: options.maxWaitMs,
-          ...(options.quietMs === undefined ? {} : { quietMs: options.quietMs }),
-        },
-        signal,
+      this.untilDocumentStable(signal, () =>
+        this.settle(
+          {
+            maxWaitMs: options.maxWaitMs,
+            ...(options.quietMs === undefined ? {} : { quietMs: options.quietMs }),
+          },
+          signal,
+        ),
       ),
     );
 
@@ -472,6 +570,21 @@ export class ChromiumSession implements DriverSession {
 
   /** The element objects of the last resolved action target (for typing after the tap). */
   private lastTarget: { objectId: string } | undefined;
+
+  /**
+   * Runs a stateless step again when the page navigates under it (the old document's context
+   * is destroyed), so tree/find/idle answer for the new document. Bounded by the call's budget.
+   */
+  private async untilDocumentStable<T>(signal: AbortSignal, step: () => Promise<T>): Promise<T> {
+    for (;;) {
+      try {
+        return await step();
+      } catch (err) {
+        if (!isContextLost(err) || signal.aborted) throw err;
+        this.releaseObjects();
+      }
+    }
+  }
 
   private send<T>(method: string, params: object, signal: AbortSignal): Promise<T> {
     return this.cdp.send<T>(method, params, { sessionId: this.sessionId, signal });
@@ -634,26 +747,82 @@ export class ChromiumSession implements DriverSession {
   private async resolveLocator(
     locator: ResolvedLocator,
     signal: AbortSignal,
-    options?: { settle?: Settle },
+    options: { settle?: Settle; scope?: NodeRef } = {},
   ): Promise<{ built: BuiltSnapshot; candidates: NodeEntry[] }> {
     const strategy = locatorStrategy(locator);
     if (strategy === 'core') throw unsupportedLocator(locator.kind);
-    const built = await this.capture(
-      signal,
-      options?.settle === undefined ? {} : { settle: options.settle },
-    );
-    if (locator.kind === 'testId') return { built, candidates: matchTestId(built, locator.value) };
-    if (locator.kind !== 'css' && locator.kind !== 'xpath') throw unsupportedLocator(locator.kind);
+    // The scope ref may come from an older snapshot; it is followed by backend node ID.
+    const scope = options.scope === undefined ? undefined : this.lookup(options.scope).entry;
+    return this.untilDocumentStable(signal, async () => {
+      const built = await this.capture(
+        signal,
+        options.settle === undefined ? {} : { settle: options.settle },
+      );
+      let scopeEntry: NodeEntry | undefined;
+      if (scope !== undefined) {
+        scopeEntry = [...built.entries.values()].find(
+          (entry) => entry.backendNodeId === scope.backendNodeId,
+        );
+        if (scopeEntry === undefined) {
+          throw new PrismError({
+            code: 'stale-node',
+            message: `The find scope, ${describe(scope)}, is no longer in the page. Find the scope again.`,
+            details: { param: 'scope', expected: fingerprintOf(scope.node), actual: null },
+          });
+        }
+      }
+      let candidates: NodeEntry[];
+      if (locator.kind === 'testId') {
+        candidates = matchTestId(built, locator.value);
+      } else if (locator.kind === 'css' || locator.kind === 'xpath') {
+        candidates = await this.queryInBrowser(locator, built, scopeEntry, signal);
+      } else {
+        throw unsupportedLocator(locator.kind);
+      }
+      if (scopeEntry !== undefined) {
+        const scopeId = scopeEntry.node.id;
+        candidates = candidates.filter((entry) => isBelow(built, entry, scopeId));
+      }
+      return { built, candidates };
+    });
+  }
 
+  /**
+   * Evaluates a `css` or `xpath` locator in the page, on the scope element or the document,
+   * and maps the elements to snapshot entries in document order.
+   */
+  private async queryInBrowser(
+    locator: Extract<ResolvedLocator, { kind: 'css' | 'xpath' }>,
+    built: BuiltSnapshot,
+    scope: NodeEntry | undefined,
+    signal: AbortSignal,
+  ): Promise<NodeEntry[]> {
+    if (locator.kind === 'css') return this.queryCss(locator, built, scope, signal);
     const byBackend = new Map<number, NodeEntry>();
     for (const entry of built.entries.values()) byBackend.set(entry.backendNodeId, entry);
     try {
+      let contextId: string | undefined;
+      if (scope === undefined) {
+        const doc = await this.send<{ result: { objectId?: string } }>(
+          'Runtime.evaluate',
+          { expression: 'document', objectGroup: 'prism' },
+          signal,
+        );
+        contextId = doc.result.objectId;
+      } else {
+        contextId = await this.resolveObject(scope.backendNodeId, scope, signal);
+      }
       const evaluated = await this.send<{
         result: { objectId?: string };
         exceptionDetails?: { exception?: { description?: string }; text?: string };
       }>(
-        'Runtime.evaluate',
-        { expression: browserQueryExpression(locator), objectGroup: 'prism' },
+        'Runtime.callFunctionOn',
+        {
+          objectId: contextId,
+          functionDeclaration: BROWSER_QUERY_SOURCE,
+          arguments: [{ value: 'xpath' }, { value: locator.expr }],
+          objectGroup: 'prism',
+        },
         signal,
       );
       if (evaluated.exceptionDetails !== undefined || evaluated.result.objectId === undefined) {
@@ -677,6 +846,7 @@ export class ChromiumSession implements DriverSession {
       const elements = properties.result.filter(
         (p) => /^\d+$/.test(p.name) && p.value?.objectId !== undefined,
       );
+      // Sent together: the browser answers them back to back, so N matches cost one round trip.
       const described = await Promise.all(
         elements.map((p) =>
           this.send<{ node: { backendNodeId: number } }>(
@@ -686,21 +856,77 @@ export class ChromiumSession implements DriverSession {
           ),
         ),
       );
-      const candidates: NodeEntry[] = [];
-      const seen = new Set<NodeEntry>();
+      const candidates = new Set<NodeEntry>();
       for (const { node } of described) {
         const entry = byBackend.get(node.backendNodeId);
-        if (entry !== undefined && !seen.has(entry)) {
-          seen.add(entry);
-          candidates.push(entry);
-        }
+        if (entry !== undefined) candidates.add(entry);
       }
       const order = (entry: NodeEntry): number => Number(entry.node.id.slice(1));
-      candidates.sort((a, b) => order(a) - order(b));
-      return { built, candidates };
+      return [...candidates].sort((a, b) => order(a) - order(b));
     } finally {
       this.releaseObjects();
     }
+  }
+
+  /**
+   * CSS through the DOM domain in three CDP commands whatever the number of matches: the
+   * snapshot's backend node IDs are pushed to the frontend in one call, so the node IDs
+   * `DOM.querySelectorAll` returns map straight back to snapshot entries (no per-match
+   * `DOM.describeNode`).
+   */
+  private async queryCss(
+    locator: Extract<ResolvedLocator, { kind: 'css' }>,
+    built: BuiltSnapshot,
+    scope: NodeEntry | undefined,
+    signal: AbortSignal,
+  ): Promise<NodeEntry[]> {
+    const entries = [...built.entries.values()];
+    // Sent together; the browser handles them in order, so the document is tracked first.
+    const [doc, pushed] = await Promise.all([
+      this.send<{ root: { nodeId: number } }>('DOM.getDocument', { depth: 0 }, signal),
+      this.send<{ nodeIds: number[] }>(
+        'DOM.pushNodesByBackendIdsToFrontend',
+        { backendNodeIds: entries.map((entry) => entry.backendNodeId) },
+        signal,
+      ),
+    ]);
+    const byNodeId = new Map<number, NodeEntry>();
+    pushed.nodeIds.forEach((nodeId, index) => {
+      const entry = entries[index];
+      if (nodeId !== 0 && entry !== undefined) byNodeId.set(nodeId, entry);
+    });
+    const scopeNodeId =
+      scope === undefined ? doc.root.nodeId : pushed.nodeIds[entries.indexOf(scope)];
+    if (scopeNodeId === undefined || scopeNodeId === 0) {
+      throw new PrismError({
+        code: 'stale-node',
+        message: 'The find scope is no longer in the page. Find the scope again.',
+        details: { param: 'scope' },
+      });
+    }
+    let hits: number[];
+    try {
+      ({ nodeIds: hits } = await this.send<{ nodeIds: number[] }>(
+        'DOM.querySelectorAll',
+        { nodeId: scopeNodeId, selector: locator.selector },
+        signal,
+      ));
+    } catch (err) {
+      if (signal.aborted || !(err instanceof CdpError) || isContextLost(err)) throw err;
+      throw new PrismError({
+        code: 'invalid-request',
+        message: `The css locator ${JSON.stringify(locator.selector)} is not a valid selector (${err.detail}).`,
+        details: { locator },
+        cause: err,
+      });
+    }
+    const candidates = new Set<NodeEntry>();
+    for (const nodeId of hits) {
+      const entry = byNodeId.get(nodeId);
+      if (entry !== undefined) candidates.add(entry);
+    }
+    const order = (entry: NodeEntry): number => Number(entry.node.id.slice(1));
+    return [...candidates].sort((a, b) => order(a) - order(b));
   }
 
   private async resolveTarget(
@@ -784,6 +1010,26 @@ export class ChromiumSession implements DriverSession {
     options: ActionOptions | undefined,
     signal: AbortSignal,
   ): Promise<ActionResult> {
+    try {
+      return await this.clickOnce(target, options, signal);
+    } catch (err) {
+      if (!isContextLost(err)) throw err;
+      // The page navigated mid-action, so the element belongs to a document that is gone.
+      // Retryable: core re-resolves on the new document.
+      throw new PrismError({
+        code: isLocatorTarget(target) ? 'stale-snapshot' : 'stale-node',
+        message:
+          'The page navigated while the action was being checked, so its target is gone. Find the element again on the new page.',
+        cause: err,
+      });
+    }
+  }
+
+  private async clickOnce(
+    target: Target,
+    options: ActionOptions | undefined,
+    signal: AbortSignal,
+  ): Promise<ActionResult> {
     const started = performance.now();
     const checks: Checks = options?.checks ?? {};
     if (checks.within !== undefined) {
@@ -796,8 +1042,11 @@ export class ChromiumSession implements DriverSession {
     }
 
     if (!isNodeTarget(target) && !isLocatorTarget(target)) {
+      const settle = options?.settle;
       const idle =
-        options?.settle === undefined ? undefined : await this.settle(options.settle, signal);
+        settle === undefined
+          ? undefined
+          : await this.untilDocumentStable(signal, () => this.settle(settle, signal));
       await this.mouseClick(target.point, signal);
       return {
         at: target.point,
@@ -812,7 +1061,13 @@ export class ChromiumSession implements DriverSession {
         ? await this.settle(options.settle, signal)
         : undefined;
     const resolved = await this.resolveTarget(target, signal, options?.settle);
-    const settled = idle ?? resolved.built.snapshot.idle;
+    // Only this call's own settle may waive the stability sample, and only it is reported. A
+    // node target's snapshot may be old; a locator target's snapshot was settled by this call.
+    const settled = isNodeTarget(target)
+      ? idle
+      : options?.settle === undefined
+        ? undefined
+        : resolved.built.snapshot.idle;
     const checked = resolved.actedOn ?? resolved.entry;
 
     const originalId = await this.resolveObject(
@@ -826,7 +1081,7 @@ export class ChromiumSession implements DriverSession {
         : await this.resolveObject(checked.backendNodeId, checked, signal);
     const stableMs = settled?.settled === true ? 0 : (checks.stableMs ?? 0);
 
-    const [inspection, axName] = await Promise.all([
+    const [inspection, ax] = await Promise.all([
       this.callOn<Inspection>(
         checkedId,
         INSPECT_SOURCE,
@@ -841,7 +1096,7 @@ export class ChromiumSession implements DriverSession {
         ],
         signal,
       ),
-      this.accessibleName(resolved.entry.backendNodeId, signal),
+      this.axFacts(resolved.entry.backendNodeId, signal),
     ]);
     this.lastTarget = { objectId: checkedId };
 
@@ -853,8 +1108,16 @@ export class ChromiumSession implements DriverSession {
         details: { expected, actual: null },
       });
     }
-    const actual = { role: expected.role, ...inspection.fingerprint, name: axName };
+    const facts = inspection.fingerprint ?? { nativeType: '', testId: null, text: null };
+    const actual = {
+      role: ax.role ?? implicitRole(facts.nativeType, new Map(facts.roleAttrs ?? [])),
+      nativeType: facts.nativeType,
+      testId: facts.testId,
+      text: facts.text,
+      name: ax.name,
+    };
     if (
+      !rolesMatch(expected.role, actual.role) ||
       actual.nativeType !== expected.nativeType ||
       actual.testId !== expected.testId ||
       actual.text !== expected.text ||
@@ -922,15 +1185,27 @@ export class ChromiumSession implements DriverSession {
     return undefined;
   }
 
-  private async accessibleName(backendNodeId: number, signal: AbortSignal): Promise<string | null> {
+  /**
+   * Role and accessible name of one node, computed like the snapshot does. `role` is undefined
+   * for nodes hidden from the AX tree, whose role comes from their tag instead.
+   */
+  private async axFacts(
+    backendNodeId: number,
+    signal: AbortSignal,
+  ): Promise<{ role: string | undefined; name: string | null }> {
     const { nodes } = await this.send<{ nodes: CdpAxNode[] }>(
       'Accessibility.getPartialAXTree',
       { backendNodeId, fetchRelatives: false },
       signal,
     );
     const node = nodes.find((n) => n.backendDOMNodeId === backendNodeId) ?? nodes[0];
-    if (node === undefined || node.ignored) return null;
-    return normaliseText(String(node.name?.value ?? ''));
+    if (node === undefined || node.ignored || node.role?.value === undefined) {
+      return { role: undefined, name: null };
+    }
+    return {
+      role: mapAxRole(String(node.role.value)),
+      name: normaliseText(String(node.name?.value ?? '')),
+    };
   }
 
   private async mouseClick(point: Point, signal: AbortSignal): Promise<void> {

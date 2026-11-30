@@ -121,6 +121,11 @@ export const chromium: Driver<ChromiumLaunchOptions> = createChromiumDriver();
 async function launchChromium(
   options: DriverLaunchOptions & ChromiumLaunchOptions,
 ): Promise<DriverSession> {
+  // A function, so TypeScript does not narrow `aborted` for the rest of the launch.
+  const callerAborted = (): boolean => options.signal?.aborted === true;
+  if (callerAborted()) {
+    throw new PrismError({ code: 'cancelled', message: 'launch was cancelled before it started.' });
+  }
   if (options.app !== undefined) {
     throw new PrismError({
       code: 'invalid-request',
@@ -134,7 +139,7 @@ async function launchChromium(
     throw new PrismError({
       code: 'unsupported',
       message: `No Chrome, Chromium or Edge was found. Install one, or set ${CHROMIUM_PATH_ENV} (or the executablePath option) to the browser executable. Looked in: ${discovery.searched.join(', ')}`,
-      details: { searched: discovery.searched },
+      details: { feature: 'browser', searched: discovery.searched },
     });
   }
   const headless = options.headless ?? true;
@@ -168,7 +173,8 @@ async function launchChromium(
     timeoutMs,
   );
   const onCallerAbort = (): void => controller.abort(new Error('cancelled'));
-  options.signal?.addEventListener('abort', onCallerAbort, { once: true });
+  if (callerAborted()) onCallerAbort();
+  else options.signal?.addEventListener('abort', onCallerAbort, { once: true });
   const { signal } = controller;
 
   try {
@@ -255,7 +261,7 @@ async function launchChromium(
     await browser.kill(0);
     if (isPrismError(err)) throw err;
     const reason = signal.aborted ? (signal.reason as Error).message : (err as Error).message;
-    const cancelled = options.signal?.aborted === true;
+    const cancelled = callerAborted();
     throw new PrismError({
       code: cancelled ? 'cancelled' : signal.aborted ? 'timeout' : 'app-not-running',
       message: `The browser at ${discovery.path} started but its DevTools connection failed (${reason}).${browser.stderrTail() === '' ? '' : ` Browser output:\n${browser.stderrTail()}`}`,

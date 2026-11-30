@@ -68,7 +68,9 @@ export class FakeTransport implements CdpTransport {
   }
 
   async answer(command: SentCommand): Promise<void> {
-    await Promise.resolve();
+    // Answer on a later turn of the event loop, like a real pipe, so timers can fire between
+    // commands (a test that retries forever still times out).
+    await new Promise((resolve) => setImmediate(resolve));
     if (this.closed) return;
     const handler = this.handlers[command.method];
     try {

@@ -13,7 +13,7 @@ import { CdpError } from './cdp/connection.js';
  *
  * @example
  * ```ts
- * import { toPrismError } from '@prismtest/web';
+ * import { toPrismError } from './call-gate.js'; // internal module
  *
  * toPrismError(new Error('boom'), 'tree.get').code; // 'internal'
  * ```
@@ -43,11 +43,15 @@ export function toPrismError(err: unknown, cmd: string): PrismError {
  *
  * A call waits for the one before it, and the wait counts against its own budget. Each call
  * gets an `AbortSignal` that fires on timeout, on the caller's signal and on close; pass it to
- * every CDP command so nothing keeps running after the call has failed.
+ * every CDP command so no new command is sent after the call has failed.
+ *
+ * Aborting stops waiting, not the page: script already running inside the page (a settle
+ * wait, a stability sample, an input event being handled) runs to completion after a timeout
+ * or cancellation. The next call on the session still waits for nothing but its own work.
  *
  * @example
  * ```ts
- * import { CallGate } from '@prismtest/web';
+ * import { CallGate } from './call-gate.js'; // internal module
  *
  * const gate = new CallGate();
  * const title = await gate.run('tree.get', { timeoutMs: 1_000 }, 10_000, async (signal) => 'ok');

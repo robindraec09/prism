@@ -26,7 +26,7 @@ import type { BuiltSnapshot, NodeEntry } from './tree.js';
  *
  * @example
  * ```ts
- * import { locatorStrategy } from '@prismtest/web';
+ * import { locatorStrategy } from './find.js'; // internal module
  *
  * locatorStrategy({ kind: 'css', selector: 'button' }); // 'browser'
  * locatorStrategy({ kind: 'role', role: 'button' }); // 'core'
@@ -62,32 +62,19 @@ export function unsupportedLocator(kind: string): PrismError {
 }
 
 /**
- * JavaScript expression that evaluates a `css` or `xpath` locator in the page and returns an
- * array of matching elements in document order.
- *
- * @param locator - A `css` or `xpath` locator.
- * @returns The expression for `Runtime.evaluate`.
- *
- * @example
- * ```ts
- * import { browserQueryExpression } from '@prismtest/web';
- *
- * browserQueryExpression({ kind: 'css', selector: 'button.primary' });
- * ```
+ * Page function that evaluates a `css` or `xpath` locator with `this` as the context: the
+ * document, or the scope element of a scoped find. Called with `Runtime.callFunctionOn` and
+ * arguments `(kind, query)`; returns the matching elements in document order. XPath results
+ * outside the scope (an absolute `//…` path) are dropped by the driver afterwards.
  */
-export function browserQueryExpression(
-  locator: Extract<ResolvedLocator, { kind: 'css' | 'xpath' }>,
-): string {
-  if (locator.kind === 'css') {
-    return `Array.from(document.querySelectorAll(${JSON.stringify(locator.selector)}))`;
-  }
-  return `(() => {
-    const r = document.evaluate(${JSON.stringify(locator.expr)}, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
-    const out = [];
-    for (let i = 0; i < r.snapshotLength; i++) out.push(r.snapshotItem(i));
-    return out;
-  })()`;
-}
+export const BROWSER_QUERY_SOURCE = String.raw`function (kind, query) {
+  if (kind === 'css') return Array.from(this.querySelectorAll(query));
+  const doc = this.ownerDocument || this;
+  const result = doc.evaluate(query, this, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+  const out = [];
+  for (let i = 0; i < result.snapshotLength; i++) out.push(result.snapshotItem(i));
+  return out;
+}`;
 
 function passesFilter(node: UiNode, filter: LocatorFilter | undefined): boolean {
   if (filter === undefined) return true;
@@ -157,7 +144,7 @@ export function buildMatch(
  *
  * @example
  * ```ts
- * import { toFindResult, type BuiltSnapshot } from '@prismtest/web';
+ * import { toFindResult, type BuiltSnapshot } from './find.js'; // internal module
  *
  * declare const built: BuiltSnapshot;
  * const all = [...built.entries.values()].filter((e) => e.node.role === 'button');

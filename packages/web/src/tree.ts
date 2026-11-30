@@ -147,7 +147,7 @@ const MAPPED_ROLES: Readonly<Record<string, KnownRole>> = {
  *
  * @example
  * ```ts
- * import { mapAxRole } from '@prismtest/web';
+ * import { mapAxRole } from './tree.js'; // internal module
  *
  * mapAxRole('alertdialog'); // 'dialog'
  * mapAxRole('paragraph'); // 'generic'
@@ -174,8 +174,18 @@ const INPUT_TYPE_ROLES: Readonly<Record<string, KnownRole>> = {
 /**
  * The role of an element with no usable accessibility node (hidden from assistive technology,
  * or not rendered): its explicit `role` attribute, else the element's implicit ARIA role.
+ * Also used to recompute the role of such a node when checking it for staleness.
+ *
+ * @param tag - Lower-case tag name.
+ * @param attrs - Lower-case attribute names to values (`role`, `type`, `href`, `multiple`, `size`).
+ * @returns A protocol role.
+ *
+ * @example
+ * ```ts
+ * implicitRole('input', new Map([['type', 'checkbox']])); // 'checkbox'
+ * ```
  */
-function implicitRole(tag: string, attrs: ReadonlyMap<string, string>): KnownRole {
+export function implicitRole(tag: string, attrs: ReadonlyMap<string, string>): KnownRole {
   const explicit = attrs.get('role')?.trim().split(/\s+/)[0];
   if (explicit !== undefined && explicit !== '') {
     const mapped = mapAxRole(explicit);
@@ -302,7 +312,7 @@ const NODE_FRAGMENT = 11;
  *
  * @example
  * ```ts
- * import type { Viewport } from '@prismtest/web';
+ * import type { Viewport } from './tree.js'; // internal module
  *
  * const vp: Viewport = { width: 1280, height: 720, clientWidth: 1265, clientHeight: 720, scale: 1 };
  * ```
@@ -323,7 +333,7 @@ export interface Viewport {
  *
  * @example
  * ```ts
- * import type { BuildSnapshotInput } from '@prismtest/web';
+ * import type { BuildSnapshotInput } from './tree.js'; // internal module
  *
  * declare const input: BuildSnapshotInput;
  * input.context; // 'web:9A3F…'
@@ -353,7 +363,7 @@ export interface BuildSnapshotInput {
  *
  * @example
  * ```ts
- * import type { NodeEntry } from '@prismtest/web';
+ * import type { NodeEntry } from './tree.js'; // internal module
  *
  * const isTop = (e: NodeEntry) => e.parentId === undefined;
  * ```
@@ -372,7 +382,7 @@ export interface NodeEntry {
  *
  * @example
  * ```ts
- * import type { BuiltSnapshot } from '@prismtest/web';
+ * import type { BuiltSnapshot } from './tree.js'; // internal module
  *
  * const nodeOf = (b: BuiltSnapshot, id: string) => b.entries.get(id)?.node;
  * ```
@@ -426,7 +436,7 @@ function rectOf(values: readonly number[] | undefined): Rect | undefined {
  *
  * @example
  * ```ts
- * import { buildSnapshot, type BuildSnapshotInput } from '@prismtest/web';
+ * import { buildSnapshot, type BuildSnapshotInput } from './tree.js'; // internal module
  *
  * declare const input: BuildSnapshotInput;
  * const { snapshot, entries } = buildSnapshot(input);
@@ -759,7 +769,7 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
  *
  * @example
  * ```ts
- * import { fingerprintOf } from '@prismtest/web';
+ * import { fingerprintOf } from './tree.js'; // internal module
  *
  * declare const node: import('@prismtest/core').UiNode;
  * fingerprintOf(node).nativeType; // 'button'

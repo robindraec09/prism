@@ -1,13 +1,23 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { accessSync, constants, rmSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join, posix } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 
 import { PipeTransport } from './cdp/transport.js';
 
-/** Environment variable naming the Chromium-family executable to launch. */
+/**
+ * Environment variable naming the Chromium-family executable to launch; used when the
+ * `executablePath` launch option is not given.
+ *
+ * @example
+ * ```ts
+ * import { CHROMIUM_PATH_ENV } from '@prismtest/web';
+ *
+ * process.env[CHROMIUM_PATH_ENV] = '/opt/chromium/chrome';
+ * ```
+ */
 export const CHROMIUM_PATH_ENV = 'PRISM_CHROMIUM_PATH';
 
 /**
@@ -76,7 +86,7 @@ const LINUX_NAMES = [
  *
  * @example
  * ```ts
- * import { chromiumCandidates } from '@prismtest/web';
+ * import { chromiumCandidates } from './launcher.js'; // internal module
  *
  * chromiumCandidates('darwin', {}, '/Users/ada')[0];
  * // '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -110,9 +120,10 @@ export function chromiumCandidates(
     ];
     return relative.flatMap((rel) => roots.map((root) => `${root}\\${rel}`));
   }
-  const pathDirs = (env['PATH'] ?? '').split(delimiter).filter((dir) => dir !== '');
+  // POSIX rules whatever the host is, so the Linux list is the same when computed elsewhere.
+  const pathDirs = (env['PATH'] ?? '').split(posix.delimiter).filter((dir) => dir !== '');
   const fixed = ['/opt/google/chrome/chrome', '/snap/bin/chromium'];
-  const fromPath = LINUX_NAMES.flatMap((name) => pathDirs.map((dir) => join(dir, name)));
+  const fromPath = LINUX_NAMES.flatMap((name) => pathDirs.map((dir) => posix.join(dir, name)));
   return [...new Set([...fromPath, ...fixed])];
 }
 
@@ -163,7 +174,7 @@ export function findChromium(
  *
  * @example
  * ```ts
- * import type { ChromiumArgsOptions } from '@prismtest/web';
+ * import type { ChromiumArgsOptions } from './launcher.js'; // internal module
  *
  * const opts: ChromiumArgsOptions = { userDataDir: '/tmp/prism-1', headless: true, noSandbox: false };
  * ```
@@ -189,7 +200,7 @@ export interface ChromiumArgsOptions {
  *
  * @example
  * ```ts
- * import { chromiumArgs } from '@prismtest/web';
+ * import { chromiumArgs } from './launcher.js'; // internal module
  *
  * const args = chromiumArgs({ userDataDir: '/tmp/p', headless: true, noSandbox: false });
  * args.includes('--remote-debugging-pipe'); // true
@@ -237,7 +248,7 @@ export function chromiumArgs(options: ChromiumArgsOptions): string[] {
  *
  * @example
  * ```ts
- * import { launchBrowserProcess } from '@prismtest/web';
+ * import { launchBrowserProcess } from './launcher.js'; // internal module
  *
  * const browser = await launchBrowserProcess({ executablePath: '/usr/bin/google-chrome', headless: true });
  * // … speak CDP over browser.transport …
@@ -265,7 +276,7 @@ export interface BrowserProcess {
  *
  * @example
  * ```ts
- * import type { BrowserProcessOptions } from '@prismtest/web';
+ * import type { BrowserProcessOptions } from './launcher.js'; // internal module
  *
  * const opts: BrowserProcessOptions = { executablePath: '/usr/bin/chromium', headless: false };
  * ```
@@ -280,14 +291,22 @@ export interface BrowserProcessOptions {
 }
 
 const live = new Set<ChildProcess>();
+/** Temporary profiles not removed yet; the exit hook removes what `kill()` did not. */
+const liveProfiles = new Set<string>();
 let exitHookInstalled = false;
 
 function killTree(child: ChildProcess): void {
   if (child.pid === undefined) return;
   const running = child.exitCode === null && child.signalCode === null;
   if (process.platform === 'win32') {
-    // No process groups; ending the browser process ends its children.
-    if (running) child.kill();
+    // No process groups: taskkill /T ends the browser and every child it started.
+    if (running) {
+      const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      if (result.status !== 0) child.kill();
+    }
     return;
   }
   try {
@@ -303,9 +322,17 @@ function killTree(child: ChildProcess): void {
 function installExitHook(): void {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
-  // Last resort if the test process exits without closing its sessions.
+  // Last resort if the test process exits without closing its sessions. Only synchronous
+  // work runs in an 'exit' handler.
   process.once('exit', () => {
     for (const child of live) killTree(child);
+    for (const dir of liveProfiles) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      } catch {
+        // The killed browser may still hold files (Windows); nothing more can be done here.
+      }
+    }
   });
 }
 
@@ -319,7 +346,7 @@ function installExitHook(): void {
  *
  * @example
  * ```ts
- * import { CdpConnection, launchBrowserProcess } from '@prismtest/web';
+ * import { CdpConnection, launchBrowserProcess } from './launcher.js'; // internal module
  *
  * const browser = await launchBrowserProcess({ executablePath: '/usr/bin/google-chrome', headless: true });
  * const cdp = new CdpConnection(browser.transport);
@@ -346,6 +373,7 @@ export async function launchBrowserProcess(
     windowsHide: true,
   });
   live.add(child);
+  liveProfiles.add(userDataDir);
   installExitHook();
 
   let stderr = '';
@@ -362,6 +390,7 @@ export async function launchBrowserProcess(
     await rm(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
       () => undefined,
     );
+    liveProfiles.delete(userDataDir);
   };
 
   const spawned = await new Promise<Error | undefined>((resolve) => {

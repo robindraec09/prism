@@ -11,7 +11,7 @@
  *
  * @example
  * ```ts
- * import { normaliseText } from '@prismtest/web';
+ * import { normaliseText } from './text.js'; // internal module
  *
  * normaliseText('  Sign\u00a0 in\u200b '); // 'Sign in'
  * normaliseText(' \n '); // null

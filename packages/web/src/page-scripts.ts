@@ -147,6 +147,11 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   const formField = tag === 'input' || tag === 'textarea' || tag === 'select';
   if (!formField) visit(original);
   const testId = original.getAttribute(opts.testIdAttribute);
+  const roleAttrs = [];
+  for (const name of ['role', 'type', 'href', 'multiple', 'size']) {
+    const value = original.getAttribute(name);
+    if (value !== null) roleAttrs.push([name, value]);
+  }
 
   return {
     connected: true,
@@ -155,6 +160,7 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
       nativeType: tag,
       testId: testId === null || testId === '' ? null : testId,
       text: formField ? null : normaliseText(text),
+      roleAttrs,
     },
   };
 }`;
@@ -162,26 +168,35 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
 /**
  * Prepares the focused editable for typing. `mode` is `replace` (select everything, so the
  * next key replaces it) or `append` (caret to the end). Called on the element with
- * `Runtime.callFunctionOn`, or on `document.activeElement` for typing without a target.
- * Returns whether there is a selection to delete and whether the element is editable.
+ * `Runtime.callFunctionOn`, or on `document` for typing into the focused element.
+ *
+ * Returns `status`: `ok`; `readonly` (a text field that is disabled or read-only, which may
+ * change); or `not-editable` (not a text field at all, for example a checkbox or a button).
+ * `what` describes the element for error messages.
  */
 export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
+  const TEXT_TYPES = ['', 'text', 'search', 'email', 'url', 'tel', 'password', 'number',
+    'date', 'datetime-local', 'month', 'time', 'week'];
   let el = this;
   if (el === document || el === undefined || el === null) {
     el = document.activeElement;
     while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
   }
-  if (!el) return { editable: false, selected: false };
-  const isField = (el.localName === 'input' || el.localName === 'textarea') && 'value' in el;
+  if (!el || el === document.body) return { status: 'not-editable', selected: false, what: null };
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  const what = el.localName + (type ? '[type=' + type + ']' : '');
+  const isField = el.localName === 'textarea' ||
+    (el.localName === 'input' && TEXT_TYPES.includes(type));
   if (isField) {
-    if (document.activeElement !== el && !(el.getRootNode() instanceof ShadowRoot)) el.focus();
+    if (el.disabled || el.readOnly) return { status: 'readonly', selected: false, what };
+    if (el.getRootNode().activeElement !== el) el.focus();
     const length = String(el.value).length;
     if (mode === 'replace') {
-      el.select();
-      return { editable: !el.readOnly && !el.disabled, selected: length > 0 };
+      try { el.select(); } catch (e) { document.execCommand('selectAll'); }
+      return { status: 'ok', selected: length > 0, what };
     }
-    try { el.setSelectionRange(length, length); } catch (e) { /* type=email/number have no caret API */ }
-    return { editable: !el.readOnly && !el.disabled, selected: false };
+    try { el.setSelectionRange(length, length); } catch (e) { /* email/number have no caret API */ }
+    return { status: 'ok', selected: false, what };
   }
   if (el.isContentEditable) {
     const selection = el.ownerDocument.getSelection();
@@ -190,9 +205,9 @@ export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
     if (mode !== 'replace') range.collapse(false);
     selection.removeAllRanges();
     selection.addRange(range);
-    return { editable: true, selected: mode === 'replace' && (el.textContent || '').length > 0 };
+    return { status: 'ok', selected: mode === 'replace' && (el.textContent || '').length > 0, what };
   }
-  return { editable: false, selected: false };
+  return { status: 'not-editable', selected: false, what };
 }`;
 
 /** Viewport facts for snapshots and session info. */

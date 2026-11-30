@@ -6,7 +6,7 @@
  *
  * @example
  * ```ts
- * import { imageSize } from '@prismtest/web';
+ * import { imageSize } from './image.js'; // internal module
  *
  * declare const png: Uint8Array;
  * imageSize(png); // { width: 1280, height: 720 }

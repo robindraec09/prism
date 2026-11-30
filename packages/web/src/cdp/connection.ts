@@ -6,7 +6,7 @@ import type { CdpTransport } from './transport.js';
  *
  * @example
  * ```ts
- * import { CdpError } from '@prismtest/web';
+ * import { CdpError } from './connection.js'; // internal module
  *
  * const err = new CdpError('DOM.resolveNode', -32000, 'No node with given id found');
  * err.message; // 'DOM.resolveNode: No node with given id found'
@@ -34,7 +34,7 @@ export class CdpError extends Error {
  *
  * @example
  * ```ts
- * import type { SendOptions } from '@prismtest/web';
+ * import type { SendOptions } from './connection.js'; // internal module
  *
  * const opts: SendOptions = { sessionId: 'A1B2', signal: AbortSignal.timeout(5_000) };
  * ```
@@ -71,7 +71,7 @@ interface IncomingMessage {
  *
  * @example
  * ```ts
- * import { CdpConnection, type CdpTransport } from '@prismtest/web';
+ * import { CdpConnection, type CdpTransport } from './connection.js'; // internal module
  *
  * declare const transport: CdpTransport;
  * const cdp = new CdpConnection(transport);
