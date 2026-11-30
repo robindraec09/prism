@@ -1,0 +1,275 @@
+import { randomBytes } from 'node:crypto';
+import { release, type } from 'node:os';
+
+import {
+  PrismError,
+  isPrismError,
+  type Driver,
+  type DriverLaunchOptions,
+  type DriverSession,
+} from '@prismtest/core';
+
+import { CdpConnection } from './cdp/connection.js';
+import {
+  CHROMIUM_PATH_ENV,
+  findChromium,
+  launchBrowserProcess,
+  type BrowserProcess,
+} from './launcher.js';
+import { VIEWPORT_SOURCE } from './page-scripts.js';
+import { ChromiumSession } from './session.js';
+
+/**
+ * Chromium-specific launch options, merged with `DriverLaunchOptions` (`headless`, `timeoutMs`,
+ * `signal`).
+ *
+ * @example
+ * ```ts
+ * import type { ChromiumLaunchOptions } from '@prismtest/web';
+ *
+ * const opts: ChromiumLaunchOptions = {
+ *   executablePath: '/usr/bin/chromium',
+ *   viewport: { width: 1280, height: 720 },
+ *   testIdAttribute: 'data-test',
+ * };
+ * ```
+ */
+export interface ChromiumLaunchOptions {
+  /**
+   * Browser to launch. Default: `$PRISM_CHROMIUM_PATH`, else the first of Chrome, Chromium and
+   * Edge found in their standard install locations.
+   */
+  readonly executablePath?: string;
+  /** Extra command-line flags, appended after Prism's. */
+  readonly args?: readonly string[];
+  /**
+   * Viewport in CSS pixels. Default 1280×720. `null` keeps the browser window's own size
+   * (headed runs).
+   */
+  readonly viewport?: { readonly width: number; readonly height: number } | null;
+  /** `devicePixelRatio` to emulate. Default: the browser's own (1 when headless). */
+  readonly deviceScaleFactor?: number;
+  /** Attribute read into node `testId`. Default `data-testid`. */
+  readonly testIdAttribute?: string;
+  /**
+   * Pass `--no-sandbox`. Default: `true` only when running as root on Linux, where Chrome
+   * refuses to start with its sandbox (typical in containers).
+   */
+  readonly noSandbox?: boolean;
+  /** Extra environment variables for the browser process. */
+  readonly env?: Readonly<Record<string, string>>;
+  /** Snapshots kept for node targets (protocol.md §7.2). Default 4. */
+  readonly snapshotRetain?: number;
+}
+
+const DEFAULT_VIEWPORT = { width: 1280, height: 720 } as const;
+const LAUNCH_TIMEOUT_MS = 30_000;
+
+function instanceId(): string {
+  // 8 lower-case base32 characters, like agent instance IDs (protocol.md §5.3).
+  const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
+  return [...randomBytes(8)].map((byte) => alphabet[byte % 32]).join('');
+}
+
+function hostOs(): string {
+  const names: Record<string, string> = { Darwin: 'macOS', Windows_NT: 'Windows', Linux: 'Linux' };
+  return `${names[type()] ?? type()} ${release()}`;
+}
+
+/**
+ * Creates the Chromium driver: launches a local Chrome, Chromium or Edge with a fresh profile
+ * and drives one tab over the Chrome DevTools Protocol (WEB-1). No Playwright, Puppeteer or
+ * chromedriver is involved, and nothing is downloaded: the browser must be installed.
+ *
+ * @returns A `Driver` for platform `web`.
+ *
+ * @example
+ * ```ts
+ * import { createChromiumDriver } from '@prismtest/web';
+ *
+ * const driver = createChromiumDriver();
+ * const session = await driver.launch({ headless: true });
+ * await session.navigate?.('https://example.com');
+ * const png = await session.screenshot();
+ * await session.close();
+ * ```
+ */
+export function createChromiumDriver(): Driver<ChromiumLaunchOptions> {
+  return {
+    name: '@prismtest/web',
+    platforms: ['web'],
+    launch: (options) => launchChromium(options ?? {}),
+  };
+}
+
+/**
+ * The Chromium driver (WEB-1). See {@link createChromiumDriver}.
+ *
+ * @example
+ * ```ts
+ * import { chromium } from '@prismtest/web';
+ *
+ * const session = await chromium.launch({ headless: true });
+ * await session.navigate?.('data:text/html,<h1>Hello</h1>');
+ * const snapshot = await session.tree();
+ * console.log(snapshot.root.children);
+ * await session.close();
+ * ```
+ */
+export const chromium: Driver<ChromiumLaunchOptions> = createChromiumDriver();
+
+async function launchChromium(
+  options: DriverLaunchOptions & ChromiumLaunchOptions,
+): Promise<DriverSession> {
+  // A function, so TypeScript does not narrow `aborted` for the rest of the launch.
+  const callerAborted = (): boolean => options.signal?.aborted === true;
+  if (callerAborted()) {
+    throw new PrismError({ code: 'cancelled', message: 'launch was cancelled before it started.' });
+  }
+  if (options.app !== undefined) {
+    throw new PrismError({
+      code: 'invalid-request',
+      message:
+        'The Chromium driver opens web pages, not apps. Remove `app` and call navigate() with a URL.',
+      details: { param: 'app' },
+    });
+  }
+  const discovery = findChromium(options.executablePath);
+  if (discovery.path === undefined) {
+    throw new PrismError({
+      code: 'unsupported',
+      message: `No Chrome, Chromium or Edge was found. Install one, or set ${CHROMIUM_PATH_ENV} (or the executablePath option) to the browser executable. Looked in: ${discovery.searched.join(', ')}`,
+      details: { feature: 'browser', searched: discovery.searched },
+    });
+  }
+  const headless = options.headless ?? true;
+  const viewport = options.viewport === undefined ? DEFAULT_VIEWPORT : options.viewport;
+  const timeoutMs = options.timeoutMs ?? LAUNCH_TIMEOUT_MS;
+  const noSandbox = options.noSandbox ?? (process.platform === 'linux' && process.getuid?.() === 0);
+
+  let browser: BrowserProcess;
+  try {
+    browser = await launchBrowserProcess({
+      executablePath: discovery.path,
+      headless,
+      noSandbox,
+      ...(viewport === null || headless ? {} : { windowSize: viewport }),
+      ...(options.args === undefined ? {} : { args: options.args }),
+      ...(options.env === undefined ? {} : { env: options.env }),
+    });
+  } catch (err) {
+    throw new PrismError({
+      code: 'app-not-running',
+      message: `Could not start the browser at ${discovery.path} (${(err as Error).message}). Check that the path is an executable Chrome, Chromium or Edge${discovery.source === 'env' ? ` (it came from ${CHROMIUM_PATH_ENV})` : ''}.`,
+      details: { executablePath: discovery.path },
+      cause: err,
+    });
+  }
+
+  const cdp = new CdpConnection(browser.transport);
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new Error(`timed out after ${timeoutMs} ms`)),
+    timeoutMs,
+  );
+  const onCallerAbort = (): void => controller.abort(new Error('cancelled'));
+  if (callerAborted()) onCallerAbort();
+  else options.signal?.addEventListener('abort', onCallerAbort, { once: true });
+  const { signal } = controller;
+
+  try {
+    const version = await cdp.send<{ product: string }>('Browser.getVersion', {}, { signal });
+    const { targetInfos } = await cdp.send<{
+      targetInfos: { targetId: string; type: string }[];
+    }>('Target.getTargets', {}, { signal });
+    let targetId = targetInfos.find((t) => t.type === 'page')?.targetId;
+    if (targetId === undefined) {
+      ({ targetId } = await cdp.send<{ targetId: string }>(
+        'Target.createTarget',
+        { url: 'about:blank' },
+        { signal },
+      ));
+    }
+    const { sessionId } = await cdp.send<{ sessionId: string }>(
+      'Target.attachToTarget',
+      { targetId, flatten: true },
+      { signal },
+    );
+    const page = { sessionId, signal };
+    await Promise.all([
+      cdp.send('Page.enable', {}, page),
+      cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }, page),
+      viewport === null
+        ? Promise.resolve()
+        : cdp.send(
+            'Emulation.setDeviceMetricsOverride',
+            {
+              width: viewport.width,
+              height: viewport.height,
+              deviceScaleFactor: options.deviceScaleFactor ?? 0,
+              mobile: false,
+            },
+            page,
+          ),
+    ]);
+    const screen = await cdp.send<{
+      result: { value: { width: number; height: number; scale: number } };
+    }>('Runtime.evaluate', { expression: VIEWPORT_SOURCE, returnByValue: true }, page);
+    const { width, height, scale } = screen.result.value;
+    const id = instanceId();
+    const productVersion = version.product.split('/')[1] ?? version.product;
+    let shutdown: Promise<void> | undefined;
+    return new ChromiumSession({
+      cdp,
+      sessionId,
+      targetId,
+      instanceId: id,
+      testIdAttribute: options.testIdAttribute ?? 'data-testid',
+      ...(options.snapshotRetain === undefined ? {} : { snapshotRetain: options.snapshotRetain }),
+      browserProcess: { pid: browser.pid, userDataDir: browser.userDataDir },
+      info: {
+        id: `${id}.sess-1`,
+        platform: 'web',
+        device: {
+          platform: 'web',
+          osVersion: hostOs(),
+          model: 'desktop',
+          emulator: false,
+          screen: {
+            width,
+            height,
+            scale,
+            rotation: 0,
+            orientation: width >= height ? 'landscape' : 'portrait',
+          },
+          browser: { name: 'chromium', version: productVersion },
+        },
+      },
+      shutdown: () => {
+        shutdown ??= (async () => {
+          await cdp
+            .send('Browser.close', {}, { signal: AbortSignal.timeout(2_000) })
+            .catch(() => undefined);
+          cdp.close();
+          await browser.kill(2_000);
+        })();
+        return shutdown;
+      },
+    });
+  } catch (err) {
+    cdp.close();
+    await browser.kill(0);
+    if (isPrismError(err)) throw err;
+    const reason = signal.aborted ? (signal.reason as Error).message : (err as Error).message;
+    const cancelled = callerAborted();
+    throw new PrismError({
+      code: cancelled ? 'cancelled' : signal.aborted ? 'timeout' : 'app-not-running',
+      message: `The browser at ${discovery.path} started but its DevTools connection failed (${reason}).${browser.stderrTail() === '' ? '' : ` Browser output:\n${browser.stderrTail()}`}`,
+      details: { executablePath: discovery.path },
+      cause: err,
+    });
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onCallerAbort);
+  }
+}

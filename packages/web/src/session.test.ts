@@ -1,0 +1,942 @@
+import { readFileSync } from 'node:fs';
+
+import { isPrismError, type PrismError, type UiNode } from '@prismtest/core';
+import { describe, expect, it } from 'vitest';
+
+import { CdpConnection } from './cdp/connection.js';
+import { ChromiumSession, keyForChar } from './session.js';
+import { FakeCdpError, FakeTransport, type Handler } from './test-utils/fake-cdp.js';
+import type { CdpAxNode, CdpCaptureSnapshot } from './tree.js';
+
+const fixture = JSON.parse(
+  readFileSync(new URL('./fixtures/fixture-page.cdp.json', import.meta.url), 'utf8'),
+) as { dom: CdpCaptureSnapshot; ax: CdpAxNode[] };
+
+// A 2x1 PNG header is enough for imageSize().
+const PNG = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000020000000108060000001f15c489',
+  'hex',
+).toString('base64');
+
+type InspectionOverrides = Record<string, unknown>;
+
+/** The fake maps backend node ID n to frontend node ID n + NODE_ID_OFFSET. */
+const NODE_ID_OFFSET = 10_000;
+
+/** A `DOM.querySelectorAll` answer listing elements by backend node ID. */
+function cssHits(backendNodeIds: number[]): Handler {
+  return () => ({ nodeIds: backendNodeIds.map((id) => id + NODE_ID_OFFSET) });
+}
+
+function setup(
+  options: { inspection?: InspectionOverrides; handlers?: Record<string, Handler> } = {},
+) {
+  let inspection: InspectionOverrides = {
+    connected: true,
+    rect: { x: 10, y: 20, width: 100, height: 30 },
+    point: { x: 60, y: 35 },
+    visible: true,
+    zeroSize: false,
+    offScreen: false,
+    disabled: false,
+    obscured: false,
+    obscuredBy: null,
+    stable: true,
+    ...options.inspection,
+  };
+  const names = new Map<number, string | null>();
+  const roles = new Map<number, string>();
+  const transport = new FakeTransport({
+    'DOMSnapshot.captureSnapshot': () => fixture.dom,
+    'Accessibility.getFullAXTree': () => ({ nodes: fixture.ax }),
+    'Page.getLayoutMetrics': () => ({
+      cssLayoutViewport: { clientWidth: 800, clientHeight: 600 },
+      cssVisualViewport: { pageX: 0, pageY: 627 },
+    }),
+    'Runtime.evaluate': (params) => {
+      const expression = String(params['expression']);
+      if (expression.includes('devicePixelRatio')) {
+        return { result: { value: { width: 800, height: 600, scale: 1 } } };
+      }
+      if (expression.includes('MutationObserver')) {
+        return { result: { value: { settled: true, waitedMs: 50, animating: false } } };
+      }
+      return { result: { objectId: 'query-result' } };
+    },
+    'Runtime.getProperties': () => ({
+      result: [
+        { name: '0', value: { objectId: 'el-40' } },
+        { name: 'length', value: {} },
+      ],
+    }),
+    'DOM.getDocument': () => ({ root: { nodeId: 1 } }),
+    'DOM.pushNodesByBackendIdsToFrontend': (params) => ({
+      nodeIds: (params['backendNodeIds'] as number[]).map((id) => id + NODE_ID_OFFSET),
+    }),
+    'DOM.querySelectorAll': cssHits([40]),
+    'DOM.describeNode': (params) => ({
+      node: { backendNodeId: Number(String(params['objectId']).slice(3)) },
+    }),
+    'DOM.resolveNode': (params) => ({
+      object: { objectId: `el-${String(params['backendNodeId'])}` },
+    }),
+    'Runtime.callFunctionOn': (params) => {
+      const source = String(params['functionDeclaration']);
+      if (source.includes('querySelectorAll')) return { result: { objectId: 'query-result' } };
+      if (source.includes('elementFromPoint')) {
+        const original = (params['arguments'] as { objectId?: string }[])[0]?.objectId ?? '';
+        const node = nodesByBackend?.get(Number(original.slice(3)));
+        const fingerprint =
+          node === undefined
+            ? undefined
+            : { nativeType: node.nativeType, testId: node.testId, text: node.text, roleAttrs: [] };
+        return { result: { value: { fingerprint, ...inspection } } };
+      }
+      return { result: { value: { status: 'ok', selected: true, what: 'input' } } };
+    },
+    'Accessibility.getPartialAXTree': (params) => {
+      const id = Number(params['backendNodeId']);
+      const name = names.has(id) ? names.get(id) : snapshotName(id);
+      const role =
+        roles.get(id) ?? (nodesByBackend?.get(id)?.raw?.['axRole'] as string | undefined);
+      if (role === undefined)
+        return { nodes: [{ nodeId: '1', ignored: true, backendDOMNodeId: id }] };
+      return {
+        nodes: [
+          {
+            nodeId: '1',
+            ignored: false,
+            backendDOMNodeId: id,
+            role: { value: role },
+            name: { value: name ?? '' },
+          },
+        ],
+      };
+    },
+    'Page.captureScreenshot': () => ({ data: PNG }),
+    ...options.handlers,
+  });
+  const cdp = new CdpConnection(transport);
+  let shutdowns = 0;
+  const session = new ChromiumSession({
+    cdp,
+    sessionId: 'S1',
+    targetId: 'TARGET1',
+    instanceId: 'abcdefgh',
+    testIdAttribute: 'data-testid',
+    info: {
+      id: 'abcdefgh.sess-1',
+      platform: 'web',
+      device: {
+        platform: 'web',
+        osVersion: 'Linux 6',
+        model: 'desktop',
+        emulator: false,
+        screen: { width: 800, height: 600, scale: 1, rotation: 0, orientation: 'landscape' },
+      },
+    },
+    shutdown: async () => {
+      shutdowns++;
+    },
+  });
+  const setInspection = (overrides: InspectionOverrides) => {
+    inspection = { ...inspection, ...overrides };
+  };
+  return { transport, session, setInspection, names, roles, shutdowns: () => shutdowns };
+}
+
+let nodesByBackend: Map<number, UiNode> | undefined;
+function snapshotName(backendNodeId: number): string | null {
+  return nodesByBackend?.get(backendNodeId)?.name ?? null;
+}
+
+async function snapshotWith(session: ChromiumSession) {
+  const snapshot = await session.tree({ include: { raw: true } });
+  const all = (n: UiNode): UiNode[] => [n, ...n.children.flatMap(all)];
+  const nodes = all(snapshot.root);
+  nodesByBackend = new Map(nodes.map((n) => [n.raw?.['backendNodeId'] as number, n]));
+  const pick = (predicate: (n: UiNode) => boolean) => {
+    const node = nodes.find(predicate);
+    if (node === undefined) throw new Error('node not found');
+    return { node, ref: { snapshotId: snapshot.snapshotId, nodeId: node.id } };
+  };
+  return { snapshot, pick };
+}
+
+const full = { visible: true, enabled: true, onScreen: true, unobscured: true } as const;
+
+describe('ChromiumSession.tree', () => {
+  it('captures a snapshot with this session’s instance id and context', async () => {
+    const { session, transport } = setup();
+    const snapshot = await session.tree();
+    expect(snapshot.snapshotId).toBe('abcdefgh.s-1');
+    expect(snapshot.platform).toBe('web');
+    expect(snapshot.root.context).toBe('web:TARGET1');
+    expect(transport.sent.every((c) => c.sessionId === 'S1')).toBe(true);
+    expect((await session.tree()).snapshotId).toBe('abcdefgh.s-2');
+  });
+
+  it('settles first when asked, and reports the idle signal', async () => {
+    const { session } = setup();
+    const snapshot = await session.tree({ settle: { maxWaitMs: 200, quietMs: 50 } });
+    expect(snapshot.idle).toEqual({ settled: true, waitedMs: 50, animating: false });
+  });
+
+  it('captures a subtree given a node ref', async () => {
+    const { session } = setup();
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'save');
+    const sub = await session.tree({ root: ref });
+    expect(sub.root.testId).toBe('save');
+  });
+});
+
+describe('ChromiumSession.tap', () => {
+  it('clicks at the checked point with mouse move, press and release', async () => {
+    const { session, transport } = setup();
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    const result = await session.tap({ node: ref }, { checks: full });
+    expect(result.at).toEqual({ x: 60, y: 35 });
+    expect(result.match).toBeUndefined();
+    const mouse = transport.sent.filter((c) => c.method === 'Input.dispatchMouseEvent');
+    expect(mouse.map((c) => c.params['type'])).toEqual([
+      'mouseMoved',
+      'mousePressed',
+      'mouseReleased',
+    ]);
+    expect(mouse[1]?.params).toMatchObject({ x: 60, y: 35, button: 'left', clickCount: 1 });
+  });
+
+  it('retargets a non-actionable node to its actionable ancestor (§9.2)', async () => {
+    const { session, transport } = setup();
+    const { pick } = await snapshotWith(session);
+    const bold = pick((n) => n.nativeType === 'b');
+    const button = pick((n) => n.testId === 'save');
+    const result = await session.tap({ node: bold.ref }, { checks: full });
+    expect(result.actedOn).toMatchObject({
+      nodeId: button.node.id,
+      role: 'button',
+      nativeType: 'button',
+    });
+    const call = transport.sent.find((c) => c.method === 'Runtime.callFunctionOn');
+    // Checks run on the button; the original <b> is passed for the click point and fingerprint.
+    expect(call?.params['objectId']).toBe(`el-${String(button.node.raw?.['backendNodeId'])}`);
+    expect((call?.params['arguments'] as { objectId?: string }[])[0]?.objectId).toBe(
+      `el-${String(bold.node.raw?.['backendNodeId'])}`,
+    );
+  });
+
+  it('reports the first failing check in protocol order, and does not click', async () => {
+    const { session, transport, setInspection } = setup();
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    setInspection({ offScreen: true, disabled: true, obscured: true, obscuredBy: 'div#cover' });
+    const offScreen = await session.tap({ node: ref }, { checks: full }).catch((e: unknown) => e);
+    expect(offScreen).toMatchObject({
+      code: 'not-interactable',
+      reason: 'off-screen',
+      retryable: true,
+    });
+
+    setInspection({ offScreen: false });
+    const disabled = await session.tap({ node: ref }, { checks: full }).catch((e: unknown) => e);
+    expect((disabled as PrismError).reason).toBe('disabled');
+
+    setInspection({ disabled: false });
+    const obscured = await session.tap({ node: ref }, { checks: full }).catch((e: unknown) => e);
+    expect(obscured).toMatchObject({ reason: 'obscured', details: { obscuredBy: 'div#cover' } });
+    expect((obscured as Error).message).toContain('div#cover');
+
+    // Checks that were not requested are not applied.
+    await expect(session.tap({ node: ref }, { checks: { visible: true } })).resolves.toMatchObject({
+      at: { x: 60, y: 35 },
+    });
+    expect(transport.methods().filter((m) => m === 'Input.dispatchMouseEvent')).toHaveLength(3);
+  });
+
+  it('samples stability only when the action did not settle', async () => {
+    const { session, transport, setInspection } = setup();
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    const stableMsSent = () =>
+      transport.sent
+        .filter((c) => c.method === 'Runtime.callFunctionOn')
+        .map(
+          (c) => (c.params['arguments'] as { value?: { stableMs: number } }[])[1]?.value?.stableMs,
+        );
+
+    await session.tap({ node: ref }, { checks: { stableMs: 50 } });
+    await session.tap({ node: ref }, { checks: { stableMs: 50 }, settle: { maxWaitMs: 200 } });
+    expect(stableMsSent()).toEqual([50, 0]);
+
+    setInspection({ stable: false });
+    const err = await session
+      .tap({ node: ref }, { checks: { stableMs: 50 } })
+      .catch((e: unknown) => e);
+    expect((err as PrismError).reason).toBe('unstable');
+  });
+
+  it('rejects stale-node when the element is gone or shows other content (§7.2)', async () => {
+    const { session, setInspection, names } = setup();
+    const { pick } = await snapshotWith(session);
+    const save = pick((n) => n.testId === 'save');
+
+    setInspection({ fingerprint: { nativeType: 'button', testId: 'save', text: 'Saved!' } });
+    const changed = await session.tap({ node: save.ref }).catch((e: unknown) => e);
+    expect(changed).toMatchObject({
+      code: 'stale-node',
+      retryable: true,
+      details: { expected: { text: 'Save now' }, actual: { text: 'Saved!' } },
+    });
+
+    setInspection({ fingerprint: { nativeType: 'button', testId: 'save', text: 'Save now' } });
+    names.set(save.node.raw?.['backendNodeId'] as number, 'Delete');
+    const renamed = await session.tap({ node: save.ref }).catch((e: unknown) => e);
+    expect(renamed).toMatchObject({ code: 'stale-node', details: { actual: { name: 'Delete' } } });
+
+    setInspection({ connected: false });
+    expect(await session.tap({ node: save.ref }).catch((e: unknown) => e)).toMatchObject({
+      code: 'stale-node',
+    });
+  });
+
+  it('rejects stale-node when the backend node cannot be resolved', async () => {
+    const { session } = setup({
+      handlers: {
+        'DOM.resolveNode': () => {
+          throw new FakeCdpError(-32000, 'No node with given id found');
+        },
+      },
+    });
+    const { pick } = await snapshotWith(session);
+    const err = await session
+      .tap({ node: pick((n) => n.testId === 'save').ref })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'stale-node', details: { actual: null } });
+  });
+
+  it('rejects refs to foreign, evicted or unknown snapshots and nodes', async () => {
+    const { session } = setup();
+    const { snapshot } = await snapshotWith(session);
+    const foreign = await session
+      .tap({ node: { snapshotId: 'zzzzzzzz.s-1', nodeId: 'n1' } })
+      .catch((e: unknown) => e);
+    expect(foreign).toMatchObject({ code: 'stale-snapshot' });
+    const unknown = await session
+      .tap({ node: { snapshotId: snapshot.snapshotId, nodeId: 'n9999' } })
+      .catch((e: unknown) => e);
+    expect(unknown).toMatchObject({ code: 'invalid-request' });
+    for (let i = 0; i < 4; i++) await session.tree();
+    const evicted = await session
+      .tap({ node: { snapshotId: snapshot.snapshotId, nodeId: 'n1' } })
+      .catch((e: unknown) => e);
+    expect(evicted).toMatchObject({ code: 'stale-snapshot' });
+  });
+
+  it('resolves css locator targets in the browser and returns the match with ancestors', async () => {
+    const { session } = setup();
+    await snapshotWith(session);
+    const result = await session.tap({
+      locator: { kind: 'css', selector: 'button[data-testid=save]' },
+    });
+    expect(result.match?.node.testId).toBe('save');
+    expect(result.match?.ancestors.at(-1)?.nativeType).toBe('main');
+  });
+
+  it('requires exactly one locator match', async () => {
+    const { session } = setup({
+      handlers: {
+        'DOM.querySelectorAll': cssHits([40, 1]),
+      },
+    });
+    await snapshotWith(session);
+    const ambiguous = await session
+      .tap({ locator: { kind: 'css', selector: 'x' } })
+      .catch((e: unknown) => e);
+    expect(ambiguous).toMatchObject({ code: 'ambiguous', details: { found: 2 } });
+    const none = await session
+      .tap({ locator: { kind: 'testId', value: 'nope' } })
+      .catch((e: unknown) => e);
+    expect(none).toMatchObject({ code: 'element-not-found' });
+    // Matches are in document order whatever order the browser returned them in.
+    const one = await session.tap({ locator: { kind: 'css', selector: 'x', nth: 1 } });
+    expect(one.match?.node.testId).toBe('save');
+  });
+
+  it('leaves role, text and other locators to core (unsupported)', async () => {
+    const { session } = setup();
+    const err = await session
+      .tap({ locator: { kind: 'role', role: 'button', name: { text: 'Save' } } })
+      .catch((e: unknown) => e);
+    expect(isPrismError(err, 'unsupported')).toBe(true);
+  });
+
+  it('clicks point targets directly', async () => {
+    const { session, transport } = setup();
+    const result = await session.tap({ point: { x: 5, y: 6 } });
+    expect(result.at).toEqual({ x: 5, y: 6 });
+    expect(transport.sent.filter((c) => c.method === 'Input.dispatchMouseEvent')).toHaveLength(3);
+  });
+
+  it('rejects checks.within, which only hybrid apps use', async () => {
+    const { session } = setup();
+    const err = await session
+      .tap({ point: { x: 1, y: 1 } }, { checks: { within: { snapshotId: 'a.s-1', nodeId: 'n1' } } })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'unsupported', details: { param: 'checks.within' } });
+  });
+});
+
+describe('ChromiumSession.find', () => {
+  it('maps browser query results to snapshot nodes', async () => {
+    const { session } = setup();
+    const result = await session.find({ kind: 'css', selector: 'button' }, { ancestors: true });
+    expect(result.total).toBe(1);
+    expect(result.matches[0]?.node).toMatchObject({ testId: 'save', childCount: 1 });
+    expect(result.matches[0]?.ancestors?.[0]?.role).toBe('document');
+  });
+
+  it('reports an invalid selector as invalid-request', async () => {
+    const { session } = setup({
+      handlers: {
+        'DOM.querySelectorAll': () => {
+          throw new FakeCdpError(-32000, 'DOM Error while querying');
+        },
+      },
+    });
+    const err = await session.find({ kind: 'css', selector: '##' }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'invalid-request' });
+    expect((err as Error).message).toContain('not a valid selector');
+  });
+
+  it('reports an invalid xpath as invalid-request', async () => {
+    const { session } = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => ({
+          result: {},
+          exceptionDetails: {
+            exception: { description: "SyntaxError: '//[' is not a valid XPath expression." },
+          },
+        }),
+      },
+    });
+    const err = await session.find({ kind: 'xpath', expr: '//[' }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'invalid-request' });
+    expect((err as Error).message).toContain('not a valid XPath');
+  });
+
+  it('finds by testId on the snapshot', async () => {
+    const { session } = setup();
+    const result = await session.find({ kind: 'testId', value: 'shadow-btn' });
+    expect(result.matches.map((m) => m.node.name)).toEqual(['In shadow']);
+  });
+});
+
+describe('ChromiumSession.type', () => {
+  it('focuses the target, replaces the selection and types key by key', async () => {
+    const { session, transport } = setup();
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    const result = await session.type?.({ node: ref }, 'hi', { mode: 'replace' });
+    expect(result?.method).toBe('keys');
+    expect(result?.at).toEqual({ x: 60, y: 35 });
+    const keys = transport.sent
+      .filter((c) => c.method === 'Input.dispatchKeyEvent')
+      .map((c) => `${String(c.params['type'])}:${String(c.params['key'])}`);
+    expect(keys).toEqual([
+      'rawKeyDown:Backspace',
+      'keyUp:Backspace',
+      'keyDown:h',
+      'keyUp:h',
+      'keyDown:i',
+      'keyUp:i',
+    ]);
+    const prepare = transport.sent.filter((c) => c.method === 'Runtime.callFunctionOn').at(-1);
+    expect((prepare?.params['arguments'] as { value: string }[])[0]?.value).toBe('replace');
+  });
+
+  it('types into the focused element without a target', async () => {
+    const { session, transport } = setup();
+    await session.type?.(undefined, 'a');
+    expect(transport.methods()).not.toContain('Input.dispatchMouseEvent');
+    expect(transport.methods().filter((m) => m === 'Input.dispatchKeyEvent')).toHaveLength(2);
+  });
+
+  it('refuses to type into something that is not editable', async () => {
+    const { session } = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => ({
+          result: {
+            value: { status: 'not-editable', selected: false, what: 'input[type=checkbox]' },
+          },
+        }),
+      },
+    });
+    const err = await session.type?.(undefined, 'a').catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'not-interactable',
+      retryable: false,
+      details: { notEditable: 'input[type=checkbox]' },
+    });
+    expect((err as Error).message).toContain('input[type=checkbox]');
+  });
+
+  it('reports a disabled or read-only field as retryable not-interactable (disabled)', async () => {
+    const { session } = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => ({
+          result: { value: { status: 'readonly', selected: false, what: 'input' } },
+        }),
+      },
+    });
+    const err = await session.type?.(undefined, 'a').catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'not-interactable', reason: 'disabled', retryable: true });
+  });
+});
+
+describe('keyForChar', () => {
+  it('maps letters, digits, space, newline and others', () => {
+    expect(keyForChar('a')).toEqual({ key: 'a', code: 'KeyA', keyCode: 65, text: 'a' });
+    expect(keyForChar('Z')).toEqual({ key: 'Z', code: 'KeyZ', keyCode: 90, text: 'Z' });
+    expect(keyForChar('7')).toMatchObject({ code: 'Digit7', keyCode: 55 });
+    expect(keyForChar(' ')).toMatchObject({ code: 'Space', keyCode: 32 });
+    expect(keyForChar('\n')).toMatchObject({ key: 'Enter', text: '\r' });
+    expect(keyForChar('@')).toEqual({ key: '@', code: '', keyCode: 0, text: '@' });
+  });
+});
+
+describe('ChromiumSession.pressKey', () => {
+  it('presses named keys and refuses device keys', async () => {
+    const { session, transport } = setup();
+    await session.pressKey?.('enter');
+    expect(transport.sent.find((c) => c.method === 'Input.dispatchKeyEvent')?.params).toMatchObject(
+      {
+        type: 'keyDown',
+        key: 'Enter',
+        windowsVirtualKeyCode: 13,
+      },
+    );
+    await expect(session.pressKey?.('volumeUp')).rejects.toMatchObject({ code: 'unsupported' });
+    await expect(session.pressKey?.({ androidKeyCode: 4 })).rejects.toMatchObject({
+      code: 'unsupported',
+    });
+  });
+});
+
+describe('ChromiumSession.navigate', () => {
+  it('waits for the load event of its own navigation', async () => {
+    const transport = setup({
+      handlers: {
+        'Page.navigate': () => {
+          setTimeout(() => {
+            transport.transport.emit(
+              'Page.lifecycleEvent',
+              { name: 'load', loaderId: 'OTHER' },
+              'S1',
+            );
+            transport.transport.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'L1' }, 'S2');
+          }, 1);
+          setTimeout(() => {
+            transport.transport.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'L1' }, 'S1');
+          }, 15);
+          return { frameId: 'F', loaderId: 'L1' };
+        },
+      },
+    });
+    const started = Date.now();
+    await transport.session.navigate?.('https://example.test/');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(10);
+  });
+
+  it('returns at once for same-document navigation', async () => {
+    const { session } = setup({ handlers: { 'Page.navigate': () => ({ frameId: 'F' }) } });
+    await expect(session.navigate?.('#top')).resolves.toBeUndefined();
+  });
+
+  it('reports network errors as app-not-running with the browser’s reason', async () => {
+    const { session } = setup({
+      handlers: {
+        'Page.navigate': () => ({ frameId: 'F', errorText: 'net::ERR_CONNECTION_REFUSED' }),
+      },
+    });
+    const err = await session.navigate?.('http://127.0.0.1:1/').catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'app-not-running',
+      details: { errorText: 'net::ERR_CONNECTION_REFUSED' },
+    });
+  });
+
+  it('reports bad URLs and unsupported schemes as invalid-request', async () => {
+    const scheme = setup({
+      handlers: {
+        'Page.navigate': () => ({ frameId: 'F', errorText: 'net::ERR_UNKNOWN_URL_SCHEME' }),
+      },
+    });
+    await expect(scheme.session.navigate?.('foo://x')).rejects.toMatchObject({
+      code: 'invalid-request',
+      details: { errorText: 'net::ERR_UNKNOWN_URL_SCHEME' },
+    });
+    const invalid = setup({
+      handlers: {
+        'Page.navigate': () => {
+          throw new FakeCdpError(-32000, 'Cannot navigate to invalid URL');
+        },
+      },
+    });
+    await expect(invalid.session.navigate?.('not a url')).rejects.toMatchObject({
+      code: 'invalid-request',
+    });
+  });
+
+  it('times out with the caller’s budget', async () => {
+    const { session } = setup({
+      handlers: { 'Page.navigate': () => ({ frameId: 'F', loaderId: 'L9' }) },
+    });
+    const err = await session
+      .navigate?.('https://slow.test/', { timeoutMs: 20 })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'timeout' });
+  });
+});
+
+describe('ChromiumSession.screenshot', () => {
+  it('decodes the image and reads its size', async () => {
+    const { session } = setup();
+    const shot = await session.screenshot();
+    expect(shot).toMatchObject({ format: 'png', width: 2, height: 1, scale: 1, rotation: 0 });
+    expect(shot.data[0]).toBe(0x89);
+    expect(shot.region).toBeUndefined();
+  });
+
+  it('converts a viewport region to a page clip and passes JPEG quality', async () => {
+    const { session, transport } = setup();
+    const region = { x: 10, y: 20, width: 30, height: 40 };
+    const shot = await session.screenshot({ format: 'jpeg', quality: 70, region });
+    expect(shot.region).toEqual(region);
+    const params = transport.sent.find((c) => c.method === 'Page.captureScreenshot')?.params;
+    expect(params).toMatchObject({
+      format: 'jpeg',
+      quality: 70,
+      clip: { x: 10, y: 647, width: 30, height: 40, scale: 1 },
+    });
+  });
+
+  it('rejects an empty region', async () => {
+    const { session } = setup();
+    const err = await session
+      .screenshot({ region: { x: 0, y: 0, width: 0, height: 10 } })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'invalid-request' });
+  });
+});
+
+describe('ChromiumSession lifecycle', () => {
+  it('advertises the capabilities it implements', () => {
+    const { session } = setup();
+    expect([...session.capabilities].sort()).toEqual([
+      'idle.noImplicit',
+      'idle.signal',
+      'state.focused',
+    ]);
+    expect(session.capabilities.has('find.agent')).toBe(false);
+  });
+
+  it('serialises calls: a tree waits for a running screenshot', async () => {
+    const { session, transport } = setup();
+    transport.held.add('Page.captureScreenshot');
+    const shot = session.screenshot();
+    const tree = session.tree();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(transport.methods()).not.toContain('DOMSnapshot.captureSnapshot');
+    const held = transport.sent.find((c) => c.method === 'Page.captureScreenshot');
+    transport.held.clear();
+    if (held !== undefined) await transport.answer(held);
+    await shot;
+    await tree;
+    expect(transport.methods()).toContain('DOMSnapshot.captureSnapshot');
+  });
+
+  it('close cancels running calls, shuts down once, and later calls get session-not-found', async () => {
+    const { session, transport, shutdowns } = setup();
+    transport.held.add('Page.captureScreenshot');
+    const running = session.screenshot().catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    await Promise.all([session.close(), session.close()]);
+    expect(await running).toMatchObject({ code: 'cancelled' });
+    expect(shutdowns()).toBe(1);
+    await expect(session.tree()).rejects.toMatchObject({ code: 'session-not-found' });
+  });
+
+  it('turns a lost browser into app-crashed', async () => {
+    const { session, transport } = setup();
+    transport.held.add('DOMSnapshot.captureSnapshot');
+    const running = session.tree().catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    transport.crash();
+    expect(await running).toMatchObject({ code: 'app-crashed' });
+    await expect(session.screenshot()).rejects.toMatchObject({ code: 'app-crashed' });
+  });
+
+  it('turns a crashed page into app-crashed', async () => {
+    const { session, transport } = setup();
+    transport.emit('Inspector.targetCrashed', {}, 'S1');
+    await expect(session.tree()).rejects.toMatchObject({ code: 'app-crashed' });
+  });
+});
+
+const CONTEXT_DESTROYED = new FakeCdpError(-32000, 'Execution context was destroyed.');
+
+/** Fails the first `times` calls whose params match `when`, then defers to `then`. */
+function failingFirst(
+  times: number,
+  when: (params: Record<string, unknown>) => boolean,
+  then: Handler,
+  error: unknown = CONTEXT_DESTROYED,
+): Handler {
+  let failures = 0;
+  return (params, sessionId) => {
+    if (when(params) && failures < times) {
+      failures++;
+      throw error;
+    }
+    return then(params, sessionId);
+  };
+}
+
+const isIdle = (params: Record<string, unknown>) =>
+  String(params['expression']).includes('MutationObserver');
+const evaluateDefault: Handler = (params) => {
+  const expression = String(params['expression']);
+  if (expression.includes('devicePixelRatio')) {
+    return { result: { value: { width: 800, height: 600, scale: 1 } } };
+  }
+  if (expression.includes('MutationObserver')) {
+    return { result: { value: { settled: true, waitedMs: 50, animating: false } } };
+  }
+  return { result: { objectId: 'query-result' } };
+};
+
+describe('page navigation during a call', () => {
+  it('re-runs tree() on the new document when settle is interrupted', async () => {
+    const { session, transport } = setup({
+      handlers: { 'Runtime.evaluate': failingFirst(2, isIdle, evaluateDefault) },
+    });
+    const snapshot = await session.tree({ settle: { maxWaitMs: 200 } });
+    expect(snapshot.idle?.settled).toBe(true);
+    expect(transport.sent.filter((c) => isIdle(c.params))).toHaveLength(3);
+  });
+
+  it('re-runs waitForIdle and find on the new document', async () => {
+    const { session } = setup({
+      handlers: {
+        'Runtime.evaluate': failingFirst(
+          1,
+          isIdle,
+          evaluateDefault,
+          new FakeCdpError(-32000, 'Inspected target navigated or closed'),
+        ),
+        'DOMSnapshot.captureSnapshot': failingFirst(
+          1,
+          () => true,
+          () => fixture.dom,
+          new FakeCdpError(-32000, 'Cannot find context with specified id'),
+        ),
+      },
+    });
+    await expect(session.waitForIdle({ maxWaitMs: 100 })).resolves.toMatchObject({
+      settled: true,
+    });
+    await expect(session.find({ kind: 'testId', value: 'save' })).resolves.toMatchObject({
+      total: 1,
+    });
+  });
+
+  it('gives up with timeout when the page keeps navigating', async () => {
+    const { session } = setup({
+      handlers: { 'Runtime.evaluate': failingFirst(1e9, isIdle, evaluateDefault) },
+    });
+    const err = await session
+      .tree({ settle: { maxWaitMs: 50 }, timeoutMs: 50 })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'timeout', retryable: true });
+  });
+
+  it('turns a navigation during the checks of a node action into retryable stale-node', async () => {
+    const { session } = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => {
+          throw CONTEXT_DESTROYED;
+        },
+      },
+    });
+    const { pick } = await snapshotWith(session);
+    const err = await session
+      .tap({ node: pick((n) => n.testId === 'email').ref }, { checks: { stableMs: 50 } })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'stale-node', retryable: true });
+  });
+
+  it('turns a navigation during the settle of a node action into stale-node, and of a locator action into stale-snapshot', async () => {
+    const { session } = setup({
+      handlers: { 'Runtime.evaluate': failingFirst(1, isIdle, evaluateDefault) },
+    });
+    const { pick } = await snapshotWith(session);
+    const err = await session
+      .tap({ node: pick((n) => n.testId === 'email').ref }, { settle: { maxWaitMs: 100 } })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'stale-node', retryable: true });
+
+    const locator = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => {
+          throw CONTEXT_DESTROYED;
+        },
+      },
+    });
+    await snapshotWith(locator.session);
+    const fromLocator = await locator.session
+      .tap({ locator: { kind: 'css', selector: 'button' } })
+      .catch((e: unknown) => e);
+    expect(fromLocator).toMatchObject({ code: 'stale-snapshot', retryable: true });
+  });
+
+  it('turns a navigation before typing into stale-node', async () => {
+    const { session } = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => {
+          throw CONTEXT_DESTROYED;
+        },
+      },
+    });
+    await expect(session.type(undefined, 'a')).rejects.toMatchObject({ code: 'stale-node' });
+  });
+});
+
+describe('find with scope', () => {
+  it('runs css on the scope element and keeps only its descendants', async () => {
+    const { session, transport } = setup({
+      handlers: {
+        'DOM.querySelectorAll': cssHits([40, 1]),
+      },
+    });
+    const { pick } = await snapshotWith(session);
+    const save = pick((n) => n.testId === 'save');
+    const result = await session.find({ kind: 'css', selector: 'b' }, { scope: save.ref });
+    const query = transport.sent.filter((c) => c.method === 'DOM.querySelectorAll').at(-1);
+    expect(query?.params).toEqual({
+      nodeId: (save.node.raw?.['backendNodeId'] as number) + NODE_ID_OFFSET,
+      selector: 'b',
+    });
+    // Neither the scope itself (40) nor the email field (1) is below the scope.
+    expect(result.total).toBe(0);
+  });
+
+  it('runs xpath with the scope as the context node', async () => {
+    const { session, transport } = setup();
+    const { pick } = await snapshotWith(session);
+    const main = pick((n) => n.nativeType === 'main');
+    const result = await session.find({ kind: 'xpath', expr: './/button' }, { scope: main.ref });
+    const query = transport.sent.filter(
+      (c) =>
+        c.method === 'Runtime.callFunctionOn' &&
+        String(c.params['functionDeclaration']).includes('querySelectorAll'),
+    );
+    expect(query.at(-1)?.params['objectId']).toBe(`el-${String(main.node.raw?.['backendNodeId'])}`);
+    expect(query.at(-1)?.params['arguments']).toEqual([{ value: 'xpath' }, { value: './/button' }]);
+    expect(result.matches.map((m) => m.node.testId)).toEqual(['save']);
+  });
+
+  it('filters testId matches by ancestry', async () => {
+    const { session } = setup();
+    const { pick } = await snapshotWith(session);
+    const host = pick((n) => n.raw?.['shadowHost'] === true);
+    const header = pick((n) => n.nativeType === 'header');
+    const inHost = await session.find({ kind: 'testId', value: 'shadow-btn' }, { scope: host.ref });
+    expect(inHost.total).toBe(1);
+    const inHeader = await session.find(
+      { kind: 'testId', value: 'shadow-btn' },
+      { scope: header.ref },
+    );
+    expect(inHeader.total).toBe(0);
+  });
+
+  it('rejects a scope from an evicted snapshot, and a scope that left the page', async () => {
+    const { session, transport } = setup();
+    const { pick } = await snapshotWith(session);
+    const save = pick((n) => n.testId === 'save');
+    for (let i = 0; i < 4; i++) await session.tree();
+    await expect(
+      session.find({ kind: 'testId', value: 'x' }, { scope: save.ref }),
+    ).rejects.toMatchObject({ code: 'stale-snapshot' });
+
+    const fresh = await snapshotWith(session);
+    const scope = fresh.pick((n) => n.testId === 'save');
+    const removed = (fixture.dom.documents[0]?.nodes.backendNodeId ?? []).map((id) =>
+      id === scope.node.raw?.['backendNodeId'] ? -5 : id,
+    );
+    const without = {
+      ...fixture.dom,
+      documents: [
+        {
+          ...(fixture.dom.documents[0] as CdpCaptureSnapshot['documents'][number]),
+          nodes: { ...fixture.dom.documents[0]?.nodes, backendNodeId: removed },
+        },
+      ],
+    };
+    transport.handlers['DOMSnapshot.captureSnapshot'] = () => without;
+    await expect(
+      session.find({ kind: 'testId', value: 'x' }, { scope: scope.ref }),
+    ).rejects.toMatchObject({ code: 'stale-node', details: { param: 'scope' } });
+  });
+});
+
+describe('stability and idle are per call', () => {
+  it('does not let an older settled snapshot waive stableMs or appear as this call’s idle', async () => {
+    const { session, transport } = setup();
+    const snapshot = await session.tree({ settle: { maxWaitMs: 200 }, include: { raw: true } });
+    expect(snapshot.idle?.settled).toBe(true);
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    const settledRef = { snapshotId: snapshot.snapshotId, nodeId: ref.nodeId };
+    const result = await session.tap({ node: settledRef }, { checks: { stableMs: 50 } });
+    const inspect = transport.sent
+      .filter(
+        (c) =>
+          c.method === 'Runtime.callFunctionOn' &&
+          String(c.params['functionDeclaration']).includes('elementFromPoint'),
+      )
+      .at(-1);
+    expect(
+      (inspect?.params['arguments'] as { value?: { stableMs: number } }[])[1]?.value?.stableMs,
+    ).toBe(50);
+    expect(result.idle).toBeUndefined();
+  });
+});
+
+describe('staleness compares role (§7.2)', () => {
+  it('rejects a node whose role changed', async () => {
+    const { session, roles } = setup();
+    const { pick } = await snapshotWith(session);
+    const save = pick((n) => n.testId === 'save');
+    roles.set(save.node.raw?.['backendNodeId'] as number, 'link');
+    const err = await session.tap({ node: save.ref }).catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'stale-node',
+      details: { expected: { role: 'button' }, actual: { role: 'link' } },
+    });
+  });
+
+  it('accepts roles that come from context rules and from tags', async () => {
+    const { session } = setup();
+    const { pick } = await snapshotWith(session);
+    // A button inside a tablist is a tab in the snapshot; the AX tree says button.
+    await expect(
+      session.tap({ node: pick((n) => n.text === 'Tab one').ref }),
+    ).resolves.toBeDefined();
+    // A node hidden from the AX tree gets its role from its tag both times.
+    await expect(
+      session.tap({ node: pick((n) => n.text === 'Hidden from AT').ref }),
+    ).resolves.toBeDefined();
+  });
+});
