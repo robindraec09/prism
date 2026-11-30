@@ -3,6 +3,272 @@
  * strings) so no build tool can rewrite them into something that needs helpers the page lacks.
  */
 import { NORMALISE_TEXT_SOURCE } from './text.js';
+import { FORM_CONTROL_TAGS, SCROLLING_OVERFLOW, SKIPPED_TAGS } from './tree.js';
+
+/**
+ * In-page helpers that walk the normalised tree the way `buildSnapshot` does on a
+ * `DOMSnapshot.captureSnapshot` capture, which follows the flat tree for author shadow roots: a
+ * host's children are its shadow root's children, a slot's children are its assigned nodes (or
+ * its fallback content when nothing is assigned), unassigned light children of a host are not in
+ * the tree, and user-agent shadow roots (form controls, `<details>`) are invisible, so their
+ * light children stay where they are. `SKIPPED` tags are left out with their subtrees.
+ *
+ * Page script cannot see closed shadow roots; the driver detects them with `DOM.describeNode`
+ * and falls back to a full snapshot (see `ChromiumSession`).
+ */
+const FLAT_TREE_SOURCE = String.raw`
+  const SKIPPED = new Set(${JSON.stringify([...SKIPPED_TAGS])});
+  const tagOf = (el) => el.nodeName.toLowerCase();
+  const flatChildNodes = (n) => {
+    if (n.nodeType === 1 && n.shadowRoot) return Array.from(n.shadowRoot.childNodes);
+    if (typeof n.assignedNodes === 'function') {
+      const assigned = n.assignedNodes();
+      if (assigned.length > 0) return assigned;
+    }
+    return Array.from(n.childNodes);
+  };
+  const flatChildren = (n) =>
+    flatChildNodes(n).filter((c) => c.nodeType === 1 && !SKIPPED.has(tagOf(c)));
+  /** Parent in the normalised tree of a node known to be in it; null for the document. */
+  const flatParent = (n) => {
+    if (n.nodeType === 9) return null;
+    if (n.assignedSlot) return n.assignedSlot;
+    const p = n.parentNode;
+    return p && p.nodeType === 11 ? p.host : p;
+  };
+  /**
+   * True when the element has a layout box that DOMSnapshot reports. Content skipped by
+   * content-visibility: hidden (a closed <details>, hidden=until-found) has none there, but
+   * getClientRects() forces its layout, so checkVisibility() rules it out.
+   */
+  const hasBox = (n) =>
+    n.nodeType === 9 ||
+    (n.getClientRects().length > 0 &&
+      (typeof n.checkVisibility !== 'function' || n.checkVisibility()));
+  /** True when a text node is laid out, as DOMSnapshot sees it (outside skipped content). */
+  const textRendered = (t, range) => {
+    range.selectNodeContents(t);
+    if (range.getClientRects().length === 0) return false;
+    for (let n = flatParent(t); n && n.nodeType === 1; n = flatParent(n)) {
+      if (n.getClientRects().length > 0) return hasBox(n);
+    }
+    return true;
+  };
+`;
+
+/**
+ * In-page rendered text of an element, as `buildSnapshot` computes `text` (Decision D2): its
+ * direct text nodes, or every descendant text node when `deep`, in flat-tree order, counting
+ * only text nodes that are rendered. Needs {@link FLAT_TREE_SOURCE} and `normaliseText`.
+ */
+const RENDERED_TEXT_SOURCE = String.raw`
+  const renderedTextOf = (el, deep) => {
+    const range = document.createRange();
+    let out = '';
+    const visit = (parent) => {
+      for (const child of flatChildNodes(parent)) {
+        if (child.nodeType === 3) {
+          if (textRendered(child, range)) out += child.nodeValue;
+        } else if (deep && child.nodeType === 1) {
+          visit(child);
+        }
+      }
+    };
+    visit(el);
+    return normaliseText(out);
+  };
+`;
+
+/**
+ * Evaluates a `css`, `xpath` or `testId` locator for a `find`, without a snapshot. Called with
+ * `Runtime.callFunctionOn` on the scope node or the document, with arguments
+ * `(kind, query, testIdAttribute, scoped)`; `testIdAttribute` is lower-case.
+ *
+ * Walks the whole normalised tree once (about 4 ms for 8,000 elements) to number its nodes in
+ * document order, to count them (`searched`), and to collect `testId` matches (open shadow trees
+ * included). `css` and `xpath` matches are then kept only if they are in the tree and strictly
+ * below the scope, and sorted in tree order, exactly as the snapshot-based path did.
+ *
+ * Returns an object handle: `{ facts, cands, order }`. `facts` is a JSON string
+ * `{ searched, scopeFound, cands: [{ d?, t, b, r, vis, ad, da }] }` with each candidate's tag,
+ * bounds, layout box, visibility, `aria-disabled="true"` and `disabled` attribute; `cands` holds
+ * the candidate elements (read by {@link FIND_CHAIN_SOURCE}).
+ */
+export const FIND_SOURCE = String.raw`function (kind, query, testIdAttribute, scoped) {
+  ${FLAT_TREE_SOURCE}
+  const ctx = this;
+  const doc = ctx.nodeType === 9 ? ctx : ctx.ownerDocument;
+  let found = [];
+  if (kind === 'css') {
+    found = Array.from(ctx.querySelectorAll(query));
+  } else if (kind === 'xpath') {
+    const result = doc.evaluate(query, ctx, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+    for (let i = 0; i < result.snapshotLength; i++) found.push(result.snapshotItem(i));
+  }
+  const order = new Map();
+  const EXIT = {};
+  const stack = [doc];
+  let next = 0;
+  let scopeStart = -1;
+  let scopeEnd = -1;
+  while (stack.length > 0) {
+    const n = stack.pop();
+    if (n === EXIT) {
+      scopeEnd = next - 1;
+      continue;
+    }
+    if (kind === 'testId' && n.nodeType === 1 && query !== '' &&
+        n.getAttribute(testIdAttribute) === query) {
+      found.push(n);
+    }
+    if (scoped && n === ctx) {
+      scopeStart = next;
+      stack.push(EXIT);
+    }
+    order.set(n, next++);
+    const kids = flatChildren(n);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
+  const cands = found
+    .filter((n) => {
+      const at = order.get(n);
+      if (at === undefined) return false;
+      return !scoped || (at > scopeStart && at <= scopeEnd);
+    })
+    .sort((a, b) => order.get(a) - order.get(b));
+  const FORM = new Set(${JSON.stringify([...FORM_CONTROL_TAGS])});
+  const facts = cands.map((n) => {
+    if (n.nodeType === 9) return { d: 1 };
+    const r = n.getBoundingClientRect();
+    const box = hasBox(n);
+    return {
+      t: tagOf(n),
+      b: box ? [r.x, r.y, r.width, r.height] : [0, 0, 0, 0],
+      r: box,
+      vis: box ? getComputedStyle(n).visibility : '',
+      ad: n.getAttribute('aria-disabled') === 'true',
+      da: FORM.has(tagOf(n)) && n.hasAttribute('disabled'),
+    };
+  });
+  return {
+    facts: JSON.stringify({ searched: next, scopeFound: !scoped || scopeStart >= 0, cands: facts }),
+    cands,
+    order,
+  };
+}`;
+
+/** Attributes the node facts carry (`buildSnapshot` reads these and the test ID attribute). */
+const FACT_ATTRIBUTES = [
+  'role',
+  'type',
+  'href',
+  'multiple',
+  'size',
+  'disabled',
+  'aria-disabled',
+  'placeholder',
+  'aria-placeholder',
+  'title',
+];
+
+/**
+ * Collects what a `find` result needs about the selected candidates: each one plus its
+ * ancestors in the normalised tree (the "chain", parents first). Called with
+ * `Runtime.callFunctionOn` on the object {@link FIND_SOURCE} returned, with arguments
+ * `(selected, testIdAttribute)`: indices into its candidates.
+ *
+ * Returns an array handle: the chain elements, then "suspects" (ancestors of candidates without
+ * a layout box, up to the first ancestor with one), which the driver checks for closed shadow
+ * roots. Non-index properties: `chain` (chain length) and `facts`, a JSON string
+ * `{ nodes, matches }`: `matches` are the chain indices of the selected candidates, and `nodes`
+ * has one entry per chain element: `{ d: 1, c, sw, sh }` for the document (child count, scroll
+ * size), else `{ p, i, c, t, a, iv, ck, os, b, r, vis, sc }`: parent index in the chain, index
+ * among the parent's children, child count, tag, attributes, input value (never a password's),
+ * input checkedness, option selectedness, bounds, layout box, visibility and scrollability.
+ */
+export const FIND_CHAIN_SOURCE = String.raw`function (selected, testIdAttribute) {
+  ${FLAT_TREE_SOURCE}
+  const { cands, order } = this;
+  const chain = new Set();
+  for (const k of selected) {
+    for (let n = cands[k]; n && !chain.has(n); n = flatParent(n)) chain.add(n);
+  }
+  const els = Array.from(chain).sort((a, b) => order.get(a) - order.get(b));
+  const index = new Map(els.map((el, i) => [el, i]));
+  const suspects = new Set();
+  for (const c of cands) {
+    if (hasBox(c)) continue;
+    for (let n = flatParent(c); n && n.nodeType === 1 && !suspects.has(n); n = flatParent(n)) {
+      suspects.add(n);
+      if (hasBox(n)) break;
+    }
+  }
+  const kids = new Map();
+  const kidsOf = (n) => {
+    let k = kids.get(n);
+    if (k === undefined) {
+      k = flatChildren(n);
+      kids.set(n, k);
+    }
+    return k;
+  };
+  const SCROLLING = new Set(${JSON.stringify([...SCROLLING_OVERFLOW])});
+  const ATTRS = ${JSON.stringify(FACT_ATTRIBUTES)}.concat([testIdAttribute.toLowerCase()]);
+  const facts = els.map((el) => {
+    if (el.nodeType === 9) {
+      const scroller = el.scrollingElement || el.documentElement;
+      return {
+        d: 1,
+        c: kidsOf(el).length,
+        sw: scroller ? scroller.scrollWidth : 0,
+        sh: scroller ? scroller.scrollHeight : 0,
+      };
+    }
+    const parent = flatParent(el);
+    const tag = tagOf(el);
+    const a = [];
+    for (const name of ATTRS) {
+      const value = el.getAttribute(name);
+      if (value !== null) a.push([name, value]);
+    }
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const box = hasBox(el);
+    const cs = box ? getComputedStyle(el) : null;
+    const r = el.getBoundingClientRect();
+    return {
+      p: index.get(parent),
+      i: kidsOf(parent).indexOf(el),
+      c: kidsOf(el).length,
+      t: tag,
+      a,
+      iv: (tag === 'textarea' || (tag === 'input' && type !== 'password')) ? String(el.value) : '',
+      ck: tag === 'input' && el.checked === true,
+      os: tag === 'option' && el.selected === true,
+      b: box ? [r.x, r.y, r.width, r.height] : [0, 0, 0, 0],
+      r: box,
+      vis: cs ? cs.visibility : '',
+      sc: cs !== null &&
+        ((SCROLLING.has(cs.overflowX) && el.scrollWidth > el.clientWidth) ||
+         (SCROLLING.has(cs.overflowY) && el.scrollHeight > el.clientHeight)),
+    };
+  });
+  const out = els.concat(Array.from(suspects).filter((n) => !chain.has(n)));
+  out.chain = els.length;
+  out.facts = JSON.stringify({ nodes: facts, matches: selected.map((k) => index.get(cands[k])) });
+  return out;
+}`;
+
+/**
+ * Rendered text of chain elements once their roles are known. Called with
+ * `Runtime.callFunctionOn` on the array {@link FIND_CHAIN_SOURCE} returned, with one flag per
+ * chain element: `-1` no text, `0` direct text, `1` whole subtree. Returns `(string | null)[]`.
+ */
+export const FIND_TEXT_SOURCE = String.raw`function (flags) {
+  ${NORMALISE_TEXT_SOURCE}
+  ${FLAT_TREE_SOURCE}
+  ${RENDERED_TEXT_SOURCE}
+  return flags.map((flag, i) => (flag < 0 ? null : renderedTextOf(this[i], flag === 1)));
+}`;
 
 /**
  * Settle (protocol.md §9.1 on the web): resolves once the DOM has had no mutations for
@@ -45,10 +311,13 @@ export const IDLE_SOURCE = String.raw`function (quietMs, maxWaitMs) {
  *
  * Returns facts, not a verdict; the host applies the requested checks in the protocol's
  * precedence order. The original element's tag, test ID and text come back for the staleness
- * fingerprint (§7.2), computed with the same rules as the snapshot.
+ * fingerprint (§7.2), computed with the same rules as the snapshot (flat-tree text, as
+ * {@link FIND_TEXT_SOURCE}).
  */
 export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   ${NORMALISE_TEXT_SOURCE}
+  ${FLAT_TREE_SOURCE}
+  ${RENDERED_TEXT_SOURCE}
   const target = this;
   if (!target.isConnected || !original.isConnected) return { connected: false };
   const root = document.documentElement;
@@ -126,26 +395,8 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
       after.width === rect.width && after.height === rect.height;
   }
 
-  const rendered = (textNode) => {
-    const range = document.createRange();
-    range.selectNodeContents(textNode);
-    return range.getClientRects().length > 0;
-  };
-  let text = '';
-  const visit = (parent) => {
-    const kids = [...parent.childNodes];
-    if (opts.deepText && parent.shadowRoot) kids.push(...parent.shadowRoot.childNodes);
-    for (const child of kids) {
-      if (child.nodeType === 3) {
-        if (rendered(child)) text += child.nodeValue;
-      } else if (opts.deepText && (child.nodeType === 1 || child.nodeType === 11)) {
-        visit(child);
-      }
-    }
-  };
-  const tag = original.localName;
+  const tag = tagOf(original);
   const formField = tag === 'input' || tag === 'textarea' || tag === 'select';
-  if (!formField) visit(original);
   const testId = original.getAttribute(opts.testIdAttribute);
   const roleAttrs = [];
   for (const name of ['role', 'type', 'href', 'multiple', 'size']) {
@@ -159,7 +410,7 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
     fingerprint: {
       nativeType: tag,
       testId: testId === null || testId === '' ? null : testId,
-      text: formField ? null : normaliseText(text),
+      text: formField ? null : renderedTextOf(original, opts.deepText),
       roleAttrs,
     },
   };

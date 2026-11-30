@@ -262,8 +262,8 @@ export function isNameFromContent(role: string): boolean {
   return NAME_FROM_CONTENT.has(role);
 }
 
-/** Elements that are never part of the normalised tree. */
-const SKIPPED_TAGS: ReadonlySet<string> = new Set([
+/** Elements that are never part of the normalised tree (with their subtrees). */
+export const SKIPPED_TAGS: ReadonlySet<string> = new Set([
   'head',
   'script',
   'style',
@@ -275,7 +275,8 @@ const SKIPPED_TAGS: ReadonlySet<string> = new Set([
   'base',
 ]);
 
-const FORM_CONTROL_TAGS: ReadonlySet<string> = new Set([
+/** Elements whose `disabled` attribute disables them. */
+export const FORM_CONTROL_TAGS: ReadonlySet<string> = new Set([
   'button',
   'input',
   'select',
@@ -296,12 +297,290 @@ const NON_VALUE_INPUT_TYPES: ReadonlySet<string> = new Set([
   'hidden',
 ]);
 
-const SCROLLING_OVERFLOW: ReadonlySet<string> = new Set(['auto', 'scroll', 'overlay']);
+/** `overflow-x`/`overflow-y` values that make an element scroll its overflowing content. */
+export const SCROLLING_OVERFLOW: ReadonlySet<string> = new Set(['auto', 'scroll', 'overlay']);
 
 const NODE_ELEMENT = 1;
 const NODE_TEXT = 3;
 const NODE_DOCUMENT = 9;
 const NODE_FRAGMENT = 11;
+
+// ---------------------------------------------------------------------------
+// Per-element rules, shared by the full snapshot and the partial (find) snapshot
+// ---------------------------------------------------------------------------
+
+/**
+ * What the normalised node of one element is built from on the DOM side. The full snapshot
+ * reads it from `DOMSnapshot.captureSnapshot`; the partial snapshot of a `find` computes it in
+ * the page (`NODE_FACTS_SOURCE`). Both then go through {@link elementRole} and
+ * {@link elementNode}, so a node has the same fields whichever way it was captured.
+ *
+ * @example
+ * ```ts
+ * import type { ElementFacts } from './tree.js'; // internal module
+ *
+ * const rendered = (f: ElementFacts) => f.rendered && f.bounds.width > 0;
+ * ```
+ */
+export interface ElementFacts {
+  /** Lower-case tag name. */
+  readonly tag: string;
+  /** Lower-case attribute names to values. */
+  readonly attrs: ReadonlyMap<string, string>;
+  /** Border box relative to the top-level viewport; zeros when the element has no layout box. */
+  readonly bounds: Rect;
+  /** The element has a layout box. */
+  readonly rendered: boolean;
+  /** Computed `visibility`. */
+  readonly visibility: string;
+  readonly scrollable: boolean;
+  /** Current value of an `<input>` or `<textarea>` (empty for other elements). */
+  readonly inputValue: string;
+  /** Checkedness of an `<input>` (used when the element has no accessibility node). */
+  readonly inputChecked: boolean;
+  /** Selectedness of an `<option>` (used when the element has no accessibility node). */
+  readonly optionSelected: boolean;
+}
+
+/** Options for {@link elementNode}. */
+export interface ElementNodeOptions {
+  /** Lower-case attribute read into `testId`. */
+  readonly testIdAttribute: string;
+  /** Layout viewport without scroll bars, in CSS pixels: what `onScreen` is tested against. */
+  readonly viewport: { readonly clientWidth: number; readonly clientHeight: number };
+  readonly context: ContextId;
+}
+
+/**
+ * The accessibility node of an element if it is usable for roles, names and states: present
+ * and not ignored.
+ *
+ * @param ax - The element's accessibility node, if any.
+ * @returns `ax`, or `undefined` when it is missing or ignored.
+ */
+export function usableAxNode(ax: CdpAxNode | undefined): CdpAxNode | undefined {
+  return ax !== undefined && !ax.ignored ? ax : undefined;
+}
+
+/**
+ * The protocol role of an element: its computed accessibility role, else its explicit or
+ * implicit ARIA role, then derived from its parent (`listitem` in a list, `tab` in a tablist;
+ * protocol.md §2.3).
+ *
+ * @param tag - Lower-case tag name.
+ * @param attrs - Lower-case attribute names to values.
+ * @param ax - The element's usable accessibility node ({@link usableAxNode}).
+ * @param parentRole - Protocol role of the parent node in the normalised tree.
+ * @returns The role.
+ *
+ * @example
+ * ```ts
+ * import { elementRole } from './tree.js'; // internal module
+ *
+ * elementRole('div', new Map(), undefined, 'list'); // 'listitem'
+ * ```
+ */
+export function elementRole(
+  tag: string,
+  attrs: ReadonlyMap<string, string>,
+  ax: CdpAxNode | undefined,
+  parentRole: string,
+): KnownRole {
+  const role: KnownRole =
+    ax?.role?.value !== undefined ? mapAxRole(String(ax.role.value)) : implicitRole(tag, attrs);
+  if (parentRole === 'list' && role === 'generic') return 'listitem';
+  if (parentRole === 'tablist' && role === 'button') return 'tab';
+  return role;
+}
+
+/**
+ * `visible` of protocol.md §2.6.1 on the web: a layout box with non-zero size, and not
+ * `visibility: hidden` or `collapse`.
+ *
+ * @param facts - DOM-side facts of the element.
+ * @returns Whether the element is visible.
+ */
+export function isVisible(
+  facts: Pick<ElementFacts, 'rendered' | 'bounds' | 'visibility'>,
+): boolean {
+  return (
+    facts.rendered &&
+    facts.bounds.width > 0 &&
+    facts.bounds.height > 0 &&
+    facts.visibility !== 'hidden' &&
+    facts.visibility !== 'collapse'
+  );
+}
+
+/**
+ * `enabled` of a node (protocol.md §2.2): not disabled according to its accessibility node,
+ * `aria-disabled="true"`, or (without an accessibility node) the `disabled` attribute of a form
+ * control.
+ *
+ * @param tag - Lower-case tag name.
+ * @param attrs - Lower-case attribute names to values.
+ * @param ax - The element's usable accessibility node ({@link usableAxNode}).
+ * @returns Whether the node accepts input.
+ */
+export function elementEnabled(
+  tag: string,
+  attrs: ReadonlyMap<string, string>,
+  ax: CdpAxNode | undefined,
+): boolean {
+  return !(
+    axProperty(ax, 'disabled') === true ||
+    attrs.get('aria-disabled') === 'true' ||
+    (ax === undefined && FORM_CONTROL_TAGS.has(tag) && attrs.has('disabled'))
+  );
+}
+
+/**
+ * Whether a rectangle intersects the layout viewport (the `onScreen` test of §2.6.1, web).
+ *
+ * @param b - Bounds relative to the viewport.
+ * @param viewport - Layout viewport size without scroll bars.
+ * @returns `true` when some of `b` is inside the viewport.
+ */
+export function intersectsViewport(
+  b: Rect,
+  viewport: { readonly clientWidth: number; readonly clientHeight: number },
+): boolean {
+  return (
+    b.x < viewport.clientWidth &&
+    b.y < viewport.clientHeight &&
+    b.x + b.width > 0 &&
+    b.y + b.height > 0
+  );
+}
+
+/**
+ * Whether the node's `text` is computed at all: password fields and form fields have none.
+ *
+ * @param facts - Tag and attributes of the element.
+ * @returns `true` when `text` is read from the rendered text nodes.
+ */
+export function hasRenderedText(facts: Pick<ElementFacts, 'tag' | 'attrs'>): boolean {
+  return !(facts.tag === 'input' || facts.tag === 'textarea' || facts.tag === 'select');
+}
+
+/**
+ * The normalised node fields of one element (protocol.md §2.2, web column of §2.5), except
+ * `id`, `children` and `raw`.
+ *
+ * @param facts - DOM-side facts.
+ * @param ax - The element's usable accessibility node ({@link usableAxNode}).
+ * @param role - From {@link elementRole}.
+ * @param text - The element's rendered text: direct text nodes, or the whole subtree when
+ *   `deep` (name-from-content roles, Decision D2). Called only when {@link hasRenderedText}.
+ * @param options - Test ID attribute, viewport and context.
+ * @returns The node without `id`, `children` and `raw`.
+ *
+ * @example
+ * ```ts
+ * import { elementNode, type ElementFacts } from './tree.js'; // internal module
+ *
+ * declare const facts: ElementFacts;
+ * const opts = { testIdAttribute: 'data-testid', viewport: { clientWidth: 1280, clientHeight: 720 }, context: 'web:1' };
+ * elementNode(facts, undefined, 'button', () => 'Pay', opts).text; // 'Pay'
+ * ```
+ */
+export function elementNode(
+  facts: ElementFacts,
+  ax: CdpAxNode | undefined,
+  role: KnownRole,
+  text: (deep: boolean) => string | null,
+  options: ElementNodeOptions,
+): Omit<UiNode, 'id' | 'children' | 'raw'> {
+  const { tag, attrs, bounds } = facts;
+  const visible = isVisible(facts);
+  const type = (attrs.get('type') ?? '').toLowerCase();
+  const password = tag === 'input' && type === 'password';
+
+  let value: string | null = null;
+  if (!password) {
+    if (tag === 'textarea' || (tag === 'input' && !NON_VALUE_INPUT_TYPES.has(type))) {
+      value = facts.inputValue;
+      // DOMSnapshot leaves `inputValue` empty for <textarea>; its accessible value is current.
+      if (value === '' && tag === 'textarea' && typeof ax?.value?.value === 'string') {
+        value = ax.value.value;
+      }
+    } else if (ax?.value?.value !== undefined && ax.value.value !== '') {
+      value = String(ax.value.value);
+    }
+  }
+
+  let checked = toChecked(axProperty(ax, 'checked'));
+  if (ax === undefined && tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+    checked = facts.inputChecked;
+  }
+  const expanded = axProperty(ax, 'expanded');
+  const level = axProperty(ax, 'level');
+  const testId = attrs.get(options.testIdAttribute);
+  const hint = attrs.get('placeholder') ?? attrs.get('aria-placeholder') ?? attrs.get('title');
+
+  return {
+    role,
+    name: ax === undefined ? null : normaliseText(String(ax.name?.value ?? '')),
+    text: password || !hasRenderedText(facts) ? null : text(isNameFromContent(role)),
+    value,
+    hint: hint === undefined ? null : normaliseText(hint),
+    testId: testId === undefined || testId === '' ? null : testId,
+    nativeType: tag,
+    bounds,
+    visible,
+    onScreen: visible && intersectsViewport(bounds, options.viewport),
+    enabled: elementEnabled(tag, attrs, ax),
+    focused: axProperty(ax, 'focused') === true,
+    selected:
+      axProperty(ax, 'selected') === true ||
+      (ax === undefined && tag === 'option' && facts.optionSelected),
+    checked,
+    expanded: typeof expanded === 'boolean' ? expanded : null,
+    scrollable: facts.scrollable,
+    password,
+    webContent: false,
+    ...(role === 'heading' && typeof level === 'number' ? { level } : {}),
+    context: options.context,
+  };
+}
+
+/**
+ * The fields of the `document` root node (protocol.md §2.7, web).
+ *
+ * @param docAx - The document's accessibility node (`RootWebArea`), if any.
+ * @param viewport - Viewport of the snapshot.
+ * @param scrollable - The document scrolls (content larger than the layout viewport).
+ * @param context - Web context ID.
+ * @returns The node without `id`, `children` and `raw`.
+ */
+export function documentNode(
+  docAx: CdpAxNode | undefined,
+  viewport: Viewport,
+  scrollable: boolean,
+  context: ContextId,
+): Omit<UiNode, 'id' | 'children' | 'raw'> {
+  return {
+    role: 'document',
+    name: normaliseText(String(docAx?.name?.value ?? '')),
+    text: null,
+    value: null,
+    hint: null,
+    testId: null,
+    nativeType: '#document',
+    bounds: { x: 0, y: 0, width: viewport.width, height: viewport.height },
+    visible: true,
+    onScreen: true,
+    enabled: true,
+    focused: axProperty(docAx, 'focused') === true,
+    selected: false,
+    checked: null,
+    expanded: null,
+    scrollable,
+    password: false,
+    webContent: false,
+    context,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Snapshot building
@@ -375,10 +654,19 @@ export interface NodeEntry {
   readonly parentId: string | undefined;
   /** Child-index path from the root. */
   readonly path: readonly number[];
+  /** Children of the node in the normalised tree (its `children` may be left empty, below). */
+  readonly childCount: number;
+  /** Children of the parent, the node included (1 for the root). */
+  readonly siblingCount: number;
 }
 
 /**
  * A snapshot plus the driver-side index of its nodes.
+ *
+ * A `tree` snapshot is complete. A `find` snapshot is partial: `entries` holds only the
+ * matches and their ancestors, every node's `children` is empty, and `snapshot.nodeCount` is the
+ * number of nodes searched. Code that walks a snapshot therefore goes through `entries`
+ * (`parentId`, `childCount`, `siblingCount`), never through `children`.
  *
  * @example
  * ```ts
@@ -527,12 +815,7 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
     return normaliseText(out);
   };
 
-  const viewportRect = { width: viewport.clientWidth, height: viewport.clientHeight };
-  const intersectsViewport = (b: Rect): boolean =>
-    b.x < viewportRect.width &&
-    b.y < viewportRect.height &&
-    b.x + b.width > 0 &&
-    b.y + b.height > 0;
+  const nodeOptions: ElementNodeOptions = { testIdAttribute, viewport, context: input.context };
 
   const buildElement = (i: number, depth: number, parentRole: string): UiNode[] => {
     const tag = str(nodes.nodeName?.[i]).toLowerCase();
@@ -546,7 +829,6 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
     const layoutIndex = layoutOf.get(i);
     const absolute = layoutIndex === undefined ? undefined : rectOf(doc.layout.bounds[layoutIndex]);
     const styles = layoutIndex === undefined ? undefined : doc.layout.styles[layoutIndex];
-    const visibility = str(styles?.[0]);
     const bounds: Rect =
       absolute === undefined
         ? { x: 0, y: 0, width: 0, height: 0 }
@@ -556,50 +838,6 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
             width: absolute.width,
             height: absolute.height,
           };
-    const visible =
-      absolute !== undefined &&
-      bounds.width > 0 &&
-      bounds.height > 0 &&
-      visibility !== 'hidden' &&
-      visibility !== 'collapse';
-
-    if (input.visibleOnly === true && !visible) {
-      return buildChildren(i, depth, parentRole);
-    }
-
-    const ax = axByBackend.get(backendNodeId);
-    const usableAx = ax !== undefined && !ax.ignored ? ax : undefined;
-    let role: KnownRole =
-      usableAx?.role?.value !== undefined
-        ? mapAxRole(String(usableAx.role.value))
-        : implicitRole(tag, attrs);
-    if (parentRole === 'list' && role === 'generic') role = 'listitem';
-    else if (parentRole === 'tablist' && role === 'button') role = 'tab';
-
-    const type = (attrs.get('type') ?? '').toLowerCase();
-    const password = tag === 'input' && type === 'password';
-    const isFormField = tag === 'input' || tag === 'textarea' || tag === 'select';
-
-    let value: string | null = null;
-    if (!password) {
-      if (tag === 'textarea' || (tag === 'input' && !NON_VALUE_INPUT_TYPES.has(type))) {
-        value = str(inputValue.get(i));
-      } else if (usableAx?.value?.value !== undefined && usableAx.value.value !== '') {
-        value = String(usableAx.value.value);
-      }
-    }
-
-    const disabled =
-      axProperty(usableAx, 'disabled') === true ||
-      attrs.get('aria-disabled') === 'true' ||
-      (usableAx === undefined && FORM_CONTROL_TAGS.has(tag) && attrs.has('disabled'));
-
-    let checked = toChecked(axProperty(usableAx, 'checked'));
-    if (usableAx === undefined && tag === 'input' && (type === 'checkbox' || type === 'radio')) {
-      checked = inputChecked.has(i);
-    }
-    const expanded = axProperty(usableAx, 'expanded');
-    const level = axProperty(usableAx, 'level');
 
     let scrollable = false;
     if (layoutIndex !== undefined) {
@@ -614,8 +852,24 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
       }
     }
 
-    const testId = attrs.get(testIdAttribute);
-    const hint = attrs.get('placeholder') ?? attrs.get('aria-placeholder') ?? attrs.get('title');
+    const facts: ElementFacts = {
+      tag,
+      attrs,
+      bounds,
+      rendered: absolute !== undefined,
+      visibility: str(styles?.[0]),
+      scrollable,
+      inputValue: str(inputValue.get(i)),
+      inputChecked: inputChecked.has(i),
+      optionSelected: optionSelected.has(i),
+    };
+    if (input.visibleOnly === true && !isVisible(facts)) {
+      return buildChildren(i, depth, parentRole);
+    }
+    const usableAx = usableAxNode(axByBackend.get(backendNodeId));
+    const role = elementRole(tag, attrs, usableAx, parentRole);
+    const fields = elementNode(facts, usableAx, role, (deep) => renderedText(i, deep), nodeOptions);
+
     const id = `n${assigned++}`;
     const kids = buildChildren(i, depth + 1, role);
 
@@ -638,28 +892,7 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
 
     const node: UiNode = {
       id,
-      role,
-      name: usableAx === undefined ? null : normaliseText(String(usableAx.name?.value ?? '')),
-      text: password || isFormField ? null : renderedText(i, isNameFromContent(role)),
-      value,
-      hint: hint === undefined ? null : normaliseText(hint),
-      testId: testId === undefined || testId === '' ? null : testId,
-      nativeType: tag,
-      bounds,
-      visible,
-      onScreen: visible && intersectsViewport(bounds),
-      enabled: !disabled,
-      focused: axProperty(usableAx, 'focused') === true,
-      selected:
-        axProperty(usableAx, 'selected') === true ||
-        (usableAx === undefined && tag === 'option' && optionSelected.has(i)),
-      checked,
-      expanded: typeof expanded === 'boolean' ? expanded : null,
-      scrollable,
-      password,
-      webContent: false,
-      ...(role === 'heading' && typeof level === 'number' ? { level } : {}),
-      context: input.context,
+      ...fields,
       ...(raw === undefined ? {} : { raw }),
       children: kids,
     };
@@ -706,25 +939,12 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
   const docId = `n${assigned++}`;
   root = {
     id: docId,
-    role: 'document',
-    name: normaliseText(String(docAx?.name?.value ?? '')),
-    text: null,
-    value: null,
-    hint: null,
-    testId: null,
-    nativeType: '#document',
-    bounds: { x: 0, y: 0, width: viewport.width, height: viewport.height },
-    visible: true,
-    onScreen: true,
-    enabled: true,
-    focused: axProperty(docAx, 'focused') === true,
-    selected: false,
-    checked: null,
-    expanded: null,
-    scrollable: contentWidth > viewport.clientWidth || contentHeight > viewport.clientHeight,
-    password: false,
-    webContent: false,
-    context: input.context,
+    ...documentNode(
+      docAx,
+      viewport,
+      contentWidth > viewport.clientWidth || contentHeight > viewport.clientHeight,
+      input.context,
+    ),
     ...(input.includeRaw === true
       ? { raw: { tag: '#document', backendNodeId: docBackend, frameId } }
       : {}),
@@ -735,11 +955,25 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
 
   function finish(top: UiNode): BuiltSnapshot {
     const entries = new Map<string, NodeEntry>();
-    const walk = (node: UiNode, parentId: string | undefined, path: readonly number[]): void => {
-      entries.set(node.id, { node, backendNodeId: backendOf.get(node) ?? -1, parentId, path });
-      node.children.forEach((child, index) => walk(child, node.id, [...path, index]));
+    const walk = (
+      node: UiNode,
+      parentId: string | undefined,
+      path: readonly number[],
+      siblingCount: number,
+    ): void => {
+      entries.set(node.id, {
+        node,
+        backendNodeId: backendOf.get(node) ?? -1,
+        parentId,
+        path,
+        childCount: node.children.length,
+        siblingCount,
+      });
+      node.children.forEach((child, index) =>
+        walk(child, node.id, [...path, index], node.children.length),
+      );
     };
-    walk(top, undefined, []);
+    walk(top, undefined, [], 1);
     const screen: ScreenInfo = {
       width: viewport.width,
       height: viewport.height,

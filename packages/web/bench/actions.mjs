@@ -2,19 +2,30 @@
 // Measures web action latency against a real local Chromium (PRD: web action median < 50 ms).
 // Run after a build: `pnpm --filter @prismtest/web build && pnpm --filter @prismtest/web bench`.
 // Uses PRISM_CHROMIUM_PATH or a system Chrome. Each row is the full driver call as core makes
-// it, including the snapshot a locator target needs.
+// it, including the snapshot a locator target needs. Two pages: a small one (about 400 nodes)
+// and a large one (about 8,000 nodes). `BENCH_PAGES=small` or `large` runs one of them.
 import { createServer } from 'node:http';
 
 import { chromium } from '../dist/index.js';
 
 const ITERATIONS = Number(process.env.BENCH_ITERATIONS ?? 50);
-const rows = Array.from(
+const PAGES = (process.env.BENCH_PAGES ?? 'small,large').split(',');
+
+const header = `<!doctype html><title>bench</title>
+<input data-testid="q" placeholder="Search"><button data-testid="go" onclick="this.dataset.n = (+this.dataset.n || 0) + 1">Go</button>`;
+
+// 200 rows of <li> + <a>: about 400 nodes.
+const small = `${header}<ul>${Array.from(
   { length: 200 },
   (_, i) => `<li data-testid="row-${i}">Row ${i} <a href="#${i}">open</a></li>`,
-).join('');
-const page = `<!doctype html><title>bench</title>
-<input data-testid="q" placeholder="Search"><button data-testid="go" onclick="this.dataset.n = (+this.dataset.n || 0) + 1">Go</button>
-<ul>${rows}</ul>`;
+).join('')}</ul>`;
+
+// 2,000 rows of <li> + <a> + <span> + <button>: about 8,000 nodes.
+const large = `${header}<ul>${Array.from(
+  { length: 2000 },
+  (_, i) =>
+    `<li data-testid="row-${i}">Row ${i} <a href="#${i}">open</a> <span class="tag">t${i % 7}</span> <button>x</button></li>`,
+).join('')}</ul>`;
 
 const checks = { visible: true, enabled: true, onScreen: true, unobscured: true, stableMs: 0 };
 
@@ -39,22 +50,20 @@ async function measure(name, fn) {
   return median;
 }
 
-// Served over HTTP: a data: URL would be repeated in every link's accessibility node.
-const server = createServer((_req, res) => {
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  res.end(page);
-});
-await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-const session = await chromium.launch({ headless: true });
-try {
-  await session.navigate(`http://127.0.0.1:${server.address().port}/`);
-  const snapshot = await session.tree();
-  console.log(`page: ${snapshot.nodeCount} nodes, ${ITERATIONS} iterations per row\n`);
+async function benchPage(session, url, lastRow) {
+  await session.navigate(url);
+  const full = await session.tree({ maxNodes: 100_000 });
+  console.log(`\npage: ${full.nodeCount} nodes, ${ITERATIONS} iterations per row`);
 
   await measure('tree()', () => session.tree());
   await measure('find(css)', () => session.find({ kind: 'css', selector: 'button' }));
   await measure('find(testId)', () => session.find({ kind: 'testId', value: 'go' }));
-  await measure('find(css, 200 matches)', () => session.find({ kind: 'css', selector: 'li' }));
+  await measure('find(css, all rows)', () => session.find({ kind: 'css', selector: 'li' }));
+  const last = await session.find({ kind: 'testId', value: `row-${lastRow}` });
+  if (last.total !== 1) throw new Error(`row-${lastRow} not found (${last.total} matches)`);
+  await measure('find(testId, last row)', () =>
+    session.find({ kind: 'testId', value: `row-${lastRow}` }),
+  );
   const found = await session.find({ kind: 'testId', value: 'go' });
   const ref = { snapshotId: found.snapshotId, nodeId: found.matches[0].node.id };
   const tapNode = await measure('tap(node) with all checks', () =>
@@ -63,8 +72,15 @@ try {
   const tapLocator = await measure('tap(testId locator) with all checks', () =>
     session.tap({ locator: { kind: 'testId', value: 'go' } }, { checks }),
   );
-  await measure('find(testId) + tap(node): core two-step path', async () => {
+  const twoStep = await measure('find(testId) + tap(node): core two-step path', async () => {
     const r = await session.find({ kind: 'testId', value: 'go' });
+    await session.tap(
+      { node: { snapshotId: r.snapshotId, nodeId: r.matches[0].node.id } },
+      { checks },
+    );
+  });
+  await measure('find(css) + tap(node)', async () => {
+    const r = await session.find({ kind: 'css', selector: '[data-testid=go]' });
     await session.tap(
       { node: { snapshotId: r.snapshotId, nodeId: r.matches[0].node.id } },
       { checks },
@@ -73,17 +89,36 @@ try {
   await session.tap({ locator: { kind: 'testId', value: 'q' } });
   await measure('type(focused, 1 char)', () => session.type(undefined, 'a'));
   await measure('screenshot(png)', () => session.screenshot());
+  return { tapNode, tapLocator, twoStep };
+}
 
-  // The PRD budget is for the action itself. Resolution (find/tree) is reported above; its cost
-  // grows with page size (one accessibility tree per call) and is tracked separately.
+// Served over HTTP: a data: URL would be repeated in every link's accessibility node.
+const pages = { small: { html: small, lastRow: 199 }, large: { html: large, lastRow: 1999 } };
+const server = createServer((req, res) => {
+  const name = (req.url ?? '/').slice(1);
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  res.end((pages[name] ?? pages.small).html);
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const session = await chromium.launch({ headless: true });
+try {
   const budget = 50;
-  console.log(
-    `\ntap(node) median ${tapNode.toFixed(1)} ms; budget ${budget} ms: ${tapNode < budget ? 'OK' : 'OVER'}`,
-  );
-  console.log(
-    `tap(locator) median ${tapLocator.toFixed(1)} ms (snapshot + action, for information)`,
-  );
-  if (tapNode >= budget) process.exitCode = 1;
+  for (const name of PAGES) {
+    const page = pages[name];
+    if (page === undefined) throw new Error(`unknown page ${name}; use small or large`);
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const { tapNode, tapLocator, twoStep } = await benchPage(
+      session,
+      `${base}/${name}`,
+      page.lastRow,
+    );
+    // The PRD budget is for the action itself, measured on the small page. The large page is
+    // for information: resolution cost grows with page size.
+    console.log(
+      `\n${name}: tap(node) median ${tapNode.toFixed(1)} ms; find+tap ${twoStep.toFixed(1)} ms; tap(locator) ${tapLocator.toFixed(1)} ms; budget ${budget} ms`,
+    );
+    if (name === 'small' && tapNode >= budget) process.exitCode = 1;
+  }
 } finally {
   await session.close();
   server.close();

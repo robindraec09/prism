@@ -4,8 +4,11 @@ import { isPrismError, type PrismError, type UiNode } from '@prismtest/core';
 import { describe, expect, it } from 'vitest';
 
 import { CdpConnection } from './cdp/connection.js';
+import { BROWSER_QUERY_SOURCE } from './find.js';
+import { FIND_SOURCE } from './page-scripts.js';
 import { ChromiumSession, keyForChar } from './session.js';
 import { FakeCdpError, FakeTransport, type Handler } from './test-utils/fake-cdp.js';
+import { FakePage } from './test-utils/fake-page.js';
 import type { CdpAxNode, CdpCaptureSnapshot } from './tree.js';
 
 const fixture = JSON.parse(
@@ -20,18 +23,21 @@ const PNG = Buffer.from(
 
 type InspectionOverrides = Record<string, unknown>;
 
-/** A `Runtime.getProperties` answer for a query result listing elements by backend node ID. */
-function queryHits(backendNodeIds: number[]): Handler {
-  return () => ({
-    result: [
-      ...backendNodeIds.map((id, i) => ({ name: String(i), value: { objectId: `el-${id}` } })),
-      { name: 'length', value: {} },
-    ],
-  });
+/** The recorded accessibility node of a backend node, chosen as the snapshot chooses it. */
+function recordedAx(backendNodeId: number): CdpAxNode | undefined {
+  const own = fixture.ax.filter((n) => n.backendDOMNodeId === backendNodeId);
+  return own.find((n) => !n.ignored) ?? own[0];
 }
 
+/** Backend node ID of the fixture's disabled "Save" button (the default query hit). */
+const SAVE = 40;
+
 function setup(
-  options: { inspection?: InspectionOverrides; handlers?: Record<string, Handler> } = {},
+  options: {
+    inspection?: InspectionOverrides;
+    handlers?: Record<string, Handler>;
+    hits?: number[];
+  } = {},
 ) {
   let inspection: InspectionOverrides = {
     connected: true,
@@ -48,6 +54,8 @@ function setup(
   };
   const names = new Map<number, string | null>();
   const roles = new Map<number, string>();
+  const page = new FakePage(fixture.dom, fixture.ax);
+  page.hits = options.hits ?? [SAVE];
   const transport = new FakeTransport({
     'DOMSnapshot.captureSnapshot': () => fixture.dom,
     'Accessibility.getFullAXTree': () => ({ nodes: fixture.ax }),
@@ -63,23 +71,30 @@ function setup(
       if (expression.includes('MutationObserver')) {
         return { result: { value: { settled: true, waitedMs: 50, animating: false } } };
       }
-      return { result: { objectId: 'query-result' } };
+      return { result: { objectId: 'doc' } };
     },
-    'Runtime.getProperties': () => ({
-      result: [
-        { name: '0', value: { objectId: 'el-40' } },
-        { name: 'length', value: {} },
-      ],
-    }),
-    'DOM.describeNode': (params) => ({
-      node: { backendNodeId: Number(String(params['objectId']).slice(3)) },
-    }),
-    'DOM.resolveNode': (params) => ({
-      object: { objectId: `el-${String(params['backendNodeId'])}` },
-    }),
+    'Runtime.getProperties': (params) => {
+      const objectId = String(params['objectId']);
+      // The snapshot path's query result: the hits as an array of elements.
+      return (
+        page.properties(objectId) ?? {
+          result: [
+            ...page.hits.map((id, i) => ({ name: String(i), value: { objectId: `el-${id}` } })),
+            { name: 'length', value: {} },
+          ],
+        }
+      );
+    },
+    'DOM.describeNode': (params) => page.describe(String(params['objectId'])),
+    'DOM.resolveNode': (params) => {
+      const id = Number(params['backendNodeId']);
+      return { object: { objectId: id === page.documentBackendNodeId ? 'doc' : `el-${id}` } };
+    },
     'Runtime.callFunctionOn': (params) => {
       const source = String(params['functionDeclaration']);
-      if (source.includes('querySelectorAll')) return { result: { objectId: 'query-result' } };
+      const answer = page.call(params);
+      if (answer !== undefined) return answer;
+      if (source === BROWSER_QUERY_SOURCE) return { result: { objectId: 'query-result' } };
       if (source.includes('elementFromPoint')) {
         const original = (params['arguments'] as { objectId?: string }[])[0]?.objectId ?? '';
         const node = nodesByBackend?.get(Number(original.slice(3)));
@@ -92,23 +107,15 @@ function setup(
       return { result: { value: { status: 'ok', selected: true, what: 'input' } } };
     },
     'Accessibility.getPartialAXTree': (params) => {
-      const id = Number(params['backendNodeId']);
-      const name = names.has(id) ? names.get(id) : snapshotName(id);
-      const role =
-        roles.get(id) ?? (nodesByBackend?.get(id)?.raw?.['axRole'] as string | undefined);
-      if (role === undefined)
-        return { nodes: [{ nodeId: '1', ignored: true, backendDOMNodeId: id }] };
-      return {
-        nodes: [
-          {
-            nodeId: '1',
-            ignored: false,
-            backendDOMNodeId: id,
-            role: { value: role },
-            name: { value: name ?? '' },
-          },
-        ],
-      };
+      const id =
+        params['backendNodeId'] === undefined
+          ? page.backendOf(String(params['objectId']))
+          : Number(params['backendNodeId']);
+      let node: CdpAxNode = recordedAx(id) ?? { nodeId: '1', ignored: true, backendDOMNodeId: id };
+      const role = roles.get(id);
+      if (role !== undefined) node = { ...node, ignored: false, role: { value: role } };
+      if (names.has(id)) node = { ...node, name: { value: names.get(id) ?? '' } };
+      return { nodes: [node] };
     },
     'Page.captureScreenshot': () => ({ data: PNG }),
     ...options.handlers,
@@ -139,13 +146,10 @@ function setup(
   const setInspection = (overrides: InspectionOverrides) => {
     inspection = { ...inspection, ...overrides };
   };
-  return { transport, session, setInspection, names, roles, shutdowns: () => shutdowns };
+  return { transport, session, page, setInspection, names, roles, shutdowns: () => shutdowns };
 }
 
 let nodesByBackend: Map<number, UiNode> | undefined;
-function snapshotName(backendNodeId: number): string | null {
-  return nodesByBackend?.get(backendNodeId)?.name ?? null;
-}
 
 async function snapshotWith(session: ChromiumSession) {
   const snapshot = await session.tree({ include: { raw: true } });
@@ -342,11 +346,7 @@ describe('ChromiumSession.tap', () => {
   });
 
   it('requires exactly one locator match', async () => {
-    const { session } = setup({
-      handlers: {
-        'Runtime.getProperties': queryHits([40, 1]),
-      },
-    });
+    const { session } = setup({ hits: [SAVE, 1] });
     await snapshotWith(session);
     const ambiguous = await session
       .tap({ locator: { kind: 'css', selector: 'x' } })
@@ -714,7 +714,7 @@ const evaluateDefault: Handler = (params) => {
   if (expression.includes('MutationObserver')) {
     return { result: { value: { settled: true, waitedMs: 50, animating: false } } };
   }
-  return { result: { objectId: 'query-result' } };
+  return { result: { objectId: 'doc' } };
 };
 
 describe('page navigation during a call', () => {
@@ -728,7 +728,7 @@ describe('page navigation during a call', () => {
   });
 
   it('re-runs waitForIdle and find on the new document', async () => {
-    const { session } = setup({
+    const { session, transport } = setup({
       handlers: {
         'Runtime.evaluate': failingFirst(
           1,
@@ -736,14 +736,15 @@ describe('page navigation during a call', () => {
           evaluateDefault,
           new FakeCdpError(-32000, 'Inspected target navigated or closed'),
         ),
-        'DOMSnapshot.captureSnapshot': failingFirst(
-          1,
-          () => true,
-          () => fixture.dom,
-          new FakeCdpError(-32000, 'Cannot find context with specified id'),
-        ),
       },
     });
+    const callFunctionOn = transport.handlers['Runtime.callFunctionOn'] as Handler;
+    transport.handlers['Runtime.callFunctionOn'] = failingFirst(
+      1,
+      (params) => params['functionDeclaration'] === FIND_SOURCE,
+      callFunctionOn,
+      new FakeCdpError(-32000, 'Cannot find context with specified id'),
+    );
     await expect(session.waitForIdle({ maxWaitMs: 100 })).resolves.toMatchObject({
       settled: true,
     });
@@ -787,17 +788,14 @@ describe('page navigation during a call', () => {
       .catch((e: unknown) => e);
     expect(err).toMatchObject({ code: 'stale-node', retryable: true });
 
-    const locator = setup({
-      handlers: {
-        'Runtime.callFunctionOn': (params) => {
-          if (String(params['functionDeclaration']).includes('querySelectorAll')) {
-            return { result: { objectId: 'query-result' } };
-          }
-          throw CONTEXT_DESTROYED;
-        },
-      },
-    });
+    const locator = setup();
     await snapshotWith(locator.session);
+    const findScripts = locator.transport.handlers['Runtime.callFunctionOn'] as Handler;
+    // The find runs; the page navigates during the checks that follow.
+    locator.transport.handlers['Runtime.callFunctionOn'] = (params, sessionId) => {
+      if (locator.page.call(params) !== undefined) return findScripts(params, sessionId);
+      throw CONTEXT_DESTROYED;
+    };
     const fromLocator = await locator.session
       .tap({ locator: { kind: 'css', selector: 'button' } })
       .catch((e: unknown) => e);
@@ -834,23 +832,23 @@ describe('find and the DOM agent', () => {
 
 describe('find with scope', () => {
   it('runs css on the scope element and keeps only its descendants', async () => {
-    const { session, transport } = setup({
-      handlers: {
-        'Runtime.getProperties': queryHits([40, 1]),
-      },
-    });
+    const { session, transport } = setup({ hits: [SAVE, 1] });
     const { pick } = await snapshotWith(session);
     const save = pick((n) => n.testId === 'save');
     const result = await session.find({ kind: 'css', selector: 'b' }, { scope: save.ref });
     const query = transport.sent
       .filter(
         (c) =>
-          c.method === 'Runtime.callFunctionOn' &&
-          String(c.params['functionDeclaration']).includes('querySelectorAll'),
+          c.method === 'Runtime.callFunctionOn' && c.params['functionDeclaration'] === FIND_SOURCE,
       )
       .at(-1);
     expect(query?.params['objectId']).toBe(`el-${String(save.node.raw?.['backendNodeId'])}`);
-    expect(query?.params['arguments']).toEqual([{ value: 'css' }, { value: 'b' }]);
+    expect(query?.params['arguments']).toEqual([
+      { value: 'css' },
+      { value: 'b' },
+      { value: 'data-testid' },
+      { value: true },
+    ]);
     // Neither the scope itself (40) nor the email field (1) is below the scope.
     expect(result.total).toBe(0);
   });
@@ -862,11 +860,15 @@ describe('find with scope', () => {
     const result = await session.find({ kind: 'xpath', expr: './/button' }, { scope: main.ref });
     const query = transport.sent.filter(
       (c) =>
-        c.method === 'Runtime.callFunctionOn' &&
-        String(c.params['functionDeclaration']).includes('querySelectorAll'),
+        c.method === 'Runtime.callFunctionOn' && c.params['functionDeclaration'] === FIND_SOURCE,
     );
     expect(query.at(-1)?.params['objectId']).toBe(`el-${String(main.node.raw?.['backendNodeId'])}`);
-    expect(query.at(-1)?.params['arguments']).toEqual([{ value: 'xpath' }, { value: './/button' }]);
+    expect(query.at(-1)?.params['arguments']).toEqual([
+      { value: 'xpath' },
+      { value: './/button' },
+      { value: 'data-testid' },
+      { value: true },
+    ]);
     expect(result.matches.map((m) => m.node.testId)).toEqual(['save']);
   });
 
@@ -885,7 +887,7 @@ describe('find with scope', () => {
   });
 
   it('rejects a scope from an evicted snapshot, and a scope that left the page', async () => {
-    const { session, transport } = setup();
+    const { session, transport, page } = setup();
     const { pick } = await snapshotWith(session);
     const save = pick((n) => n.testId === 'save');
     for (let i = 0; i < 4; i++) await session.tree();
@@ -907,9 +909,20 @@ describe('find with scope', () => {
         },
       ],
     };
+    // The page walk no longer reaches the scope, so the driver asks a full snapshot, which no
+    // longer has it either.
+    page.unreachable.add(scope.node.raw?.['backendNodeId'] as number);
     transport.handlers['DOMSnapshot.captureSnapshot'] = () => without;
     await expect(
       session.find({ kind: 'testId', value: 'x' }, { scope: scope.ref }),
+    ).rejects.toMatchObject({ code: 'stale-node', details: { param: 'scope' } });
+
+    // A scope that cannot even be resolved is gone without a snapshot.
+    transport.handlers['DOM.resolveNode'] = () => {
+      throw new FakeCdpError(-32000, 'No node with given id found');
+    };
+    await expect(
+      session.find({ kind: 'testId', value: 'save' }, { scope: scope.ref }),
     ).rejects.toMatchObject({ code: 'stale-node', details: { param: 'scope' } });
   });
 });
@@ -961,5 +974,113 @@ describe('staleness compares role (§7.2)', () => {
     await expect(
       session.tap({ node: pick((n) => n.text === 'Hidden from AT').ref }),
     ).resolves.toBeDefined();
+  });
+});
+
+describe('find without a full snapshot (P0-06b)', () => {
+  const FULL = ['DOMSnapshot.captureSnapshot', 'Accessibility.getFullAXTree'];
+
+  it('answers css, xpath, testId and locator taps without DOMSnapshot or the full AX tree', async () => {
+    const { session, transport } = setup();
+    await session.find({ kind: 'css', selector: 'button' }, { ancestors: true });
+    await session.find({ kind: 'xpath', expr: '//button' });
+    await session.find({ kind: 'testId', value: 'email' });
+    await session.tap({ locator: { kind: 'css', selector: 'button' } });
+    expect(transport.methods().filter((m) => FULL.includes(m))).toEqual([]);
+  });
+
+  it('gives every recorded node the fields, path, counts and ancestors tree() gives it', async () => {
+    const { session, page } = setup();
+    for (const entry of page.built.entries.values()) {
+      page.hits = [entry.backendNodeId];
+      const result = await session.find({ kind: 'xpath', expr: '//x' }, { ancestors: true });
+      expect(result.total).toBe(1);
+      expect(result.truncated).toBe(false);
+      expect(result.searched).toBe(page.built.snapshot.nodeCount);
+      const match = result.matches[0];
+      const { id: _id, children, raw: _raw, ...fields } = entry.node;
+      const { id: _mid, childCount, ...matched } = match?.node ?? { id: '', childCount: -1 };
+      expect(matched).toEqual(fields);
+      expect(childCount).toBe(children.length);
+      expect(match?.path).toEqual(entry.path);
+      expect(match?.siblingCount).toBe(entry.siblingCount);
+      const expected: unknown[] = [];
+      for (let id = entry.parentId; id !== undefined; ) {
+        const ancestor = page.built.entries.get(id);
+        if (ancestor === undefined) break;
+        expected.unshift({
+          role: ancestor.node.role,
+          nativeType: ancestor.node.nativeType,
+          testId: ancestor.node.testId,
+          name: ancestor.node.name,
+          index: ancestor.path.at(-1) ?? 0,
+        });
+        id = ancestor.parentId;
+      }
+      expect(match?.ancestors).toEqual(expected);
+    }
+  });
+
+  it('masks passwords on the partial path', async () => {
+    const { session, page } = setup();
+    const pw = [...page.built.entries.values()].find((e) => e.node.password);
+    page.hits = [pw?.backendNodeId ?? -1];
+    const result = await session.find({ kind: 'css', selector: '#pw' });
+    expect(result.matches[0]?.node).toMatchObject({ password: true, value: null, text: null });
+  });
+
+  it('falls back to a full snapshot when a closed shadow root is on the chain', async () => {
+    const { session, transport, page } = setup();
+    const main = [...page.built.entries.values()].find((e) => e.node.nativeType === 'main');
+    page.closedShadow.add(main?.backendNodeId ?? -1);
+    const result = await session.find({ kind: 'css', selector: 'button' }, { ancestors: true });
+    expect(transport.methods()).toContain('DOMSnapshot.captureSnapshot');
+    expect(result.matches[0]?.node.testId).toBe('save');
+    expect(result.matches[0]?.ancestors?.at(-1)?.nativeType).toBe('main');
+  });
+
+  it('applies filter.enabled with partial AX nodes of the candidates, then nth and max', async () => {
+    const email = 1;
+    const { session } = setup({ hits: [SAVE, email] });
+    const enabled = await session.find({
+      kind: 'css',
+      selector: 'input, button',
+      filter: { enabled: true },
+    });
+    expect(enabled.matches.map((m) => m.node.testId)).toEqual(['email']);
+    const disabled = await session.find({
+      kind: 'css',
+      selector: 'input, button',
+      filter: { enabled: false },
+    });
+    expect(disabled.matches.map((m) => m.node.testId)).toEqual(['save']);
+    const capped = await session.find({ kind: 'css', selector: 'x' }, { max: 1 });
+    expect(capped).toMatchObject({ total: 2 });
+    expect(capped.matches.map((m) => m.node.testId)).toEqual(['email']);
+    const last = await session.find({ kind: 'css', selector: 'x', nth: -1 });
+    expect(last.matches.map((m) => m.node.testId)).toEqual(['save']);
+    const none = await session.find({ kind: 'testId', value: 'nope' });
+    expect(none).toMatchObject({ total: 0, matches: [] });
+    expect(none.snapshotId).toMatch(/^abcdefgh\.s-\d+$/);
+  });
+
+  it('keeps find snapshots for node targets: tap, staleness, retargeting and eviction', async () => {
+    const { session, page, names } = setup();
+    await snapshotWith(session); // for the fake page's INSPECT fingerprints
+    const found = await session.find({ kind: 'testId', value: 'email' });
+    const ref = { snapshotId: found.snapshotId, nodeId: found.matches[0]?.node.id ?? '' };
+    await expect(session.tap({ node: ref })).resolves.toBeDefined();
+    const email = [...page.built.entries.values()].find((e) => e.node.testId === 'email');
+    names.set(email?.backendNodeId ?? -1, 'Other');
+    await expect(session.tap({ node: ref })).rejects.toMatchObject({ code: 'stale-node' });
+
+    const bold = [...page.built.entries.values()].find((e) => e.node.nativeType === 'b');
+    page.hits = [bold?.backendNodeId ?? -1];
+    const tapped = await session.tap({ locator: { kind: 'css', selector: 'b' } });
+    expect(tapped.actedOn).toMatchObject({ role: 'button', nativeType: 'button' });
+    expect(tapped.match?.ancestors.at(-1)?.nativeType).toBe('button');
+
+    for (let i = 0; i < 4; i++) await session.find({ kind: 'testId', value: 'email' });
+    await expect(session.tap({ node: ref })).rejects.toMatchObject({ code: 'stale-snapshot' });
   });
 });

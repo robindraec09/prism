@@ -36,18 +36,31 @@ import { CdpError, type CdpConnection } from './cdp/connection.js';
 import {
   BROWSER_QUERY_SOURCE,
   buildMatch,
+  findResultOf,
   locatorStrategy,
   matchTestId,
-  toFindResult,
+  selectMatches,
   unsupportedLocator,
 } from './find.js';
 import { imageSize } from './image.js';
 import {
+  FIND_CHAIN_SOURCE,
+  FIND_SOURCE,
+  FIND_TEXT_SOURCE,
   IDLE_SOURCE,
   INSPECT_SOURCE,
   PREPARE_TYPING_SOURCE,
   VIEWPORT_SOURCE,
 } from './page-scripts.js';
+import {
+  buildPartialSnapshot,
+  candidateState,
+  chainRoles,
+  pickAxNode,
+  textFlags,
+  type CandidateFact,
+  type ChainFact,
+} from './partial.js';
 import { normaliseText } from './text.js';
 import {
   SNAPSHOT_STYLES,
@@ -125,6 +138,15 @@ function isBelow(built: BuiltSnapshot, entry: NodeEntry, ancestorId: string): bo
     if (id === ancestorId) return true;
   }
   return false;
+}
+
+/** Object IDs of the elements of a page array (from `Runtime.getProperties`), in index order. */
+function arrayItems(properties: ReadonlyMap<string, { objectId?: string } | undefined>): string[] {
+  const items: string[] = [];
+  for (const [name, value] of properties) {
+    if (/^\d+$/.test(name) && value?.objectId !== undefined) items[Number(name)] = value.objectId;
+  }
+  return items;
 }
 
 /** `Page.navigate` error texts that mean the URL itself is wrong, not the network. */
@@ -221,6 +243,29 @@ interface Inspection {
     /** Attributes the implicit role depends on, for nodes hidden from the AX tree. */
     roleAttrs?: [string, string][];
   };
+}
+
+/** The selected matches of a locator: `filter` and `nth` applied, cut to `max`. */
+interface Located {
+  readonly built: BuiltSnapshot;
+  readonly matches: readonly NodeEntry[];
+  /** Matches before the `max` cut. */
+  readonly total: number;
+}
+
+/** Locator kinds the driver resolves itself (protocol.md §3.2). */
+type DriverLocator = Extract<ResolvedLocator, { kind: 'css' | 'xpath' | 'testId' }>;
+
+/** A `Runtime.evaluate` or `Runtime.callFunctionOn` response. */
+interface CallResponse {
+  readonly result: { objectId?: string; value?: unknown };
+  readonly exceptionDetails?: { text?: string; exception?: { description?: string } };
+}
+
+/** One property from `Runtime.getProperties`. */
+interface RemoteProperty {
+  readonly name: string;
+  readonly value?: { objectId?: string; value?: unknown };
 }
 
 interface ResolvedTarget {
@@ -342,11 +387,12 @@ export class ChromiumSession implements DriverSession {
 
   readonly find = (locator: ResolvedLocator, options?: FindOptions): Promise<FindResult> =>
     this.gate.run('element.find', options, TIMEOUTS.call, async (signal) => {
-      const { built, candidates } = await this.resolveLocator(locator, signal, {
+      const { built, matches, total } = await this.resolveLocator(locator, signal, {
+        max: options?.max ?? 20,
         ...(options?.settle === undefined ? {} : { settle: options.settle }),
         ...(options?.scope === undefined ? {} : { scope: options.scope }),
       });
-      return toFindResult(built, candidates, locator, options ?? {});
+      return findResultOf(built, matches, total, options ?? {});
     });
 
   readonly tap = (target: Target, options?: ActionOptions): Promise<ActionResult> =>
@@ -662,26 +708,9 @@ export class ChromiumSession implements DriverSession {
     return this.evaluate<Idle>(`(${IDLE_SOURCE})(${quietMs}, ${settle.maxWaitMs})`, signal);
   }
 
-  private async capture(
-    signal: AbortSignal,
-    options: {
-      settle?: Settle;
-      maxDepth?: number;
-      maxNodes?: number;
-      visibleOnly?: boolean;
-      includeRaw?: boolean;
-      rootBackendNodeId?: number;
-    } = {},
-  ): Promise<BuiltSnapshot> {
-    const idle =
-      options.settle === undefined ? undefined : await this.settle(options.settle, signal);
-    const [dom, ax, metrics, inner] = await Promise.all([
-      this.send<CdpCaptureSnapshot>(
-        'DOMSnapshot.captureSnapshot',
-        { computedStyles: [...SNAPSHOT_STYLES], includeDOMRects: true },
-        signal,
-      ),
-      this.send<{ nodes: CdpAxNode[] }>('Accessibility.getFullAXTree', {}, signal),
+  /** Viewport sizes for a snapshot: `innerWidth`/`innerHeight`, DPR and the layout viewport. */
+  private async viewport(signal: AbortSignal): Promise<Viewport> {
+    const [metrics, inner] = await Promise.all([
       this.send<{ cssLayoutViewport: { clientWidth: number; clientHeight: number } }>(
         'Page.getLayoutMetrics',
         {},
@@ -689,21 +718,62 @@ export class ChromiumSession implements DriverSession {
       ),
       this.evaluate<{ width: number; height: number; scale: number }>(VIEWPORT_SOURCE, signal),
     ]);
-    const viewport: Viewport = {
+    return {
       ...inner,
       clientWidth: metrics.cssLayoutViewport.clientWidth,
       clientHeight: metrics.cssLayoutViewport.clientHeight,
     };
-    const snapshotId = `${this.instanceId}.s-${++this.snapshotCounter}`;
+  }
+
+  private nextSnapshotId(): string {
+    return `${this.instanceId}.s-${++this.snapshotCounter}`;
+  }
+
+  /** Keeps a snapshot for node targets, evicting the oldest beyond `snapshotRetain` (§7.2). */
+  private register(built: BuiltSnapshot): void {
+    this.snapshots.set(built.snapshot.snapshotId, built);
+    for (const id of this.snapshots.keys()) {
+      if (this.snapshots.size <= this.snapshotRetain) break;
+      this.snapshots.delete(id);
+    }
+  }
+
+  /**
+   * A full snapshot: `DOMSnapshot.captureSnapshot` joined with `Accessibility.getFullAXTree`.
+   * `idle` is a settle result the caller already has; `settle` settles here first.
+   */
+  private async capture(
+    signal: AbortSignal,
+    options: {
+      settle?: Settle;
+      idle?: Idle;
+      maxDepth?: number;
+      maxNodes?: number;
+      visibleOnly?: boolean;
+      includeRaw?: boolean;
+      rootBackendNodeId?: number;
+    } = {},
+  ): Promise<BuiltSnapshot> {
+    const { settle, idle: given, ...buildOptions } = options;
+    const idle = settle === undefined ? given : await this.settle(settle, signal);
+    const [dom, ax, viewport] = await Promise.all([
+      this.send<CdpCaptureSnapshot>(
+        'DOMSnapshot.captureSnapshot',
+        { computedStyles: [...SNAPSHOT_STYLES], includeDOMRects: true },
+        signal,
+      ),
+      this.send<{ nodes: CdpAxNode[] }>('Accessibility.getFullAXTree', {}, signal),
+      this.viewport(signal),
+    ]);
     const built = buildSnapshot({
       dom,
       ax: ax.nodes,
       viewport,
-      snapshotId,
+      snapshotId: this.nextSnapshotId(),
       capturedAt: new Date().toISOString(),
       context: this.context,
       testIdAttribute: this.testIdAttribute,
-      ...options,
+      ...buildOptions,
       ...(idle === undefined ? {} : { idle }),
     });
     if (built === undefined) {
@@ -712,11 +782,7 @@ export class ChromiumSession implements DriverSession {
         message: 'The node given as tree root is no longer in the page. Take a new snapshot.',
       });
     }
-    this.snapshots.set(snapshotId, built);
-    for (const id of this.snapshots.keys()) {
-      if (this.snapshots.size <= this.snapshotRetain) break;
-      this.snapshots.delete(id);
-    }
+    this.register(built);
     return built;
   }
 
@@ -745,47 +811,303 @@ export class ChromiumSession implements DriverSession {
     return { built, entry };
   }
 
+  /**
+   * Resolves a `css`, `xpath` or `testId` locator to its selected matches (`filter`, then `nth`,
+   * cut to `max`), optionally below a scope node.
+   *
+   * Normally answered in the page ({@link findInPage}): no full snapshot, so the cost depends
+   * on the number of matches, not on the size of the page. Falls back to a full snapshot
+   * ({@link findOnSnapshot}) where page script cannot see the structure the snapshot has:
+   * a closed shadow root on a match's ancestor chain, or a scope the page walk cannot reach.
+   */
   private async resolveLocator(
     locator: ResolvedLocator,
     signal: AbortSignal,
-    options: { settle?: Settle; scope?: NodeRef } = {},
-  ): Promise<{ built: BuiltSnapshot; candidates: NodeEntry[] }> {
-    const strategy = locatorStrategy(locator);
-    if (strategy === 'core') throw unsupportedLocator(locator.kind);
+    options: { max: number; settle?: Settle; scope?: NodeRef },
+  ): Promise<Located> {
+    if (
+      locatorStrategy(locator) === 'core' ||
+      (locator.kind !== 'css' && locator.kind !== 'xpath' && locator.kind !== 'testId')
+    ) {
+      throw unsupportedLocator(locator.kind);
+    }
+    const driverLocator: DriverLocator = locator;
     // The scope ref may come from an older snapshot; it is followed by backend node ID.
     const scope = options.scope === undefined ? undefined : this.lookup(options.scope).entry;
     return this.untilDocumentStable(signal, async () => {
-      const built = await this.capture(
-        signal,
-        options.settle === undefined ? {} : { settle: options.settle },
-      );
-      let scopeEntry: NodeEntry | undefined;
-      if (scope !== undefined) {
-        scopeEntry = [...built.entries.values()].find(
-          (entry) => entry.backendNodeId === scope.backendNodeId,
-        );
-        if (scopeEntry === undefined) {
-          throw new PrismError({
-            code: 'stale-node',
-            message: `The find scope, ${describe(scope)}, is no longer in the page. Find the scope again.`,
-            details: { param: 'scope', expected: fingerprintOf(scope.node), actual: null },
-          });
-        }
+      const idle =
+        options.settle === undefined ? undefined : await this.settle(options.settle, signal);
+      try {
+        const located = await this.findInPage(driverLocator, scope, options.max, idle, signal);
+        if (located !== undefined) return located;
+      } finally {
+        this.releaseObjects();
       }
-      let candidates: NodeEntry[];
-      if (locator.kind === 'testId') {
-        candidates = matchTestId(built, locator.value);
-      } else if (locator.kind === 'css' || locator.kind === 'xpath') {
-        candidates = await this.queryInBrowser(locator, built, scopeEntry, signal);
-      } else {
-        throw unsupportedLocator(locator.kind);
-      }
-      if (scopeEntry !== undefined) {
-        const scopeId = scopeEntry.node.id;
-        candidates = candidates.filter((entry) => isBelow(built, entry, scopeId));
-      }
-      return { built, candidates };
+      return this.findOnSnapshot(driverLocator, scope, options.max, idle, signal);
     });
+  }
+
+  private scopeGone(scope: NodeEntry, cause?: unknown): PrismError {
+    return new PrismError({
+      code: 'stale-node',
+      message: `The find scope, ${describe(scope)}, is no longer in the page. Find the scope again.`,
+      details: { param: 'scope', expected: fingerprintOf(scope.node), actual: null },
+      ...(cause === undefined ? {} : { cause }),
+    });
+  }
+
+  /** Own properties of a page object, by name. */
+  private async ownProperties(
+    objectId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<Map<string, RemoteProperty['value']>> {
+    const { result } = await this.send<{ result: RemoteProperty[] }>(
+      'Runtime.getProperties',
+      { objectId, ownProperties: true },
+      signal,
+    );
+    return new Map(result.map((p) => [p.name, p.value]));
+  }
+
+  /**
+   * Backend node ID, closed-shadow-root flag and (for the first `withAx`) usable accessibility
+   * node of page objects. All commands are sent at once, so N objects cost one round trip.
+   * `DOM.describeNode` and `Accessibility.getPartialAXTree` on object IDs do not enable the DOM
+   * agent.
+   */
+  private describeObjects(
+    objectIds: readonly string[],
+    withAx: number,
+    signal: AbortSignal,
+  ): Promise<{ backendNodeId: number; closedShadow: boolean; ax: CdpAxNode | undefined }[]> {
+    return Promise.all(
+      objectIds.map(async (objectId, index) => {
+        const [described, ax] = await Promise.all([
+          this.send<{
+            node: { backendNodeId: number; shadowRoots?: { shadowRootType?: string }[] };
+          }>('DOM.describeNode', { objectId, depth: 0, pierce: true }, signal),
+          index < withAx
+            ? this.send<{ nodes: CdpAxNode[] }>(
+                'Accessibility.getPartialAXTree',
+                { objectId, fetchRelatives: false },
+                signal,
+              )
+            : undefined,
+        ]);
+        const { backendNodeId, shadowRoots } = described.node;
+        return {
+          backendNodeId,
+          closedShadow: shadowRoots?.some((root) => root.shadowRootType === 'closed') ?? false,
+          ax: ax === undefined ? undefined : pickAxNode(ax.nodes, backendNodeId),
+        };
+      }),
+    );
+  }
+
+  /**
+   * Answers a find in the page, without `DOMSnapshot.captureSnapshot` or
+   * `Accessibility.getFullAXTree` (P0-06b):
+   *
+   * 1. `FIND_SOURCE` evaluates the locator and walks the normalised tree once, for document
+   *    order, the scope check and `searched` (and the `testId` matches).
+   * 2. The host applies `filter` and `nth` (`enabled` needs one partial accessibility node per
+   *    candidate, fetched only for that filter) and cuts to `max`.
+   * 3. `FIND_CHAIN_SOURCE` returns the selected matches and their ancestors with their DOM
+   *    facts; one `DOM.describeNode` and one `Accessibility.getPartialAXTree` per element give
+   *    backend IDs, closed shadow roots and roles, names and states.
+   * 4. `FIND_TEXT_SOURCE` computes their text once roles are known.
+   *
+   * The result is a partial snapshot (`partial.ts`), registered like any other, so node refs,
+   * staleness checks and scopes work on it as on a `tree()` snapshot.
+   *
+   * @returns `undefined` when the page cannot answer exactly (closed shadow roots, unreachable
+   *   scope); the caller then takes a full snapshot.
+   */
+  private async findInPage(
+    locator: DriverLocator,
+    scope: NodeEntry | undefined,
+    max: number,
+    idle: Idle | undefined,
+    signal: AbortSignal,
+  ): Promise<Located | undefined> {
+    const testIdAttribute = this.testIdAttribute.toLowerCase();
+    const contextObject = async (): Promise<string | undefined> => {
+      if (scope === undefined) {
+        const doc = await this.send<CallResponse>(
+          'Runtime.evaluate',
+          { expression: 'document', objectGroup: 'prism' },
+          signal,
+        );
+        return doc.result.objectId;
+      }
+      try {
+        const resolved = await this.send<{ object: { objectId: string } }>(
+          'DOM.resolveNode',
+          { backendNodeId: scope.backendNodeId, objectGroup: 'prism' },
+          signal,
+        );
+        return resolved.object.objectId;
+      } catch (err) {
+        if (signal.aborted || isContextLost(err)) throw err;
+        throw this.scopeGone(scope, err);
+      }
+    };
+    const [contextId, viewport] = await Promise.all([contextObject(), this.viewport(signal)]);
+    const query =
+      locator.kind === 'css'
+        ? locator.selector
+        : locator.kind === 'xpath'
+          ? locator.expr
+          : locator.value;
+    const evaluated = await this.send<CallResponse>(
+      'Runtime.callFunctionOn',
+      {
+        objectId: contextId,
+        functionDeclaration: FIND_SOURCE,
+        arguments: [
+          { value: locator.kind },
+          { value: query },
+          { value: testIdAttribute },
+          { value: scope !== undefined },
+        ],
+        objectGroup: 'prism',
+      },
+      signal,
+    );
+    const found = evaluated.result.objectId;
+    if (evaluated.exceptionDetails !== undefined || found === undefined) {
+      const detail =
+        evaluated.exceptionDetails?.exception?.description?.split('\n')[0] ??
+        evaluated.exceptionDetails?.text ??
+        'no result';
+      throw new PrismError({
+        code: 'invalid-request',
+        message: `The ${locator.kind} locator is not valid: ${detail}`,
+        details: { locator },
+      });
+    }
+    const foundProps = await this.ownProperties(found, signal);
+    const facts = JSON.parse(String(foundProps.get('facts')?.value)) as {
+      searched: number;
+      scopeFound: boolean;
+      cands: CandidateFact[];
+    };
+    // A scope the walk did not reach is gone, or inside a closed shadow tree: the snapshot knows.
+    if (!facts.scopeFound) return undefined;
+
+    let candidateAx: (CdpAxNode | undefined)[] | undefined;
+    if (locator.filter?.enabled !== undefined && facts.cands.length > 0) {
+      const items = arrayItems(await this.ownProperties(foundProps.get('cands')?.objectId, signal));
+      candidateAx = (await this.describeObjects(items, items.length, signal)).map((d) => d.ax);
+    }
+    const selected = selectMatches(
+      facts.cands.map((_, index) => index),
+      locator,
+      (index) => candidateState(facts.cands[index] ?? {}, viewport, candidateAx?.[index]),
+    );
+    const chosen = selected.slice(0, Math.max(0, max));
+    const partial = {
+      viewport,
+      snapshotId: this.nextSnapshotId(),
+      capturedAt: new Date().toISOString(),
+      context: this.context,
+      testIdAttribute,
+      searched: facts.searched,
+      ...(idle === undefined ? {} : { idle }),
+    };
+    if (chosen.length === 0) {
+      const { built } = buildPartialSnapshot({
+        ...partial,
+        chain: [],
+        roles: [],
+        texts: [],
+        matches: [],
+      });
+      this.register(built);
+      return { built, matches: [], total: selected.length };
+    }
+
+    const chainObject = await this.send<CallResponse>(
+      'Runtime.callFunctionOn',
+      {
+        objectId: found,
+        functionDeclaration: FIND_CHAIN_SOURCE,
+        arguments: [{ value: chosen }, { value: testIdAttribute }],
+        objectGroup: 'prism',
+      },
+      signal,
+    );
+    const chainId = chainObject.result.objectId;
+    if (chainObject.exceptionDetails !== undefined || chainId === undefined) {
+      throw new Error(
+        chainObject.exceptionDetails?.exception?.description ?? 'find chain script failed',
+      );
+    }
+    const chainProps = await this.ownProperties(chainId, signal);
+    const chainLength = Number(chainProps.get('chain')?.value ?? 0);
+    const chainFacts = JSON.parse(String(chainProps.get('facts')?.value)) as {
+      nodes: ChainFact[];
+      matches: number[];
+    };
+    const described = await this.describeObjects(arrayItems(chainProps), chainLength, signal);
+    // Page script sees neither closed shadow trees nor which light children they slot, so the
+    // structure around such a host (paths, counts, unassigned children) comes from a snapshot.
+    if (described.some((d) => d.closedShadow)) return undefined;
+    const chain = chainFacts.nodes.map((nodeFacts, index) => ({
+      facts: nodeFacts,
+      backendNodeId: described[index]?.backendNodeId ?? -1,
+      ax: described[index]?.ax,
+    }));
+    const roles = chainRoles(chain);
+    const texts = await this.callOn<(string | null)[]>(
+      chainId,
+      FIND_TEXT_SOURCE,
+      [textFlags(chain, roles)],
+      signal,
+    );
+    const { built, matches } = buildPartialSnapshot({
+      ...partial,
+      chain,
+      roles,
+      texts,
+      matches: chainFacts.matches,
+    });
+    this.register(built);
+    return { built, matches, total: selected.length };
+  }
+
+  /**
+   * Answers a find on a full snapshot: the fallback of {@link findInPage}. The snapshot is not
+   * cut at `maxNodes`, because `element.find` has no such limit.
+   */
+  private async findOnSnapshot(
+    locator: DriverLocator,
+    scope: NodeEntry | undefined,
+    max: number,
+    idle: Idle | undefined,
+    signal: AbortSignal,
+  ): Promise<Located> {
+    const built = await this.capture(signal, {
+      maxNodes: Number.POSITIVE_INFINITY,
+      ...(idle === undefined ? {} : { idle }),
+    });
+    let scopeEntry: NodeEntry | undefined;
+    if (scope !== undefined) {
+      scopeEntry = [...built.entries.values()].find(
+        (entry) => entry.backendNodeId === scope.backendNodeId,
+      );
+      if (scopeEntry === undefined) throw this.scopeGone(scope);
+    }
+    let candidates =
+      locator.kind === 'testId'
+        ? matchTestId(built, locator.value)
+        : await this.queryInBrowser(locator, built, scopeEntry, signal);
+    if (scopeEntry !== undefined) {
+      const scopeId = scopeEntry.node.id;
+      candidates = candidates.filter((entry) => isBelow(built, entry, scopeId));
+    }
+    const selected = selectMatches(candidates, locator, (entry) => entry.node);
+    return { built, matches: selected.slice(0, Math.max(0, max)), total: selected.length };
   }
 
   /**
@@ -887,29 +1209,26 @@ export class ChromiumSession implements DriverSession {
     if (isNodeTarget(target)) {
       ({ built, entry } = this.lookup(target.node));
     } else if (isLocatorTarget(target)) {
-      const resolved = await this.resolveLocator(
-        target.locator,
-        signal,
-        settle === undefined ? {} : { settle },
-      );
-      const result = toFindResult(resolved.built, resolved.candidates, target.locator, { max: 2 });
-      if (result.total === 0) {
+      const resolved = await this.resolveLocator(target.locator, signal, {
+        max: 1,
+        ...(settle === undefined ? {} : { settle }),
+      });
+      if (resolved.total === 0) {
         throw new PrismError({
           code: 'element-not-found',
           message: `No element matched the ${target.locator.kind} locator (${resolved.built.snapshot.nodeCount} nodes searched). Check the locator, or wait for the page to show it.`,
           details: { locator: target.locator },
         });
       }
-      if (result.total > 1) {
+      if (resolved.total > 1) {
         throw new PrismError({
           code: 'ambiguous',
-          message: `${result.total} elements matched the ${target.locator.kind} locator; an action needs exactly one. Make it more specific or add nth.`,
-          details: { locator: target.locator, found: result.total },
+          message: `${resolved.total} elements matched the ${target.locator.kind} locator; an action needs exactly one. Make it more specific or add nth.`,
+          details: { locator: target.locator, found: resolved.total },
         });
       }
       built = resolved.built;
-      const id = result.matches[0]?.node.id ?? '';
-      entry = built.entries.get(id) as NodeEntry;
+      entry = resolved.matches[0] as NodeEntry;
       match = buildMatch(built, entry, true) as ActionMatch;
     } else {
       throw new Error('point targets are handled by the caller');
