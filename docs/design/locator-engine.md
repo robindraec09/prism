@@ -57,7 +57,7 @@ Clarifications the agents' implementations must match. They should become confor
 | # | Status | Question | Choice | Why |
 | --- | --- | --- | --- | --- |
 | L1 | Clarification | Is the `text` → `name` fallback decided before or after `filter`? | **Before** (step 2), as the §3.3 order says | Literal reading; a hidden text match therefore blocks the fallback |
-| L2 | Clarification | Over which nodes is the fallback decided inside `within` / `and`? | Over the nodes that leaf may match: inside `within`, the scope's descendants; inside `and`, the nodes the **other** operands matched (operands that hold a text leaf and have no `nth` are evaluated last, restricted to the intersection of the rest) | `within(dialog, text 'OK')` must not fail because some other "OK" text exists outside the dialog, and `and(role button, text 'Save')` must find an Android `ImageButton` named "Save" even when a heading's text says "Unsaved changes". Operand order never changes the result. A `scope` is not restricted: it delimits a region |
+| L2 | Clarification | Over which nodes is the fallback decided inside `within` / `and`? | Over the nodes that leaf may match: inside `within`, the scope's descendants; inside `and`, the nodes the **other** operands matched (operands that hold a text leaf and have no `nth` are evaluated last, restricted to the intersection of the rest) | `within(dialog, text 'OK')` must not fail because some other "OK" text exists outside the dialog, and `and(role button, text 'Save')` must find an Android `ImageButton` named "Save" even when a heading's text says "Unsaved changes". Operand order never changes the result. A `scope` is not restricted: it delimits a region. In an `and` whose operands **all** hold text leaves (for example `and(text 'Pay', text 'now')`) there is nothing to restrict to, so each fallback is decided over the full pool the `and` sees |
 | L3 | **Proposed amendment** | Innermost rule inside combinators | See the precise rule below | Otherwise `and(role button, text 'Save')` never matches an iOS button: its inner `StaticText` wins the innermost rule and is not a button |
 | L4 | **Proposed amendment** (host API only) | `nth` out of range, or no match | `findInSnapshot` and `findElements` return `total: 0` and never throw; `findElements` maps a driver's `element-not-found` to the same empty result | Auto-wait (P0-05) owns turning "nothing yet" into `element-not-found` after retries, and both resolution paths return one shape. **The wire is unchanged:** agents still answer `element-not-found` as protocol §3.3 step 5 says |
 | L5 | Clarification | Options on a `platform` node (`nth`, `filter`, `includeWebContent`) | Applied to the chosen branch's result, by wrapping it in a one-operand `and` | Keeps `ResolvedLocator` free of `platform` without losing the options |
@@ -71,8 +71,9 @@ Clarifications the agents' implementations must match. They should become confor
 1. A locator that holds a text leaf passes "defer" to its operands (and to a `within` target). A `within` scope is evaluated as an independent locator: no deferral, no restriction.
 2. The **owner** applies the innermost step: a locator that holds a text leaf and either was not told to defer or has its own `nth`. So the owner is the outermost locator in a chain of `and`/`or`/`within`-target links without `nth`, and any locator with `nth` owns its own subtree (`nth` must count after innermost). A locator with `nth` also ignores L2 restrictions from its parent, for the same reason.
 3. The owner drops each of its matches that has a descendant among **its own** matches, after its `filter` and before its `nth`.
+4. **Exception for `or`:** an `or` owner tracks which direct operand each match came from. A match from an operand that holds no text leaf always survives. A match from a text-holding operand is dropped only when it has a descendant among the matches of text-holding operands. Provenance is per direct operand: a nested `or` that holds a text leaf counts as text-holding as a whole. `and` keeps rule 3.
 
-Consequences, all covered by tests: `and(role button, or(text 'Save', text 'Speichern'))`, `and(role button, within(window, text 'Sign in'))`, nested `and` and the L5 wrapper all find the iOS button; `and(text 'Pay', text 'now')` finds a row "Pay now" whose child says "Pay"; a top-level `or(text 'Sign in', testId 'signInButton')` returns only the inner `StaticText`, because it is a matching descendant of the button (the protocol's own wording, "drop any match that has a matching descendant", applied to the whole locator). Without the amendment, protocol §3.3 read literally applies innermost inside each `text`/`label` leaf.
+Consequences, all covered by tests: `and(role button, or(text 'Save', text 'Speichern'))`, `and(role button, within(window, text 'Sign in'))`, nested `and` and the L5 wrapper all find the iOS button; `and(text 'Pay', text 'now')` finds a row "Pay now" whose child says "Pay"; a top-level `or(text 'Sign in', testId 'signInButton')` returns both the button (from `testId`) and its `StaticText`, and `or(role dialog, text 'Error')` keeps the dialog; `or(text 'Sign in', label 'Sign in')` returns only the inner `StaticText`. Without the amendment, protocol §3.3 read literally applies innermost inside each `text`/`label` leaf.
 
 ### 2.1 Proposed protocol changes (need human approval)
 
@@ -80,7 +81,7 @@ Not applied to protocol.md. If accepted, these become sentences in protocol §3.
 
 | # | Change to protocol §3.3 | Wire effect |
 | --- | --- | --- |
-| P1 (L3) | Replace step 4 with the owner rule above | Changes which nodes `element.find` returns for combinators holding `text`/`label`; agents with `find.agent` must implement the same rule |
+| P1 (L3) | Replace step 4 with the owner rule above, **including the `or` exception (rule 4), which needs its own decision**: the alternative is to apply rule 3 to `or` as well, so `or(role dialog, text 'Error')` would drop a dialog whose text says "Error". Rule 4 keeps every match a non-text operand asked for; rule 3 is simpler for agents to implement | Changes which nodes `element.find` returns for combinators holding `text`/`label`; agents with `find.agent` must implement the same rule |
 | P2 (L2) | State that the `text` → `name` fallback is decided among the nodes the leaf may match: the scope's descendants under `within`, the other operands' matches under `and` | Same as P1 |
 | P3 (L4) | State that the host's matching API reports "no match" as an empty result, and that `element.find` keeps answering `element-not-found` | None: documents the host side only |
 
@@ -100,9 +101,9 @@ The sources agree on the main point and contradict each other on one detail:
 
 1. Core never evaluates CSS. `findInSnapshot` rejects `css` with `unsupported`, saying the browser evaluates it and pointing to the driver's `find()`.
 2. `findElements` sends a locator that contains `css` to `session.find` in web sessions. If the driver has no `find`, or answers `unsupported`, the call fails with `unsupported` (there is no host fallback).
-3. In a native context, `css` fails with `unsupported` **before any driver call**, and the message suggests `by.platform({ web: by.css(…), default: … })`. driver-interface.md §4 is corrected to say so. Native `xpath` is rejected the same way (protocol §3.2 resolves it on the host, and host XPath is not implemented yet).
+3. A locator that mixes `css` with host kinds (for example `within(css, role)`) goes to the driver whole; core does not split it.
+4. In a native context, `css` fails with `unsupported` **before any driver call**, and the message suggests `by.platform({ web: by.css(…), default: … })`. driver-interface.md §4 is corrected to say so. Native `xpath` is rejected the same way (protocol §3.2 resolves it on the host, and host XPath is not implemented yet).
 5. `by.css` rejects `includeWebContent`: it selects native accessibility nodes of WebViews, which CSS never sees.
-4. A locator that mixes `css` with host kinds (for example `within(css, role)`) goes to the driver whole; core does not split it.
 
 So the P0-06 Chromium driver must implement `find` for at least `css` (and may answer `unsupported` for the other kinds, which core then resolves on a snapshot). **Flag for review:** this makes `find` effectively required for web drivers, while the driver interface lists it as optional. Recorded as a proposal pending a human decision in driver-interface.md §4.
 
@@ -111,6 +112,13 @@ So the P0-06 Chromium driver must implement `find` for at least `css` (and may a
 ## 3.1 `scope` on the tree fallback
 
 A `FindOptions.scope` refers to a node of an earlier snapshot, but the fallback's `tree()` returns a new `snapshotId`. `findElements` therefore remembers, per session, the last 4 snapshots it returned (the agent's `snapshotRetain` default): the full snapshot on the host path, the matches (path and fingerprint) on the driver path. It finds the scope node again as protocol §7.2 describes: by node ID when the session has `tree.persistentIds`, otherwise by child-index path; then the fingerprint (`role`, `testId`, `nativeType`, `text`, `name`) must be unchanged. Failures: `stale-snapshot` when the scope's snapshot is not remembered (never returned by `findElements`, or evicted), `stale-node` when the node is missing, gone, or shows different content (with `details.expected` / `details.actual`). Both are retryable, so auto-wait re-finds the scope. A scope taken from a snapshot the caller fetched with `session.tree()` directly is not remembered.
+
+**Contract and limits of the scope cache:**
+
+- Only `snapshotId`s returned by `findElements` itself are remembered (last 4 per session). A raw `NodeRef` from `session.tree()` or `findInSnapshot` gives `stale-snapshot` on the fallback path.
+- Without `tree.persistentIds`, re-resolution is by path plus fingerprint, so it can rebind to a look-alike node: a different node at the same path with the same `role`, `testId`, `nativeType`, `text` and `name` (a recycled row showing the same data). This is the residual risk protocol §7.2 accepts.
+- An empty driver result carries no `snapshotId` when the driver's `element-not-found` names none (neither `details.snapshotId` nor `details.nearest[0].snapshotId`); `FindElementsResult` types this.
+- **Recommendation for P0-05:** auto-wait should scope by locator (`within(scopeLocator, target)`), re-resolved on every attempt, rather than holding a scope `NodeRef` across retries. Node scopes are for one-shot calls.
 
 ## 4. Not in this task
 
