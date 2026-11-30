@@ -20,12 +20,14 @@ const PNG = Buffer.from(
 
 type InspectionOverrides = Record<string, unknown>;
 
-/** The fake maps backend node ID n to frontend node ID n + NODE_ID_OFFSET. */
-const NODE_ID_OFFSET = 10_000;
-
-/** A `DOM.querySelectorAll` answer listing elements by backend node ID. */
-function cssHits(backendNodeIds: number[]): Handler {
-  return () => ({ nodeIds: backendNodeIds.map((id) => id + NODE_ID_OFFSET) });
+/** A `Runtime.getProperties` answer for a query result listing elements by backend node ID. */
+function queryHits(backendNodeIds: number[]): Handler {
+  return () => ({
+    result: [
+      ...backendNodeIds.map((id, i) => ({ name: String(i), value: { objectId: `el-${id}` } })),
+      { name: 'length', value: {} },
+    ],
+  });
 }
 
 function setup(
@@ -69,11 +71,6 @@ function setup(
         { name: 'length', value: {} },
       ],
     }),
-    'DOM.getDocument': () => ({ root: { nodeId: 1 } }),
-    'DOM.pushNodesByBackendIdsToFrontend': (params) => ({
-      nodeIds: (params['backendNodeIds'] as number[]).map((id) => id + NODE_ID_OFFSET),
-    }),
-    'DOM.querySelectorAll': cssHits([40]),
     'DOM.describeNode': (params) => ({
       node: { backendNodeId: Number(String(params['objectId']).slice(3)) },
     }),
@@ -347,7 +344,7 @@ describe('ChromiumSession.tap', () => {
   it('requires exactly one locator match', async () => {
     const { session } = setup({
       handlers: {
-        'DOM.querySelectorAll': cssHits([40, 1]),
+        'Runtime.getProperties': queryHits([40, 1]),
       },
     });
     await snapshotWith(session);
@@ -400,9 +397,12 @@ describe('ChromiumSession.find', () => {
   it('reports an invalid selector as invalid-request', async () => {
     const { session } = setup({
       handlers: {
-        'DOM.querySelectorAll': () => {
-          throw new FakeCdpError(-32000, 'DOM Error while querying');
-        },
+        'Runtime.callFunctionOn': () => ({
+          result: {},
+          exceptionDetails: {
+            exception: { description: "SyntaxError: '##' is not a valid selector.\n    at x" },
+          },
+        }),
       },
     });
     const err = await session.find({ kind: 'css', selector: '##' }).catch((e: unknown) => e);
@@ -789,7 +789,10 @@ describe('page navigation during a call', () => {
 
     const locator = setup({
       handlers: {
-        'Runtime.callFunctionOn': () => {
+        'Runtime.callFunctionOn': (params) => {
+          if (String(params['functionDeclaration']).includes('querySelectorAll')) {
+            return { result: { objectId: 'query-result' } };
+          }
           throw CONTEXT_DESTROYED;
         },
       },
@@ -813,21 +816,41 @@ describe('page navigation during a call', () => {
   });
 });
 
+describe('find and the DOM agent', () => {
+  it('never enables the DOM agent, so the page does not stream DOM events to the session', async () => {
+    const { session, transport } = setup();
+    await session.find({ kind: 'css', selector: 'button' }, { ancestors: true });
+    await session.find({ kind: 'xpath', expr: '//button' });
+    await session.tap({ locator: { kind: 'css', selector: 'button' } });
+    const enabling = [
+      'DOM.enable',
+      'DOM.getDocument',
+      'DOM.pushNodesByBackendIdsToFrontend',
+      'DOM.requestNode',
+    ];
+    expect(transport.methods().filter((m) => enabling.includes(m))).toEqual([]);
+  });
+});
+
 describe('find with scope', () => {
   it('runs css on the scope element and keeps only its descendants', async () => {
     const { session, transport } = setup({
       handlers: {
-        'DOM.querySelectorAll': cssHits([40, 1]),
+        'Runtime.getProperties': queryHits([40, 1]),
       },
     });
     const { pick } = await snapshotWith(session);
     const save = pick((n) => n.testId === 'save');
     const result = await session.find({ kind: 'css', selector: 'b' }, { scope: save.ref });
-    const query = transport.sent.filter((c) => c.method === 'DOM.querySelectorAll').at(-1);
-    expect(query?.params).toEqual({
-      nodeId: (save.node.raw?.['backendNodeId'] as number) + NODE_ID_OFFSET,
-      selector: 'b',
-    });
+    const query = transport.sent
+      .filter(
+        (c) =>
+          c.method === 'Runtime.callFunctionOn' &&
+          String(c.params['functionDeclaration']).includes('querySelectorAll'),
+      )
+      .at(-1);
+    expect(query?.params['objectId']).toBe(`el-${String(save.node.raw?.['backendNodeId'])}`);
+    expect(query?.params['arguments']).toEqual([{ value: 'css' }, { value: 'b' }]);
     // Neither the scope itself (40) nor the email field (1) is below the scope.
     expect(result.total).toBe(0);
   });

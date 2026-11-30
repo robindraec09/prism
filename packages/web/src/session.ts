@@ -129,6 +129,7 @@ function isBelow(built: BuiltSnapshot, entry: NodeEntry, ancestorId: string): bo
 
 /** `Page.navigate` error texts that mean the URL itself is wrong, not the network. */
 const BAD_URL_ERRORS = [
+  'net::ERR_UNSAFE_PORT',
   'net::ERR_INVALID_URL',
   'net::ERR_UNKNOWN_URL_SCHEME',
   'net::ERR_DISALLOWED_URL_SCHEME',
@@ -790,6 +791,11 @@ export class ChromiumSession implements DriverSession {
   /**
    * Evaluates a `css` or `xpath` locator in the page, on the scope element or the document,
    * and maps the elements to snapshot entries in document order.
+   *
+   * Uses only the Runtime domain plus `DOM.describeNode`/`DOM.resolveNode` on object handles,
+   * which do not enable the DOM agent. `DOM.getDocument` or `DOM.pushNodesByBackendIdsToFrontend`
+   * would enable it, after which the browser streams every DOM mutation of the page to us
+   * (hundreds of KB/s on a busy page) and pushes the node tree with `DOM.setChildNodes`.
    */
   private async queryInBrowser(
     locator: Extract<ResolvedLocator, { kind: 'css' | 'xpath' }>,
@@ -797,7 +803,6 @@ export class ChromiumSession implements DriverSession {
     scope: NodeEntry | undefined,
     signal: AbortSignal,
   ): Promise<NodeEntry[]> {
-    if (locator.kind === 'css') return this.queryCss(locator, built, scope, signal);
     const byBackend = new Map<number, NodeEntry>();
     for (const entry of built.entries.values()) byBackend.set(entry.backendNodeId, entry);
     try {
@@ -820,7 +825,10 @@ export class ChromiumSession implements DriverSession {
         {
           objectId: contextId,
           functionDeclaration: BROWSER_QUERY_SOURCE,
-          arguments: [{ value: 'xpath' }, { value: locator.expr }],
+          arguments: [
+            { value: locator.kind },
+            { value: locator.kind === 'css' ? locator.selector : locator.expr },
+          ],
           objectGroup: 'prism',
         },
         signal,
@@ -866,67 +874,6 @@ export class ChromiumSession implements DriverSession {
     } finally {
       this.releaseObjects();
     }
-  }
-
-  /**
-   * CSS through the DOM domain in three CDP commands whatever the number of matches: the
-   * snapshot's backend node IDs are pushed to the frontend in one call, so the node IDs
-   * `DOM.querySelectorAll` returns map straight back to snapshot entries (no per-match
-   * `DOM.describeNode`).
-   */
-  private async queryCss(
-    locator: Extract<ResolvedLocator, { kind: 'css' }>,
-    built: BuiltSnapshot,
-    scope: NodeEntry | undefined,
-    signal: AbortSignal,
-  ): Promise<NodeEntry[]> {
-    const entries = [...built.entries.values()];
-    // Sent together; the browser handles them in order, so the document is tracked first.
-    const [doc, pushed] = await Promise.all([
-      this.send<{ root: { nodeId: number } }>('DOM.getDocument', { depth: 0 }, signal),
-      this.send<{ nodeIds: number[] }>(
-        'DOM.pushNodesByBackendIdsToFrontend',
-        { backendNodeIds: entries.map((entry) => entry.backendNodeId) },
-        signal,
-      ),
-    ]);
-    const byNodeId = new Map<number, NodeEntry>();
-    pushed.nodeIds.forEach((nodeId, index) => {
-      const entry = entries[index];
-      if (nodeId !== 0 && entry !== undefined) byNodeId.set(nodeId, entry);
-    });
-    const scopeNodeId =
-      scope === undefined ? doc.root.nodeId : pushed.nodeIds[entries.indexOf(scope)];
-    if (scopeNodeId === undefined || scopeNodeId === 0) {
-      throw new PrismError({
-        code: 'stale-node',
-        message: 'The find scope is no longer in the page. Find the scope again.',
-        details: { param: 'scope' },
-      });
-    }
-    let hits: number[];
-    try {
-      ({ nodeIds: hits } = await this.send<{ nodeIds: number[] }>(
-        'DOM.querySelectorAll',
-        { nodeId: scopeNodeId, selector: locator.selector },
-        signal,
-      ));
-    } catch (err) {
-      if (signal.aborted || !(err instanceof CdpError) || isContextLost(err)) throw err;
-      throw new PrismError({
-        code: 'invalid-request',
-        message: `The css locator ${JSON.stringify(locator.selector)} is not a valid selector (${err.detail}).`,
-        details: { locator },
-        cause: err,
-      });
-    }
-    const candidates = new Set<NodeEntry>();
-    for (const nodeId of hits) {
-      const entry = byNodeId.get(nodeId);
-      if (entry !== undefined) candidates.add(entry);
-    }
-    const order = (entry: NodeEntry): number => Number(entry.node.id.slice(1));
-    return [...candidates].sort((a, b) => order(a) - order(b));
   }
 
   private async resolveTarget(
