@@ -137,6 +137,7 @@ export type {
 } from './driver/screenshot.js';
 
 export {
+  FINAL_NOT_INTERACTABLE_REASONS,
   KNOWN_ERROR_CODES,
   NOT_INTERACTABLE_REASONS,
   PrismError,

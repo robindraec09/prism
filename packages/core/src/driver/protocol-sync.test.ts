@@ -98,6 +98,29 @@ describe('protocol schema sync', () => {
     ]);
   });
 
+  it('lists every error code in the table of protocol.md §6.3, in the same order', () => {
+    const section = protocolMd.slice(
+      protocolMd.indexOf('### 6.3 Error codes'),
+      protocolMd.indexOf('## 7. Command set v1'),
+    );
+    const codes = [...section.matchAll(/^\| `([a-z]+(?:-[a-z]+)*)` \|/gm)].map((m) => m[1]);
+    expect(codes).toEqual([...KNOWN_ERROR_CODES]);
+  });
+
+  it('follows the reason precedence of protocol.md §9.2, then the reasons outside it', () => {
+    const section = protocolMd.slice(
+      protocolMd.indexOf('**Reason precedence.**'),
+      protocolMd.indexOf('### 9.3 '),
+    );
+    const ordered = [...section.matchAll(/^\d+\. `([a-z-]+)`/gm)].map((m) => m[1]);
+    expect(ordered).toEqual(NOT_INTERACTABLE_REASONS.slice(0, ordered.length));
+    expect(NOT_INTERACTABLE_REASONS.slice(ordered.length)).toEqual([
+      'outside-within',
+      'not-editable',
+      'keyboard-unavailable',
+    ]);
+  });
+
   it('lists the same not-interactable reasons as KnownNotInteractableReason', () => {
     // Order differs on purpose: ours is the precedence order of protocol.md §9.2.
     expect([...NOT_INTERACTABLE_REASONS].sort()).toEqual(

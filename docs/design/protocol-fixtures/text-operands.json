@@ -1,0 +1,219 @@
+{
+  "description": "Combinators whose operands are all text leaves, and an or with a non-text operand (protocol.md 3.3.1, 3.3.2). Web page: a row \"Pay now\" whose children say \"Pay\" and \"now\", and a button \"Pay\".",
+  "rules": ["3.3.1", "3.3.2", "L2", "L3"],
+  "snapshot": {
+    "snapshotId": "fixtureb.s-1",
+    "capturedAt": "2026-11-30T12:00:00.000Z",
+    "platform": "web",
+    "screen": {
+      "width": 1280,
+      "height": 720,
+      "scale": 1,
+      "rotation": 0,
+      "orientation": "landscape"
+    },
+    "nodeCount": 5,
+    "truncated": false,
+    "root": {
+      "id": "n0",
+      "role": "document",
+      "name": "Checkout",
+      "text": null,
+      "value": null,
+      "testId": null,
+      "nativeType": "html",
+      "bounds": {
+        "x": 0,
+        "y": 0,
+        "width": 1280,
+        "height": 720
+      },
+      "visible": true,
+      "onScreen": true,
+      "enabled": true,
+      "focused": false,
+      "selected": false,
+      "checked": null,
+      "scrollable": false,
+      "password": false,
+      "webContent": false,
+      "context": "web:F1",
+      "children": [
+        {
+          "id": "n1",
+          "role": "row",
+          "name": "Pay now",
+          "text": "Pay now",
+          "value": null,
+          "testId": null,
+          "nativeType": "div",
+          "bounds": {
+            "x": 0,
+            "y": 100,
+            "width": 1280,
+            "height": 40
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "web:F1",
+          "children": [
+            {
+              "id": "n2",
+              "role": "text",
+              "name": "Pay",
+              "text": "Pay",
+              "value": null,
+              "testId": null,
+              "nativeType": "#text",
+              "bounds": {
+                "x": 8,
+                "y": 110,
+                "width": 30,
+                "height": 20
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": null,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "web:F1",
+              "children": []
+            },
+            {
+              "id": "n3",
+              "role": "text",
+              "name": "now",
+              "text": "now",
+              "value": null,
+              "testId": null,
+              "nativeType": "#text",
+              "bounds": {
+                "x": 42,
+                "y": 110,
+                "width": 30,
+                "height": 20
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": null,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "web:F1",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "n4",
+          "role": "button",
+          "name": "Pay",
+          "text": "Pay",
+          "value": null,
+          "testId": null,
+          "nativeType": "button",
+          "bounds": {
+            "x": 8,
+            "y": 200,
+            "width": 120,
+            "height": 40
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "web:F1",
+          "children": []
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "a text leaf alone: innermost drops the row",
+      "locator": {
+        "kind": "text",
+        "text": "Pay"
+      },
+      "expect": {
+        "matches": ["n2", "n4"]
+      }
+    },
+    {
+      "name": "and of text leaves: each decided over the full pool, innermost over the intersection",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "text",
+            "text": "Pay"
+          },
+          {
+            "kind": "text",
+            "text": "now"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n1"]
+      }
+    },
+    {
+      "name": "or exception: the row asked for by role survives its text children",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "role",
+            "role": "row"
+          },
+          {
+            "kind": "text",
+            "text": "Pay"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n1", "n2", "n4"]
+      }
+    },
+    {
+      "name": "and with a role: the button only",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button"
+          },
+          {
+            "kind": "text",
+            "text": "Pay"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    }
+  ]
+}

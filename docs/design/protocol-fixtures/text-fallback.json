@@ -1,0 +1,435 @@
+{
+  "description": "Where the text -> name fallback is decided (protocol.md 3.3.2), and \"no match\" (3.3). Android: a hidden heading whose text contains \"save\", an ImageButton named \"Save\" (no text), a text \"Tap OK to continue\" outside a dialog whose ImageButton is named \"OK\".",
+  "rules": ["3.3", "3.3.2", "L1", "L2", "L4", "L7"],
+  "snapshot": {
+    "snapshotId": "fixturea.s-1",
+    "capturedAt": "2026-11-30T12:00:00.000Z",
+    "platform": "android",
+    "screen": {
+      "width": 360,
+      "height": 800,
+      "scale": 3,
+      "rotation": 0,
+      "orientation": "portrait"
+    },
+    "nodeCount": 10,
+    "truncated": false,
+    "root": {
+      "id": "n0",
+      "role": "screen",
+      "name": null,
+      "text": null,
+      "value": null,
+      "testId": null,
+      "nativeType": "prism.Screen",
+      "bounds": {
+        "x": 0,
+        "y": 0,
+        "width": 360,
+        "height": 800
+      },
+      "visible": true,
+      "onScreen": true,
+      "enabled": true,
+      "focused": false,
+      "selected": false,
+      "checked": null,
+      "scrollable": false,
+      "password": false,
+      "webContent": false,
+      "context": "native",
+      "children": [
+        {
+          "id": "n1",
+          "role": "window",
+          "name": "Notes",
+          "text": null,
+          "value": null,
+          "testId": null,
+          "nativeType": "prism.Window",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 360,
+            "height": 800
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "native",
+          "children": [
+            {
+              "id": "n2",
+              "role": "generic",
+              "name": null,
+              "text": null,
+              "value": null,
+              "testId": null,
+              "nativeType": "android.widget.FrameLayout",
+              "bounds": {
+                "x": 0,
+                "y": 0,
+                "width": 360,
+                "height": 800
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": null,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "native",
+              "children": [
+                {
+                  "id": "n3",
+                  "role": "heading",
+                  "name": "Unsaved changes",
+                  "text": "Unsaved changes",
+                  "value": null,
+                  "testId": null,
+                  "nativeType": "android.widget.TextView",
+                  "bounds": {
+                    "x": 0,
+                    "y": 0,
+                    "width": 0,
+                    "height": 0
+                  },
+                  "visible": false,
+                  "onScreen": false,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "children": []
+                },
+                {
+                  "id": "n4",
+                  "role": "button",
+                  "name": "Save",
+                  "text": null,
+                  "value": null,
+                  "testId": "com.example.notes:id/save",
+                  "nativeType": "android.widget.ImageButton",
+                  "bounds": {
+                    "x": 296,
+                    "y": 24,
+                    "width": 48,
+                    "height": 48
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "children": []
+                },
+                {
+                  "id": "n5",
+                  "role": "button",
+                  "name": "Discard",
+                  "text": "Discard",
+                  "value": null,
+                  "testId": "com.example.notes:id/discard",
+                  "nativeType": "android.widget.Button",
+                  "bounds": {
+                    "x": 16,
+                    "y": 700,
+                    "width": 160,
+                    "height": 48
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "children": []
+                },
+                {
+                  "id": "n6",
+                  "role": "text",
+                  "name": "Tap OK to continue",
+                  "text": "Tap OK to continue",
+                  "value": null,
+                  "testId": null,
+                  "nativeType": "android.widget.TextView",
+                  "bounds": {
+                    "x": 16,
+                    "y": 640,
+                    "width": 328,
+                    "height": 24
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "children": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "n7",
+          "role": "dialog",
+          "name": "Confirm",
+          "text": null,
+          "value": null,
+          "testId": null,
+          "nativeType": "prism.Window",
+          "bounds": {
+            "x": 40,
+            "y": 300,
+            "width": 280,
+            "height": 200
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "native",
+          "children": [
+            {
+              "id": "n8",
+              "role": "generic",
+              "name": null,
+              "text": null,
+              "value": null,
+              "testId": null,
+              "nativeType": "android.widget.LinearLayout",
+              "bounds": {
+                "x": 40,
+                "y": 300,
+                "width": 280,
+                "height": 200
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": null,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "native",
+              "children": [
+                {
+                  "id": "n9",
+                  "role": "button",
+                  "name": "OK",
+                  "text": null,
+                  "value": null,
+                  "testId": "com.example.notes:id/ok",
+                  "nativeType": "android.widget.ImageButton",
+                  "bounds": {
+                    "x": 232,
+                    "y": 440,
+                    "width": 72,
+                    "height": 48
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "top level: a text match anywhere blocks the fallback",
+      "locator": {
+        "kind": "text",
+        "text": "Save"
+      },
+      "expect": {
+        "matches": ["n3"]
+      }
+    },
+    {
+      "name": "and: the fallback is decided among the buttons",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button"
+          },
+          {
+            "kind": "text",
+            "text": "Save"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "and: operand order does not change the result",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "text",
+            "text": "Save"
+          },
+          {
+            "kind": "role",
+            "role": "button"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "and: an operand with nth ignores the restriction",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button"
+          },
+          {
+            "kind": "text",
+            "text": "Save",
+            "nth": 0
+          }
+        ]
+      },
+      "expect": {
+        "matches": []
+      }
+    },
+    {
+      "name": "the fallback is decided before filter, so a hidden text match blocks it",
+      "locator": {
+        "kind": "text",
+        "text": "Save",
+        "filter": {
+          "visible": true
+        }
+      },
+      "expect": {
+        "matches": []
+      }
+    },
+    {
+      "name": "top level: the text outside the dialog",
+      "locator": {
+        "kind": "text",
+        "text": "OK"
+      },
+      "expect": {
+        "matches": ["n6"]
+      }
+    },
+    {
+      "name": "within: the fallback is decided among the scope descendants",
+      "locator": {
+        "kind": "within",
+        "scope": {
+          "kind": "role",
+          "role": "dialog"
+        },
+        "target": {
+          "kind": "text",
+          "text": "OK"
+        }
+      },
+      "expect": {
+        "matches": ["n9"]
+      }
+    },
+    {
+      "name": "testId: the part after :id/ matches in the Android native context",
+      "locator": {
+        "kind": "testId",
+        "value": "save"
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "no match: an empty result on the host, element-not-found on the wire",
+      "locator": {
+        "kind": "text",
+        "text": "Checkout"
+      },
+      "expect": {
+        "matches": []
+      }
+    },
+    {
+      "name": "nth out of range is no match",
+      "locator": {
+        "kind": "role",
+        "role": "button",
+        "nth": 5
+      },
+      "expect": {
+        "matches": []
+      }
+    },
+    {
+      "name": "negative nth counts from the end",
+      "locator": {
+        "kind": "role",
+        "role": "button",
+        "nth": -1
+      },
+      "expect": {
+        "matches": ["n9"]
+      }
+    }
+  ]
+}

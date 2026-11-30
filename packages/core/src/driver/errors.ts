@@ -4,6 +4,12 @@ import type { OpenString } from './open-string.js';
  * Error codes defined by protocol 1.0 (protocol.md §6.3). Kept in sync with
  * `KnownErrorCode` in `docs/design/protocol.schema.json` by a unit test.
  *
+ * `navigation-failed` (revision 5): a navigation could not load the page
+ * because of a network or load failure (DNS, refused connection, TLS, an
+ * aborted load). Raised by web drivers' `navigate`; `details.url` and
+ * `details.errorText` say what was requested and what the browser reported.
+ * Not retryable: auto-wait does not repeat navigations.
+ *
  * @example
  * ```ts
  * import { KNOWN_ERROR_CODES } from '@prismtest/core';
@@ -27,6 +33,7 @@ export const KNOWN_ERROR_CODES = [
   'stale-snapshot',
   'not-interactable',
   'context-not-found',
+  'navigation-failed',
   'timeout',
   'app-not-running',
   'app-crashed',
@@ -61,11 +68,18 @@ export type ErrorCode = OpenString<KnownErrorCode>;
 
 /**
  * Reasons for `not-interactable`, in the precedence order drivers use when
- * several checks fail (protocol.md §9.2), followed by two reasons outside that
- * list: `outside-within` (the point of a hybrid web action lies outside its
- * `checks.within` node; reported before the list and not retryable, because
- * the host converted the point wrongly, protocol.md §7.1) and
- * `keyboard-unavailable`, which only typing produces (not retryable).
+ * several checks fail (protocol.md §9.2), followed by three reasons outside
+ * that list, none of them retryable:
+ *
+ * - `outside-within`: the point of a hybrid web action lies outside its
+ *   `checks.within` node. Reported before the list, because the host
+ *   converted the point wrongly (protocol.md §7.1).
+ * - `not-editable` (revision 5): `action.type` targets a node that is not a
+ *   text field (a checkbox, a button), or, without a target, nothing editable
+ *   has focus. Reported after re-resolution and retargeting, before the list,
+ *   because waiting cannot turn the node into a text field (protocol.md §9.2).
+ *   A disabled or read-only text field is `disabled` instead.
+ * - `keyboard-unavailable`: only typing produces it (protocol.md §7.4).
  *
  * @example
  * ```ts
@@ -84,6 +98,7 @@ export const NOT_INTERACTABLE_REASONS = [
   'obscured',
   'unstable',
   'outside-within',
+  'not-editable',
   'keyboard-unavailable',
 ] as const;
 
@@ -173,6 +188,26 @@ export interface RetryContext {
   readonly cmd?: string;
 }
 
+/**
+ * `not-interactable` reasons that are not retryable (protocol.md §6.3):
+ * waiting cannot fix them. Every other known reason is retryable.
+ *
+ * @example
+ * ```ts
+ * import { FINAL_NOT_INTERACTABLE_REASONS } from '@prismtest/core';
+ *
+ * FINAL_NOT_INTERACTABLE_REASONS.includes('not-editable'); // true
+ * FINAL_NOT_INTERACTABLE_REASONS.includes('obscured'); // false
+ * ```
+ */
+export const FINAL_NOT_INTERACTABLE_REASONS = [
+  'outside-within',
+  'not-editable',
+  'keyboard-unavailable',
+] as const satisfies readonly KnownNotInteractableReason[];
+
+const finalReasons: ReadonlySet<string> = new Set(FINAL_NOT_INTERACTABLE_REASONS);
+
 const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
   'busy',
   'element-not-found',
@@ -186,8 +221,9 @@ const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
 /**
  * The `retryable` value protocol.md §6.3 prescribes for an error that a host
  * driver raises itself (agents send their own flag). `not-interactable` is
- * retryable except for the reasons `keyboard-unavailable` and `outside-within`.
- * `timeout` is retryable
+ * retryable except for the reasons in {@link FINAL_NOT_INTERACTABLE_REASONS}
+ * (`outside-within`, `not-editable`, `keyboard-unavailable`).
+ * `navigation-failed` is not retryable. `timeout` is retryable
  * only for {@link STATELESS_COMMANDS}, so pass `cmd`; without it, `timeout`
  * is not retryable. Unknown codes return `false`.
  *
@@ -202,6 +238,8 @@ const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
  * defaultRetryable('element-not-found'); // true
  * defaultRetryable('not-interactable', { reason: 'keyboard-unavailable' }); // false
  * defaultRetryable('not-interactable', { reason: 'outside-within' }); // false
+ * defaultRetryable('not-interactable', { reason: 'not-editable' }); // false
+ * defaultRetryable('navigation-failed'); // false
  * defaultRetryable('timeout', { cmd: 'tree.get' }); // true
  * defaultRetryable('timeout', { cmd: 'action.tap' }); // false
  * ```
@@ -209,7 +247,8 @@ const retryableByDefault: ReadonlySet<string> = new Set<KnownErrorCode>([
 export function defaultRetryable(code: ErrorCode, context: RetryContext = {}): boolean {
   if (
     code === 'not-interactable' &&
-    (context.reason === 'keyboard-unavailable' || context.reason === 'outside-within')
+    context.reason !== undefined &&
+    finalReasons.has(context.reason)
   ) {
     return false;
   }

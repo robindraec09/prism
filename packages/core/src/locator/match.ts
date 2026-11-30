@@ -107,7 +107,7 @@ function passesFilter(node: UiNode, filter: LocatorFilter | undefined): boolean 
   return true;
 }
 
-/** Drops matches that have a matching descendant (protocol.md §3.3 step 4). */
+/** Drops matches that have a matching descendant (protocol.md §3.3.1 rule 3). */
 function innermost(flat: readonly Flat[], matches: readonly number[]): number[] {
   // Matches are in pre-order, so a match's descendants come right after it.
   return matches.filter((m, i) => {
@@ -252,7 +252,7 @@ function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: 
     }
     case 'or': {
       // Provenance per direct operand: only matches from text-holding
-      // operands take part in the innermost step (L3, proposal P1).
+      // operands take part in the innermost step (protocol.md §3.3.1 rule 4).
       const union = new Set<number>();
       const fromText = new Set<number>();
       const fromOther = new Set<number>();
@@ -488,7 +488,7 @@ function toNodeMatch(flat: readonly Flat[], index: number, withAncestors: boolea
  *    applies `nth`. Inside `and`/`or`/`within`, the innermost rule is applied
  *    once by the outermost combinator, and `text` operands of `and` decide
  *    their text→name fallback among the other operands' matches
- *    (docs/design/locator-engine.md L2, L3; L3 is a proposed protocol change).
+ *    (protocol.md §3.3.1 and §3.3.2, revision 5; locator-engine.md L2, L3).
  *
  * Returns an empty result (`total: 0`) when nothing matches, including an
  * out-of-range `nth`: deciding whether that is an error, and retrying, is

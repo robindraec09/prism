@@ -290,7 +290,13 @@ export interface DriverSession {
   /**
    * Resolves a locator in the driver (agent-side on native, browser-side for
    * `css`/`xpath` on web). Missing, or rejecting with `unsupported`, means
-   * core resolves on a {@link DriverSession.tree} snapshot instead.
+   * core resolves on a {@link DriverSession.tree} snapshot instead, except for
+   * `css` and web `xpath`, which only the browser can evaluate.
+   *
+   * Required for web drivers for a `css` or `xpath` locator (protocol.md
+   * §3.2, revision 5); optional for agent drivers until they advertise
+   * `find.agent`. No match rejects with `element-not-found`, as on the wire;
+   * core's `findElements` turns that into an empty result.
    *
    * @example
    * ```ts
@@ -301,7 +307,9 @@ export interface DriverSession {
 
   /**
    * Types text into the target, or into the focused element when `target` is
-   * `undefined`.
+   * `undefined`. Rejects with `not-interactable` reason `not-editable`
+   * (not retryable) when the target, or the focused element, is not a text
+   * field (protocol.md §7.4).
    *
    * @example
    * ```ts
@@ -315,7 +323,10 @@ export interface DriverSession {
   ) => Promise<TypeResult>;
 
   /**
-   * Opens a URL in the current page (web sessions).
+   * Opens a URL in the current page (web sessions). Rejects with
+   * `navigation-failed` (not retryable, `details.url`, `details.errorText`)
+   * when the page cannot be loaded because of a network or load failure, and
+   * with `invalid-request` for a malformed URL (protocol.md §6.3).
    *
    * @example
    * ```ts
