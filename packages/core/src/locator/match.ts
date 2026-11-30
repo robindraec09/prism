@@ -137,76 +137,127 @@ function testIdMatches(node: UiNode, value: string, platform: Platform): boolean
 }
 
 /**
- * Evaluates one locator over `cand` (sorted pre-order indices). `defer`
- * skips the innermost step so an enclosing `and` can apply it once to the
- * intersection.
+ * Tells whether a locator has a `text`/`label` leaf in a matching position:
+ * itself, an operand of `and`/`or`, or the `target` of `within` (a `scope`
+ * only delimits a region, so it does not count).
  */
-function evaluate(
-  ctx: Ctx,
-  loc: ResolvedLocator,
-  cand: readonly number[],
-  inheritInclude: boolean,
-  defer = false,
-): number[] {
-  const include = inheritInclude || loc.includeWebContent === true;
-  const pool = include ? cand : cand.filter((i) => !(ctx.flat[i] as Flat).node.webContent);
+function containsText(loc: ResolvedLocator): boolean {
+  switch (loc.kind) {
+    case 'text':
+    case 'label':
+      return true;
+    case 'and':
+    case 'or':
+      return loc.of.some(containsText);
+    case 'within':
+      return containsText(loc.target);
+    default:
+      return false;
+  }
+}
+
+/** What a parent passes down while evaluating (locator-engine.md L2, L3, L6). */
+interface Env {
+  /** `includeWebContent` inherited from an ancestor locator. */
+  readonly include: boolean;
+  /** An ancestor applies the innermost rule, so this locator must not. */
+  readonly defer: boolean;
+  /** Leaves only consider these nodes (what the other operands of an enclosing `and` matched). */
+  readonly restrict: ReadonlySet<number> | undefined;
+}
+
+const topEnv: Env = { include: false, defer: false, restrict: undefined };
+
+function intersect(a: readonly number[], b: readonly number[]): number[] {
+  const keep = new Set(b);
+  return a.filter((i) => keep.has(i));
+}
+
+/**
+ * Evaluates one locator over `cand` (sorted pre-order indices, webContent
+ * nodes included: each leaf drops them unless `includeWebContent` is in
+ * effect for it, L6).
+ *
+ * Innermost rule (L3): applied once, by the *owner*: the outermost locator,
+ * in a chain of `and`/`or`/`within`-target links without `nth`, that contains
+ * a text leaf (see {@link containsText}). It drops owner matches that have a
+ * descendant among the owner's own matches. A locator with `nth` always owns
+ * its subtree and ignores `restrict`, because `nth` counts its own matches.
+ */
+function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: Env): number[] {
+  const include = env.include || loc.includeWebContent === true;
+  const ownNth = loc.nth !== undefined;
+  const restrict = ownNth ? undefined : env.restrict;
+  const hasText = containsText(loc);
+  const owns = hasText && (!env.defer || ownNth);
+  const child: Env = { include, defer: hasText, restrict };
+  const leafPool = (): number[] =>
+    cand.filter(
+      (i) =>
+        (include || !(ctx.flat[i] as Flat).node.webContent) &&
+        (restrict === undefined || restrict.has(i)),
+    );
   let matched: number[];
-  let applyInnermost = false;
 
   switch (loc.kind) {
     case 'role': {
       const name = loc.name === undefined ? undefined : compileTextMatch(loc.name);
       matched = matchAll(
         ctx,
-        pool,
+        leafPool(),
         (n) => normaliseRole(n.role) === loc.role && (name === undefined || name(n.name)),
       );
       break;
     }
     case 'text': {
       const test = compileTextMatch(loc);
+      const pool = leafPool();
       matched = matchAll(ctx, pool, (n) => test(n.text));
       if (matched.length === 0) matched = matchAll(ctx, pool, (n) => test(n.name));
-      applyInnermost = !defer;
       break;
     }
     case 'label': {
       const test = compileTextMatch(loc);
-      matched = matchAll(ctx, pool, (n) => test(n.name));
-      applyInnermost = !defer;
+      matched = matchAll(ctx, leafPool(), (n) => test(n.name));
       break;
     }
     case 'testId':
-      matched = matchAll(ctx, pool, (n) => testIdMatches(n, loc.value, ctx.platform));
+      matched = matchAll(ctx, leafPool(), (n) => testIdMatches(n, loc.value, ctx.platform));
       break;
     case 'and': {
-      // Every operand sees the same candidates, so the result does not depend
-      // on operand order (the text→name fallback is decided per operand).
-      let deferred = false;
-      let acc: readonly number[] = pool;
-      for (const op of loc.of) {
-        const canDefer = (op.kind === 'text' || op.kind === 'label') && op.nth === undefined;
-        deferred ||= canDefer;
-        const keep = new Set(evaluate(ctx, op, pool, include, canDefer));
-        acc = acc.filter((i) => keep.has(i));
+      // Operands without a text leaf (or with their own nth) first; the text
+      // operands then decide their text→name fallback among the nodes the
+      // others matched (L2). Operand order never matters.
+      const textOps = loc.of.filter((op) => containsText(op) && op.nth === undefined);
+      const others = loc.of.filter((op) => !textOps.includes(op));
+      let base: number[] | undefined;
+      for (const op of others) {
+        const result = evaluate(ctx, op, cand, child);
+        base = base === undefined ? result : intersect(base, result);
       }
-      matched = [...acc];
-      applyInnermost = deferred;
+      const textEnv: Env = base === undefined ? child : { ...child, restrict: new Set(base) };
+      let acc = base;
+      for (const op of textOps) {
+        const result = evaluate(ctx, op, cand, textEnv);
+        acc = acc === undefined ? result : intersect(acc, result);
+      }
+      matched = acc ?? [];
       break;
     }
     case 'or': {
       const union = new Set<number>();
-      for (const op of loc.of) for (const i of evaluate(ctx, op, pool, include)) union.add(i);
+      for (const op of loc.of) for (const i of evaluate(ctx, op, cand, child)) union.add(i);
       matched = [...union].sort((a, b) => a - b);
       break;
     }
     case 'within': {
-      const scopes = evaluate(ctx, loc.scope, pool, include);
-      matched = evaluate(ctx, loc.target, descendantsOf(ctx.flat, scopes, pool), include);
+      // The scope is an independent locator: no restriction, no deferral.
+      const scopes = evaluate(ctx, loc.scope, cand, { ...topEnv, include });
+      matched = evaluate(ctx, loc.target, descendantsOf(ctx.flat, scopes, cand), child);
       break;
     }
     default:
-      // Rejected before evaluation by assertHostResolvable.
+      // Rejected before evaluation by nonHostLocatorError.
       throw new PrismError({
         code: 'internal',
         message: `Locator kind "${(loc as { kind: string }).kind}" reached host matching.`,
@@ -214,8 +265,26 @@ function evaluate(
   }
 
   matched = matched.filter((i) => passesFilter((ctx.flat[i] as Flat).node, loc.filter));
-  if (applyInnermost) matched = innermost(ctx.flat, matched);
+  if (owns) matched = innermost(ctx.flat, matched);
   return pickNth(matched, loc.nth);
+}
+
+/**
+ * Tells whether any locator in the tree sets `includeWebContent`.
+ *
+ * @internal
+ */
+export function wantsWebContent(locator: ResolvedLocator): boolean {
+  if (locator.includeWebContent === true) return true;
+  switch (locator.kind) {
+    case 'and':
+    case 'or':
+      return locator.of.some(wantsWebContent);
+    case 'within':
+      return wantsWebContent(locator.scope) || wantsWebContent(locator.target);
+    default:
+      return false;
+  }
 }
 
 /**
@@ -271,7 +340,46 @@ export function nonHostLocatorError(
   where: 'snapshot' | 'session',
 ): PrismError | undefined {
   const bad = firstNonHostKind(locator);
-  if (bad === undefined) return undefined;
+  return bad === undefined ? undefined : unresolvableError(locator, bad, web, where);
+}
+
+/**
+ * Locator leaves that no driver can resolve in a native context: `css`
+ * (browser only) and `xpath` (host-side projection, not implemented yet).
+ * Returns the first one, or `undefined`.
+ *
+ * @internal
+ */
+export function firstNativeUnresolvable(locator: ResolvedLocator): ResolvedLocator | undefined {
+  switch (locator.kind) {
+    case 'css':
+    case 'xpath':
+      return locator;
+    case 'and':
+    case 'or':
+      for (const op of locator.of) {
+        const found = firstNativeUnresolvable(op);
+        if (found !== undefined) return found;
+      }
+      return undefined;
+    case 'within':
+      return firstNativeUnresolvable(locator.scope) ?? firstNativeUnresolvable(locator.target);
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Builds the `unsupported` error for leaf `bad` of `locator`.
+ *
+ * @internal
+ */
+export function unresolvableError(
+  locator: ResolvedLocator,
+  bad: ResolvedLocator,
+  web: boolean,
+  where: 'snapshot' | 'session',
+): PrismError {
   const shown = describeLocator(bad);
   const details = { locator, unsupported: bad };
   if (bad.kind === 'css' && !web) {
@@ -348,7 +456,11 @@ function toNodeMatch(flat: readonly Flat[], index: number, withAncestors: boolea
  * 2. Candidates are the context's nodes in document order, without native
  *    `webContent` nodes unless the locator sets `includeWebContent`.
  * 3. Each locator matches by kind, then drops nodes failing `filter`, then
- *    (`text`, `label`) keeps the innermost matches, then applies `nth`.
+ *    keeps the innermost matches when it holds a `text`/`label` leaf, then
+ *    applies `nth`. Inside `and`/`or`/`within`, the innermost rule is applied
+ *    once by the outermost combinator, and `text` operands of `and` decide
+ *    their text→name fallback among the other operands' matches
+ *    (docs/design/locator-engine.md L2, L3; L3 is a proposed protocol change).
  *
  * Returns an empty result (`total: 0`) when nothing matches, including an
  * out-of-range `nth`: deciding whether that is an error, and retrying, is
@@ -425,11 +537,10 @@ export function findInSnapshot(
   }
 
   const ctx: Ctx = { flat, platform: snapshot.platform };
-  const matches = evaluate(ctx, resolved, cand, false);
-  const searched =
-    resolved.includeWebContent === true
-      ? cand.length
-      : cand.filter((i) => !(flat[i] as Flat).node.webContent).length;
+  const matches = evaluate(ctx, resolved, cand, topEnv);
+  const searched = wantsWebContent(resolved)
+    ? cand.length
+    : cand.filter((i) => !(flat[i] as Flat).node.webContent).length;
   return {
     snapshotId: snapshot.snapshotId,
     matches: matches.slice(0, max).map((i) => toNodeMatch(flat, i, options.ancestors === true)),

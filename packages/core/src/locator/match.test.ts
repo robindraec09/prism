@@ -104,7 +104,7 @@ const android = snap(
         n({
           id: 'n8',
           role: 'text',
-          text: 'Forgot password?',
+          text: 'Forgot\u00A0password?',
           name: 'Forgot password?',
           enabled: false,
         }),
@@ -622,6 +622,162 @@ describe('findInSnapshot: result shape', () => {
   });
 });
 
+describe('findInSnapshot: includeWebContent per leaf (L6)', () => {
+  const s = snap(
+    n({ id: 'r', role: 'screen' }, [
+      n({ id: 'nat', role: 'button', name: 'Pay' }),
+      n({ id: 'wv', role: 'webview' }, [
+        n({ id: 'wb', role: 'button', name: 'Pay', webContent: true }, [
+          n({ id: 'wt', role: 'text', text: 'Pay', webContent: true }),
+        ]),
+      ]),
+    ]),
+  );
+  const webButton = by.role('button', { includeWebContent: true });
+
+  it('keeps an operand flag under and', () => {
+    expect(
+      find(s, { kind: 'and', of: [webButton, by.label('Pay', { includeWebContent: true })] }),
+    ).toEqual(['nat', 'wb']);
+    // Only one operand opts in: the other one still drops webContent nodes.
+    expect(find(s, { kind: 'and', of: [webButton, by.label('Pay')] })).toEqual(['nat']);
+  });
+
+  it('keeps an operand flag under or', () => {
+    expect(
+      find(s, { kind: 'or', of: [by.role('button'), by.text('Pay', { includeWebContent: true })] }),
+    ).toEqual(['nat', 'wt']);
+  });
+
+  it('keeps a target flag under within', () => {
+    expect(find(s, { kind: 'within', scope: by.role('webview'), target: webButton })).toEqual([
+      'wb',
+    ]);
+    expect(
+      find(s, { kind: 'within', scope: by.role('webview'), target: by.role('button') }),
+    ).toEqual([]);
+  });
+
+  it('keeps a branch flag under the platform wrapper (L5)', () => {
+    expect(find(s, by.platform({ default: webButton }, { nth: -1 }))).toEqual(['wb']);
+    expect(find(s, by.platform({ default: by.role('button') }, { nth: -1 }))).toEqual(['nat']);
+  });
+
+  it('counts webContent nodes in searched when any leaf opts in', () => {
+    expect(findInSnapshot(s, { kind: 'and', of: [by.role('button'), webButton] }).searched).toBe(5);
+    expect(
+      findInSnapshot(s, { kind: 'and', of: [by.role('button'), by.role('button')] }).searched,
+    ).toBe(3);
+  });
+});
+
+describe('findInSnapshot: innermost rule across combinators (L3)', () => {
+  const exact = (t: string) => by.text(t, { exact: true });
+
+  it('defers through a nested or', () => {
+    expect(
+      find(ios, {
+        kind: 'and',
+        of: [by.role('button'), { kind: 'or', of: [exact('Sign in'), exact('Anmelden')] }],
+      }),
+    ).toEqual(['n3']);
+  });
+
+  it('defers through a nested and', () => {
+    expect(
+      find(ios, {
+        kind: 'and',
+        of: [by.role('button'), { kind: 'and', of: [exact('Sign in'), by.label('Sign')] }],
+      }),
+    ).toEqual(['n3']);
+  });
+
+  it('defers through the target of a nested within', () => {
+    expect(
+      find(ios, {
+        kind: 'and',
+        of: [
+          by.role('button'),
+          { kind: 'within', scope: by.role('window'), target: exact('Sign in') },
+        ],
+      }),
+    ).toEqual(['n3']);
+  });
+
+  it('defers through the platform wrapper', () => {
+    const wrapped = by.platform({ default: exact('Sign in') }, { filter: { visible: true } });
+    expect(find(ios, { kind: 'and', of: [by.role('button'), wrapped] })).toEqual(['n3']);
+  });
+
+  it('text operands do not apply the rule on their own', () => {
+    const s = snap(
+      n({ id: 'row', role: 'listitem', text: 'Pay now' }, [
+        n({ id: 'word', role: 'text', text: 'Pay' }),
+      ]),
+    );
+    // On its own, by.text('Pay') keeps only the inner node; inside and, the
+    // row matches both operands and has no descendant that does.
+    expect(find(s, by.text('Pay'))).toEqual(['word']);
+    expect(find(s, { kind: 'and', of: [by.text('Pay'), by.text('now')] })).toEqual(['row']);
+    expect(find(s, { kind: 'and', of: [by.text('Pay', { nth: 0 }), by.text('now')] })).toEqual([]);
+  });
+
+  it('a top-level or owns the rule and compares against its whole match set', () => {
+    // The button matches through testId, its StaticText through text: the
+    // StaticText is a matching descendant, so the button is dropped.
+    expect(find(ios, { kind: 'or', of: [exact('Sign in'), by.testId('signInButton')] })).toEqual([
+      'n4',
+    ]);
+  });
+
+  it('a within scope applies the rule on its own', () => {
+    const s = snap(
+      n({ id: 'card', role: 'group', text: 'Cart' }, [
+        n({ id: 'title', role: 'text', text: 'Cart' }),
+        n({ id: 'x', role: 'button', name: 'Remove' }),
+      ]),
+    );
+    // The scope resolves to the innermost "Cart" (the title), which has no descendants.
+    expect(find(s, { kind: 'within', scope: by.text('Cart'), target: by.role('button') })).toEqual(
+      [],
+    );
+    expect(find(s, { kind: 'within', scope: by.role('group'), target: by.text('Remove') })).toEqual(
+      ['x'],
+    );
+  });
+});
+
+describe('findInSnapshot: text→name fallback inside and (L2)', () => {
+  const s = snap(
+    n({ id: 'r' }, [
+      n({ id: 'h', role: 'heading', text: 'Unsaved changes', name: 'Unsaved changes' }),
+      n({ id: 'save', role: 'button', name: 'Save', nativeType: 'android.widget.ImageButton' }),
+    ]),
+  );
+
+  it('decides the fallback among the nodes the other operands matched', () => {
+    expect(find(s, { kind: 'and', of: [by.role('button'), by.text('Save')] })).toEqual(['save']);
+    expect(find(s, { kind: 'and', of: [by.text('Save'), by.role('button')] })).toEqual(['save']);
+  });
+
+  it('alone, by.text still prefers any text match', () => {
+    expect(find(s, by.text('Save'))).toEqual(['h']);
+  });
+});
+
+describe('findInSnapshot: more edge cases', () => {
+  it('gives no match for nth below -length', () => {
+    expect(find(android, by.role('button', { nth: -10 }))).toEqual([]);
+    expect(find(android, by.role('button', { nth: 10 }))).toEqual([]);
+  });
+
+  it('host-only: a non-ASCII regex with flag i folds case (outside the portable subset)', () => {
+    const s = snap(n({ id: 'r' }, [n({ id: 't', role: 'text', text: 'Été à Zürich' })]));
+    expect(find(s, by.text(/ÉTÉ À ZÜRICH/i))).toEqual(['t']);
+    expect(find(s, by.text(/ÉTÉ/))).toEqual([]);
+  });
+});
+
 describe('describeLocator', () => {
   it.each<[Locator, string]>([
     [by.role('button', { name: 'Log in' }), 'role=button name~"Log in"'],
@@ -632,7 +788,10 @@ describe('describeLocator', () => {
       by.testId('sign_in', { filter: { visible: true, enabled: false } }),
       'testId="sign_in" [visible, !enabled]',
     ],
-    [by.css('a.back', { includeWebContent: true }), 'css="a.back" [includeWebContent]'],
+    [
+      { kind: 'css', selector: 'a.back', includeWebContent: true },
+      'css="a.back" [includeWebContent]',
+    ],
     [{ kind: 'xpath', expr: '//a' }, 'xpath="//a"'],
     [
       { kind: 'native', engine: 'uiautomator', query: 'new UiSelector()' },

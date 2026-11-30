@@ -2,7 +2,7 @@ import { PrismError } from '../driver/errors.js';
 import { isRegexTextMatch, type TextMatch } from '../driver/locator.js';
 
 /** U+200B zero-width space, U+2060 word joiner, U+FEFF BOM (protocol.md §3.4 step 2). */
-const zeroWidth = /[​⁠﻿]/gu;
+const zeroWidth = /[\u200B\u2060\uFEFF]/gu;
 /** Unicode `White_Space` (protocol.md §3.4 step 3). */
 const whiteSpaceRun = /\p{White_Space}+/gu;
 
@@ -19,7 +19,7 @@ const whiteSpaceRun = /\p{White_Space}+/gu;
  * ```ts
  * import { normaliseText } from '@prismtest/core';
  *
- * normaliseText('  Sign ​in\n'); // 'Sign in'
+ * normaliseText('  Sign\u00A0\u200Bin\n'); // 'Sign in'
  * ```
  */
 export function normaliseText(value: string): string {
@@ -118,7 +118,7 @@ export type TextMatcher = (value: string | null) => boolean;
  * import { compileTextMatch } from '@prismtest/core';
  *
  * const loose = compileTextMatch({ text: 'SIGN in' });
- * loose('Please sign in'); // true
+ * loose('Please sign\u00A0in'); // true
  * const exact = compileTextMatch({ text: 'Sign in', exact: true });
  * exact('sign in'); // false
  * const pattern = compileTextMatch({ regex: { source: '^Order #\\d+$' } });

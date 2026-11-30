@@ -92,7 +92,8 @@ Required members are what phase 0 needs from every driver: `info`, `capabilities
 Everything else is optional, because agents add it in phase 1 or a platform cannot do it (`back` on iOS, `pinch` without `action.pinch`, `hover` and `navigate` on native). Core's rule:
 
 - **Missing method:** fall back if a fallback exists (`find` → `tree` + host-side matching, §3.2; `scroll { until }` → host loop), else fail with `unsupported` naming the feature and the driver.
-- **Present but `unsupported` for this input:** same fallback (for example an agent's `find` for a regex outside the portable subset). `css` in a native context has no fallback: core fails with `unsupported` before calling the driver ([`locator-engine.md`](./locator-engine.md) §3).
+- **Present but `unsupported` for this input:** same fallback (for example an agent's `find` for a regex outside the portable subset). `css` and `xpath` in a native context have no fallback: core fails with `unsupported` before calling the driver ([`locator-engine.md`](./locator-engine.md) §3).
+- **Proposal, pending a human decision:** web drivers MUST implement `find` for `css` (and web `xpath`), because only the browser can evaluate them and core has no fallback. They may answer `unsupported` for the other kinds, which core then resolves on a snapshot. The type keeps `find` optional until this is decided; P0-06 already implements it.
 
 Optional methods (not one `execute(cmd, params)` entry point) keep each call typed and let a driver declare exactly what it implements.
 

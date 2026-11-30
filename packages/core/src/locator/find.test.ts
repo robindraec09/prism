@@ -39,34 +39,30 @@ function n(id: string, init: Partial<UiNode> = {}, children: UiNode[] = []): UiN
   };
 }
 
-function snapshot(platform: Platform): UiSnapshot {
+function defaultRoot(platform: Platform): UiNode {
   const context = platform === 'web' ? 'web:T' : 'native';
-  return {
-    snapshotId: 'abc.s-1',
-    capturedAt: '2026-11-30T10:00:00.000Z',
-    platform,
-    screen: { width: 400, height: 800, scale: 2, rotation: 0, orientation: 'portrait' },
-    root: n('r', { role: platform === 'web' ? 'document' : 'screen', context }, [
-      n('b', { role: 'button', name: 'Sign in', testId: 'com.shop:id/sign_in', context }),
-      n('w', { role: 'webview', context }, [
-        n('wc', { role: 'button', name: 'Pay', webContent: true, context }),
-      ]),
+  return n('r', { role: platform === 'web' ? 'document' : 'screen', context }, [
+    n('b', { role: 'button', name: 'Sign in', testId: 'com.shop:id/sign_in', context }),
+    n('w', { role: 'webview', context }, [
+      n('wc', { role: 'button', name: 'Pay', webContent: true, context }),
     ]),
-    nodeCount: 4,
-    truncated: false,
-  };
+  ]);
 }
 
 interface Calls {
   find: { locator: ResolvedLocator; options: FindOptions | undefined }[];
   tree: (TreeOptions | undefined)[];
+  /** The root the next `tree()` returns; tests swap it to simulate UI changes. */
+  root: UiNode;
 }
 
 function fakeSession(
   platform: Platform,
   find?: (locator: ResolvedLocator) => Promise<FindResult>,
+  capabilities: readonly string[] = [],
 ): { session: DriverSession; calls: Calls } {
-  const calls: Calls = { find: [], tree: [] };
+  const calls: Calls = { find: [], tree: [], root: defaultRoot(platform) };
+  let seq = 0;
   const fail = (): never => {
     throw new Error('not used');
   };
@@ -82,10 +78,19 @@ function fakeSession(
         screen: { width: 400, height: 800, scale: 2, rotation: 0, orientation: 'portrait' },
       },
     },
-    capabilities: new Set<string>(),
-    tree: async (options?: TreeOptions) => {
+    capabilities: new Set<string>(capabilities),
+    tree: async (options?: TreeOptions): Promise<UiSnapshot> => {
       calls.tree.push(options);
-      return snapshot(platform);
+      seq++;
+      return {
+        snapshotId: `abc.s-${seq}`,
+        capturedAt: '2026-11-30T10:00:00.000Z',
+        platform,
+        screen: { width: 400, height: 800, scale: 2, rotation: 0, orientation: 'portrait' },
+        root: calls.root,
+        nodeCount: 4,
+        truncated: false,
+      };
     },
     tap: fail,
     screenshot: fail,
@@ -221,5 +226,161 @@ describe('findElements', () => {
     const { session } = fakeSession('web', async () => driverResult);
     const err = await rejection(findElements(session, by.platform({ android: by.testId('a') })));
     expect(err.message).toMatch(/no "web" branch/);
+  });
+
+  it('turns a driver element-not-found into an empty result, like the host path', async () => {
+    const { session } = fakeSession('android', async () => {
+      throw new PrismError({
+        code: 'element-not-found',
+        message: 'No node matched',
+        details: { snapshotId: 'k.s-3', searched: 6, truncated: false },
+      });
+    });
+    await expect(findElements(session, by.text('Log in'))).resolves.toEqual({
+      snapshotId: 'k.s-3',
+      matches: [],
+      total: 0,
+      truncated: false,
+      searched: 6,
+    });
+  });
+
+  it('fails for native XPath before calling the driver', async () => {
+    const { session, calls } = fakeSession('android', async () => driverResult);
+    const err = await rejection(
+      findElements(session, { kind: 'xpath', expr: '//android.widget.Button' }),
+    );
+    expect(err.code).toBe('unsupported');
+    expect(err.message).toMatch(/XPath on native trees is not implemented yet/);
+    expect(calls.find).toEqual([]);
+  });
+
+  it('lets web XPath reach the driver', async () => {
+    const { session, calls } = fakeSession('web', async () => driverResult);
+    await findElements(session, { kind: 'xpath', expr: '//button' });
+    expect(calls.find).toHaveLength(1);
+  });
+});
+
+describe('findElements: scope on the tree fallback', () => {
+  const webview = by.role('webview');
+  const payInWebView = by.role('button', { includeWebContent: true });
+
+  it('finds a scope from an earlier result again by path in the new snapshot', async () => {
+    const { session } = fakeSession('android');
+    const first = await findElements(session, webview);
+    expect(first.snapshotId).toBe('abc.s-1');
+    const scope = { snapshotId: first.snapshotId, nodeId: 'w' };
+    const second = await findElements(session, payInWebView, { scope });
+    expect(second.snapshotId).toBe('abc.s-2');
+    expect(second.matches.map((m) => m.node.id)).toEqual(['wc']);
+  });
+
+  it('uses the path, not the ID, without tree.persistentIds', async () => {
+    const { session, calls } = fakeSession('android');
+    await findElements(session, webview);
+    // Same content at the same path, but the agent renumbered the nodes.
+    calls.root = n('r2', { role: 'screen' }, [
+      n('x1', { role: 'button', name: 'Sign in', testId: 'com.shop:id/sign_in' }),
+      n('x2', { role: 'webview' }, [n('x3', { role: 'button', name: 'Pay', webContent: true })]),
+    ]);
+    const result = await findElements(session, payInWebView, {
+      scope: { snapshotId: 'abc.s-1', nodeId: 'w' },
+    });
+    expect(result.matches.map((m) => m.node.id)).toEqual(['x3']);
+  });
+
+  it('uses the ID with tree.persistentIds, even when the node moved', async () => {
+    const { session, calls } = fakeSession('android', undefined, ['tree.persistentIds']);
+    await findElements(session, webview);
+    calls.root = n('r', { role: 'screen' }, [
+      n('banner', { role: 'text', text: 'Offline' }),
+      n('b', { role: 'button', name: 'Sign in', testId: 'com.shop:id/sign_in' }),
+      n('w', { role: 'webview' }, [n('wc', { role: 'button', name: 'Pay', webContent: true })]),
+    ]);
+    const result = await findElements(session, payInWebView, {
+      scope: { snapshotId: 'abc.s-1', nodeId: 'w' },
+    });
+    expect(result.matches.map((m) => m.node.id)).toEqual(['wc']);
+  });
+
+  it('fails with stale-node when the node at the path shows other content', async () => {
+    const { session, calls } = fakeSession('android');
+    await findElements(session, webview);
+    calls.root = n('r', { role: 'screen' }, [
+      n('b', { role: 'button', name: 'Sign in' }),
+      n('w', { role: 'list', name: 'Orders' }),
+    ]);
+    const err = await rejection(
+      findElements(session, payInWebView, { scope: { snapshotId: 'abc.s-1', nodeId: 'w' } }),
+    );
+    expect(err.code).toBe('stale-node');
+    expect(err.retryable).toBe(true);
+    expect(err.message).toMatch(/now shows different content \(webview became list "Orders"\)/);
+    expect(err.details).toMatchObject({
+      expected: { role: 'webview' },
+      actual: { role: 'list', name: 'Orders' },
+    });
+  });
+
+  it('fails with stale-node when the node is gone', async () => {
+    const { session, calls } = fakeSession('android', undefined, ['tree.persistentIds']);
+    await findElements(session, webview);
+    calls.root = n('r', { role: 'screen' });
+    const err = await rejection(
+      findElements(session, payInWebView, { scope: { snapshotId: 'abc.s-1', nodeId: 'w' } }),
+    );
+    expect(err.code).toBe('stale-node');
+    expect(err.message).toMatch(/is gone in snapshot abc.s-2 \(looked up by persistent ID\)/);
+  });
+
+  it('fails with stale-snapshot for a snapshot it never returned or no longer remembers', async () => {
+    const { session } = fakeSession('android');
+    const err = await rejection(
+      findElements(session, webview, { scope: { snapshotId: 'zzz.s-9', nodeId: 'w' } }),
+    );
+    expect(err.code).toBe('stale-snapshot');
+    expect(err.message).toMatch(/not one of the last 4 snapshots/);
+
+    await findElements(session, webview); // abc.s-1
+    for (let i = 0; i < 4; i++) await findElements(session, webview); // abc.s-2 … abc.s-5
+    const evicted = await rejection(
+      findElements(session, webview, { scope: { snapshotId: 'abc.s-1', nodeId: 'w' } }),
+    );
+    expect(evicted.code).toBe('stale-snapshot');
+  });
+
+  it('fails with stale-node for a node that was not in the remembered snapshot', async () => {
+    const { session } = fakeSession('android');
+    await findElements(session, webview);
+    const err = await rejection(
+      findElements(session, webview, { scope: { snapshotId: 'abc.s-1', nodeId: 'nope' } }),
+    );
+    expect(err.code).toBe('stale-node');
+  });
+
+  it('remembers matches from the driver find for a later fallback', async () => {
+    const match = {
+      node: { ...n('w', { role: 'webview' }), children: undefined, childCount: 1 },
+      path: [1],
+      siblingCount: 2,
+    };
+    const { session } = fakeSession('android', async (locator) => {
+      if (locator.kind === 'testId') {
+        return {
+          snapshotId: 'agent.s-7',
+          matches: [match],
+          total: 1,
+          truncated: false,
+          searched: 4,
+        } as FindResult;
+      }
+      throw new PrismError({ code: 'unsupported', message: 'no' });
+    });
+    await findElements(session, by.testId('webview'));
+    const result = await findElements(session, payInWebView, {
+      scope: { snapshotId: 'agent.s-7', nodeId: 'w' },
+    });
+    expect(result.matches.map((m) => m.node.id)).toEqual(['wc']);
   });
 });

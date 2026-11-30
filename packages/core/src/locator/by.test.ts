@@ -86,7 +86,7 @@ describe('by.text and by.label', () => {
 
   it('rejects empty or whitespace-only text', () => {
     expect(thrown(() => by.text('')).code).toBe('invalid-request');
-    expect(() => by.label('  ​')).toThrow(/empty after whitespace normalisation/);
+    expect(() => by.label(' \u00A0\u200B')).toThrow(/empty after whitespace normalisation/);
   });
 
   it('rejects regex flags other than i', () => {
@@ -113,6 +113,12 @@ describe('by.testId and by.css', () => {
       selector: 'form button[type=submit]',
       nth: 0,
     });
+  });
+
+  it('by.css rejects includeWebContent, which CSS never uses', () => {
+    const err = thrown(() => by.css('a', { includeWebContent: true }));
+    expect(err.code).toBe('invalid-request');
+    expect(err.message).toMatch(/CSS is evaluated by the browser on the DOM/);
   });
 
   it('reject empty values', () => {

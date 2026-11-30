@@ -5,11 +5,11 @@ import { PrismError, compileTextMatch, foldCase, normaliseText } from '../index.
 describe('normaliseText', () => {
   it.each<[string, string, string]>([
     ['trims and collapses spaces', '  Sign   in  ', 'Sign in'],
-    ['turns NBSP, U+2007, U+202F into spaces', 'a b c d', 'a b c d'],
+    ['turns NBSP, U+2007, U+202F into spaces', 'a\u00A0b\u2007c\u202Fd', 'a b c d'],
     ['turns tabs, newlines and U+0085 into spaces', 'a\tb\nc\r\nd\u0085e', 'a b c d e'],
-    ['removes zero-width space, word joiner and BOM', '﻿Si​gn⁠ in', 'Sign in'],
+    ['removes zero-width space, word joiner and BOM', '\uFEFFSi\u200Bgn\u2060 in', 'Sign in'],
     ['applies NFC', 'Café', 'Café'],
-    ['keeps an empty string empty', '   ', ''],
+    ['keeps an empty string empty', ' \u00A0 ', ''],
   ])('%s', (_name, input, expected) => {
     expect(normaliseText(input)).toBe(expected);
   });
@@ -56,9 +56,9 @@ describe('foldCase', () => {
 
 describe('compileTextMatch', () => {
   it('defaults to a case-insensitive substring on normalised strings', () => {
-    const m = compileTextMatch({ text: '  SIGN in ' });
+    const m = compileTextMatch({ text: '  SIGN\u00A0in ' });
     expect(m('Please sign in now')).toBe(true);
-    expect(m('Sign​\nIn')).toBe(true);
+    expect(m('Sign\u200B\nIn')).toBe(true);
     expect(m('Sign up')).toBe(false);
   });
 
@@ -70,7 +70,7 @@ describe('compileTextMatch', () => {
 
   it('exact compares the whole normalised string, case-sensitively', () => {
     const m = compileTextMatch({ text: 'Sign in', exact: true });
-    expect(m(' Sign in\n')).toBe(true);
+    expect(m(' Sign\u00A0in\n')).toBe(true);
     expect(m('sign in')).toBe(false);
     expect(m('Sign in now')).toBe(false);
   });
@@ -84,8 +84,10 @@ describe('compileTextMatch', () => {
     expect(compileTextMatch({ regex: { source: 'order #\\d+', flags: 'i' } })('My Order #12')).toBe(
       true,
     );
-    expect(compileTextMatch({ regex: { source: '^Order #\\d+$' } })(' Order #1041 ')).toBe(true);
-    expect(compileTextMatch({ regex: { source: 'a b' } })('a  b')).toBe(true);
+    expect(compileTextMatch({ regex: { source: '^Order #\\d+$' } })('\u00A0Order #1041 ')).toBe(
+      true,
+    );
+    expect(compileTextMatch({ regex: { source: 'a b' } })('a\u00A0\u00A0b')).toBe(true);
   });
 
   it('is stateless across calls', () => {

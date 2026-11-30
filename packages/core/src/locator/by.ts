@@ -289,21 +289,30 @@ export const by = {
    * `by.platform({ web: by.css(…), default: by.testId(…) })`.
    *
    * @param selector - Any selector the browser accepts.
-   * @param options - `nth`, `filter`.
+   * @param options - `nth`, `filter`. `includeWebContent` is rejected: it
+   *   selects native accessibility nodes of WebViews, which CSS never sees.
    * @returns A `css` locator.
-   * @throws PrismError `invalid-request` for an empty selector.
+   * @throws PrismError `invalid-request` for an empty selector or
+   *   `includeWebContent`.
    *
    * @example
    * ```ts
    * import { by } from '@prismtest/core';
    *
    * by.css('form button[type=submit]');
+   * by.css('li.order', { nth: -1, filter: { visible: true } });
    * ```
    */
   css(selector: string, options?: LocatorOptions): CssLocator {
     if (typeof selector !== 'string' || selector.trim() === '') {
       throw invalid(
         'by.css: the selector is empty. Pass a CSS selector such as "button[type=submit]".',
+        { selector },
+      );
+    }
+    if (options?.includeWebContent !== undefined) {
+      throw invalid(
+        'by.css: includeWebContent selects the native accessibility nodes of a WebView, but CSS is evaluated by the browser on the DOM, so it has no effect. Remove it.',
         { selector },
       );
     }
