@@ -59,6 +59,9 @@ async function benchPage(session, url, lastRow) {
   await measure('find(css)', () => session.find({ kind: 'css', selector: 'button' }));
   await measure('find(testId)', () => session.find({ kind: 'testId', value: 'go' }));
   await measure('find(css, all rows)', () => session.find({ kind: 'css', selector: 'li' }));
+  await measure('find(css, filter enabled)', () =>
+    session.find({ kind: 'css', selector: 'button', filter: { enabled: true } }),
+  );
   const last = await session.find({ kind: 'testId', value: `row-${lastRow}` });
   if (last.total !== 1) throw new Error(`row-${lastRow} not found (${last.total} matches)`);
   await measure('find(testId, last row)', () =>

@@ -45,6 +45,7 @@ import {
 import { imageSize } from './image.js';
 import {
   FIND_CHAIN_SOURCE,
+  FIND_DONE_SOURCE,
   FIND_SOURCE,
   FIND_TEXT_SOURCE,
   IDLE_SOURCE,
@@ -60,6 +61,7 @@ import {
   textFlags,
   type CandidateFact,
   type ChainFact,
+  type PartialSnapshotInput,
 } from './partial.js';
 import { normaliseText } from './text.js';
 import {
@@ -136,6 +138,29 @@ function rolesMatch(expected: string, actual: string): boolean {
 function isBelow(built: BuiltSnapshot, entry: NodeEntry, ancestorId: string): boolean {
   for (let id = entry.parentId; id !== undefined; id = built.entries.get(id)?.parentId) {
     if (id === ancestorId) return true;
+  }
+  return false;
+}
+
+/** Page-side finds tried before a page that keeps changing is answered from a snapshot. */
+const PAGE_FIND_ATTEMPTS = 3;
+
+/** A node of `DOM.describeNode` with `depth: -1, pierce: true` (the fields read here). */
+interface DescribedNode {
+  readonly shadowRootType?: string;
+  readonly children?: readonly DescribedNode[];
+  readonly shadowRoots?: readonly DescribedNode[];
+}
+
+/**
+ * Whether a described DOM has a closed shadow root. Frames' documents and template contents
+ * are not followed: they are not part of the page's tree.
+ */
+function hasClosedShadowRoot(root: DescribedNode): boolean {
+  const stack: DescribedNode[] = [root];
+  for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
+    if (node.shadowRootType === 'closed') return true;
+    stack.push(...(node.children ?? []), ...(node.shadowRoots ?? []));
   }
   return false;
 }
@@ -837,11 +862,17 @@ export class ChromiumSession implements DriverSession {
     return this.untilDocumentStable(signal, async () => {
       const idle =
         options.settle === undefined ? undefined : await this.settle(options.settle, signal);
-      try {
-        const located = await this.findInPage(driverLocator, scope, options.max, idle, signal);
-        if (located !== undefined) return located;
-      } finally {
-        this.releaseObjects();
+      // A page that changes structure between the find's round trips is asked again; one that
+      // keeps changing is answered from a full snapshot, which is taken in one go.
+      for (let attempt = 0; attempt < PAGE_FIND_ATTEMPTS; attempt++) {
+        let answer: Located | 'snapshot' | 'changed';
+        try {
+          answer = await this.findInPage(driverLocator, scope, options.max, idle, signal);
+        } finally {
+          this.releaseObjects();
+        }
+        if (answer === 'snapshot') break;
+        if (answer !== 'changed') return answer;
       }
       return this.findOnSnapshot(driverLocator, scope, options.max, idle, signal);
     });
@@ -909,9 +940,11 @@ export class ChromiumSession implements DriverSession {
    * `Accessibility.getFullAXTree` (P0-06b):
    *
    * 1. `FIND_SOURCE` evaluates the locator and walks the normalised tree once, for document
-   *    order, the scope check and `searched` (and the `testId` matches).
-   * 2. The host applies `filter` and `nth` (`enabled` needs one partial accessibility node per
-   *    candidate, fetched only for that filter) and cuts to `max`.
+   *    order, the scope check and `searched` (and the `testId` matches). A `testId` find also
+   *    reads the whole DOM with `DOM.describeNode` (`pierce`, no DOM agent) at the same time,
+   *    because a match may sit in a closed shadow tree that page script cannot see.
+   * 2. The host applies `filter` and `nth` and cuts to `max`. `enabled` comes from the page
+   *    where it is certain; only the other candidates get a partial accessibility node.
    * 3. `FIND_CHAIN_SOURCE` returns the selected matches and their ancestors with their DOM
    *    facts; one `DOM.describeNode` and one `Accessibility.getPartialAXTree` per element give
    *    backend IDs, closed shadow roots and roles, names and states.
@@ -920,8 +953,9 @@ export class ChromiumSession implements DriverSession {
    * The result is a partial snapshot (`partial.ts`), registered like any other, so node refs,
    * staleness checks and scopes work on it as on a `tree()` snapshot.
    *
-   * @returns `undefined` when the page cannot answer exactly (closed shadow roots, unreachable
-   *   scope); the caller then takes a full snapshot.
+   * @returns The matches; `'snapshot'` when the page cannot answer exactly (closed shadow roots,
+   *   unreachable scope), so the caller takes a full snapshot; `'changed'` when the page changed
+   *   structurally between the round trips, so the caller asks again.
    */
   private async findInPage(
     locator: DriverLocator,
@@ -929,17 +963,18 @@ export class ChromiumSession implements DriverSession {
     max: number,
     idle: Idle | undefined,
     signal: AbortSignal,
-  ): Promise<Located | undefined> {
+  ): Promise<Located | 'snapshot' | 'changed'> {
     const testIdAttribute = this.testIdAttribute.toLowerCase();
+    const documentObject = async (): Promise<string | undefined> => {
+      const doc = await this.send<CallResponse>(
+        'Runtime.evaluate',
+        { expression: 'document', objectGroup: 'prism' },
+        signal,
+      );
+      return doc.result.objectId;
+    };
     const contextObject = async (): Promise<string | undefined> => {
-      if (scope === undefined) {
-        const doc = await this.send<CallResponse>(
-          'Runtime.evaluate',
-          { expression: 'document', objectGroup: 'prism' },
-          signal,
-        );
-        return doc.result.objectId;
-      }
+      if (scope === undefined) return documentObject();
       try {
         const resolved = await this.send<{ object: { objectId: string } }>(
           'DOM.resolveNode',
@@ -952,6 +987,15 @@ export class ChromiumSession implements DriverSession {
         throw this.scopeGone(scope, err);
       }
     };
+    // Sent together with the query: whether the document has a closed shadow root anywhere.
+    const closedRoots = async (): Promise<boolean> => {
+      const { node } = await this.send<{ node: DescribedNode }>(
+        'DOM.describeNode',
+        { objectId: await documentObject(), depth: -1, pierce: true },
+        signal,
+      );
+      return hasClosedShadowRoot(node);
+    };
     const [contextId, viewport] = await Promise.all([contextObject(), this.viewport(signal)]);
     const query =
       locator.kind === 'css'
@@ -959,21 +1003,24 @@ export class ChromiumSession implements DriverSession {
         : locator.kind === 'xpath'
           ? locator.expr
           : locator.value;
-    const evaluated = await this.send<CallResponse>(
-      'Runtime.callFunctionOn',
-      {
-        objectId: contextId,
-        functionDeclaration: FIND_SOURCE,
-        arguments: [
-          { value: locator.kind },
-          { value: query },
-          { value: testIdAttribute },
-          { value: scope !== undefined },
-        ],
-        objectGroup: 'prism',
-      },
-      signal,
-    );
+    const [evaluated, closed] = await Promise.all([
+      this.send<CallResponse>(
+        'Runtime.callFunctionOn',
+        {
+          objectId: contextId,
+          functionDeclaration: FIND_SOURCE,
+          arguments: [
+            { value: locator.kind },
+            { value: query },
+            { value: testIdAttribute },
+            { value: scope !== undefined },
+          ],
+          objectGroup: 'prism',
+        },
+        signal,
+      ),
+      locator.kind === 'testId' ? closedRoots() : false,
+    ]);
     const found = evaluated.result.objectId;
     if (evaluated.exceptionDetails !== undefined || found === undefined) {
       const detail =
@@ -986,6 +1033,32 @@ export class ChromiumSession implements DriverSession {
         details: { locator },
       });
     }
+    try {
+      // A test ID may also be inside a closed shadow tree, which only the snapshot has.
+      if (closed) return 'snapshot';
+      return await this.answerInPage(locator, found, max, idle, viewport, testIdAttribute, signal);
+    } finally {
+      // Stops the walk's mutation observer; no need to wait (commands run in order).
+      void this.cdp
+        .send(
+          'Runtime.callFunctionOn',
+          { objectId: found, functionDeclaration: FIND_DONE_SOURCE },
+          { sessionId: this.sessionId },
+        )
+        .catch(() => undefined);
+    }
+  }
+
+  /** Steps 2 to 4 of {@link findInPage}, on the object `FIND_SOURCE` returned. */
+  private async answerInPage(
+    locator: DriverLocator,
+    found: string,
+    max: number,
+    idle: Idle | undefined,
+    viewport: Viewport,
+    testIdAttribute: string,
+    signal: AbortSignal,
+  ): Promise<Located | 'snapshot' | 'changed'> {
     const foundProps = await this.ownProperties(found, signal);
     const facts = JSON.parse(String(foundProps.get('facts')?.value)) as {
       searched: number;
@@ -993,20 +1066,33 @@ export class ChromiumSession implements DriverSession {
       cands: CandidateFact[];
     };
     // A scope the walk did not reach is gone, or inside a closed shadow tree: the snapshot knows.
-    if (!facts.scopeFound) return undefined;
+    if (!facts.scopeFound) return 'snapshot';
 
-    let candidateAx: (CdpAxNode | undefined)[] | undefined;
-    if (locator.filter?.enabled !== undefined && facts.cands.length > 0) {
-      const items = arrayItems(await this.ownProperties(foundProps.get('cands')?.objectId, signal));
-      candidateAx = (await this.describeObjects(items, items.length, signal)).map((d) => d.ax);
+    // `enabled` is certain in the page for most candidates; the rest ask the AX tree.
+    const candidateAx = new Map<number, CdpAxNode | undefined>();
+    if (locator.filter?.enabled !== undefined) {
+      const unsure = facts.cands.flatMap((fact, index) =>
+        fact.d === 1 || fact.en === 0 || fact.en === 1 ? [] : [index],
+      );
+      if (unsure.length > 0) {
+        const items = arrayItems(
+          await this.ownProperties(foundProps.get('cands')?.objectId, signal),
+        );
+        const described = await this.describeObjects(
+          unsure.map((index) => items[index] ?? ''),
+          unsure.length,
+          signal,
+        );
+        unsure.forEach((index, k) => candidateAx.set(index, described[k]?.ax));
+      }
     }
     const selected = selectMatches(
       facts.cands.map((_, index) => index),
       locator,
-      (index) => candidateState(facts.cands[index] ?? {}, viewport, candidateAx?.[index]),
+      (index) => candidateState(facts.cands[index] ?? {}, viewport, candidateAx.get(index)),
     );
     const chosen = selected.slice(0, Math.max(0, max));
-    const partial = {
+    const partial = (): Omit<PartialSnapshotInput, 'chain' | 'roles' | 'texts' | 'matches'> => ({
       viewport,
       snapshotId: this.nextSnapshotId(),
       capturedAt: new Date().toISOString(),
@@ -1014,10 +1100,10 @@ export class ChromiumSession implements DriverSession {
       testIdAttribute,
       searched: facts.searched,
       ...(idle === undefined ? {} : { idle }),
-    };
+    });
     if (chosen.length === 0) {
       const { built } = buildPartialSnapshot({
-        ...partial,
+        ...partial(),
         chain: [],
         roles: [],
         texts: [],
@@ -1038,12 +1124,10 @@ export class ChromiumSession implements DriverSession {
       signal,
     );
     const chainId = chainObject.result.objectId;
-    if (chainObject.exceptionDetails !== undefined || chainId === undefined) {
-      throw new Error(
-        chainObject.exceptionDetails?.exception?.description ?? 'find chain script failed',
-      );
-    }
+    // The scripts only fail on a page that moved under them (a node detached mid-walk).
+    if (chainObject.exceptionDetails !== undefined || chainId === undefined) return 'changed';
     const chainProps = await this.ownProperties(chainId, signal);
+    if (chainProps.get('changed')?.value !== false) return 'changed';
     const chainLength = Number(chainProps.get('chain')?.value ?? 0);
     const chainFacts = JSON.parse(String(chainProps.get('facts')?.value)) as {
       nodes: ChainFact[];
@@ -1052,24 +1136,30 @@ export class ChromiumSession implements DriverSession {
     const described = await this.describeObjects(arrayItems(chainProps), chainLength, signal);
     // Page script sees neither closed shadow trees nor which light children they slot, so the
     // structure around such a host (paths, counts, unassigned children) comes from a snapshot.
-    if (described.some((d) => d.closedShadow)) return undefined;
+    if (described.some((d) => d.closedShadow)) return 'snapshot';
     const chain = chainFacts.nodes.map((nodeFacts, index) => ({
       facts: nodeFacts,
       backendNodeId: described[index]?.backendNodeId ?? -1,
       ax: described[index]?.ax,
     }));
     const roles = chainRoles(chain);
-    const texts = await this.callOn<(string | null)[]>(
-      chainId,
-      FIND_TEXT_SOURCE,
-      [textFlags(chain, roles)],
+    const text = await this.send<CallResponse>(
+      'Runtime.callFunctionOn',
+      {
+        objectId: chainId,
+        functionDeclaration: FIND_TEXT_SOURCE,
+        arguments: [{ value: textFlags(chain, roles) }],
+        returnByValue: true,
+      },
       signal,
     );
+    const texts = text.result.value;
+    if (text.exceptionDetails !== undefined || !Array.isArray(texts)) return 'changed';
     const { built, matches } = buildPartialSnapshot({
-      ...partial,
+      ...partial(),
       chain,
       roles,
-      texts,
+      texts: texts as (string | null)[],
       matches: chainFacts.matches,
     });
     this.register(built);

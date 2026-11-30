@@ -24,6 +24,7 @@ const TORTURE = `<!doctype html>
   .fixed { position: fixed; top: 4px; right: 4px; width: 90px; height: 20px; }
   .b::before { content: 'X'; }
   .spacer { height: 1500px; }
+  .cv { content-visibility: auto; contain-intrinsic-size: 300px 60px; }
 </style></head>
 <body>
   <header class="fixed"><a href="#top" data-testid="home">Home</a></header>
@@ -66,8 +67,13 @@ const TORTURE = `<!doctype html>
   <div id="fallback-host"></div>
   <div id="nested-host"></div>
   <x-button id="x-button" data-testid="x-button">Light label</x-button>
+  <div data-testid="rot" style="transform: rotate(13deg) scale(1.3); width: 77.3px">rotated text</div>
+  <svg width="60" height="40"><g data-testid="svg-g"><text x="5.3" y="20.7" data-testid="svg-text">Hi</text></g></svg>
+  <div aria-disabled="false"><button>aria-disabled false</button></div>
+  <select disabled aria-label="Off"><option>In disabled select</option></select>
   <div class="spacer"></div>
   <p data-testid="far">Far below</p>
+  <section class="cv" data-testid="cv"><h2 data-testid="cv-h">Far section</h2><button data-testid="cv-b">Far</button></section>
   <script>
     const open = document.getElementById('open-host').attachShadow({ mode: 'open' });
     open.innerHTML = '<style>b{color:red}</style><h4 data-testid="sh-title">Shadow title</h4><slot name="s"></slot><p data-testid="sh-p">between</p><slot></slot>';
@@ -81,12 +87,27 @@ const TORTURE = `<!doctype html>
 </body></html>`;
 
 const CLOSED = `<!doctype html><title>Closed</title>
+<p data-testid="dup">dup before</p>
 <div id="closed-host"><span data-testid="slotted">slotted light</span><em data-testid="unslotted" slot="nowhere">unslotted</em></div>
-<div id="other"><button data-testid="plain">Plain</button></div>
+<div id="other"><button data-testid="plain">Plain</button><p data-testid="dup">dup after</p></div>
+<div><template shadowrootmode="closed"><i data-testid="declarative">declarative closed</i></template></div>
 <script>
   const root = document.getElementById('closed-host').attachShadow({ mode: 'closed' });
-  root.innerHTML = '<b data-testid="in-closed">inside closed</b><slot name="x"></slot><slot></slot>';
+  root.innerHTML = '<b data-testid="in-closed">inside closed</b><b data-testid="dup">dup inside</b><slot name="x"></slot><slot></slot>';
   document.querySelector('[data-testid=slotted]').slot = 'x';
+</script>`;
+
+/** A list re-rendered every millisecond, and an element moved between parents as often. */
+const CHURN = `<!doctype html><title>Churn</title><ul id="u"></ul>
+<div id="a"><b data-testid="mover">mover</b></div><div id="b"></div>
+<script>
+  const u = document.getElementById('u');
+  let k = 0;
+  const render = () => { u.innerHTML = Array.from({ length: 300 }, () => '<li class="row">r' + k++ + '</li>').join(''); };
+  render();
+  setInterval(render, 1);
+  const mover = document.querySelector('[data-testid=mover]');
+  setInterval(() => (mover.parentNode.id === 'a' ? document.getElementById('b') : document.getElementById('a')).appendChild(mover), 1);
 </script>`;
 
 const LARGE = `<!doctype html><title>Large</title><ul>${Array.from(
@@ -95,7 +116,12 @@ const LARGE = `<!doctype html><title>Large</title><ul>${Array.from(
     `<li data-testid="row-${i}">Row ${i} <a href="#${i}">open</a> <span>t</span> <button>x</button></li>`,
 ).join('')}</ul>`;
 
-const PAGES: Record<string, string> = { '/torture': TORTURE, '/closed': CLOSED, '/large': LARGE };
+const PAGES: Record<string, string> = {
+  '/torture': TORTURE,
+  '/closed': CLOSED,
+  '/large': LARGE,
+  '/churn': CHURN,
+};
 
 function nodeAt(snapshot: UiSnapshot, path: readonly number[]): UiNode | undefined {
   let node: UiNode | undefined = snapshot.root;
@@ -185,6 +211,14 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     const all = await find({ kind: 'css', selector: '*' }, { max: 100_000, ancestors: true });
     const doc = await find({ kind: 'xpath', expr: '/' }, { ancestors: true });
     const shadowIds = ['sh-title', 'sh-p', 'fallback', 'deep', 'x-inner', 'x-button', 'open-host'];
+    const enabled = await find(
+      { kind: 'css', selector: '*', filter: { enabled: true } },
+      { max: 100_000 },
+    );
+    const disabled = await find(
+      { kind: 'css', selector: '*', filter: { enabled: false } },
+      { max: 100_000 },
+    );
     const inShadow: FindResult[] = [];
     for (const testId of shadowIds)
       inShadow.push(await find({ kind: 'testId', value: testId }, { ancestors: true }));
@@ -208,6 +242,14 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     expect(all.matches.every((m) => nodeAt(snapshot, m.path) !== undefined)).toBe(true);
     expect(all.searched).toBe(snapshot.nodeCount);
     expect(all.truncated).toBe(false);
+    // filter.enabled (decided in the page where it is certain) splits the matches as tree() does.
+    const enabledInTree = (wanted: boolean) =>
+      all.matches
+        .filter((m) => nodeAt(snapshot, m.path)?.enabled === wanted)
+        .map((m) => JSON.stringify(m.path));
+    expect(enabled.matches.map((m) => JSON.stringify(m.path))).toEqual(enabledInTree(true));
+    expect(disabled.matches.map((m) => JSON.stringify(m.path))).toEqual(enabledInTree(false));
+    expect(disabled.total).toBeGreaterThan(3);
     for (const match of [...all.matches, ...doc.matches, ...inShadow.flatMap((r) => r.matches)]) {
       expectSameAsTree(snapshot, match);
     }
@@ -239,6 +281,21 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
   it('falls back to a full snapshot around closed shadow roots, with the same answers', async () => {
     await session.navigate?.(`${url}/closed`);
     const snapshot = await session.tree({ maxNodes: 100_000 });
+    // Test IDs inside closed shadow trees (attached by script, and declarative) are found, and
+    // count for total, nth and searched as in tree().
+    for (const testId of ['in-closed', 'declarative']) {
+      const inClosed = await find({ kind: 'testId', value: testId }, { ancestors: true });
+      expect(inClosed.total).toBe(1);
+      expect(inClosed.searched).toBe(snapshot.nodeCount);
+      for (const match of inClosed.matches) expectSameAsTree(snapshot, match);
+    }
+    const dups = await find({ kind: 'testId', value: 'dup' }, { ancestors: true });
+    expect(dups.matches.map((m) => m.node.text)).toEqual(['dup before', 'dup inside', 'dup after']);
+    const second = await find({ kind: 'testId', value: 'dup', nth: 1 });
+    expect(second).toMatchObject({ total: 1, matches: [{ node: { text: 'dup inside' } }] });
+    await expect(
+      session.tap({ locator: { kind: 'testId', value: 'in-closed' } }),
+    ).resolves.toBeDefined();
     sent.length = 0;
     const slotted = await find(
       { kind: 'css', selector: '[data-testid=slotted]' },
@@ -250,10 +307,35 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     // Not in the tree: the closed root does not slot it.
     expect((await find({ kind: 'css', selector: 'em' })).total).toBe(0);
     sent.length = 0;
-    const plain = await find({ kind: 'testId', value: 'plain' }, { ancestors: true });
+    // css cannot reach into closed trees; away from them it needs no snapshot.
+    const plain = await find({ kind: 'css', selector: '#other button' }, { ancestors: true });
     expect(sent).not.toContain('DOMSnapshot.captureSnapshot');
     for (const match of plain.matches) expectSameAsTree(snapshot, match);
   });
+
+  it('answers on a page that changes between round trips, never with internal', async () => {
+    await session.navigate?.(`${url}/churn`);
+    const errors: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      for (const locator of [
+        { kind: 'css', selector: 'li' } as const,
+        { kind: 'testId', value: 'mover' } as const,
+      ]) {
+        try {
+          const result = await find(locator, { max: 3, ancestors: true });
+          for (const m of result.matches) {
+            // Paths and ancestors describe one consistent tree: document, html, body, ...
+            expect(m.ancestors?.[0]?.role).toBe('document');
+            expect(m.ancestors).toHaveLength(m.path.length);
+            expect(m.ancestors?.[2]?.nativeType).toBe('body');
+          }
+        } catch (err) {
+          errors.push(String((err as { code?: string }).code ?? err));
+        }
+      }
+    }
+    expect(errors).toEqual([]);
+  }, 60_000);
 
   it('searches the whole page, past 5,000 nodes, and taps there', async () => {
     await session.navigate?.(`${url}/large`);

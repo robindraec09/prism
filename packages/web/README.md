@@ -96,20 +96,43 @@ scopes, retargeting and `ancestors` work as with `tree()`. Fields come from the 
 page full of edge cases gets exactly the node `tree()` gives it. `find` is not cut at 5,000
 nodes: it searches the whole page (`truncated: false`).
 
-Page script cannot see closed shadow roots. When a match's ancestor chain has a closed shadow
-root, or a scope cannot be reached from the page, `find` falls back to a full snapshot and
-answers from it. `testId` searches open shadow trees, as before.
+Page script cannot see closed shadow roots, so `find` falls back to a full snapshot when:
+
+- a `testId` find runs on a document that has a closed shadow root anywhere (scripted or
+  declarative). A test ID inside a closed tree is found, and counts for `total`, `nth` and
+  `searched`, exactly as in `tree()`. To know, every `testId` find also reads the whole DOM
+  with `DOM.describeNode` (`depth: -1`, `pierce`), which does not enable the DOM agent; that
+  costs about 5 ms on a 400-node page and 90 ms on an 8,000-node page;
+- a match's ancestor chain has a closed shadow root (`css` and `xpath` cannot match inside
+  closed trees, as before);
+- a scope cannot be reached from the page.
+
+The page can change between the round trips of a find. The first script starts a
+`MutationObserver` (document and open shadow roots: child lists and `slot` attributes), and
+the later ones also check that candidates are still connected where the walk found them. If
+anything moved, the driver asks again, up to three times, then answers from a full snapshot.
+A changing page never makes `find` fail.
+
+`filter.enabled` is decided in the page when it is certain (no `:disabled` element and no
+`aria-disabled` attribute on the candidate or its ancestors, or `aria-disabled="true"` on
+the candidate itself); only the other candidates get a partial accessibility node. Bounds are
+rounded as the snapshot rounds them (enclosing rectangle in 1/64 px), and content skipped by
+`content-visibility` has no box on either path.
 
 Median latency, headless Chrome 153 on a 2-core Linux container (`pnpm --filter
 @prismtest/web bench`, 30 iterations):
 
 | Call | 406 nodes, before | after | 8,006 nodes, before | after |
 | --- | --- | --- | --- | --- |
-| `find(css)` | 47.4 ms | 5.6 ms | 1560 ms | 42.6 ms (2,001 matches) |
-| `find(testId)` | 37.7 ms | 4.8 ms | 1446 ms | 14.8 ms |
-| `find(testId)` + `tap(node)` | 47.2 ms | 16.8 ms | 1416 ms | 33.3 ms |
-| `tap(testId locator)` | 50.0 ms | 16.7 ms | 1378 ms | 33.2 ms |
-| `tree()` | 39–52 ms | 50–54 ms (unchanged) | 1344–1649 ms | 1595–1771 ms (unchanged) |
+| `find(css)` | 47.4 ms | 4.8 ms | 1560 ms | 57.2 ms (2,001 matches) |
+| `find(css)`, `filter.enabled` | 46.3 ms | 6.0 ms | 1767 ms | 49.7 ms |
+| `find(testId)` | 37.7 ms | 13.0 ms | 1446 ms | 116.3 ms |
+| `find(testId)` + `tap(node)` | 47.2 ms | 17.0 ms | 1416 ms | 123.7 ms |
+| `find(css)` + `tap(node)` | 44.1 ms | 16.7 ms | 1407 ms | 33.3 ms |
+| `tap(testId locator)` | 50.0 ms | 17.2 ms | 1378 ms | 127.5 ms |
+| `tree()` | 39–52 ms | 44–54 ms (unchanged) | 1344–1649 ms | 1595–1771 ms (unchanged) |
+
+`testId` rows include the closed-shadow-root check above.
 
 A tap costs one or two 16.7 ms frames: input events are delivered on the next frame, so a
 short `find` before it often fits in the same frame.

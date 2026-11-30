@@ -19,6 +19,11 @@ type Answer = Record<string, unknown>;
  * snapshot of the capture; DOM facts (attributes, layout, values) from the capture itself.
  *
  * Page objects are named `doc` (the document) and `el-<backendNodeId>`, like the other fakes.
+ *
+ * These unit tests do not run the page scripts themselves (there is no DOM here): they check
+ * the driver's side of the protocol (round trips, filters, fallbacks, retries, snapshot
+ * assembly) against answers derived from a real recording. The page scripts run only in the
+ * real-browser integration tests (`find-partial.integration.test.ts`).
  */
 export class FakePage {
   /** Backend node IDs a `css` or `xpath` query returns, in any order. */
@@ -27,6 +32,15 @@ export class FakePage {
   readonly closedShadow = new Set<number>();
   /** Backend node IDs the page walk does not reach (removed, or in a closed shadow tree). */
   readonly unreachable = new Set<number>();
+  /** The document has a closed shadow root somewhere (seen by `DOM.describeNode` depth -1). */
+  closedRootInDocument = false;
+  /**
+   * How the next chain calls see the page: `'changed'` (a mutation or a detached candidate,
+   * reported by the script) or `'throws'` (the script fails), one entry per call.
+   */
+  readonly chainChanges: ('changed' | 'throws')[] = [];
+  /** Text calls that report a change, before they answer. */
+  textChanges = 0;
   readonly built: BuiltSnapshot;
   readonly documentBackendNodeId: number;
   private readonly byBackend = new Map<number, NodeEntry>();
@@ -118,12 +132,24 @@ export class FakePage {
     };
   }
 
-  /** Answers `DOM.describeNode` for a page object. */
-  describe(objectId: string): Answer {
+  /** Answers `DOM.describeNode` for a page object (the whole DOM for `depth: -1`). */
+  describe(objectId: string, depth = 0): Answer {
     const backendNodeId = this.backendOf(objectId);
     return {
       node: {
         backendNodeId,
+        ...(depth === -1
+          ? {
+              children: [
+                {
+                  backendNodeId: 9998,
+                  ...(this.closedRootInDocument
+                    ? { shadowRoots: [{ backendNodeId: 9999, shadowRootType: 'closed' }] }
+                    : {}),
+                },
+              ],
+            }
+          : {}),
         ...(this.closedShadow.has(backendNodeId)
           ? { shadowRoots: [{ backendNodeId: 9999, shadowRootType: 'closed' }] }
           : {}),
@@ -204,6 +230,25 @@ export class FakePage {
   }
 
   private chain(objectId: string, selected: number[]): Answer {
+    const change = this.chainChanges.shift();
+    if (change === 'throws') {
+      return {
+        result: { type: 'object' },
+        exceptionDetails: {
+          exception: {
+            description: "TypeError: Cannot read properties of null (reading 'nodeType')",
+          },
+        },
+      };
+    }
+    if (change === 'changed') {
+      return {
+        result: {
+          type: 'object',
+          objectId: this.store('chain', { items: [], extra: { changed: true } }),
+        },
+      };
+    }
     const found = this.objects.get(objectId) as { items: number[] };
     const chain = new Set<NodeEntry>();
     for (const k of selected) {
@@ -227,7 +272,7 @@ export class FakePage {
     });
     const id = this.store('chain', {
       items: els.map((e) => e.backendNodeId),
-      extra: { chain: els.length, facts: JSON.stringify({ nodes, matches }) },
+      extra: { changed: false, chain: els.length, facts: JSON.stringify({ nodes, matches }) },
     });
     return { result: { type: 'object', objectId: id } };
   }
@@ -238,6 +283,10 @@ export class FakePage {
    * notice.
    */
   private text(objectId: string, flags: number[]): Answer {
+    if (this.textChanges > 0) {
+      this.textChanges--;
+      return { result: { type: 'object', value: null } };
+    }
     const { items } = this.objects.get(objectId) as { items: number[] };
     const texts = flags.map((flag, i) => {
       if (flag < 0) return null;

@@ -43,6 +43,8 @@ export interface CandidateFact {
   readonly vis?: string;
   readonly ad?: boolean;
   readonly da?: boolean;
+  /** `enabled` when the page could tell for sure (`1` or `0`); `null` when the AX tree decides. */
+  readonly en?: 0 | 1 | null;
 }
 
 /**
@@ -143,7 +145,8 @@ function elementFacts(fact: ChainFact): ElementFacts {
  *
  * @param fact - The candidate's facts.
  * @param viewport - Layout viewport size.
- * @param ax - Its usable accessibility node, when `enabled` is needed.
+ * @param ax - Its usable accessibility node, when `enabled` is needed and the page could not
+ *   tell (`fact.en` is `null`).
  * @returns The state, with the same rules as the snapshot.
  *
  * @example
@@ -168,7 +171,8 @@ export function candidateState(
   return {
     visible,
     onScreen: visible && intersectsViewport(bounds, viewport),
-    enabled: elementEnabled(fact.t ?? '', attrs, ax),
+    enabled:
+      fact.en === 0 || fact.en === 1 ? fact.en === 1 : elementEnabled(fact.t ?? '', attrs, ax),
   };
 }
 

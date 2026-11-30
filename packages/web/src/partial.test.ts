@@ -131,6 +131,17 @@ describe('candidateState', () => {
     );
     expect(candidateState({ d: 1 }, vp)).toEqual({ visible: true, onScreen: true, enabled: true });
   });
+
+  it('takes enabled from the page when it is certain, else from the accessibility node', () => {
+    const box = { t: 'button', b: [0, 0, 1, 1], r: true } as const;
+    const disabledAx = ax(9, 'button', {
+      properties: [{ name: 'disabled', value: { value: true } }],
+    });
+    expect(candidateState({ ...box, en: 1 }, vp).enabled).toBe(true);
+    expect(candidateState({ ...box, en: 0 }, vp).enabled).toBe(false);
+    expect(candidateState({ ...box, en: null }, vp, disabledAx).enabled).toBe(false);
+    expect(candidateState({ ...box, en: null }, vp, ax(9, 'button')).enabled).toBe(true);
+  });
 });
 
 describe('buildPartialSnapshot', () => {

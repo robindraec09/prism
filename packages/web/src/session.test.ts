@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import { CdpConnection } from './cdp/connection.js';
 import { BROWSER_QUERY_SOURCE } from './find.js';
-import { FIND_SOURCE } from './page-scripts.js';
+import { FIND_DONE_SOURCE, FIND_SOURCE } from './page-scripts.js';
 import { ChromiumSession, keyForChar } from './session.js';
 import { FakeCdpError, FakeTransport, type Handler } from './test-utils/fake-cdp.js';
 import { FakePage } from './test-utils/fake-page.js';
@@ -85,7 +85,8 @@ function setup(
         }
       );
     },
-    'DOM.describeNode': (params) => page.describe(String(params['objectId'])),
+    'DOM.describeNode': (params) =>
+      page.describe(String(params['objectId']), Number(params['depth'] ?? 0)),
     'DOM.resolveNode': (params) => {
       const id = Number(params['backendNodeId']);
       return { object: { objectId: id === page.documentBackendNodeId ? 'doc' : `el-${id}` } };
@@ -1082,5 +1083,73 @@ describe('find without a full snapshot (P0-06b)', () => {
 
     for (let i = 0; i < 4; i++) await session.find({ kind: 'testId', value: 'email' });
     await expect(session.tap({ node: ref })).rejects.toMatchObject({ code: 'stale-snapshot' });
+  });
+
+  const finds = (transport: FakeTransport) =>
+    transport.sent.filter(
+      (c) =>
+        c.method === 'Runtime.callFunctionOn' && c.params['functionDeclaration'] === FIND_SOURCE,
+    ).length;
+
+  it('asks again when a candidate is detached or the page changes between round trips', async () => {
+    const { session, transport, page } = setup();
+    // The chain script fails on a node detached since the walk, then reports a mutation.
+    page.chainChanges.push('throws', 'changed');
+    const result = await session.find({ kind: 'css', selector: 'button' }, { ancestors: true });
+    expect(result.matches.map((m) => m.node.testId)).toEqual(['save']);
+    expect(finds(transport)).toBe(3);
+    expect(transport.methods()).not.toContain('DOMSnapshot.captureSnapshot');
+
+    // A change seen only by the text script is a change too.
+    page.textChanges = 1;
+    await expect(session.find({ kind: 'testId', value: 'email' })).resolves.toMatchObject({
+      total: 1,
+    });
+  });
+
+  it('answers from a full snapshot when the page keeps changing, never with internal', async () => {
+    const { session, transport, page } = setup();
+    page.chainChanges.push('changed', 'throws', 'changed');
+    const result = await session.find({ kind: 'css', selector: 'button' }, { ancestors: true });
+    expect(finds(transport)).toBe(3);
+    expect(transport.methods()).toContain('DOMSnapshot.captureSnapshot');
+    expect(result.matches.map((m) => m.node.testId)).toEqual(['save']);
+    expect(result.matches[0]?.ancestors?.at(-1)?.nativeType).toBe('main');
+  });
+
+  it('answers testId from a full snapshot when the document has a closed shadow root', async () => {
+    const { session, transport, page } = setup();
+    page.closedRootInDocument = true;
+    const byTestId = await session.find({ kind: 'testId', value: 'shadow-btn' });
+    expect(byTestId.total).toBe(1);
+    expect(transport.methods()).toContain('DOMSnapshot.captureSnapshot');
+    const whole = transport.sent.find(
+      (c) => c.method === 'DOM.describeNode' && c.params['depth'] === -1,
+    );
+    expect(whole?.params).toMatchObject({ pierce: true });
+
+    // css and xpath cannot match inside closed trees, so they do not need the check.
+    transport.sent.length = 0;
+    await session.find({ kind: 'css', selector: 'button' });
+    expect(transport.methods()).not.toContain('DOMSnapshot.captureSnapshot');
+    expect(transport.sent.some((c) => c.params['depth'] === -1)).toBe(false);
+  });
+
+  it('stops the walk’s mutation observer when the find ends', async () => {
+    const { session, transport, page } = setup();
+    await session.find({ kind: 'css', selector: 'button' });
+    page.chainChanges.push('changed');
+    await session.find({ kind: 'css', selector: 'button' });
+    // Three walks (one retried after the change): each find object is stopped once.
+    const done = transport.sent
+      .filter(
+        (c) =>
+          c.method === 'Runtime.callFunctionOn' &&
+          c.params['functionDeclaration'] === FIND_DONE_SOURCE,
+      )
+      .map((c) => String(c.params['objectId']));
+    expect(done).toHaveLength(finds(transport));
+    expect(new Set(done).size).toBe(done.length);
+    expect(done.every((id) => id.startsWith('find-'))).toBe(true);
   });
 });

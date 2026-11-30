@@ -37,22 +37,55 @@ const FLAT_TREE_SOURCE = String.raw`
     return p && p.nodeType === 11 ? p.host : p;
   };
   /**
-   * True when the element has a layout box that DOMSnapshot reports. Content skipped by
-   * content-visibility: hidden (a closed <details>, hidden=until-found) has none there, but
-   * getClientRects() forces its layout, so checkVisibility() rules it out.
+   * Whether content-visibility skips the element's rendering (hidden: a closed <details>,
+   * hidden=until-found; auto: an off-screen section). DOMSnapshot gives such content no layout.
+   * Checked before anything that measures: getClientRects() on skipped content forces Chrome to
+   * lay it out, which a later tree() would then see.
    */
-  const hasBox = (n) =>
-    n.nodeType === 9 ||
-    (n.getClientRects().length > 0 &&
-      (typeof n.checkVisibility !== 'function' || n.checkVisibility()));
+  const skipped = (el) =>
+    typeof el.checkVisibility === 'function' &&
+    !el.checkVisibility({ contentVisibilityAuto: true }) &&
+    getComputedStyle(el).display !== 'none';
+  /** True when the element has a layout box that DOMSnapshot reports. */
+  const hasBox = (n) => {
+    if (n.nodeType === 9) return true;
+    if (getComputedStyle(n).display === 'none') return false;
+    // An element in skipped content has no box; display: contents never has one.
+    if (typeof n.checkVisibility === 'function' && !n.checkVisibility({ contentVisibilityAuto: true })) {
+      return false;
+    }
+    return n.getClientRects().length > 0;
+  };
+  /**
+   * Bounds as DOMSnapshot reports them: the enclosing rectangle in layout units (1/64 px), so
+   * transformed and SVG elements get the same numbers on both paths. Zeros without a box.
+   */
+  const boundsOf = (n) => {
+    if (!hasBox(n)) return [0, 0, 0, 0];
+    const r = n.getBoundingClientRect();
+    const x = Math.floor(r.left * 64 + 1e-3) / 64;
+    const y = Math.floor(r.top * 64 + 1e-3) / 64;
+    return [x, y, Math.ceil(r.right * 64 - 1e-3) / 64 - x, Math.ceil(r.bottom * 64 - 1e-3) / 64 - y];
+  };
+  /**
+   * Whether the page changed structurally since the find walk: a DOM or open shadow tree
+   * mutation (child list, slot assignment) seen by the walk's observer.
+   */
+  const changedSince = (found) => {
+    if (found.watch.changed) return true;
+    if (found.observer.takeRecords().length > 0) found.watch.changed = true;
+    return found.watch.changed;
+  };
   /** True when a text node is laid out, as DOMSnapshot sees it (outside skipped content). */
   const textRendered = (t, range) => {
-    range.selectNodeContents(t);
-    if (range.getClientRects().length === 0) return false;
+    // The nearest element that can have a box decides (display: contents ones cannot).
     for (let n = flatParent(t); n && n.nodeType === 1; n = flatParent(n)) {
-      if (n.getClientRects().length > 0) return hasBox(n);
+      if (getComputedStyle(n).display === 'contents') continue;
+      if (skipped(n) || getComputedStyle(n).display === 'none') return false;
+      break;
     }
-    return true;
+    range.selectNodeContents(t);
+    return range.getClientRects().length > 0;
   };
 `;
 
@@ -89,15 +122,31 @@ const RENDERED_TEXT_SOURCE = String.raw`
  * included). `css` and `xpath` matches are then kept only if they are in the tree and strictly
  * below the scope, and sorted in tree order, exactly as the snapshot-based path did.
  *
- * Returns an object handle: `{ facts, cands, order }`. `facts` is a JSON string
- * `{ searched, scopeFound, cands: [{ d?, t, b, r, vis, ad, da }] }` with each candidate's tag,
- * bounds, layout box, visibility, `aria-disabled="true"` and `disabled` attribute; `cands` holds
- * the candidate elements (read by {@link FIND_CHAIN_SOURCE}).
+ * A `MutationObserver` on the document and every open shadow root the walk meets records
+ * structural changes (child lists, `slot` attributes) from then on, so the later scripts can tell
+ * that the page changed between round trips; the driver then starts over. The driver
+ * disconnects it when the find ends.
+ *
+ * Returns an object handle: `{ facts, cands, order, watch, observer }`. `facts` is a JSON string
+ * `{ searched, scopeFound, cands: [{ d?, t, b, r, vis, ad, da, en }] }` with each candidate's
+ * tag, bounds, layout box, visibility, `aria-disabled="true"`, `disabled` attribute and `en`:
+ * `1` when it is certainly enabled (neither it nor an ancestor matches `:disabled` or has an
+ * `aria-disabled` attribute), `0` when certainly not (`aria-disabled="true"` on itself), else
+ * `null` (the driver asks the accessibility tree). `cands` holds the candidate elements (read by
+ * {@link FIND_CHAIN_SOURCE}).
  */
 export const FIND_SOURCE = String.raw`function (kind, query, testIdAttribute, scoped) {
   ${FLAT_TREE_SOURCE}
   const ctx = this;
   const doc = ctx.nodeType === 9 ? ctx : ctx.ownerDocument;
+  const watch = { changed: false };
+  const observer = new MutationObserver(() => {
+    watch.changed = true;
+    observer.disconnect();
+  });
+  const observe = (root) =>
+    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['slot'] });
+  observe(doc);
   let found = [];
   if (kind === 'css') {
     found = Array.from(ctx.querySelectorAll(query));
@@ -126,6 +175,7 @@ export const FIND_SOURCE = String.raw`function (kind, query, testIdAttribute, sc
       stack.push(EXIT);
     }
     order.set(n, next++);
+    if (n.nodeType === 1 && n.shadowRoot) observe(n.shadowRoot);
     const kids = flatChildren(n);
     for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
   }
@@ -137,23 +187,32 @@ export const FIND_SOURCE = String.raw`function (kind, query, testIdAttribute, sc
     })
     .sort((a, b) => order.get(a) - order.get(b));
   const FORM = new Set(${JSON.stringify([...FORM_CONTROL_TAGS])});
+  const enabledOf = (n) => {
+    if (n.getAttribute('aria-disabled') === 'true') return 0;
+    for (let a = n; a && a.nodeType === 1; a = flatParent(a)) {
+      if (a.hasAttribute('aria-disabled') || a.matches(':disabled')) return null;
+    }
+    return 1;
+  };
   const facts = cands.map((n) => {
     if (n.nodeType === 9) return { d: 1 };
-    const r = n.getBoundingClientRect();
     const box = hasBox(n);
     return {
       t: tagOf(n),
-      b: box ? [r.x, r.y, r.width, r.height] : [0, 0, 0, 0],
+      b: boundsOf(n),
       r: box,
       vis: box ? getComputedStyle(n).visibility : '',
       ad: n.getAttribute('aria-disabled') === 'true',
       da: FORM.has(tagOf(n)) && n.hasAttribute('disabled'),
+      en: enabledOf(n),
     };
   });
   return {
     facts: JSON.stringify({ searched: next, scopeFound: !scoped || scopeStart >= 0, cands: facts }),
     cands,
     order,
+    watch,
+    observer,
   };
 }`;
 
@@ -179,7 +238,10 @@ const FACT_ATTRIBUTES = [
  *
  * Returns an array handle: the chain elements, then "suspects" (ancestors of candidates without
  * a layout box, up to the first ancestor with one), which the driver checks for closed shadow
- * roots. Non-index properties: `chain` (chain length) and `facts`, a JSON string
+ * roots. If the page changed structurally since the walk (a mutation, a candidate detached or
+ * moved), it returns an empty array with `changed: true` instead, and the driver starts over.
+ * Non-index properties: `changed`, `found` (the find object), `chain` (chain length) and
+ * `facts`, a JSON string
  * `{ nodes, matches }`: `matches` are the chain indices of the selected candidates, and `nodes`
  * has one entry per chain element: `{ d: 1, c, sw, sh }` for the document (child count, scroll
  * size), else `{ p, i, c, t, a, iv, ck, os, b, r, vis, sc }`: parent index in the chain, index
@@ -189,9 +251,21 @@ const FACT_ATTRIBUTES = [
 export const FIND_CHAIN_SOURCE = String.raw`function (selected, testIdAttribute) {
   ${FLAT_TREE_SOURCE}
   const { cands, order } = this;
+  const changed = () => {
+    const out = [];
+    out.changed = true;
+    return out;
+  };
+  if (changedSince(this)) return changed();
   const chain = new Set();
   for (const k of selected) {
-    for (let n = cands[k]; n && !chain.has(n); n = flatParent(n)) chain.add(n);
+    let n = cands[k];
+    if (!n || !n.isConnected) return changed();
+    for (; n && !chain.has(n); n = flatParent(n)) {
+      // Every chain element was numbered by the walk; one that was not moved in since.
+      if (!order.has(n)) return changed();
+      chain.add(n);
+    }
   }
   const els = Array.from(chain).sort((a, b) => order.get(a) - order.get(b));
   const index = new Map(els.map((el, i) => [el, i]));
@@ -234,17 +308,20 @@ export const FIND_CHAIN_SOURCE = String.raw`function (selected, testIdAttribute)
     const type = (el.getAttribute('type') || '').toLowerCase();
     const box = hasBox(el);
     const cs = box ? getComputedStyle(el) : null;
-    const r = el.getBoundingClientRect();
+    if (!parent) return null;
+    const siblings = kidsOf(parent);
+    const i = siblings.indexOf(el);
+    if (i < 0) return null;
     return {
       p: index.get(parent),
-      i: kidsOf(parent).indexOf(el),
+      i,
       c: kidsOf(el).length,
       t: tag,
       a,
       iv: (tag === 'textarea' || (tag === 'input' && type !== 'password')) ? String(el.value) : '',
       ck: tag === 'input' && el.checked === true,
       os: tag === 'option' && el.selected === true,
-      b: box ? [r.x, r.y, r.width, r.height] : [0, 0, 0, 0],
+      b: boundsOf(el),
       r: box,
       vis: cs ? cs.visibility : '',
       sc: cs !== null &&
@@ -252,7 +329,10 @@ export const FIND_CHAIN_SOURCE = String.raw`function (selected, testIdAttribute)
          (SCROLLING.has(cs.overflowY) && el.scrollHeight > el.clientHeight)),
     };
   });
+  if (facts.includes(null) || changedSince(this)) return changed();
   const out = els.concat(Array.from(suspects).filter((n) => !chain.has(n)));
+  out.changed = false;
+  out.found = this;
   out.chain = els.length;
   out.facts = JSON.stringify({ nodes: facts, matches: selected.map((k) => index.get(cands[k])) });
   return out;
@@ -261,14 +341,19 @@ export const FIND_CHAIN_SOURCE = String.raw`function (selected, testIdAttribute)
 /**
  * Rendered text of chain elements once their roles are known. Called with
  * `Runtime.callFunctionOn` on the array {@link FIND_CHAIN_SOURCE} returned, with one flag per
- * chain element: `-1` no text, `0` direct text, `1` whole subtree. Returns `(string | null)[]`.
+ * chain element: `-1` no text, `0` direct text, `1` whole subtree. Returns `(string | null)[]`,
+ * or `null` when the page changed structurally since the walk.
  */
 export const FIND_TEXT_SOURCE = String.raw`function (flags) {
   ${NORMALISE_TEXT_SOURCE}
   ${FLAT_TREE_SOURCE}
   ${RENDERED_TEXT_SOURCE}
+  if (changedSince(this.found)) return null;
   return flags.map((flag, i) => (flag < 0 ? null : renderedTextOf(this[i], flag === 1)));
 }`;
+
+/** Stops the find's mutation observer. Called on the object {@link FIND_SOURCE} returned. */
+export const FIND_DONE_SOURCE = 'function () { this.observer.disconnect(); }';
 
 /**
  * Settle (protocol.md §9.1 on the web): resolves once the DOM has had no mutations for
