@@ -722,11 +722,37 @@ describe('findInSnapshot: innermost rule across combinators (L3)', () => {
     expect(find(s, { kind: 'and', of: [by.text('Pay', { nth: 0 }), by.text('now')] })).toEqual([]);
   });
 
-  it('a top-level or owns the rule and compares against its whole match set', () => {
-    // The button matches through testId, its StaticText through text: the
-    // StaticText is a matching descendant, so the button is dropped.
+  it('a top-level or keeps matches of non-text operands', () => {
+    // The button comes from testId, so it survives even though its
+    // StaticText matched the text operand.
     expect(find(ios, { kind: 'or', of: [exact('Sign in'), by.testId('signInButton')] })).toEqual([
+      'n3',
       'n4',
+    ]);
+    const s = snap(
+      n({ id: 'dlg', role: 'dialog', text: 'Error' }, [
+        n({ id: 'msg', role: 'text', text: 'Error' }),
+      ]),
+    );
+    expect(find(s, { kind: 'or', of: [by.role('dialog'), by.text('Error')] })).toEqual([
+      'dlg',
+      'msg',
+    ]);
+  });
+
+  it('a top-level or still applies the rule among text-derived matches', () => {
+    // Both texts match the button and its StaticText: only the inner one stays.
+    expect(
+      find(ios, { kind: 'or', of: [exact('Sign in'), by.label('Sign in', { exact: true })] }),
+    ).toEqual(['n4']);
+    // A text-derived outer node is dropped for a text-derived descendant from another operand.
+    const s = snap(
+      n({ id: 'row', role: 'listitem', text: 'Pay now' }, [
+        n({ id: 'w', role: 'text', text: 'Pay' }),
+      ]),
+    );
+    expect(find(s, { kind: 'or', of: [by.text('now'), by.text('Pay', { exact: true })] })).toEqual([
+      'w',
     ]);
   });
 

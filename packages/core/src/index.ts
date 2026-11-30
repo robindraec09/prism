@@ -94,6 +94,7 @@ export type { PlatformBranch } from './locator/platform.js';
 export { describeLocator, findInSnapshot, isHostResolvable } from './locator/match.js';
 export type { SnapshotFindOptions } from './locator/match.js';
 export { findElements } from './locator/find.js';
+export type { FindElementsResult } from './locator/find.js';
 
 export { isLocatorTarget, isNodeTarget, isPointTarget } from './driver/actions.js';
 export type {

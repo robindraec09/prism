@@ -3,6 +3,7 @@ import { PrismError, isPrismError } from '../driver/errors.js';
 import type { Locator } from '../driver/locator.js';
 import type {
   FindResult,
+  Idle,
   NodeFingerprint,
   NodeRef,
   UiNode,
@@ -159,15 +160,65 @@ function describeFingerprint(f: NodeFingerprint): string {
   return `${f.role}${label === null ? '' : ` ${JSON.stringify(label)}`}`;
 }
 
-function emptyResult(error: PrismError): FindResult {
-  const { snapshotId, searched, truncated } = error.details;
-  return {
-    snapshotId: typeof snapshotId === 'string' ? snapshotId : '',
-    matches: [],
-    total: 0,
+/**
+ * What {@link findElements} returns: a driver's or the host's `FindResult`,
+ * or, when the driver answered `element-not-found` without saying which
+ * snapshot it searched, an empty result with no `snapshotId`.
+ *
+ * @example
+ * ```ts
+ * import { by, findElements, type DriverSession, type FindElementsResult } from '@prismtest/core';
+ *
+ * declare const session: DriverSession;
+ * const result: FindElementsResult = await findElements(session, by.text('OK'));
+ * const first = result.matches[0];
+ * if (result.snapshotId !== undefined && first !== undefined) {
+ *   const ref = { snapshotId: result.snapshotId, nodeId: first.node.id };
+ * }
+ * ```
+ */
+export type FindElementsResult =
+  | FindResult
+  | (Omit<FindResult, 'snapshotId' | 'matches' | 'total'> & {
+      readonly snapshotId?: undefined;
+      readonly matches: readonly [];
+      readonly total: 0;
+    });
+
+function isIdle(value: unknown): value is Idle {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as Idle).settled === 'boolean' &&
+    typeof (value as Idle).waitedMs === 'number'
+  );
+}
+
+/** The snapshot a driver's `element-not-found` searched: `details.snapshotId`, else the nearest match's. */
+function searchedSnapshot(details: Readonly<Record<string, unknown>>): string | undefined {
+  if (typeof details['snapshotId'] === 'string') return details['snapshotId'];
+  const nearest = details['nearest'];
+  if (Array.isArray(nearest)) {
+    const first: unknown = nearest[0];
+    if (typeof first === 'object' && first !== null) {
+      const id = (first as { snapshotId?: unknown }).snapshotId;
+      if (typeof id === 'string') return id;
+    }
+  }
+  return undefined;
+}
+
+function emptyResult(error: PrismError): FindElementsResult {
+  const { searched, truncated, idle } = error.details;
+  const snapshotId = searchedSnapshot(error.details);
+  const common = {
+    matches: [] as const,
+    total: 0 as const,
     truncated: typeof truncated === 'boolean' ? truncated : false,
     searched: typeof searched === 'number' ? searched : 0,
+    ...(isIdle(idle) ? { idle } : {}),
   };
+  return snapshotId === undefined ? common : { ...common, snapshotId };
 }
 
 /**
@@ -196,6 +247,8 @@ function emptyResult(error: PrismError): FindResult {
  * @param options - Same as the driver's `find` options; `settle`,
  *   `timeoutMs` and `signal` also apply to the fallback `tree()` call.
  * @returns The matches, in document order; `total: 0` when nothing matches.
+ *   `snapshotId` is absent only when the driver's `element-not-found` did
+ *   not name the searched snapshot.
  * @throws PrismError `unsupported` when the locator cannot be resolved in
  *   this session (for example `by.css` in a native app, or `by.css` with a
  *   driver that has no `find`); `stale-node` / `stale-snapshot` when `scope`
@@ -213,7 +266,7 @@ export async function findElements(
   session: DriverSession,
   locator: Locator,
   options: FindOptions = {},
-): Promise<FindResult> {
+): Promise<FindElementsResult> {
   const web = session.info.platform === 'web';
   const resolved = resolvePlatform(
     locator,

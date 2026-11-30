@@ -181,8 +181,11 @@ function intersect(a: readonly number[], b: readonly number[]): number[] {
  * Innermost rule (L3): applied once, by the *owner*: the outermost locator,
  * in a chain of `and`/`or`/`within`-target links without `nth`, that contains
  * a text leaf (see {@link containsText}). It drops owner matches that have a
- * descendant among the owner's own matches. A locator with `nth` always owns
- * its subtree and ignores `restrict`, because `nth` counts its own matches.
+ * descendant among the owner's own matches; an `or` owner instead drops only
+ * matches of its text-holding operands that have a descendant among those
+ * same matches, so matches of its other operands always survive. A locator
+ * with `nth` always owns its subtree and ignores `restrict`, because `nth`
+ * counts its own matches.
  */
 function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: Env): number[] {
   const include = env.include || loc.includeWebContent === true;
@@ -198,6 +201,9 @@ function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: 
         (restrict === undefined || restrict.has(i)),
     );
   let matched: number[];
+  let orProvenance:
+    | { readonly fromText: ReadonlySet<number>; readonly fromOther: ReadonlySet<number> }
+    | undefined;
 
   switch (loc.kind) {
     case 'role': {
@@ -245,9 +251,20 @@ function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: 
       break;
     }
     case 'or': {
+      // Provenance per direct operand: only matches from text-holding
+      // operands take part in the innermost step (L3, proposal P1).
       const union = new Set<number>();
-      for (const op of loc.of) for (const i of evaluate(ctx, op, cand, child)) union.add(i);
+      const fromText = new Set<number>();
+      const fromOther = new Set<number>();
+      for (const op of loc.of) {
+        const into = containsText(op) ? fromText : fromOther;
+        for (const i of evaluate(ctx, op, cand, child)) {
+          union.add(i);
+          into.add(i);
+        }
+      }
       matched = [...union].sort((a, b) => a - b);
+      orProvenance = { fromText, fromOther };
       break;
     }
     case 'within': {
@@ -265,7 +282,18 @@ function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: 
   }
 
   matched = matched.filter((i) => passesFilter((ctx.flat[i] as Flat).node, loc.filter));
-  if (owns) matched = innermost(ctx.flat, matched);
+  if (owns) {
+    if (orProvenance === undefined) {
+      matched = innermost(ctx.flat, matched);
+    } else {
+      // In an `or`, a match from a non-text operand always survives; a
+      // text-derived match is dropped only for a text-derived descendant.
+      const { fromText, fromOther } = orProvenance;
+      const textMatches = matched.filter((i) => fromText.has(i));
+      const keepText = new Set(innermost(ctx.flat, textMatches));
+      matched = matched.filter((i) => fromOther.has(i) || keepText.has(i));
+    }
+  }
   return pickNth(matched, loc.nth);
 }
 

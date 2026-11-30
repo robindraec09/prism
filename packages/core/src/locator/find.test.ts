@@ -245,6 +245,43 @@ describe('findElements', () => {
     });
   });
 
+  it('takes the snapshot from details.nearest and passes idle through', async () => {
+    const { session } = fakeSession('android', async () => {
+      throw new PrismError({
+        code: 'element-not-found',
+        message: 'No node matched',
+        details: {
+          searched: 6,
+          truncated: true,
+          idle: { settled: true, waitedMs: 50 },
+          nearest: [{ snapshotId: 'k.s-5', nodeId: 'n5', score: 0.71 }],
+        },
+      });
+    });
+    await expect(findElements(session, by.text('Log in'))).resolves.toEqual({
+      snapshotId: 'k.s-5',
+      matches: [],
+      total: 0,
+      truncated: true,
+      searched: 6,
+      idle: { settled: true, waitedMs: 50 },
+    });
+  });
+
+  it('leaves snapshotId out when the driver does not name the snapshot', async () => {
+    const { session } = fakeSession('android', async () => {
+      throw new PrismError({
+        code: 'element-not-found',
+        message: 'No node matched',
+        details: { idle: 'bad' },
+      });
+    });
+    const result = await findElements(session, by.text('Log in'));
+    expect(result).not.toHaveProperty('snapshotId');
+    expect(result).not.toHaveProperty('idle');
+    expect(result.total).toBe(0);
+  });
+
   it('fails for native XPath before calling the driver', async () => {
     const { session, calls } = fakeSession('android', async () => driverResult);
     const err = await rejection(
@@ -270,7 +307,7 @@ describe('findElements: scope on the tree fallback', () => {
     const { session } = fakeSession('android');
     const first = await findElements(session, webview);
     expect(first.snapshotId).toBe('abc.s-1');
-    const scope = { snapshotId: first.snapshotId, nodeId: 'w' };
+    const scope = { snapshotId: first.snapshotId ?? 'missing', nodeId: 'w' };
     const second = await findElements(session, payInWebView, { scope });
     expect(second.snapshotId).toBe('abc.s-2');
     expect(second.matches.map((m) => m.node.id)).toEqual(['wc']);
