@@ -6,9 +6,11 @@ import type { OpenString } from './open-string.js';
  *
  * `navigation-failed` (revision 5): a navigation could not load the page
  * because of a network or load failure (DNS, refused connection, TLS, an
- * aborted load). Raised by web drivers' `navigate`; `details.url` and
- * `details.errorText` say what was requested and what the browser reported.
- * Not retryable: auto-wait does not repeat navigations.
+ * aborted load). Raised by `navigate` in any `web:*` context; `details.url`
+ * (masked with {@link maskUrl}) and `details.errorText` say what was
+ * requested and what the browser reported. Not retryable: auto-wait waits
+ * for UI state, and waiting for a server to come up belongs in the runner's
+ * configuration.
  *
  * @example
  * ```ts
@@ -74,11 +76,14 @@ export type ErrorCode = OpenString<KnownErrorCode>;
  * - `outside-within`: the point of a hybrid web action lies outside its
  *   `checks.within` node. Reported before the list, because the host
  *   converted the point wrongly (protocol.md §7.1).
- * - `not-editable` (revision 5): `action.type` targets a node that is not a
- *   text field (a checkbox, a button), or, without a target, nothing editable
- *   has focus. Reported after re-resolution and retargeting, before the list,
- *   because waiting cannot turn the node into a text field (protocol.md §9.2).
- *   A disabled or read-only text field is `disabled` instead.
+ * - `not-editable` (revision 5): `action.type` resolved its target, or found
+ *   a focused element when it has no target, and that node is not a text
+ *   field (a checkbox, a button). Reported after re-resolution and
+ *   retargeting, before the list, because waiting cannot turn the node into a
+ *   text field (protocol.md §7.4, §9.2). A disabled or read-only text field is
+ *   `disabled` instead (read-only adds `details.readOnly: true`), and typing
+ *   with no target while nothing has focus yet is `element-not-found` with
+ *   `details.focused: null`, which is retryable.
  * - `keyboard-unavailable`: only typing produces it (protocol.md §7.4).
  *
  * @example
@@ -196,8 +201,9 @@ export interface RetryContext {
  * ```ts
  * import { FINAL_NOT_INTERACTABLE_REASONS } from '@prismtest/core';
  *
- * FINAL_NOT_INTERACTABLE_REASONS.includes('not-editable'); // true
- * FINAL_NOT_INTERACTABLE_REASONS.includes('obscured'); // false
+ * const final: readonly string[] = FINAL_NOT_INTERACTABLE_REASONS;
+ * final.includes('not-editable'); // true
+ * final.includes('obscured'); // false
  * ```
  */
 export const FINAL_NOT_INTERACTABLE_REASONS = [

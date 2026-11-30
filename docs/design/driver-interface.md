@@ -59,7 +59,7 @@ await session.close();
 | `session.info: SessionInfo` | `hello` result + `session.start` result + `device.info` | `device.serial` / `udid` filled by the host (§7.1); `protocol` is the selected `MAJOR.MINOR`. Web drivers fill `DeviceInfo` without an agent: `platform: 'web'`, `osVersion` = host OS and version, `model` = emulated device descriptor or `desktop`, `emulator: false`, `screen` = viewport (CSS px, `scale` = `devicePixelRatio`), and `browser: { name, version }` |
 | `session.capabilities: ReadonlySet<Capability>` | `hello.capabilities[]` | A set, for `has()`. Web drivers advertise the capabilities that apply to them |
 | `tree(options)` → `UiSnapshot` | `tree.get` → `Snapshot` | `delivery` and `since` are not exposed: the driver may fetch large trees as artifacts and apply diffs (phase 3), but always returns a full snapshot |
-| `find?(locator, options)` → `FindResult` | `element.find` | Optional for agent drivers; required on web for `css` and web `xpath` (§4). No match rejects with `element-not-found`, as on the wire |
+| `find?(locator, options)` → `FindResult` | `element.find` | Required for `css` and web `xpath` in every `web:*` context the driver exposes, hybrid ones included; otherwise optional (§4). No match rejects with `element-not-found`, as on the wire |
 | `tap(target, options)` → `ActionResult` | `action.tap` | `offset`, `checks`, `settle` are the wire params. `match` (`ActionMatch`) always has `ancestors` (§10.1) |
 | `type?(target \| undefined, text, options)` → `TypeResult` | `action.type` | `undefined` target = focused element; `method` reported |
 | `doubleTap?` | `action.doubleTap` | Same params as `tap` (`ActionOptions`, with `offset`) |
@@ -87,14 +87,14 @@ Envelope fields (`v`, `id`, `session`, `timing`) never reach core: they stay ins
 
 ## 4. Required and optional members
 
-Required members are what phase 0 needs from every driver: `info`, `capabilities`, `tree`, `tap`, `screenshot`, `close`. That matches the protocol's phase-0 commands (`hello`, `session.*`, `device.info`, `tree.get`, `action.tap` with `checks` and `settle`, `screen.screenshot`). Web drivers must also implement `find` for `css` and web `xpath` (approved by the maintainer on 2026-11-30, protocol.md §3.2 revision 5).
+Required members are what phase 0 needs from every driver: `info`, `capabilities`, `tree`, `tap`, `screenshot`, `close`. That matches the protocol's phase-0 commands (`hello`, `session.*`, `device.info`, `tree.get`, `action.tap` with `checks` and `settle`, `screen.screenshot`). Every driver that exposes a `web:*` context must also implement `find` for `css` and web `xpath` there (approved by the maintainer on 2026-11-30 for web drivers and extended to hybrid web contexts in review; protocol.md §3.2 revision 5).
 
 | Member | Web drivers (CDP, BiDi, WIP) | Agent drivers (Android, iOS) | Core when it is missing or answers `unsupported` |
 | --- | --- | --- | --- |
 | `info`, `capabilities`, `tree`, `tap`, `screenshot`, `close` | Required | Required | — |
-| `find` | **Required** for a `css` or `xpath` locator (with its `filter` and `nth`) in every web context the driver exposes. May answer `unsupported` for other kinds and for locators that combine `css`/`xpath` with other kinds | Optional (phase 1, with `find.agent`) | Host kinds: `tree()` + `findInSnapshot` (protocol.md §3.2). `css` / web `xpath`: no fallback, fails with `unsupported` |
-| `navigate` | Optional. A network or load failure rejects with `navigation-failed`, a malformed URL with `invalid-request` (protocol.md §6.3) | Not applicable | Fails with `unsupported` |
-| `type` | Optional; a target that is not a text field gives `not-interactable` reason `not-editable` (protocol.md §7.4) | Optional (phase 1); same rule | Fails with `unsupported` |
+| `find` | **Required** for a `css` or `xpath` locator (with its `filter` and `nth`) in every web context the driver exposes. May answer `unsupported` for other kinds and for locators that combine `css`/`xpath` with other kinds | **Required** for `css` and `xpath` in each hybrid `web:*` context the driver exposes (phase 1, HYB-1), through its web backend; same `unsupported` latitude. Optional for the `native` context (phase 1, with `find.agent`) | Host kinds: `tree()` + `findInSnapshot` (protocol.md §3.2). `css` / web `xpath`: no fallback, fails with `unsupported` |
+| `navigate` | Optional. A network or load failure rejects with `navigation-failed` (URL masked with `maskUrl`), a malformed URL with `invalid-request`; downloads and 204/205 responses succeed (protocol.md §6.3) | Not applicable in the native context; same rules in hybrid web contexts if offered | Fails with `unsupported` |
+| `type` | Optional. Not a text field: `not-interactable` reason `not-editable`; read-only or disabled field: reason `disabled` (`details.readOnly: true` when read-only); no target and nothing focused: `element-not-found` with `details.focused: null` (protocol.md §7.4) | Optional (phase 1); same rules | Fails with `unsupported` |
 | `hover` | Optional | Not applicable | Fails with `unsupported` |
 | `doubleTap`, `longPress`, `clear`, `setValue`, `swipe`, `scroll`, `scrollIntoView`, `drag`, `pinch`, `pressKey`, `back`, `home`, `hitTest`, `waitForIdle` | Optional | Optional (phase 1, or a platform limit such as `back` on iOS, `pinch` without `action.pinch`) | `scroll { until }`: host loop. Otherwise fails with `unsupported` naming the feature and the driver |
 
@@ -102,7 +102,8 @@ Core's rule:
 
 - **Missing method:** fall back if a fallback exists (`find` → `tree` + host-side matching, §3.2; `scroll { until }` → host loop), else fail with `unsupported` naming the feature and the driver.
 - **Present but `unsupported` for this input:** same fallback (for example an agent's `find` for a regex outside the portable subset). `css` and `xpath` in a native context have no fallback: core fails with `unsupported` before calling the driver ([`locator-engine.md`](./locator-engine.md) §3).
-- **`find` stays optional in the `DriverSession` type**, because one type serves every platform and agent drivers add `find` only in phase 1. The web requirement is a contract checked by each web driver's tests, not by the compiler; a web driver without `find` makes every `css`/`xpath` locator fail with `unsupported`.
+- **`find` stays optional in the `DriverSession` type**, because one type serves every platform and agent drivers add `find` only in phase 1. The `web:*` requirement is a contract checked by each driver's tests, not by the compiler; a driver without `find` makes every `css`/`xpath` locator fail with `unsupported`.
+- **URLs in errors and logs** go through core's `maskUrl` (protocol.md §11 rule 9), so every driver masks the same way.
 - **No match:** a driver's `find` rejects with `element-not-found` as the wire does; `findElements` turns that into an empty result (protocol.md §3.3, locator-engine.md L4).
 
 Optional methods (not one `execute(cmd, params)` entry point) keep each call typed and let a driver declare exactly what it implements.

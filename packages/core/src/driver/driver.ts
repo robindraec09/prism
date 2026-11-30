@@ -293,9 +293,9 @@ export interface DriverSession {
    * core resolves on a {@link DriverSession.tree} snapshot instead, except for
    * `css` and web `xpath`, which only the browser can evaluate.
    *
-   * Required for web drivers for a `css` or `xpath` locator (protocol.md
-   * §3.2, revision 5); optional for agent drivers until they advertise
-   * `find.agent`. No match rejects with `element-not-found`, as on the wire;
+   * Required for a `css` or `xpath` locator in every `web:*` context the
+   * driver exposes, including web contexts of hybrid apps (protocol.md §3.2,
+   * revision 5); otherwise optional until the agent advertises `find.agent`. No match rejects with `element-not-found`, as on the wire;
    * core's `findElements` turns that into an empty result.
    *
    * @example
@@ -309,7 +309,10 @@ export interface DriverSession {
    * Types text into the target, or into the focused element when `target` is
    * `undefined`. Rejects with `not-interactable` reason `not-editable`
    * (not retryable) when the target, or the focused element, is not a text
-   * field (protocol.md §7.4).
+   * field; with reason `disabled` (`details.readOnly: true` when read-only)
+   * for a text field that cannot take input now; and with `element-not-found`
+   * (`details.focused: null`, retryable) when there is no target and nothing
+   * has focus yet (protocol.md §7.4).
    *
    * @example
    * ```ts
@@ -324,9 +327,10 @@ export interface DriverSession {
 
   /**
    * Opens a URL in the current page (web sessions). Rejects with
-   * `navigation-failed` (not retryable, `details.url`, `details.errorText`)
-   * when the page cannot be loaded because of a network or load failure, and
-   * with `invalid-request` for a malformed URL (protocol.md §6.3).
+   * `navigation-failed` (not retryable, `details.url` masked with `maskUrl`,
+   * `details.errorText`) when the page cannot be loaded because of a network
+   * or load failure, and with `invalid-request` for a malformed URL
+   * (protocol.md §6.3). A download or a 204/205 response is not a failure.
    *
    * @example
    * ```ts

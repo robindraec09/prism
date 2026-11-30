@@ -174,6 +174,35 @@ function intersect(a: readonly number[], b: readonly number[]): number[] {
 }
 
 /**
+ * Where matches came from, for the `or` exception (protocol.md §3.3.1 rule
+ * 4): `fromText` holds matches of operands that hold a text leaf, and
+ * `fromOther` matches of operands that do not. A node can be in both.
+ */
+interface Provenance {
+  readonly fromText: ReadonlySet<number>;
+  readonly fromOther: ReadonlySet<number>;
+}
+
+/** The matches of one locator, with provenance when it is, or passes on, an `or`'s. */
+interface Evaluated {
+  readonly matches: number[];
+  readonly provenance: Provenance | undefined;
+}
+
+/**
+ * The provenance of `loc`'s result: its own when it carries one; otherwise
+ * every match is text-derived when `loc` holds a text leaf, and other when it
+ * does not.
+ */
+function provenanceOf(loc: ResolvedLocator, result: Evaluated): Provenance {
+  if (result.provenance !== undefined) return result.provenance;
+  const all = new Set(result.matches);
+  return containsText(loc)
+    ? { fromText: all, fromOther: new Set() }
+    : { fromText: new Set(), fromOther: all };
+}
+
+/**
  * Evaluates one locator over `cand` (sorted pre-order indices, webContent
  * nodes included: each leaf drops them unless `includeWebContent` is in
  * effect for it, L6).
@@ -181,13 +210,15 @@ function intersect(a: readonly number[], b: readonly number[]): number[] {
  * Innermost rule (L3): applied once, by the *owner*: the outermost locator,
  * in a chain of `and`/`or`/`within`-target links without `nth`, that contains
  * a text leaf (see {@link containsText}). It drops owner matches that have a
- * descendant among the owner's own matches; an `or` owner instead drops only
- * matches of its text-holding operands that have a descendant among those
- * same matches, so matches of its other operands always survive. A locator
- * with `nth` always owns its subtree and ignores `restrict`, because `nth`
- * counts its own matches.
+ * descendant among the owner's own matches. When the owner's result carries
+ * `or` provenance, it drops only text-derived matches that have a
+ * text-derived descendant, so matches of non-text operands always survive.
+ * Provenance passes through a one-operand `and` (the L5 platform wrapper), a
+ * `within` target and a nested `or`, so `or(A, or(B, C))` behaves as
+ * `or(A, B, C)`. A locator with `nth` always owns its subtree and ignores
+ * `restrict`, because `nth` counts its own matches.
  */
-function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: Env): number[] {
+function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: Env): Evaluated {
   const include = env.include || loc.includeWebContent === true;
   const ownNth = loc.nth !== undefined;
   const restrict = ownNth ? undefined : env.restrict;
@@ -201,9 +232,7 @@ function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: 
         (restrict === undefined || restrict.has(i)),
     );
   let matched: number[];
-  let orProvenance:
-    | { readonly fromText: ReadonlySet<number>; readonly fromOther: ReadonlySet<number> }
-    | undefined;
+  let provenance: Provenance | undefined;
 
   switch (loc.kind) {
     case 'role': {
@@ -231,6 +260,15 @@ function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: 
       matched = matchAll(ctx, leafPool(), (n) => testIdMatches(n, loc.value, ctx.platform));
       break;
     case 'and': {
+      const [single] = loc.of;
+      if (loc.of.length === 1 && single !== undefined) {
+        // A one-operand and (the L5 platform wrapper) is transparent: it keeps
+        // its operand's provenance (protocol.md §3.3.1 rule 5).
+        const result = evaluate(ctx, single, cand, child);
+        matched = result.matches;
+        provenance = result.provenance;
+        break;
+      }
       // Operands without a text leaf (or with their own nth) first; the text
       // operands then decide their text→name fallback among the nodes the
       // others matched (L2). Operand order never matters.
@@ -238,39 +276,45 @@ function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: 
       const others = loc.of.filter((op) => !textOps.includes(op));
       let base: number[] | undefined;
       for (const op of others) {
-        const result = evaluate(ctx, op, cand, child);
+        const result = evaluate(ctx, op, cand, child).matches;
         base = base === undefined ? result : intersect(base, result);
       }
       const textEnv: Env = base === undefined ? child : { ...child, restrict: new Set(base) };
       let acc = base;
       for (const op of textOps) {
-        const result = evaluate(ctx, op, cand, textEnv);
+        const result = evaluate(ctx, op, cand, textEnv).matches;
         acc = acc === undefined ? result : intersect(acc, result);
       }
       matched = acc ?? [];
       break;
     }
     case 'or': {
-      // Provenance per direct operand: only matches from text-holding
-      // operands take part in the innermost step (protocol.md §3.3.1 rule 4).
+      // Provenance per operand, taken over from operands that carry their own
+      // (nested or, one-operand and, within): only text-derived matches take
+      // part in the innermost step (protocol.md §3.3.1 rules 4 and 5).
       const union = new Set<number>();
       const fromText = new Set<number>();
       const fromOther = new Set<number>();
       for (const op of loc.of) {
-        const into = containsText(op) ? fromText : fromOther;
-        for (const i of evaluate(ctx, op, cand, child)) {
+        const result = evaluate(ctx, op, cand, child);
+        const from = provenanceOf(op, result);
+        for (const i of result.matches) {
           union.add(i);
-          into.add(i);
+          if (from.fromText.has(i)) fromText.add(i);
+          if (from.fromOther.has(i)) fromOther.add(i);
         }
       }
       matched = [...union].sort((a, b) => a - b);
-      orProvenance = { fromText, fromOther };
+      provenance = { fromText, fromOther };
       break;
     }
     case 'within': {
       // The scope is an independent locator: no restriction, no deferral.
-      const scopes = evaluate(ctx, loc.scope, cand, { ...topEnv, include });
-      matched = evaluate(ctx, loc.target, descendantsOf(ctx.flat, scopes, cand), child);
+      // The target's provenance passes through (protocol.md §3.3.1 rule 5).
+      const scopes = evaluate(ctx, loc.scope, cand, { ...topEnv, include }).matches;
+      const result = evaluate(ctx, loc.target, descendantsOf(ctx.flat, scopes, cand), child);
+      matched = result.matches;
+      provenance = result.provenance;
       break;
     }
     default:
@@ -283,18 +327,18 @@ function evaluate(ctx: Ctx, loc: ResolvedLocator, cand: readonly number[], env: 
 
   matched = matched.filter((i) => passesFilter((ctx.flat[i] as Flat).node, loc.filter));
   if (owns) {
-    if (orProvenance === undefined) {
+    if (provenance === undefined) {
       matched = innermost(ctx.flat, matched);
     } else {
-      // In an `or`, a match from a non-text operand always survives; a
-      // text-derived match is dropped only for a text-derived descendant.
-      const { fromText, fromOther } = orProvenance;
+      // A match from a non-text operand always survives; a text-derived match
+      // is dropped only for a text-derived descendant.
+      const { fromText, fromOther } = provenance;
       const textMatches = matched.filter((i) => fromText.has(i));
       const keepText = new Set(innermost(ctx.flat, textMatches));
       matched = matched.filter((i) => fromOther.has(i) || keepText.has(i));
     }
   }
-  return pickNth(matched, loc.nth);
+  return { matches: pickNth(matched, loc.nth), provenance };
 }
 
 /**
@@ -565,7 +609,7 @@ export function findInSnapshot(
   }
 
   const ctx: Ctx = { flat, platform: snapshot.platform };
-  const matches = evaluate(ctx, resolved, cand, topEnv);
+  const matches = evaluate(ctx, resolved, cand, topEnv).matches;
   const searched = wantsWebContent(resolved)
     ? cand.length
     : cand.filter((i) => !(flat[i] as Flat).node.webContent).length;

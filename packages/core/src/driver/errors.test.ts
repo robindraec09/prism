@@ -65,15 +65,24 @@ describe('defaultRetryable', () => {
     expect(isKnownErrorCode(err.code)).toBe(true);
   });
 
-  it('lists exactly the non-retryable reasons of protocol.md §6.3, and retries every other reason', () => {
-    expect([...FINAL_NOT_INTERACTABLE_REASONS].sort()).toEqual(
-      ['keyboard-unavailable', 'not-editable', 'outside-within'].sort(),
-    );
+  it('retries every reason except the final ones', () => {
+    // protocol-sync.test.ts checks FINAL_NOT_INTERACTABLE_REASONS against protocol.md §6.3.
     for (const reason of NOT_INTERACTABLE_REASONS) {
       expect(defaultRetryable('not-interactable', { reason })).toBe(
         !(FINAL_NOT_INTERACTABLE_REASONS as readonly string[]).includes(reason),
       );
     }
+  });
+
+  it('retries typing while nothing has focus yet (element-not-found, details.focused: null)', () => {
+    const err = new PrismError({
+      code: 'element-not-found',
+      message:
+        'Typing needs a focused text field, but nothing has focus yet. Waiting for focus; tap the field or pass it as the target.',
+      details: { focused: null },
+    });
+    expect(err.retryable).toBe(true);
+    expect(err.reason).toBeUndefined();
   });
 
   it.each([...STATELESS_COMMANDS])('retries a timeout of the stateless command %s', (cmd) => {

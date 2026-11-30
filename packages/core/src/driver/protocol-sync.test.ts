@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
+  FINAL_NOT_INTERACTABLE_REASONS,
   KNOWN_CAPABILITIES,
   KNOWN_ERROR_CODES,
   KNOWN_EVENT_SOURCES,
@@ -119,6 +120,16 @@ describe('protocol schema sync', () => {
       'not-editable',
       'keyboard-unavailable',
     ]);
+  });
+
+  it('lists the non-retryable reasons of the not-interactable row of protocol.md §6.3', () => {
+    const row = protocolMd.split('\n').find((line) => line.startsWith('| `not-interactable` |'));
+    const cell = row?.split(' | ')[2] ?? '';
+    const match = /^true, except (.+) \(false\)$/.exec(cell);
+    expect(match).not.toBeNull();
+    const listed = [...(match?.[1] ?? '').matchAll(/`([a-z-]+)`/g)].map((m) => m[1]);
+    expect(listed.length).toBeGreaterThan(0);
+    expect([...FINAL_NOT_INTERACTABLE_REASONS].sort()).toEqual(listed.sort());
   });
 
   it('lists the same not-interactable reasons as KnownNotInteractableReason', () => {

@@ -1,6 +1,6 @@
 {
   "description": "The innermost rule inside combinators: applied once by the owner of a subtree, with the exception for or (protocol.md 3.3.1). Snapshot: protocol.md 12.3, verbatim (iOS button n3 \"Sign in\" with its StaticText n4).",
-  "rules": ["3.3.1", "L3"],
+  "rules": ["3.3.1", "10.1", "L3", "L9"],
   "snapshot": {
     "snapshotId": "p3m7tz2a.s-9",
     "capturedAt": "2026-11-27T10:20:11.090Z",
@@ -314,6 +314,131 @@
       },
       "expect": {
         "matches": []
+      }
+    },
+    {
+      "name": "a one-operand and (the platform options wrapper) keeps the or provenance",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "testId",
+                "value": "signInButton"
+              }
+            ]
+          }
+        ],
+        "filter": {
+          "visible": true
+        }
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "a within keeps the provenance of its or target",
+      "locator": {
+        "kind": "within",
+        "scope": {
+          "kind": "role",
+          "role": "application"
+        },
+        "target": {
+          "kind": "or",
+          "of": [
+            {
+              "kind": "text",
+              "text": "Sign in"
+            },
+            {
+              "kind": "testId",
+              "value": "signInButton"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "a nested or equals the flat or",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "label",
+            "text": "Sign in"
+          },
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "testId",
+                "value": "signInButton"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "the flat or that the nested one equals",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "label",
+            "text": "Sign in"
+          },
+          {
+            "kind": "text",
+            "text": "Sign in"
+          },
+          {
+            "kind": "testId",
+            "value": "signInButton"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "root path is empty, and paths count child indices from it",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "role",
+            "role": "screen"
+          },
+          {
+            "kind": "role",
+            "role": "switch"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n0", "n2"],
+        "paths": [[], [0, 0]],
+        "searched": 5
       }
     }
   ]

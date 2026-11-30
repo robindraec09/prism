@@ -740,6 +740,30 @@ describe('findInSnapshot: innermost rule across combinators (L3)', () => {
     ]);
   });
 
+  it('keeps or provenance through the platform wrapper, within and a nested or', () => {
+    const signIn = { kind: 'or', of: [exact('Sign in'), by.testId('signInButton')] } as const;
+    // by.platform with options wraps the branch in a one-operand and (L5).
+    expect(find(ios, by.platform({ default: signIn }, { filter: { visible: true } }))).toEqual([
+      'n3',
+      'n4',
+    ]);
+    expect(find(ios, { kind: 'within', scope: by.role('application'), target: signIn })).toEqual([
+      'n3',
+      'n4',
+    ]);
+    // A nested or behaves as the flat or.
+    const nested = {
+      kind: 'or',
+      of: [by.label('Sign in', { exact: true }), signIn],
+    } as const;
+    const flat = {
+      kind: 'or',
+      of: [by.label('Sign in', { exact: true }), exact('Sign in'), by.testId('signInButton')],
+    } as const;
+    expect(find(ios, nested)).toEqual(find(ios, flat));
+    expect(find(ios, nested)).toEqual(['n3', 'n4']);
+  });
+
   it('a top-level or still applies the rule among text-derived matches', () => {
     // Both texts match the button and its StaticText: only the inner one stays.
     expect(
