@@ -53,7 +53,7 @@ One JSON file per topic. Each file holds one snapshot and the cases that run aga
 
 | File | Covers |
 | --- | --- |
-| [`innermost-combinators.json`](./innermost-combinators.json) | The innermost rule inside `and`, `or` and `within` (L3, §3.3.1), including the `or` exception, an operand with `nth`, provenance through a one-operand `and`, a `within` and a nested `or` (rule 5), and the root path `[]` (L9). Snapshot: protocol.md §12.3 |
+| [`innermost-combinators.json`](./innermost-combinators.json) | The innermost rule inside `and`, `or` and `within` (L3, §3.3.1), including the `or` exception, an operand with `nth`, provenance through a one-operand `and`, a `within` and a nested `or` (rule 5) but not through a two-operand `and` (`and(X)` differs from `and(X, X)`), and the root path `[]` (L9). Snapshot: protocol.md §12.3 |
 | [`text-fallback.json`](./text-fallback.json) | The `text` → `name` fallback decided per pool: under `and`, under `within`, before `filter` (L1, L2, §3.3.2); "no match" and `nth` out of range (L4, §3.3); Android `:id/` (L7) |
 | [`text-operands.json`](./text-operands.json) | `and` whose operands are all text leaves, and `or` with a non-text operand, on a web page (L2, L3) |
 | [`web-content.json`](./web-content.json) | `includeWebContent` on a leaf, inherited from `and` and `within`, a scope's own flag, and `searched` (L6, §2.8, §3.3), on a hybrid Android snapshot |

@@ -12,7 +12,7 @@
  */
 
 export { formatDuration } from './format-duration.js';
-export { SECRET_URL_PARAM_WORDS, maskUrl } from './mask-url.js';
+export { SECRET_URL_PARAM_NAMES, SECRET_URL_PARAM_WORDS, maskUrl } from './mask-url.js';
 
 export type { OpenString } from './driver/open-string.js';
 

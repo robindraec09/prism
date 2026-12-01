@@ -440,6 +440,80 @@
         "paths": [[], [0, 0]],
         "searched": 5
       }
+    },
+    {
+      "name": "a two-operand and carries no provenance, so and(X, X) differs from and(X)",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "testId",
+                "value": "signInButton"
+              }
+            ]
+          },
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "testId",
+                "value": "signInButton"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "an or operand that is a two-operand and counts as text-derived as a whole",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "and",
+            "of": [
+              {
+                "kind": "role",
+                "role": "button"
+              },
+              {
+                "kind": "or",
+                "of": [
+                  {
+                    "kind": "text",
+                    "text": "Sign in"
+                  },
+                  {
+                    "kind": "testId",
+                    "value": "signInButton"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "label",
+            "text": "Sign in"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
     }
   ]
 }
