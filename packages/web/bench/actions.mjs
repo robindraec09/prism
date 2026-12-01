@@ -4,6 +4,9 @@
 // Uses PRISM_CHROMIUM_PATH or a system Chrome. Each row is the full driver call as core makes
 // it, including the snapshot a locator target needs. Two pages: a small one (about 400 nodes)
 // and a large one (about 8,000 nodes). `BENCH_PAGES=small` or `large` runs one of them.
+// testId rows include the closed-shadow-root check every testId find makes (`DOM.describeNode`
+// of the whole DOM): about 5 ms on the small page, about 90 ms on the large one, so a testId
+// find there costs about 120 ms against about 50 ms for css (README, "How `find` stays fast").
 import { createServer } from 'node:http';
 
 import { chromium } from '../dist/index.js';

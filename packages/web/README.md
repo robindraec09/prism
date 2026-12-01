@@ -113,11 +113,25 @@ the later ones also check that candidates are still connected where the walk fou
 anything moved, the driver asks again, up to three times, then answers from a full snapshot.
 A changing page never makes `find` fail.
 
-`filter.enabled` is decided in the page when it is certain (no `:disabled` element and no
-`aria-disabled` attribute on the candidate or its ancestors, or `aria-disabled="true"` on
-the candidate itself); only the other candidates get a partial accessibility node. Bounds are
-rounded as the snapshot rounds them (enclosing rectangle in 1/64 px), and content skipped by
-`content-visibility` has no box on either path.
+`filter.enabled` is decided in the page when it is certain (no `:disabled` element, no
+`aria-disabled` attribute and no custom element on the candidate or its ancestors, since
+custom elements can set `ariaDisabled` through `ElementInternals`, which page script cannot
+read; or `aria-disabled="true"` on the candidate itself); only the other candidates get a
+partial accessibility node. Bounds are rounded as the snapshot rounds them (enclosing
+rectangle in 1/64 px).
+
+Content that `content-visibility` skips (an off-screen `auto` section, a closed `<details>`,
+`hidden="until-found"`) has no box on either path. The page scripts never measure it or read
+its style, because that makes Chrome lay it out, and later `tree()` calls would see it.
+`checkVisibility()` is only called with `contentVisibilityAuto: true`; without that option it
+lays the content out as well. One case is approximate: a `content-visibility: auto` element
+with no child element that has a box (text only) is treated as skipped when it is more than
+half a viewport away from the visible area, which is Chrome's rule.
+
+**Cost of the closed-root check.** A `testId` find on a large page costs about 120 ms instead of
+about 15 ms, because of the whole-DOM `DOM.describeNode` that keeps it exact. That is still
+over ten times faster than a full snapshot (about 1.4 s on 8,000 nodes). `css` and `xpath`
+finds do not pay it.
 
 Median latency, headless Chrome 153 on a 2-core Linux container (`pnpm --filter
 @prismtest/web bench`, 30 iterations):
@@ -133,6 +147,17 @@ Median latency, headless Chrome 153 on a 2-core Linux container (`pnpm --filter
 | `tree()` | 39–52 ms | 44–54 ms (unchanged) | 1344–1649 ms | 1595–1771 ms (unchanged) |
 
 `testId` rows include the closed-shadow-root check above.
+
+Follow-ups for `find`:
+
+- An incremental closed-root check, so that `testId` on large pages no longer pays the
+  whole-DOM `describeNode` (about 90 ms on 8,000 nodes): hook `attachShadow` with
+  `Page.addScriptToEvaluateOnNewDocument` to record closed roots as they are attached, plus a
+  `MutationObserver` over added subtrees for declarative ones (`template[shadowrootmode]`).
+  Needs care because the hook runs in the page's world.
+- The walk calls `MutationObserver.observe` once per open shadow root it meets, on every
+  find. That is cheap for a few roots but grows with pages built from many shadow hosts;
+  measure on such a page, and observe shadow roots lazily if it shows.
 
 A tap costs one or two 16.7 ms frames: input events are delivered on the next frame, so a
 short `find` before it often fits in the same frame.

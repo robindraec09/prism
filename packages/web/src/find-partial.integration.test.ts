@@ -71,10 +71,22 @@ const TORTURE = `<!doctype html>
   <svg width="60" height="40"><g data-testid="svg-g"><text x="5.3" y="20.7" data-testid="svg-text">Hi</text></g></svg>
   <div aria-disabled="false"><button>aria-disabled false</button></div>
   <select disabled aria-label="Off"><option>In disabled select</option></select>
+  <x-off data-testid="x-off">Internals disabled</x-off>
+  <x-wrap><button data-testid="in-x-wrap">In internals-disabled wrapper</button></x-wrap>
   <div class="spacer"></div>
   <p data-testid="far">Far below</p>
   <section class="cv" data-testid="cv"><h2 data-testid="cv-h">Far section</h2><button data-testid="cv-b">Far</button></section>
   <script>
+    for (const [tag, role] of [['x-off', 'button'], ['x-wrap', 'group']]) {
+      customElements.define(tag, class extends HTMLElement {
+        constructor() {
+          super();
+          const internals = this.attachInternals();
+          internals.role = role;
+          internals.ariaDisabled = 'true';
+        }
+      });
+    }
     const open = document.getElementById('open-host').attachShadow({ mode: 'open' });
     open.innerHTML = '<style>b{color:red}</style><h4 data-testid="sh-title">Shadow title</h4><slot name="s"></slot><p data-testid="sh-p">between</p><slot></slot>';
     const fb = document.getElementById('fallback-host').attachShadow({ mode: 'open' });
@@ -144,6 +156,25 @@ function ancestorsOf(snapshot: UiSnapshot, path: readonly number[]): unknown[] {
     if (next === undefined) break;
     node = next;
   }
+  return out;
+}
+
+/** Differences between two trees, as `path field: before -> after` lines. */
+function treeDiff(a: UiNode, b: UiNode, path: number[] = []): string[] {
+  const out: string[] = [];
+  const { children: ac, ...af } = a;
+  const { children: bc, ...bf } = b;
+  for (const key of new Set([...Object.keys(af), ...Object.keys(bf)])) {
+    const x = JSON.stringify((af as Record<string, unknown>)[key]);
+    const y = JSON.stringify((bf as Record<string, unknown>)[key]);
+    if (x !== y) out.push(`${JSON.stringify(path)} ${a.nativeType} ${key}: ${x} -> ${y}`);
+  }
+  if (ac.length !== bc.length)
+    out.push(`${JSON.stringify(path)} children: ${ac.length} -> ${bc.length}`);
+  ac.forEach((child, i) => {
+    const other = bc[i];
+    if (other !== undefined) out.push(...treeDiff(child, other, [...path, i]));
+  });
   return out;
 }
 
@@ -254,6 +285,10 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
       expectSameAsTree(snapshot, match);
     }
     for (const result of inShadow) expect(result.total).toBe(1);
+    expect(disabled.matches.some((m) => m.node.testId === 'x-off')).toBe(true);
+    // None of these finds changed what the page renders (content-visibility stays skipped).
+    const again = await session.tree({ maxNodes: 100_000, include: { raw: true } });
+    expect(treeDiff(snapshot.root, again.root)).toEqual([]);
     // Unslotted light children are not in the tree, so not found either.
     expect(all.matches.some((m) => m.node.text === 'unslotted')).toBe(false);
     expect(JSON.stringify(all)).not.toContain('hunter2');

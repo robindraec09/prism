@@ -37,25 +37,16 @@ const FLAT_TREE_SOURCE = String.raw`
     return p && p.nodeType === 11 ? p.host : p;
   };
   /**
-   * Whether content-visibility skips the element's rendering (hidden: a closed <details>,
-   * hidden=until-found; auto: an off-screen section). DOMSnapshot gives such content no layout.
-   * Checked before anything that measures: getClientRects() on skipped content forces Chrome to
-   * lay it out, which a later tree() would then see.
+   * checkVisibility({ contentVisibilityAuto: true }): false without a box (display: none or
+   * contents, or inside display: none) and for content that content-visibility skips (hidden: a
+   * closed <details>, hidden=until-found; auto: an off-screen section), which DOMSnapshot gives
+   * no layout. It is always asked first: reading the computed style or the client rects of
+   * skipped content makes Chrome lay it out, and a later tree() would then see that layout.
    */
-  const skipped = (el) =>
-    typeof el.checkVisibility === 'function' &&
-    !el.checkVisibility({ contentVisibilityAuto: true }) &&
-    getComputedStyle(el).display !== 'none';
+  const shown = (n) =>
+    typeof n.checkVisibility !== 'function' || n.checkVisibility({ contentVisibilityAuto: true });
   /** True when the element has a layout box that DOMSnapshot reports. */
-  const hasBox = (n) => {
-    if (n.nodeType === 9) return true;
-    if (getComputedStyle(n).display === 'none') return false;
-    // An element in skipped content has no box; display: contents never has one.
-    if (typeof n.checkVisibility === 'function' && !n.checkVisibility({ contentVisibilityAuto: true })) {
-      return false;
-    }
-    return n.getClientRects().length > 0;
-  };
+  const hasBox = (n) => n.nodeType === 9 || (shown(n) && n.getClientRects().length > 0);
   /**
    * Bounds as DOMSnapshot reports them: the enclosing rectangle in layout units (1/64 px), so
    * transformed and SVG elements get the same numbers on both paths. Zeros without a box.
@@ -76,14 +67,47 @@ const FLAT_TREE_SOURCE = String.raw`
     if (found.observer.takeRecords().length > 0) found.watch.changed = true;
     return found.watch.changed;
   };
+  /**
+   * Whether the unskipped box n skips the part of its content that child (its flat child on
+   * the way to a text node) belongs to. Reads only n's style and geometry, and shown() of its
+   * children, none of which lays out skipped content.
+   */
+  const skipsContent = (n, child) => {
+    // A closed <details> puts all but its summary in a user-agent slot that
+    // content-visibility: hidden skips.
+    if (tagOf(n) === 'details' && !n.open) {
+      const summary = flatChildren(n).find((c) => tagOf(c) === 'summary');
+      return child !== summary;
+    }
+    const cv = getComputedStyle(n).contentVisibility;
+    if (cv === 'hidden') return true;
+    if (cv !== 'auto') return false;
+    // content-visibility: auto skips everything or nothing; a shown child proves it renders.
+    // (checkVisibility() without contentVisibilityAuto would force the layout, so it is not
+    // used to tell skipped children from display: contents or none ones.)
+    if (flatChildren(n).some(shown)) return false;
+    // No shown child: Chrome skips the content when the box is far from the viewport (it renders
+    // it within about half a viewport of the visible area). n is not skipped, so it can be
+    // measured.
+    const r = n.getBoundingClientRect();
+    const mx = innerWidth / 2;
+    const my = innerHeight / 2;
+    return r.right < -mx || r.bottom < -my || r.left > innerWidth + mx || r.top > innerHeight + my;
+  };
   /** True when a text node is laid out, as DOMSnapshot sees it (outside skipped content). */
   const textRendered = (t, range) => {
-    // The nearest element that can have a box decides (display: contents ones cannot).
-    for (let n = flatParent(t); n && n.nodeType === 1; n = flatParent(n)) {
-      if (getComputedStyle(n).display === 'contents') continue;
-      if (skipped(n) || getComputedStyle(n).display === 'none') return false;
-      break;
+    // Up to the nearest ancestor with an unskipped box, without reading any style on the way.
+    const boxless = [];
+    let n = flatParent(t);
+    for (; n && n.nodeType === 1 && !shown(n); n = flatParent(n)) boxless.push(n);
+    // Measuring skipped text would make Chrome lay it out, so ask n (unskipped) first. Content
+    // can only be skipped by a box, and n is the nearest shown one, so if n does not skip it,
+    // the boxless ancestors below n are not skipped either and their style is safe to read.
+    if (n && n.nodeType === 1 && skipsContent(n, boxless.length > 0 ? boxless[boxless.length - 1] : t)) {
+      return false;
     }
+    // Boxless ancestors in shown content are display: contents (text renders) or none.
+    if (boxless.some((b) => getComputedStyle(b).display !== 'contents')) return false;
     range.selectNodeContents(t);
     return range.getClientRects().length > 0;
   };
@@ -130,8 +154,9 @@ const RENDERED_TEXT_SOURCE = String.raw`
  * Returns an object handle: `{ facts, cands, order, watch, observer }`. `facts` is a JSON string
  * `{ searched, scopeFound, cands: [{ d?, t, b, r, vis, ad, da, en }] }` with each candidate's
  * tag, bounds, layout box, visibility, `aria-disabled="true"`, `disabled` attribute and `en`:
- * `1` when it is certainly enabled (neither it nor an ancestor matches `:disabled` or has an
- * `aria-disabled` attribute), `0` when certainly not (`aria-disabled="true"` on itself), else
+ * `1` when it is certainly enabled (neither it nor an ancestor matches `:disabled`, has an
+ * `aria-disabled` attribute or is a custom element, whose `ElementInternals` ARIA page script
+ * cannot read), `0` when certainly not (`aria-disabled="true"` on itself), else
  * `null` (the driver asks the accessibility tree). `cands` holds the candidate elements (read by
  * {@link FIND_CHAIN_SOURCE}).
  */
@@ -191,6 +216,9 @@ export const FIND_SOURCE = String.raw`function (kind, query, testIdAttribute, sc
     if (n.getAttribute('aria-disabled') === 'true') return 0;
     for (let a = n; a && a.nodeType === 1; a = flatParent(a)) {
       if (a.hasAttribute('aria-disabled') || a.matches(':disabled')) return null;
+      // A custom element may set ariaDisabled through ElementInternals, which page script
+      // cannot read: the accessibility tree decides.
+      if (tagOf(a).includes('-')) return null;
     }
     return 1;
   };
