@@ -27,6 +27,12 @@ android {
         jvmTarget = "17"
     }
 
+    lint {
+        // Plain-text report (build/reports/lint-results-<variant>.txt) so CI can print every
+        // warning to its log; the HTML/XML reports are only in the uploaded artifact.
+        textReport = true
+    }
+
     testOptions {
         // JVM unit tests must not touch android.* stubs; the protocol layer is pure Kotlin.
         unitTests.isReturnDefaultValues = false

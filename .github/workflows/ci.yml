@@ -40,3 +40,61 @@ jobs:
       - run: pnpm format:check
       - run: pnpm test
       - run: pnpm build
+
+  # Gradle project for the on-device agent (packages/android-agent, AND-1).
+  # Runs on every push and PR, without a path filter: a job skipped by a
+  # workflow-level `paths` filter never reports, so it could not be a required
+  # check. The cost is a few minutes per PR.
+  android-agent:
+    name: android-agent (gradle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/android-agent
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # AGP 8.7 needs JDK 17; the project targets JVM 17.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      # Caches the Gradle distribution, dependencies and build cache. The Android
+      # SDK comes preinstalled on ubuntu-latest (ANDROID_HOME); AGP fetches any
+      # missing platform or build-tools package itself.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          # Fails if any gradle-wrapper.jar in the repo is not an official Gradle
+          # release. This is the default in v4; set explicitly so it cannot
+          # silently turn off, and so no separate wrapper-validation step is needed.
+          validate-wrappers: true
+      # Task names without a project path run in every module that defines them.
+      # --continue runs the remaining tasks after a failure, so one run shows
+      # every test, lint and compile problem.
+      - run: ./gradlew --stacktrace --continue testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+      # Print the full lint findings, warnings included, to the job log.
+      - name: Print lint report
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          reports=(*/build/reports/lint-results-*.txt)
+          if [ ${#reports[@]} -eq 0 ]; then
+            echo "No lint text report found."
+            exit 0
+          fi
+          for f in "${reports[@]}"; do
+            echo "===== $f"
+            cat "$f"
+          done
+      - name: Upload test and lint reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-agent-reports
+          path: |
+            packages/android-agent/*/build/reports/
+            packages/android-agent/*/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 7

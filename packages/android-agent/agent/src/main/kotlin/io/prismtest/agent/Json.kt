@@ -85,8 +85,8 @@ object Json {
                 '\t' -> sb.append("\\t")
                 '\b' -> sb.append("\\b")
                 '\u000C' -> sb.append("\\f")
-                ' ' -> sb.append("\\u2028")
-                ' ' -> sb.append("\\u2029")
+                '\u2028' -> sb.append("\\u2028")
+                '\u2029' -> sb.append("\\u2029")
                 else -> if (c < ' ') {
                     sb.append("\\u00")
                     sb.append(HEX[c.code shr 4])

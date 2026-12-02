@@ -18,7 +18,7 @@ class JsonTest {
 
     @Test
     fun escapesStrings() {
-        assertEquals("\"a\\\"b\\\\c\\n\\u0001\\u2028\"", Json.write("a\"b\\c\n\u0001 "))
+        assertEquals("\"a\\\"b\\\\c\\n\\u0001\\u2028\"", Json.write("a\"b\\c\n\u0001\u2028"))
     }
 
     @Test

@@ -74,10 +74,10 @@ object RoleMapper {
 /** Text normalisation, protocol.md 3.4 steps 1-3. */
 object TextNormalizer {
     private fun isWhiteSpace(c: Char): Boolean = when (c) {
-        '\u0009', '\u000A', '\u000B', '\u000C', '\u000D', ' ', '\u0085', ' ', ' ',
-        ' ', ' ', ' ', ' ', '　',
+        '\u0009', '\u000A', '\u000B', '\u000C', '\u000D', ' ', '\u0085', '\u00A0', '\u1680',
+        '\u2028', '\u2029', '\u202F', '\u205F', '\u3000',
         -> true
-        else -> c in ' '..' '
+        else -> c in '\u2000'..'\u200A'
     }
 
     fun normalize(s: String): String {
@@ -85,7 +85,7 @@ object TextNormalizer {
         val sb = StringBuilder(nfc.length)
         var pendingSpace = false
         for (c in nfc) {
-            if (c == '​' || c == '⁠' || c == '﻿') continue
+            if (c == '\u200B' || c == '\u2060' || c == '\uFEFF') continue
             if (isWhiteSpace(c)) {
                 pendingSpace = sb.isNotEmpty()
                 continue
