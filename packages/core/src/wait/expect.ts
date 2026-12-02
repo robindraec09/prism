@@ -1,5 +1,5 @@
 import type { DriverSession } from '../driver/driver.js';
-import { PrismError, isPrismError } from '../driver/errors.js';
+import { PrismAssertionError, PrismError, isPrismError } from '../driver/errors.js';
 import type { Locator } from '../driver/locator.js';
 import type { MatchedNode } from '../driver/tree.js';
 import { formatDuration } from '../format-duration.js';
@@ -9,7 +9,15 @@ import { foldCase, normaliseText } from '../locator/text.js';
 import type { AutoWaitOptions } from './act.js';
 import { checkTimeout, getAutoWaitDefaults } from './config.js';
 import { describeNode } from './nearest.js';
-import { RESOLVE_SETTLE, poll, shouldRetry, type Attempt } from './retry.js';
+import {
+  HOST_GRACE_MS,
+  RESOLVE_SETTLE,
+  callBudget,
+  guard,
+  poll,
+  shouldRetry,
+  type Attempt,
+} from './retry.js';
 
 /**
  * A locator bound to the session it is looked up in. `expect` accepts one;
@@ -60,15 +68,18 @@ export interface TextExpectOptions extends ExpectOptions {
 
 /**
  * Retrying assertions on a locator (CORE-6). Every matcher polls until it
- * passes or its timeout expires, re-resolving the locator each time. The
- * element matchers (`toBeVisible`, `toBeEnabled`, `toHaveText`,
- * `toHaveValue`) are strict: more than one match fails at once with
- * `ambiguous`. `toBeVisible` counts no match as hidden; the others need
- * the element to exist, also under `not`.
+ * passes or its timeout expires, re-resolving the locator each time.
+ * `toBeVisible`, `toBeEnabled`, `toHaveText` and `toHaveValue` are strict:
+ * more than one match fails at once with `ambiguous`. The hidden check
+ * (`toBeHidden`, `not.toBeVisible`) is not: it passes when no match is
+ * visible. `toBeEnabled`, `toHaveText` and `toHaveValue` need the element
+ * to exist, also under `not`, and a state that cannot be read (a password
+ * field's text or value) fails with and without `not`.
  *
- * Failures reject with a `PrismError` whose code is `assertion-failed`
- * (host only, never on the wire), and whose `details` carry `expected`,
- * `received` and the last snapshot's facts.
+ * Failures reject with a {@link PrismAssertionError}: code
+ * `assertion-failed` (`HOST_ERROR_CODES.ASSERTION_FAILED`, host only, never
+ * on the wire), `expected` and `actual` for diffs, and `details` with the
+ * readable `expected`/`received` and the last snapshot's facts.
  *
  * @example
  * ```ts
@@ -92,7 +103,8 @@ export interface LocatorAssertions {
    */
   readonly toBeVisible: (options?: ExpectOptions) => Promise<void>;
   /**
-   * Nothing matches, or the one match is not `visible`. Same as `not.toBeVisible()`.
+   * No match is `visible`: nothing matches, or every match is hidden (not
+   * strict). Same as `not.toBeVisible()`.
    *
    * @example
    * ```ts
@@ -110,7 +122,9 @@ export interface LocatorAssertions {
    */
   readonly toBeEnabled: (options?: ExpectOptions) => Promise<void>;
   /**
-   * Exactly one element matches and its text (`text`, else `name`) matches.
+   * Exactly one element matches and its text matches: `text`, else the
+   * accessible `name`, except for `textbox` and `searchbox`, whose name is a
+   * label. A password field's text cannot be read and always fails.
    *
    * @example
    * ```ts
@@ -121,7 +135,7 @@ export interface LocatorAssertions {
   readonly toHaveText: (expected: string | RegExp, options?: TextExpectOptions) => Promise<void>;
   /**
    * Exactly one element matches and its `value` matches. A password field's
-   * value cannot be read and never matches.
+   * value cannot be read: the matcher fails, and so does `not.toHaveValue`.
    *
    * @example
    * ```ts
@@ -140,12 +154,17 @@ export interface LocatorAssertions {
   readonly toHaveCount: (count: number, options?: ExpectOptions) => Promise<void>;
 }
 
-/** One evaluation of a matcher on a fresh find result. */
+/**
+ * One evaluation of a matcher on a fresh find result. `missing` (the element
+ * does not exist) and `unknown` (its state cannot be read, for example a
+ * password field's value) fail both the matcher and its `.not`.
+ */
 interface Verdict {
-  /** `missing`: the element does not exist, which fails both polarities. */
-  readonly state: 'pass' | 'fail' | 'missing';
+  readonly state: 'pass' | 'fail' | 'missing' | 'unknown';
   /** What was observed, for the message, for example `text "Pending"`. */
   readonly received: string;
+  /** The observed value, for reporters' diffs (`PrismAssertionError.actual`). */
+  readonly actual: unknown;
 }
 
 interface Spec {
@@ -154,9 +173,13 @@ interface Spec {
   readonly arg: string;
   /** What passing means, for example `visible`, `text "Paid"`. */
   readonly expected: string;
-  /** Needs exactly one match (strict). */
-  readonly single: boolean;
-  readonly evaluate: (found: FindElementsResult, node: MatchedNode | undefined) => Verdict;
+  /** The wanted value, for reporters' diffs (`PrismAssertionError.expected`). */
+  readonly expectedValue: unknown;
+  /** Whether more than one match fails at once with `ambiguous`, given the polarity. */
+  readonly strict: (negated: boolean) => boolean;
+  /** How many matches to fetch; the hidden check looks at all of them. */
+  readonly max?: number;
+  readonly evaluate: (found: FindElementsResult, negated: boolean) => Verdict;
   readonly hint: string;
 }
 
@@ -195,10 +218,15 @@ function nodeFacts(node: MatchedNode | undefined): Record<string, unknown> {
   };
 }
 
-const MISSING: Verdict = { state: 'missing', received: 'no element matched' };
+const MISSING: Verdict = { state: 'missing', received: 'no element matched', actual: undefined };
 
-function verdict(pass: boolean, received: string): Verdict {
-  return { state: pass ? 'pass' : 'fail', received };
+function verdict(pass: boolean, received: string, actual: unknown): Verdict {
+  return { state: pass ? 'pass' : 'fail', received, actual };
+}
+
+function passes(v: Verdict, negated: boolean): boolean {
+  if (v.state === 'missing' || v.state === 'unknown') return false;
+  return (v.state === 'pass') !== negated;
 }
 
 /** Failure of one poll: the verdict and what it was taken on, or a retryable error. */
@@ -206,6 +234,10 @@ interface Failure {
   readonly verdict?: Verdict;
   readonly found?: FindElementsResult;
   readonly error?: PrismError;
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? '' : 's'}`;
 }
 
 async function assert(
@@ -222,22 +254,29 @@ async function assert(
   const { signal } = options;
   const desc = describeLocator(locator);
   const call = `expect(${desc}).${negated ? 'not.' : ''}${spec.name}(${spec.arg})`;
+  const strict = spec.strict(negated);
   let timeouts = 0;
 
-  const attempt = async (): Promise<Attempt<undefined, Failure>> => {
+  const attempt = async (_n: number, remaining: number): Promise<Attempt<undefined, Failure>> => {
     let found: FindElementsResult;
     try {
-      found = await findElements(session, locator, {
-        max: 5,
-        settle: RESOLVE_SETTLE,
-        ...(signal === undefined ? {} : { signal }),
-      });
+      const budget = callBudget(remaining);
+      found = await guard(
+        findElements(session, locator, {
+          max: spec.max ?? 5,
+          settle: RESOLVE_SETTLE,
+          timeoutMs: budget,
+          ...(signal === undefined ? {} : { signal }),
+        }),
+        'findElements()',
+        budget + HOST_GRACE_MS,
+        signal,
+      );
     } catch (error) {
-      if (!isPrismError(error)) throw error;
+      // poll() turns an abort into `cancelled`.
+      if (signal?.aborted === true || !isPrismError(error)) throw error;
       if (error.code === 'timeout') timeouts++;
-      if (signal?.aborted === true || shouldRetry(error, timeouts)) {
-        return { ok: false, failure: { error } };
-      }
+      if (shouldRetry(error, timeouts)) return { ok: false, failure: { error } };
       throw new PrismError({
         code: error.code,
         message: `${call} could not look up the element: ${error.message}`,
@@ -247,7 +286,7 @@ async function assert(
         cause: error,
       });
     }
-    if (spec.single && found.total > 1) {
+    if (strict && found.total > 1) {
       const listed = found.matches.map((m) => describeNode(m.node)).join('; ');
       throw new PrismError({
         code: 'ambiguous',
@@ -259,9 +298,10 @@ async function assert(
         details: { locator, total: found.total, matcher: spec.name },
       });
     }
-    const v = spec.evaluate(found, found.matches[0]?.node);
-    const pass = v.state !== 'missing' && (v.state === 'pass') !== negated;
-    return pass ? { ok: true, value: undefined } : { ok: false, failure: { verdict: v, found } };
+    const v = spec.evaluate(found, negated);
+    return passes(v, negated)
+      ? { ok: true, value: undefined }
+      : { ok: false, failure: { verdict: v, found } };
   };
 
   const result = await poll(attempt, { timeoutMs, signal, what: call });
@@ -280,18 +320,21 @@ async function assert(
   const hint =
     last?.state === 'missing'
       ? ' Nothing matched the locator: check it, or make sure the test reaches the screen that shows it.'
-      : error !== undefined
-        ? ` Last error: ${error.message}`
-        : ` ${spec.hint}`;
-  throw new PrismError({
-    code: 'assertion-failed',
+      : last?.state === 'unknown'
+        ? ' This state cannot be read, so the matcher fails with and without .not.'
+        : error !== undefined
+          ? ` Last error: ${error.message}`
+          : ` ${spec.hint}`;
+  throw new PrismAssertionError({
     message:
-      `${call} failed after ${formatDuration(timeoutMs)} (${result.attempts} check${result.attempts === 1 ? '' : 's'}). ` +
+      `${call} failed after ${formatDuration(result.elapsedMs)} ` +
+      `(timeout ${formatDuration(timeoutMs)}, ${plural(result.attempts, 'check')}). ` +
       `Expected: ${expected}. Received: ${received}.${snapshot}${hint}`,
-    retryable: false,
+    matcher: spec.name,
+    negated,
+    expected: spec.expectedValue,
+    actual: last?.actual,
     details: {
-      matcher: spec.name,
-      negated,
       expected,
       received,
       locator,
@@ -310,17 +353,46 @@ async function assert(
   });
 }
 
+/** Matches fetched for the hidden check, which passes only when none of them is visible. */
+const HIDDEN_MAX = 100;
+
 const visibleSpec: Spec = {
   name: 'toBeVisible',
   arg: '',
   expected: 'visible',
-  single: true,
-  evaluate: (_found, node) =>
-    node === undefined
-      ? { state: 'fail', received: 'no element matched' }
-      : verdict(node.visible, node.visible ? 'visible' : 'hidden'),
+  expectedValue: true,
+  // toBeVisible is strict; toBeHidden / not.toBeVisible pass when no match is visible.
+  strict: (negated) => !negated,
+  max: HIDDEN_MAX,
+  evaluate: (found, negated) => {
+    if (!negated) {
+      const node = found.matches[0]?.node;
+      return node === undefined
+        ? verdict(false, 'no element matched', false)
+        : verdict(node.visible, node.visible ? 'visible' : 'hidden', node.visible);
+    }
+    const visible = found.matches.filter((m) => m.node.visible).length;
+    if (visible === 0 && found.total > found.matches.length) {
+      return {
+        state: 'unknown',
+        received: `${found.total} matches, more than the ${found.matches.length} that could be checked`,
+        actual: undefined,
+      };
+    }
+    if (found.total === 0) return verdict(false, 'no element matched', false);
+    const shown =
+      found.total === 1
+        ? visible > 0
+          ? 'visible'
+          : 'hidden'
+        : `${visible} of ${found.total} matches visible`;
+    return verdict(visible > 0, shown, visible > 0);
+  },
   hint: 'Wait for the screen that shows it, or check that the locator points at the right copy.',
 };
+
+/** Roles whose accessible name is a label, not their text: no `name` fallback for `toHaveText`. */
+const NO_NAME_FALLBACK: ReadonlySet<string> = new Set(['textbox', 'searchbox']);
 
 function textSpec(
   name: 'toHaveText' | 'toHaveValue',
@@ -334,15 +406,25 @@ function textSpec(
     name,
     arg: `${showExpected(expected)}${exact || expected instanceof RegExp ? '' : ', { exact: false }'}`,
     expected: `${what} ${mode === '' ? '' : `${mode} `}${showExpected(expected)}`,
-    single: true,
-    evaluate: (_found, node) => {
+    expectedValue: expected instanceof RegExp ? String(expected) : expected,
+    strict: () => true,
+    evaluate: (found) => {
+      const node = found.matches[0]?.node;
       if (node === undefined) return MISSING;
-      if (name === 'toHaveValue' && node.password) {
-        return { state: 'fail', received: 'a password field, whose value cannot be read' };
+      if (node.password) {
+        return {
+          state: 'unknown',
+          received: `a password field, whose ${what} cannot be read`,
+          actual: undefined,
+        };
       }
-      const value = name === 'toHaveText' ? (node.text ?? node.name) : node.value;
-      if (value === null) return verdict(false, `no ${what}`);
-      return verdict(test(value), `${what} ${JSON.stringify(normaliseText(value))}`);
+      const value =
+        name === 'toHaveValue'
+          ? node.value
+          : (node.text ?? (NO_NAME_FALLBACK.has(node.role) ? null : node.name));
+      if (value === null) return verdict(false, `no ${what}`, null);
+      const shown = normaliseText(value);
+      return verdict(test(value), `${what} ${JSON.stringify(shown)}`, shown);
     },
     hint:
       name === 'toHaveText'
@@ -366,11 +448,14 @@ function assertions(session: DriverSession, locator: Locator, negated: boolean):
           name: 'toBeEnabled',
           arg: '',
           expected: 'enabled',
-          single: true,
-          evaluate: (_found, node) =>
-            node === undefined
+          expectedValue: true,
+          strict: () => true,
+          evaluate: (found) => {
+            const node = found.matches[0]?.node;
+            return node === undefined
               ? MISSING
-              : verdict(node.enabled, node.enabled ? 'enabled' : 'disabled'),
+              : verdict(node.enabled, node.enabled ? 'enabled' : 'disabled', node.enabled);
+          },
           hint: 'Wait for the form or app state that enables it, or check the test data.',
         },
         negated,
@@ -394,10 +479,11 @@ function assertions(session: DriverSession, locator: Locator, negated: boolean):
         {
           name: 'toHaveCount',
           arg: String(count),
-          expected: `${count} element${count === 1 ? '' : 's'}`,
-          single: false,
+          expected: plural(count, 'element'),
+          expectedValue: count,
+          strict: () => false,
           evaluate: (found) =>
-            verdict(found.total === count, `${found.total} element${found.total === 1 ? '' : 's'}`),
+            verdict(found.total === count, plural(found.total, 'element'), found.total),
           hint: 'Wait for the list to load, or check the locator.',
         },
         negated,
@@ -417,7 +503,12 @@ function assertions(session: DriverSession, locator: Locator, negated: boolean):
  * then every 500 ms) until it passes or `timeoutMs` (default 5 s,
  * `setAutoWaitDefaults({ expectTimeoutMs })`) expires. Lookup errors that
  * auto-wait retries (`stale-*`, `context-not-found`, …) keep it polling;
- * others fail at once.
+ * others fail at once. An aborted `signal` rejects with `cancelled` at once.
+ *
+ * The name clashes with a test framework's own `expect` (Vitest, Jest) in
+ * the same file. Import it under another name there:
+ * `import { expect as prismExpect } from '@prismtest/core'`. The Prism
+ * runner (P0-07) will provide one `expect` for both.
  *
  * @param target - A driver session, or a bound locator.
  * @param locator - The locator, when `target` is a session.
@@ -433,6 +524,16 @@ function assertions(session: DriverSession, locator: Locator, negated: boolean):
  * await expect(session, by.role('progressbar')).toBeHidden({ timeoutMs: 10_000 });
  * await expect({ session, locator: by.testId('total') }).toHaveText('€42.00');
  * await expect(session, by.role('listitem')).not.toHaveCount(0);
+ * ```
+ *
+ * @example
+ * ```ts
+ * // Next to Vitest's expect:
+ * import { expect } from 'vitest';
+ * import { by, expect as prismExpect } from '@prismtest/core';
+ *
+ * await prismExpect(session, by.text('Saved')).toBeVisible();
+ * expect(1 + 1).toBe(2);
  * ```
  */
 export function expect(session: DriverSession, locator: Locator): LocatorAssertions;

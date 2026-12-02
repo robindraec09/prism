@@ -46,6 +46,8 @@ export interface AutoWaitDefaults {
   readonly expectTimeoutMs: number;
 }
 
+const KEYS: readonly string[] = ['actionTimeoutMs', 'expectTimeoutMs'];
+
 let defaults: AutoWaitDefaults = {
   actionTimeoutMs: DEFAULT_ACTION_TIMEOUT_MS,
   expectTimeoutMs: DEFAULT_EXPECT_TIMEOUT_MS,
@@ -72,9 +74,15 @@ export function getAutoWaitDefaults(): AutoWaitDefaults {
  * timeouts"). The runner (P0-07) will call this from the config file and per
  * test; a per-call `timeoutMs` still wins.
  *
+ * The defaults are **process-global**: they apply to every session and every
+ * test running in this process (and module copy), including tests running
+ * concurrently in it. Restore the returned value when a change should only
+ * apply to one test.
+ *
  * @param changes - The defaults to change; omitted fields keep their value.
  * @returns The previous defaults, so a caller can restore them.
- * @throws PrismError `invalid-request` for a negative or non-finite timeout.
+ * @throws PrismError `invalid-request` for a negative or non-finite timeout,
+ *   or an unknown key (a typo such as `actionTimeout` would otherwise be ignored).
  *
  * @example
  * ```ts
@@ -87,6 +95,13 @@ export function getAutoWaitDefaults(): AutoWaitDefaults {
  */
 export function setAutoWaitDefaults(changes: Partial<AutoWaitDefaults>): AutoWaitDefaults {
   for (const [key, value] of Object.entries(changes)) {
+    if (!KEYS.includes(key)) {
+      throw new PrismError({
+        code: 'invalid-request',
+        message: `setAutoWaitDefaults() has no option "${key}". Known options: ${KEYS.join(', ')}.`,
+        details: { param: key },
+      });
+    }
     if (value !== undefined) checkTimeout(value, key);
   }
   const previous = defaults;

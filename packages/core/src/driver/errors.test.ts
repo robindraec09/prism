@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   FINAL_NOT_INTERACTABLE_REASONS,
+  HOST_ERROR_CODES,
   KNOWN_ERROR_CODES,
   NOT_INTERACTABLE_REASONS,
+  PrismAssertionError,
   PrismError,
   STATELESS_COMMANDS,
   defaultRetryable,
@@ -264,5 +266,34 @@ describe('isPrismError', () => {
     ['undefined', undefined],
   ])('rejects %s', (_name, value) => {
     expect(isPrismError(value)).toBe(false);
+  });
+});
+
+describe('host-only error codes', () => {
+  it('are not protocol codes', () => {
+    for (const code of Object.values(HOST_ERROR_CODES)) {
+      expect(isKnownErrorCode(code)).toBe(false);
+    }
+  });
+
+  it('PrismAssertionError is a non-retryable assertion-failed PrismError with expected and actual', () => {
+    const err = new PrismAssertionError({
+      message: 'Expected 3 elements, found 2.',
+      matcher: 'toHaveCount',
+      negated: true,
+      expected: 3,
+      actual: 2,
+      details: { total: 2 },
+    });
+    expect(err).toBeInstanceOf(PrismError);
+    expect(isPrismError(err, HOST_ERROR_CODES.ASSERTION_FAILED)).toBe(true);
+    expect(err.retryable).toBe(false);
+    expect([err.matcher, err.negated, err.expected, err.actual]).toEqual([
+      'toHaveCount',
+      true,
+      3,
+      2,
+    ]);
+    expect(err.toJSON().details).toEqual({ matcher: 'toHaveCount', negated: true, total: 2 });
   });
 });

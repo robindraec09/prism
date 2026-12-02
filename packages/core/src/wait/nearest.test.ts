@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { PrismError, by, nearestCandidates, type UiNode, type UiSnapshot } from '../index.js';
+import {
+  PrismError,
+  by,
+  nearestCandidates,
+  type UiNode,
+  type UiSnapshot,
+  type Locator,
+  type WithinLocator,
+} from '../index.js';
 import { n, screen } from './fake-session.test-helper.js';
 import { backoffAfter, shouldRetry } from './retry.js';
 
@@ -58,6 +66,35 @@ describe('nearestCandidates', () => {
   it('picks the platform branch of the snapshot', () => {
     const loc = by.platform({ web: by.text('Unrelated'), android: by.text('Sign in') });
     expect(nearestCandidates(snap(root), loc)[0]?.nodeId).toBe('b1');
+  });
+
+  it('ranks only inside the scope of a within locator', () => {
+    const tree = screen(
+      n('b1', { role: 'button', name: 'Log in' }),
+      n('d', { role: 'dialog', name: 'Login' }, [n('b3', { role: 'button', name: 'Log on now' })]),
+    );
+    const login = by.role('button', { name: 'Log on' });
+    const inDialog: WithinLocator<Locator> = {
+      kind: 'within',
+      scope: by.role('dialog'),
+      target: login,
+    };
+    expect(
+      nearestCandidates(snap(tree), login)
+        .map((c) => c.nodeId)
+        .sort(),
+    ).toEqual(['b1', 'b3']);
+    expect(nearestCandidates(snap(tree), inDialog).map((c) => c.nodeId)).toEqual(['b3']);
+    const inSheet: WithinLocator<Locator> = {
+      kind: 'within',
+      scope: by.role('alert'),
+      target: login,
+    };
+    expect(nearestCandidates(snap(tree), inSheet)).toEqual([]);
+  });
+
+  it('includes the snapshotId of the snapshot the caller passed', () => {
+    expect(nearestCandidates(snap(root), by.text('Sign in'))[0]?.snapshotId).toBe('s-1');
   });
 });
 

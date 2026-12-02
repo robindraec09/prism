@@ -46,7 +46,7 @@ export interface ActionCall {
 }
 
 /** What an action call does: succeed, or reject with the error. */
-export type Outcome = 'ok' | PrismError;
+export type Outcome = 'ok' | Error;
 
 export interface FakeOptions {
   readonly platform?: Platform;
@@ -60,6 +60,12 @@ export interface FakeOptions {
   readonly settled?: boolean;
   /** Optional driver methods to leave out. */
   readonly omit?: readonly string[];
+  /** Session capabilities. Default none. */
+  readonly capabilities?: readonly string[];
+  /** Methods (`tree`, `tap`, …) whose calls never settle, like a stuck device. */
+  readonly hang?: readonly string[];
+  /** `tree()` calls from this index on (0-based) never settle. */
+  readonly hangTreeFrom?: number;
 }
 
 export interface Fake {
@@ -82,9 +88,13 @@ export function fakeSession(options: FakeOptions = {}): Fake {
     orientation: 'portrait',
   } as const;
 
+  const hang = new Set(options.hang ?? []);
+  const never = new Promise<never>(() => undefined);
+
   const tree = async (opts?: TreeOptions): Promise<UiSnapshot> => {
     const i = trees.length;
     trees.push(opts);
+    if (hang.has('tree') || i >= (options.hangTreeFrom ?? Infinity)) return never;
     const error = options.treeErrors?.[i];
     if (error !== undefined) throw error;
     const root = roots[Math.min(i, roots.length - 1)] ?? screen();
@@ -114,6 +124,7 @@ export function fakeSession(options: FakeOptions = {}): Fake {
         ...(isType ? { text: second as string } : {}),
         at: Date.now(),
       });
+      if (hang.has(verb)) return never;
       const outcome = outcomes[Math.min(actions.length - 1, outcomes.length - 1)] ?? 'ok';
       if (outcome !== 'ok') throw outcome;
       return { at: { x: 5, y: 5 }, durationMs: 1 };
@@ -125,7 +136,7 @@ export function fakeSession(options: FakeOptions = {}): Fake {
       platform,
       device: { platform, osVersion: '1', model: 'test', emulator: true, screen: screenInfo },
     },
-    capabilities: new Set<string>(),
+    capabilities: new Set<string>(options.capabilities ?? []),
     tree,
     tap: act('tap'),
     doubleTap: act('doubleTap'),

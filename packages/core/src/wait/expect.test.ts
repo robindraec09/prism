@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   DEFAULT_EXPECT_TIMEOUT_MS,
+  HOST_ERROR_CODES,
+  PrismAssertionError,
   PrismError,
   by,
   expect as prismExpect,
@@ -53,7 +55,7 @@ describe('expect: toBeVisible / toBeHidden', () => {
     expect(error.code).toBe('assertion-failed');
     expect(error.retryable).toBe(false);
     expect(error.message).toMatch(
-      /^expect\(role=button name~"Pay"\)\.toBeVisible\(\) failed after 5\.0s \(\d+ checks\)\. Expected: visible\. Received: hidden\. Last snapshot abc\.s-\d+: 1 match, button "Pay" \(hidden, off-screen, enabled\)\. Wait for the screen/,
+      /^expect\(role=button name~"Pay"\)\.toBeVisible\(\) failed after 5\.0s \(timeout 5\.0s, \d+ checks\)\. Expected: visible\. Received: hidden\. Last snapshot abc\.s-\d+: 1 match, button "Pay" \(hidden, off-screen, enabled\)\. Wait for the screen/,
     );
     expect(error.details).toMatchObject({
       matcher: 'toBeVisible',
@@ -298,6 +300,99 @@ describe('expect: lookups, binding, config and abort', () => {
     const fake = fakeSession();
     expect(() => (prismExpect as (s: unknown) => unknown)(fake.session)).toThrow(
       'expect() needs a locator',
+    );
+  });
+});
+
+describe('expect: review follow-ups', () => {
+  it('fails with a PrismAssertionError carrying expected and actual', async () => {
+    const fake = fakeSession({
+      roots: [screen(n('t', { role: 'text', testId: 'total', text: 'Pending' }))],
+    });
+    const run = await settle(
+      prismExpect(fake.session, by.testId('total')).toHaveText('Paid', { timeoutMs: 0 }),
+      0,
+    );
+    const error = run.error();
+    expect(error).toBeInstanceOf(PrismAssertionError);
+    expect(error.code).toBe(HOST_ERROR_CODES.ASSERTION_FAILED);
+    const assertion = error as PrismAssertionError;
+    expect(assertion.expected).toBe('Paid');
+    expect(assertion.actual).toBe('Pending');
+    expect(assertion.matcher).toBe('toHaveText');
+    expect(assertion.negated).toBe(false);
+  });
+
+  it('toBeHidden passes when several matches are all hidden', async () => {
+    const fake = fakeSession({
+      roots: [
+        screen(
+          payButton({ visible: false }),
+          n('p2', { role: 'button', name: 'Pay later', visible: false }),
+        ),
+      ],
+    });
+    await prismExpect(fake.session, pay).toBeHidden();
+    await prismExpect(fake.session, pay).not.toBeVisible();
+  });
+
+  it('toBeHidden fails while one of several matches is visible, without ambiguous', async () => {
+    const fake = fakeSession({
+      roots: [
+        screen(payButton({ visible: false }), n('p2', { role: 'button', name: 'Pay later' })),
+      ],
+    });
+    const run = await settle(prismExpect(fake.session, pay).toBeHidden({ timeoutMs: 100 }), 100);
+    expect(run.error().code).toBe('assertion-failed');
+    expect(run.error().message).toContain('Received: 1 of 2 matches visible.');
+  });
+
+  it('not.toHaveValue on a password field fails too', async () => {
+    const fake = fakeSession({
+      roots: [screen(n('p', { role: 'textbox', name: 'Password', password: true }))],
+    });
+    const run = await settle(
+      prismExpect(fake.session, by.label('Password')).not.toHaveValue('x', { timeoutMs: 0 }),
+      0,
+    );
+    expect(run.error().code).toBe('assertion-failed');
+    expect(run.error().message).toContain('a password field, whose value cannot be read');
+    expect(run.error().message).toContain('fails with and without .not');
+  });
+
+  it('toHaveText does not use the label of a text field as its text', async () => {
+    const fake = fakeSession({ roots: [screen(n('e', { role: 'textbox', name: 'Email' }))] });
+    const run = await settle(
+      prismExpect(fake.session, by.label('Email')).toHaveText('Email', { timeoutMs: 0 }),
+      0,
+    );
+    expect(run.error().message).toContain('Received: no text.');
+  });
+
+  it('gives each lookup the time left and stops waiting for one that never answers', async () => {
+    const fake = fakeSession({ hang: ['tree'] });
+    const run = track(prismExpect(fake.session, pay).toBeVisible({ timeoutMs: 2_000 }));
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(fake.trees[0]?.timeoutMs).toBe(2_000);
+    expect(run.done()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run.error().code).toBe('timeout');
+    expect(run.error().message).toContain('could not look up the element');
+  });
+
+  it('is cancelled at once while a lookup hangs', async () => {
+    const fake = fakeSession({ hang: ['tree'] });
+    const controller = new AbortController();
+    const run = track(prismExpect(fake.session, pay).toBeVisible({ signal: controller.signal }));
+    await vi.advanceTimersByTimeAsync(10);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run.error().code).toBe('cancelled');
+  });
+
+  it('setAutoWaitDefaults rejects unknown keys', () => {
+    expect(() => setAutoWaitDefaults({ actionTimeout: 5 } as never)).toThrow(
+      'setAutoWaitDefaults() has no option "actionTimeout"',
     );
   });
 });

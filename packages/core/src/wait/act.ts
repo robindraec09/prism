@@ -9,11 +9,21 @@ import { findElements, type FindElementsResult } from '../locator/find.js';
 import { describeLocator } from '../locator/match.js';
 import { checkTimeout, getAutoWaitDefaults } from './config.js';
 import { describeNode, nearestInSession, type NearestCandidate } from './nearest.js';
-import { RESOLVE_SETTLE, poll, shouldRetry, type Attempt } from './retry.js';
+import { redactError } from './redact.js';
+import {
+  HOST_GRACE_MS,
+  RESOLVE_SETTLE,
+  callBudget,
+  cancelledError,
+  guard,
+  poll,
+  shouldRetry,
+  type Attempt,
+} from './retry.js';
 
 /**
- * Tap (click on web). `offset` is relative to the node's top-left; default
- * the centre of its on-screen part.
+ * Tap (click on web), double tap or hover. `offset` is relative to the
+ * node's top-left; default the centre of its on-screen part.
  *
  * @example
  * ```ts
@@ -72,15 +82,19 @@ export interface SetValueAction {
 }
 
 /**
- * Types text. `secret: true` keeps the text out of logs, traces and errors;
- * it is implied when the target is a password field. Auto-wait's own error
- * messages never quote the text either way.
+ * Types text. `secret: true` sends `secret` to the driver and masks the text
+ * as `***` in every error auto-wait raises; it is implied when the located
+ * target is a password field. **Without a locator** (typing into the
+ * focused element) auto-wait cannot see whether that element is a password
+ * field, so pass `secret: true` yourself for passwords, PINs and tokens.
+ * Auto-wait's own messages never quote the text either way.
  *
  * @example
  * ```ts
  * import type { TypeAction } from '@prismtest/core';
  *
  * const a: TypeAction = { kind: 'type', text: 'ada@example.com', mode: 'replace' };
+ * const pin: TypeAction = { kind: 'type', text: '1234', secret: true };
  * ```
  */
 export interface TypeAction {
@@ -125,8 +139,9 @@ export type ActOutcome<A extends AutoWaitAction> = A extends TypeAction ? TypeRe
  * Per-call auto-wait options.
  *
  * `timeoutMs` here is the auto-wait budget for the whole action, retries
- * included. It is not the driver's per-command `CallOptions.timeoutMs`,
- * which keeps the driver's default.
+ * included. Each driver call inside it gets the time left as its own
+ * per-command `CallOptions.timeoutMs` (at least 1 s, plus the gesture's
+ * duration for actions).
  *
  * @example
  * ```ts
@@ -138,7 +153,7 @@ export type ActOutcome<A extends AutoWaitAction> = A extends TypeAction ? TypeRe
 export interface AutoWaitOptions {
   /** Default: `getAutoWaitDefaults().actionTimeoutMs` (10 s) for actions, `expectTimeoutMs` (5 s) for `expect`. */
   readonly timeoutMs?: number;
-  /** Aborting stops waiting and rejects with `cancelled`. */
+  /** Aborting stops waiting at once, even in the middle of a driver call, and rejects with `cancelled`. */
   readonly signal?: AbortSignal;
 }
 
@@ -157,12 +172,18 @@ const VERB: Record<AutoWaitAction['kind'], string> = {
   type: 'type',
 };
 
-type Invoke = (
-  target: NodeTarget | undefined,
-  checks: Checks | undefined,
-  secret: boolean,
-  signal: AbortSignal | undefined,
-) => Promise<ActionResult>;
+/** Default long-press duration (protocol.md §7.1), added to the action's budget. */
+const LONG_PRESS_MS = 800;
+
+/** What every driver call gets besides target and action parameters. */
+interface CallParams {
+  readonly checks: Checks | undefined;
+  readonly secret: boolean;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal | undefined;
+}
+
+type Invoke = (target: NodeTarget | undefined, params: CallParams) => Promise<ActionResult>;
 
 function unsupported(session: DriverSession, kind: string, what: string): PrismError {
   return new PrismError({
@@ -175,79 +196,93 @@ function unsupported(session: DriverSession, kind: string, what: string): PrismE
   });
 }
 
-/** Picks the driver method for `action`, failing at once with `unsupported` when it is missing. */
+/** Options every action call shares: checks, per-command budget, signal. */
+function common(p: CallParams): Record<string, unknown> {
+  return {
+    ...(p.checks === undefined ? {} : { checks: p.checks }),
+    timeoutMs: p.timeoutMs,
+    ...(p.signal === undefined ? {} : { signal: p.signal }),
+  };
+}
+
+/**
+ * Picks the driver method for `action`, failing at once with `unsupported`
+ * when it is missing. Methods are called on `session`, so class-based
+ * sessions keep their `this`.
+ */
 function invokerFor(session: DriverSession, action: AutoWaitAction, what: string): Invoke {
-  const sig = (signal: AbortSignal | undefined) => (signal === undefined ? {} : { signal });
-  const chk = (checks: Checks | undefined) => (checks === undefined ? {} : { checks });
-  const need = <F>(fn: F | undefined, name: string): F => {
-    if (fn === undefined) throw unsupported(session, name, what);
-    return fn;
+  const ensure = (present: boolean, name: string): void => {
+    if (!present) throw unsupported(session, name, what);
   };
   // act() rejects a missing locator for every action but `type` before calling this.
   const node = (target: NodeTarget | undefined): NodeTarget => target as NodeTarget;
   switch (action.kind) {
-    case 'tap':
+    case 'tap': {
+      const offset = action.offset === undefined ? {} : { offset: action.offset };
+      return (target, p) => session.tap(node(target), { ...offset, ...common(p) });
+    }
     case 'doubleTap':
     case 'hover': {
-      const fn = action.kind === 'tap' ? session.tap : need(session[action.kind], action.kind);
+      const kind = action.kind;
+      ensure(session[kind] !== undefined, kind);
       const offset = action.offset === undefined ? {} : { offset: action.offset };
-      return (target, checks, _secret, signal) =>
-        fn(node(target), { ...offset, ...chk(checks), ...sig(signal) });
+      return (target, p) =>
+        callOptional(session, kind, (fn) =>
+          fn.call(session, node(target), { ...offset, ...common(p) }),
+        );
     }
     case 'longPress': {
-      const fn = need(session.longPress, 'longPress');
+      ensure(session.longPress !== undefined, 'longPress');
       const duration = action.durationMs === undefined ? {} : { durationMs: action.durationMs };
-      return (target, checks, _secret, signal) =>
-        fn(node(target), { ...duration, ...chk(checks), ...sig(signal) });
+      return (target, p) =>
+        callOptional(session, 'longPress', (fn) =>
+          fn.call(session, node(target), { ...duration, ...common(p) }),
+        );
     }
     case 'clear': {
-      const fn = need(session.clear, 'clear');
-      return (target, checks, _secret, signal) =>
-        fn(node(target), { ...chk(checks), ...sig(signal) });
+      ensure(session.clear !== undefined, 'clear');
+      return (target, p) =>
+        callOptional(session, 'clear', (fn) => fn.call(session, node(target), common(p)));
     }
     case 'setValue': {
-      const fn = need(session.setValue, 'setValue');
-      return (target, checks, _secret, signal) =>
-        fn(node(target), action.value, { ...chk(checks), ...sig(signal) });
+      ensure(session.setValue !== undefined, 'setValue');
+      return (target, p) =>
+        callOptional(session, 'setValue', (fn) =>
+          fn.call(session, node(target), action.value, common(p)),
+        );
     }
     case 'type': {
-      const fn = need(session.type, 'type');
+      ensure(session.type !== undefined, 'type');
       const mode = action.mode === undefined ? {} : { mode: action.mode };
-      return (target, checks, secret, signal) =>
-        fn(target, action.text, {
-          ...mode,
-          ...(secret ? { secret } : {}),
-          ...chk(checks),
-          ...sig(signal),
-        });
+      return (target, p) =>
+        callOptional(session, 'type', (fn) =>
+          fn.call(session, target, action.text, {
+            ...mode,
+            ...(p.secret ? { secret: true } : {}),
+            ...common(p),
+          }),
+        );
     }
   }
+}
+
+/** Calls an optional session method with `this` bound to the session. */
+function callOptional<
+  K extends 'doubleTap' | 'hover' | 'longPress' | 'clear' | 'setValue' | 'type',
+>(
+  session: DriverSession,
+  name: K,
+  call: (fn: NonNullable<DriverSession[K]>) => Promise<ActionResult>,
+): Promise<ActionResult> {
+  const fn = session[name];
+  if (fn === undefined) return Promise.reject(new Error(`${name} disappeared from the session`));
+  return call(fn as NonNullable<DriverSession[K]>);
 }
 
 /** Why an attempt did not act. */
 type Failure =
   | { readonly kind: 'no-match'; readonly found: FindElementsResult }
   | { readonly kind: 'error'; readonly error: PrismError; readonly match?: NodeMatch };
-
-/** Replaces every occurrence of `secret` in the JSON form of `value` with `***`. */
-function redact<T>(value: T, secret: string | undefined): T {
-  if (secret === undefined || secret === '') return value;
-  const json = JSON.stringify(value);
-  if (json === undefined || !json.includes(JSON.stringify(secret).slice(1, -1))) return value;
-  return JSON.parse(json.split(JSON.stringify(secret).slice(1, -1)).join('***')) as T;
-}
-
-function redactError(error: PrismError, secret: string | undefined): PrismError {
-  const wire = error.toJSON();
-  const clean = redact(wire, secret);
-  if (clean === wire) return error;
-  return new PrismError({
-    code: clean.code,
-    message: clean.message,
-    retryable: clean.retryable,
-    details: clean.details ?? {},
-  });
-}
 
 function ambiguous(what: string, locator: Locator, found: FindElementsResult): PrismError {
   const listed = found.matches.map((m) => `${describeNode(m.node)} at [${m.path.join(', ')}]`);
@@ -274,7 +309,12 @@ function ambiguous(what: string, locator: Locator, found: FindElementsResult): P
 }
 
 /** Wraps a fail-fast error with what was being done, keeping its code and reason. */
-function failFast(what: string, error: PrismError, locator: Locator | undefined): PrismError {
+function failFast(
+  what: string,
+  error: PrismError,
+  locator: Locator | undefined,
+  keepCause: boolean,
+): PrismError {
   return new PrismError({
     code: error.code,
     message: `${what} failed: ${error.message}`,
@@ -285,7 +325,7 @@ function failFast(what: string, error: PrismError, locator: Locator | undefined)
       ...(locator === undefined ? {} : { locator }),
       lastError: error.toJSON(),
     },
-    cause: error,
+    ...(keepCause ? { cause: error } : {}),
   });
 }
 
@@ -341,17 +381,36 @@ function nodeFacts(match: NodeMatch | undefined): Record<string, unknown> {
   };
 }
 
+/** `nearest` from a driver's `element-not-found`, if it sent well-formed candidates. */
+function driverNearest(details: Readonly<Record<string, unknown>>): NearestCandidate[] {
+  const raw = details['nearest'];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (c): c is NearestCandidate =>
+      typeof c === 'object' &&
+      c !== null &&
+      typeof (c as NearestCandidate).nodeId === 'string' &&
+      typeof (c as NearestCandidate).role === 'string' &&
+      typeof (c as NearestCandidate).score === 'number',
+  );
+}
+
+interface Ended {
+  readonly what: string;
+  readonly locator: Locator | undefined;
+  readonly attempts: number;
+  readonly elapsedMs: number;
+  readonly timeoutMs: number;
+}
+
 async function timeoutError(
   session: DriverSession,
-  what: string,
-  locator: Locator | undefined,
+  end: Ended,
   failure: Failure,
-  attempts: number,
-  elapsedMs: number,
-  timeoutMs: number,
   signal: AbortSignal | undefined,
 ): Promise<PrismError> {
-  const waited = `within ${formatDuration(timeoutMs)} (${plural(attempts, 'attempt')})`;
+  const { what, locator, attempts, elapsedMs, timeoutMs } = end;
+  const waited = `after ${formatDuration(elapsedMs)} (timeout ${formatDuration(timeoutMs)}, ${plural(attempts, 'attempt')})`;
   const common = {
     timedOut: true,
     timeoutMs,
@@ -359,9 +418,14 @@ async function timeoutError(
     attempts,
     ...(locator === undefined ? {} : { locator }),
   };
+  const nearestFor = async (fromDriver: NearestCandidate[]): Promise<NearestCandidate[]> => {
+    if (locator === undefined) return [];
+    if (fromDriver.length > 0) return fromDriver;
+    return nearestInSession(session, locator, signal);
+  };
 
   if (failure.kind === 'no-match') {
-    const nearest = locator === undefined ? [] : await nearestInSession(session, locator, signal);
+    const nearest = await nearestFor([]);
     const desc = locator === undefined ? 'the target' : describeLocator(locator);
     return new PrismError({
       code: 'element-not-found',
@@ -382,15 +446,32 @@ async function timeoutError(
 
   const { error, match } = failure;
   const lastError: WireError = error.toJSON();
-  if (error.code === 'element-not-found' && error.details['focused'] === null) {
-    // No locator and no candidates to rank: nothing had focus (protocol.md §6.3, §7.4).
+  if (error.code === 'element-not-found') {
+    if (error.details['focused'] === null) {
+      // No locator and no candidates to rank: nothing had focus (protocol.md §6.3, §7.4).
+      return new PrismError({
+        code: 'element-not-found',
+        message:
+          `${what} failed: nothing had input focus ${waited}, so there was nothing to type into. ` +
+          'Tap the text field first, or pass its locator so auto-wait targets it.',
+        retryable: false,
+        details: { ...common, focused: null, lastError },
+      });
+    }
+    // The action itself answered element-not-found (the node vanished between find and act).
+    const nearest = await nearestFor(driverNearest(error.details));
     return new PrismError({
       code: 'element-not-found',
       message:
-        `${what} failed: nothing had input focus ${waited}, so there was nothing to type into. ` +
-        'Tap the text field first, or pass its locator so auto-wait targets it.',
+        `${what} failed: the element kept disappearing ${waited}. Last answer: ${error.message}` +
+        `${nearestText(nearest)} Check the locator, or wait for the screen to stop changing.`,
       retryable: false,
-      details: { ...common, focused: null, lastError },
+      details: {
+        ...common,
+        ...nodeFacts(match),
+        ...(nearest.length === 0 ? {} : { nearest }),
+        lastError,
+      },
     });
   }
 
@@ -421,7 +502,7 @@ async function timeoutError(
   return new PrismError({
     code: error.code,
     message:
-      `${what} failed: still failing after ${formatDuration(timeoutMs)} (${plural(attempts, 'attempt')}); ` +
+      `${what} failed: still failing ${waited}; ` +
       `the last attempt ended with ${error.code}: ${error.message}`,
     retryable: false,
     ...(error.reason === undefined ? {} : { reason: error.reason }),
@@ -439,14 +520,20 @@ async function timeoutError(
  * 2. Waits when nothing matches; fails at once with `ambiguous` when more
  *    than one element matches (strictness).
  * 3. Calls the driver on the matched node with the checks visible, enabled,
- *    onScreen, unobscured and `stableMs` (0 when the resolving call settled,
- *    else 50). The driver runs them once and answers `not-interactable`
- *    with a reason instead of acting.
+ *    onScreen, unobscured and `stableMs`: 0 when the resolving call settled
+ *    and the session advertises `idle.signal` (protocol.md §5.4), else 50.
+ *    The driver runs them once and answers `not-interactable` with a
+ *    reason instead of acting.
  * 4. Retries `element-not-found`, `stale-node`, `stale-snapshot`,
  *    `context-not-found` and `not-interactable` (except `not-editable`,
  *    `outside-within`, `keyboard-unavailable`), after a pause of 0, 50, 100,
  *    250, 500 ms, then every 500 ms. A retryable `timeout` is retried once.
  *    Anything else fails at once.
+ *
+ * Each driver call gets the time left as its `timeoutMs` (at least 1 s;
+ * actions add their gesture duration), and core stops waiting for it 2 s
+ * after that, with a non-retryable `timeout`. An aborted `signal` rejects
+ * with `cancelled` at once, even while a driver call is pending.
  *
  * Phase 0 has no `scrollIntoView` or `keyboard.hide`: an `off-screen` or
  * `keyboard-covering` element is retried like any other check until the
@@ -457,12 +544,13 @@ async function timeoutError(
  * (`element-not-found` with `details.focused: null`).
  *
  * On timeout it rejects with the last failure's code (`element-not-found`,
- * with `details.nearest` candidates from one fresh snapshot; or
- * `not-interactable` with its `reason`; …), `retryable: false`, and a
- * message naming the action, the locator, the time waited, what was found
- * and what to do. Auto-wait's own messages never quote the typed text, and
- * secret text (`secret: true`, or a password field) is replaced by `***`
- * wherever a driver error repeats it.
+ * with `details.nearest` candidates from the driver or from one fresh
+ * snapshot; or `not-interactable` with its `reason`; …), `retryable: false`,
+ * and a message naming the action, the locator, the time waited, what was
+ * found and what to do. Auto-wait's own messages never quote the typed
+ * text, and secret text (`secret: true`, or a located password field) is
+ * replaced by `***` in any error a driver raises, which then loses its
+ * `cause`.
  *
  * @param session - A driver session.
  * @param locator - What to act on; `undefined` only for `type` (focused element).
@@ -480,7 +568,7 @@ async function timeoutError(
  * declare const session: DriverSession;
  * await act(session, by.role('button', { name: 'Sign in' }), { kind: 'tap' });
  * await act(session, by.label('Email'), { kind: 'type', text: 'ada@example.com' }, { timeoutMs: 3_000 });
- * await act(session, undefined, { kind: 'type', text: 'hello' }); // into the focused field
+ * await act(session, undefined, { kind: 'type', text: '1234', secret: true }); // into the focused field
  * ```
  */
 export async function act<A extends AutoWaitAction>(
@@ -508,42 +596,66 @@ export async function act<A extends AutoWaitAction>(
   }
   const invoke = invokerFor(session, action, what);
   const typed = action.kind === 'type' ? action.text : undefined;
+  const gestureMs = action.kind === 'longPress' ? (action.durationMs ?? LONG_PRESS_MS) : 0;
+  const settledCounts = session.capabilities.has('idle.signal');
   let timeouts = 0;
   let secretText: string | undefined =
     action.kind === 'type' && action.secret === true ? typed : undefined;
 
   const onError = (error: unknown, match?: NodeMatch): Attempt<ActionResult, Failure> => {
-    if (!isPrismError(error)) throw error;
-    const clean = redactError(error, secretText);
-    if (error.code === 'timeout') timeouts++;
     // An abort shows up as whatever the driver rejected with; poll() turns it into `cancelled`.
-    if (signal?.aborted === true || shouldRetry(error, timeouts)) {
+    if (signal?.aborted === true) throw error;
+    const clean = redactError(error, secretText);
+    if (!isPrismError(clean)) throw clean;
+    if (clean.code === 'timeout') timeouts++;
+    if (shouldRetry(clean, timeouts)) {
       return {
         ok: false,
         failure: { kind: 'error', error: clean, ...(match === undefined ? {} : { match }) },
       };
     }
-    throw failFast(what, clean, locator);
+    throw failFast(what, clean, locator, secretText === undefined);
   };
 
-  const attempt = async (): Promise<Attempt<ActionResult, Failure>> => {
+  const callAction = (
+    target: NodeTarget | undefined,
+    checks: Checks | undefined,
+    remaining: number,
+  ) => {
+    const budget = callBudget(remaining) + gestureMs;
+    return guard(
+      invoke(target, { checks, secret: secretText !== undefined, timeoutMs: budget, signal }),
+      `${action.kind}()`,
+      budget + HOST_GRACE_MS,
+      signal,
+    );
+  };
+
+  const attempt = async (
+    _n: number,
+    remaining: number,
+  ): Promise<Attempt<ActionResult, Failure>> => {
     if (locator === undefined) {
       try {
-        return {
-          ok: true,
-          value: await invoke(undefined, undefined, secretText !== undefined, signal),
-        };
+        return { ok: true, value: await callAction(undefined, undefined, remaining) };
       } catch (error) {
         return onError(error);
       }
     }
     let found: FindElementsResult;
     try {
-      found = await findElements(session, locator, {
-        max: 5,
-        settle: RESOLVE_SETTLE,
-        ...(signal === undefined ? {} : { signal }),
-      });
+      const budget = callBudget(remaining);
+      found = await guard(
+        findElements(session, locator, {
+          max: 5,
+          settle: RESOLVE_SETTLE,
+          timeoutMs: budget,
+          ...(signal === undefined ? {} : { signal }),
+        }),
+        'findElements()',
+        budget + HOST_GRACE_MS,
+        signal,
+      );
     } catch (error) {
       return onError(error);
     }
@@ -554,11 +666,11 @@ export async function act<A extends AutoWaitAction>(
     if (found.total > 1) throw ambiguous(what, locator, found);
     if (match.node.password && typed !== undefined) secretText = typed;
     const target: NodeTarget = { node: { snapshotId: found.snapshotId, nodeId: match.node.id } };
-    const stableMs = found.idle?.settled === true ? 0 : 50;
+    const stableMs = settledCounts && found.idle?.settled === true ? 0 : 50;
     try {
       return {
         ok: true,
-        value: await invoke(target, checksFor(stableMs), secretText !== undefined, signal),
+        value: await callAction(target, checksFor(stableMs), Math.max(0, remaining)),
       };
     } catch (error) {
       return onError(error, match);
@@ -567,14 +679,23 @@ export async function act<A extends AutoWaitAction>(
 
   const result = await poll<ActionResult, Failure>(attempt, { timeoutMs, signal, what });
   if (result.ok) return result.value as ActOutcome<A>;
-  throw await timeoutError(
-    session,
-    what,
-    locator,
-    result.failure,
-    result.attempts,
-    result.elapsedMs,
-    timeoutMs,
-    signal,
-  );
+  try {
+    throw await timeoutError(
+      session,
+      {
+        what,
+        locator,
+        attempts: result.attempts,
+        elapsedMs: result.elapsedMs,
+        timeoutMs,
+      },
+      result.failure,
+      signal,
+    );
+  } catch (error) {
+    if (signal?.aborted === true) {
+      throw cancelledError(what, result.attempts, result.elapsedMs, signal);
+    }
+    throw error;
+  }
 }

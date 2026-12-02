@@ -170,8 +170,10 @@ export type {
 
 export {
   FINAL_NOT_INTERACTABLE_REASONS,
+  HOST_ERROR_CODES,
   KNOWN_ERROR_CODES,
   NOT_INTERACTABLE_REASONS,
+  PrismAssertionError,
   PrismError,
   STATELESS_COMMANDS,
   defaultRetryable,
@@ -180,9 +182,11 @@ export {
 } from './driver/errors.js';
 export type {
   ErrorCode,
+  HostErrorCode,
   KnownErrorCode,
   KnownNotInteractableReason,
   NotInteractableReason,
+  PrismAssertionErrorOptions,
   PrismErrorOptions,
   RetryContext,
   WireError,

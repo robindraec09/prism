@@ -538,6 +538,10 @@ HTTP status is `200` for every protocol-level response, including errors. Non-20
 | `agent-crashed` | **Host-synthesised**: agent process gone, connection refused, a new `instanceId`, or no answer by `timeoutMs` + 2 s grace | true | Restart the agent and session at most once per test; then fail with agent logs |
 | `internal` | Unexpected agent exception | false | Fail; include the native stack in `details`; report a bug |
 
+**Host-only codes (pending maintainer confirmation, P0-05).** Core raises some codes that never travel on the wire, so they are not in the table above, in `KnownErrorCode` or in the schema; agents MUST NOT send them. They are listed in `HOST_ERROR_CODES` in `@prismtest/core`, and a sync test keeps them out of the wire list.
+
+- `assertion-failed`: a retrying `expect` matcher did not pass before its timeout ([`auto-wait.md`](./auto-wait.md) §3). Never retryable. Raised as `PrismAssertionError`, with `expected` and `actual` for reporters' diffs.
+
 ## 7. Command set v1
 
 Commands are namespaced `area.verb`. **Phase** is when the command must work: **0** = spikes P0-09/P0-10 and the driver interface (P0-03); **1** = Android alpha; **2** = iOS beta; **3** = v1.0. Rows marked "host tool" are driver operations done with adb, `simctl` or `devicectl`. They are **not** protocol commands and are listed only so the driver interface stays complete.

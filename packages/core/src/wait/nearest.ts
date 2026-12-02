@@ -2,13 +2,18 @@ import type { DriverSession } from '../driver/driver.js';
 import type { Locator, ResolvedLocator } from '../driver/locator.js';
 import { isRegexTextMatch } from '../driver/locator.js';
 import type { MatchedNode, UiNode, UiSnapshot } from '../driver/tree.js';
+import { findInSnapshot } from '../locator/match.js';
 import { platformBranchFor, resolvePlatform } from '../locator/platform.js';
 import { foldCase, normaliseText } from '../locator/text.js';
+import { NEAREST_BUDGET_MS, guard } from './retry.js';
 
 /**
  * A node that looks like what a locator asked for, with a similarity score
  * between 0 and 1. Same shape as `details.nearest` in a wire
- * `element-not-found` (protocol.md §12.5).
+ * `element-not-found` (protocol.md §12.5). `snapshotId` is present only when
+ * the snapshot is one the caller holds (from {@link nearestCandidates}); the
+ * candidates auto-wait computes from its own throw-away snapshot have none,
+ * because their node IDs cannot be used as targets or scopes later.
  *
  * @example
  * ```ts
@@ -20,7 +25,7 @@ import { foldCase, normaliseText } from '../locator/text.js';
  * ```
  */
 export interface NearestCandidate {
-  readonly snapshotId: string;
+  readonly snapshotId?: string;
   readonly nodeId: string;
   readonly role: string;
   readonly name: string | null;
@@ -115,7 +120,9 @@ const MIN_SCORE = 0.5;
  * Ranks the nodes of a snapshot by how much they look like what `locator`
  * asked for, for the "did you mean" part of an `element-not-found` message.
  * Uses the locator's literal strings (role names, text, labels, test IDs;
- * regexes are ignored) and its roles. Never throws.
+ * regexes are ignored) and its roles. Inside `within(scope, target)` only
+ * descendants of the nodes `scope` matches are ranked; when the scope
+ * matches nothing there are no candidates. Never throws.
  *
  * @param snapshot - The snapshot to search.
  * @param locator - The locator that matched nothing.
@@ -148,8 +155,10 @@ export function nearestCandidates(
   collect(resolved, wanted);
   if (wanted.roles.length === 0 && wanted.strings.length === 0) return [];
   const out: NearestCandidate[] = [];
-  const walk = (node: UiNode): void => {
-    const s = score(node, wanted);
+  const seen = new Set<string>();
+  const walk = (node: UiNode, self: boolean): void => {
+    const s = self && !seen.has(node.id) ? score(node, wanted) : 0;
+    if (self) seen.add(node.id);
     if (s >= MIN_SCORE && !node.webContent) {
       out.push({
         snapshotId: snapshot.snapshotId,
@@ -160,29 +169,80 @@ export function nearestCandidates(
         score: Math.round(s * 100) / 100,
       });
     }
-    node.children.forEach(walk);
+    for (const child of node.children) walk(child, true);
   };
-  walk(snapshot.root);
+  for (const region of regions(snapshot, resolved)) walk(region.node, region.self);
   return out.sort((a, b) => b.score - a.score).slice(0, max);
 }
 
+// A function, so TypeScript does not keep `signal.aborted` narrowed across the await.
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function nodeAtPath(root: UiNode, path: readonly number[]): UiNode | undefined {
+  let node: UiNode | undefined = root;
+  for (const i of path) node = node?.children[i];
+  return node;
+}
+
 /**
- * Takes a fresh snapshot and ranks it with {@link nearestCandidates}. Used
- * once, when auto-wait gives up; any failure gives no candidates.
+ * Where to look: the whole tree, or, for a chain of `within` locators, the
+ * subtrees below the nodes each scope matches (the scope nodes themselves
+ * excluded).
+ */
+function regions(
+  snapshot: UiSnapshot,
+  locator: ResolvedLocator,
+): { readonly node: UiNode; readonly self: boolean }[] {
+  let roots: UiNode[] = [snapshot.root];
+  let self = true;
+  let loc = locator;
+  try {
+    while (loc.kind === 'within') {
+      const next: UiNode[] = [];
+      for (const root of roots) {
+        const found = findInSnapshot(snapshot, loc.scope, {
+          scope: { snapshotId: snapshot.snapshotId, nodeId: root.id },
+          max: 50,
+        });
+        for (const m of found.matches) {
+          const node = nodeAtPath(snapshot.root, m.path);
+          if (node !== undefined) next.push(node);
+        }
+      }
+      roots = next;
+      self = false;
+      loc = loc.target;
+    }
+  } catch {
+    return [];
+  }
+  return roots.map((node) => ({ node, self }));
+}
+
+/**
+ * Takes a fresh snapshot (budget {@link NEAREST_BUDGET_MS}) and ranks it
+ * with {@link nearestCandidates}, without `snapshotId`s. Used once, when
+ * auto-wait gives up. Any failure gives no candidates, except an abort,
+ * which rethrows so the caller can report `cancelled`.
  */
 export async function nearestInSession(
   session: DriverSession,
   locator: Locator,
   signal: AbortSignal | undefined,
 ): Promise<NearestCandidate[]> {
-  if (signal?.aborted === true) return [];
+  if (isAborted(signal)) throw new Error('aborted');
   try {
-    const snapshot = await session.tree({
-      timeoutMs: 2_000,
-      ...(signal === undefined ? {} : { signal }),
-    });
-    return nearestCandidates(snapshot, locator);
-  } catch {
+    const snapshot = await guard(
+      session.tree({ timeoutMs: NEAREST_BUDGET_MS, ...(signal === undefined ? {} : { signal }) }),
+      'tree() for nearest candidates',
+      NEAREST_BUDGET_MS * 2,
+      signal,
+    );
+    return nearestCandidates(snapshot, locator).map(({ snapshotId: _drop, ...rest }) => rest);
+  } catch (error) {
+    if (isAborted(signal)) throw error;
     return [];
   }
 }

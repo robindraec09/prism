@@ -433,6 +433,129 @@ export class PrismError extends Error {
 }
 
 /**
+ * Error codes core raises on the host and that never travel on the wire, so
+ * they are not in {@link KNOWN_ERROR_CODES} or the protocol schema
+ * (protocol.md §6.3, host-only codes). Pending maintainer confirmation.
+ *
+ * - `ASSERTION_FAILED` (`assertion-failed`): a retrying `expect` matcher did
+ *   not pass before its timeout. Raised as {@link PrismAssertionError}.
+ *
+ * @example
+ * ```ts
+ * import { HOST_ERROR_CODES, isPrismError } from '@prismtest/core';
+ *
+ * declare const err: unknown;
+ * if (isPrismError(err, HOST_ERROR_CODES.ASSERTION_FAILED)) {
+ *   // a test assertion failed, not the driver
+ * }
+ * ```
+ */
+export const HOST_ERROR_CODES = {
+  ASSERTION_FAILED: 'assertion-failed',
+} as const;
+
+/**
+ * A host-only error code (see {@link HOST_ERROR_CODES}).
+ *
+ * @example
+ * ```ts
+ * import type { HostErrorCode } from '@prismtest/core';
+ *
+ * const code: HostErrorCode = 'assertion-failed';
+ * ```
+ */
+export type HostErrorCode = (typeof HOST_ERROR_CODES)[keyof typeof HOST_ERROR_CODES];
+
+/**
+ * Options for a {@link PrismAssertionError}.
+ *
+ * @example
+ * ```ts
+ * import type { PrismAssertionErrorOptions } from '@prismtest/core';
+ *
+ * const opts: PrismAssertionErrorOptions = {
+ *   message: 'expect(testId="total").toHaveText("Paid") failed after 5.0s.',
+ *   matcher: 'toHaveText',
+ *   negated: false,
+ *   expected: 'Paid',
+ *   actual: 'Pending',
+ * };
+ * ```
+ */
+export interface PrismAssertionErrorOptions {
+  readonly message: string;
+  /** Matcher name, for example `toHaveText`. */
+  readonly matcher: string;
+  /** `true` for `.not` matchers. */
+  readonly negated: boolean;
+  /** What the matcher wanted, in a form reporters can diff (string, number, RegExp source). */
+  readonly expected: unknown;
+  /** What it last observed; `undefined` when nothing could be observed. */
+  readonly actual: unknown;
+  readonly details?: Readonly<Record<string, unknown>>;
+  readonly cause?: unknown;
+}
+
+/**
+ * A failed retrying assertion: code `assertion-failed`
+ * ({@link HOST_ERROR_CODES}), never retryable. `expected` and `actual` let
+ * reporters show a diff. It is a {@link PrismError}, so `isPrismError`
+ * recognises it.
+ *
+ * @example
+ * ```ts
+ * import { PrismAssertionError } from '@prismtest/core';
+ *
+ * try {
+ *   await expect(session, by.testId('total')).toHaveText('Paid');
+ * } catch (err) {
+ *   if (err instanceof PrismAssertionError) console.log(err.expected, err.actual);
+ * }
+ * ```
+ */
+export class PrismAssertionError extends PrismError {
+  /** Matcher name, for example `toHaveText`. */
+  readonly matcher: string;
+  /** `true` for `.not` matchers. */
+  readonly negated: boolean;
+  /** What the matcher wanted. */
+  readonly expected: unknown;
+  /** What it last observed; `undefined` when nothing could be observed. */
+  readonly actual: unknown;
+
+  /**
+   * @param options - Message, matcher, expected and actual values.
+   *
+   * @example
+   * ```ts
+   * import { PrismAssertionError } from '@prismtest/core';
+   *
+   * const err = new PrismAssertionError({
+   *   message: 'Expected 3 elements, found 2.', matcher: 'toHaveCount', negated: false, expected: 3, actual: 2,
+   * });
+   * err.code; // 'assertion-failed'
+   * ```
+   */
+  constructor(options: PrismAssertionErrorOptions) {
+    super({
+      code: HOST_ERROR_CODES.ASSERTION_FAILED,
+      message: options.message,
+      retryable: false,
+      details: {
+        matcher: options.matcher,
+        negated: options.negated,
+        ...options.details,
+      },
+      ...(options.cause === undefined ? {} : { cause: options.cause }),
+    });
+    this.matcher = options.matcher;
+    this.negated = options.negated;
+    this.expected = options.expected;
+    this.actual = options.actual;
+  }
+}
+
+/**
  * Tells whether `value` is a {@link PrismError}, optionally with a given code.
  * Also recognises errors from another copy of `@prismtest/core` (for example
  * an ESM and a CommonJS copy in one process), where `instanceof` fails.
