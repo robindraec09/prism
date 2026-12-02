@@ -16,6 +16,7 @@ import {
   launchBrowserProcess,
   type BrowserProcess,
 } from './launcher.js';
+import { maskUrlsIn } from './mask.js';
 import { VIEWPORT_SOURCE } from './page-scripts.js';
 import { ChromiumSession } from './session.js';
 
@@ -197,6 +198,9 @@ async function launchChromium(
     );
     const page = { sessionId, signal };
     await Promise.all([
+      // Downloads are not handled yet (WEB-4): refuse them, so a test never writes into the
+      // user's Downloads folder. A navigation to a download still succeeds (protocol.md §6.3).
+      cdp.send('Browser.setDownloadBehavior', { behavior: 'deny' }, { signal }),
       cdp.send('Page.enable', {}, page),
       cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }, page),
       viewport === null
@@ -264,7 +268,7 @@ async function launchChromium(
     const cancelled = callerAborted();
     throw new PrismError({
       code: cancelled ? 'cancelled' : signal.aborted ? 'timeout' : 'app-not-running',
-      message: `The browser at ${discovery.path} started but its DevTools connection failed (${reason}).${browser.stderrTail() === '' ? '' : ` Browser output:\n${browser.stderrTail()}`}`,
+      message: `The browser at ${discovery.path} started but its DevTools connection failed (${reason}).${browser.stderrTail() === '' ? '' : ` Browser output:\n${maskUrlsIn(browser.stderrTail())}`}`,
       details: { executablePath: discovery.path },
       cause: err,
     });

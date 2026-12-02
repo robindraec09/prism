@@ -5,8 +5,8 @@ import { describe, expect, it } from 'vitest';
 
 import { CdpConnection } from './cdp/connection.js';
 import { BROWSER_QUERY_SOURCE } from './find.js';
-import { FIND_DONE_SOURCE, FIND_SOURCE } from './page-scripts.js';
-import { ChromiumSession, keyForChar } from './session.js';
+import { FIND_DONE_SOURCE, FIND_SOURCE, FOCUSED_ELEMENT_EXPRESSION } from './page-scripts.js';
+import { ChromiumSession, keyForChar, navigationOutcome } from './session.js';
 import { FakeCdpError, FakeTransport, type Handler } from './test-utils/fake-cdp.js';
 import { FakePage } from './test-utils/fake-page.js';
 import type { CdpAxNode, CdpCaptureSnapshot } from './tree.js';
@@ -50,6 +50,8 @@ function setup(
     obscured: false,
     obscuredBy: null,
     stable: true,
+    // Sent only for typing; a text field unless a test says otherwise.
+    textField: { readOnly: false },
     ...options.inspection,
   };
   const names = new Map<number, string | null>();
@@ -464,35 +466,207 @@ describe('ChromiumSession.type', () => {
     expect(transport.methods().filter((m) => m === 'Input.dispatchKeyEvent')).toHaveLength(2);
   });
 
-  it('refuses to type into something that is not editable', async () => {
-    const { session } = setup({
+  it('asks the inspection for the text field when typing, and only then', async () => {
+    const { session, transport } = setup();
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    const inspections = () =>
+      transport.sent
+        .filter(
+          (c) =>
+            c.method === 'Runtime.callFunctionOn' &&
+            String(c.params['functionDeclaration']).includes('elementFromPoint'),
+        )
+        .map((c) => (c.params['arguments'] as { value?: { typing?: boolean } }[])[1]?.value);
+    await session.type?.({ node: ref }, 'a');
+    expect(inspections().at(-1)?.typing).toBe(true);
+    await session.tap({ node: ref });
+    expect(inspections().at(-1)?.typing).toBe(false);
+  });
+
+  it('refuses a target that is not a text field before clicking (not-editable, final)', async () => {
+    // Off-screen too: not-editable comes before the §9.2 checks.
+    const { session, transport } = setup({ inspection: { textField: null, offScreen: true } });
+    const { pick } = await snapshotWith(session);
+    const { ref, node } = pick((n) => n.testId === 'save');
+    const err = await session
+      .type?.({ node: ref }, 'a', { checks: { onScreen: true, enabled: true } })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'not-interactable',
+      reason: 'not-editable',
+      retryable: false,
+      details: {
+        reason: 'not-editable',
+        found: { role: 'button', nativeType: 'button', name: node.name },
+      },
+    });
+    expect((err as PrismError).details).not.toHaveProperty('notEditable');
+    expect((err as Error).message).toContain(`button "${node.name ?? ''}"`);
+    expect(transport.methods()).not.toContain('Input.dispatchMouseEvent');
+    expect(transport.methods()).not.toContain('Input.dispatchKeyEvent');
+  });
+
+  it('reports a read-only target as disabled with readOnly, at its place in §9.2', async () => {
+    const { session, transport, setInspection } = setup({
+      inspection: { textField: { readOnly: true } },
+    });
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    // Without `enabled` in the checks: typing always needs an editable field.
+    const err = await session.type?.({ node: ref }, 'a').catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'not-interactable',
+      reason: 'disabled',
+      retryable: true,
+      details: { readOnly: true },
+    });
+    expect((err as Error).message).toContain('read-only');
+    expect(transport.methods()).not.toContain('Input.dispatchMouseEvent');
+    // off-screen comes first in the precedence list.
+    setInspection({ offScreen: true });
+    const offScreen = await session
+      .type?.({ node: ref }, 'a', { checks: { onScreen: true } })
+      .catch((e: unknown) => e);
+    expect(offScreen).toMatchObject({ reason: 'off-screen' });
+    // Disabled wins over read-only, and says disabled.
+    setInspection({ offScreen: false, disabled: true });
+    const disabled = await session.type?.({ node: ref }, 'a').catch((e: unknown) => e);
+    expect(disabled).toMatchObject({ reason: 'disabled', retryable: true });
+    expect((disabled as PrismError).details).not.toHaveProperty('readOnly');
+    expect((disabled as Error).message).toContain('is disabled');
+  });
+
+  it('names the focused element when it is not a text field (not-editable, final)', async () => {
+    const { session, transport } = setup({
       handlers: {
         'Runtime.callFunctionOn': () => ({
           result: {
             value: { status: 'not-editable', selected: false, what: 'input[type=checkbox]' },
           },
         }),
+        'Runtime.evaluate': (params) =>
+          params['expression'] === FOCUSED_ELEMENT_EXPRESSION
+            ? { result: { objectId: 'focused' } }
+            : { result: { objectId: 'doc' } },
+        'DOM.describeNode': () => ({
+          node: {
+            backendNodeId: 777,
+            localName: 'input',
+            attributes: ['type', 'checkbox', 'aria-label', 'Agree'],
+          },
+        }),
+        'Accessibility.getPartialAXTree': () => ({
+          nodes: [
+            {
+              nodeId: '9',
+              ignored: false,
+              backendDOMNodeId: 777,
+              role: { value: 'checkbox' },
+              name: { value: 'Agree' },
+            },
+          ],
+        }),
       },
     });
     const err = await session.type?.(undefined, 'a').catch((e: unknown) => e);
     expect(err).toMatchObject({
       code: 'not-interactable',
+      reason: 'not-editable',
       retryable: false,
-      details: { notEditable: 'input[type=checkbox]' },
+      details: { found: { role: 'checkbox', nativeType: 'input', name: 'Agree' } },
     });
-    expect((err as Error).message).toContain('input[type=checkbox]');
+    expect((err as PrismError).details).not.toHaveProperty('notEditable');
+    expect((err as Error).message).toContain('checkbox "Agree"');
+    expect(transport.methods()).not.toContain('Input.dispatchKeyEvent');
   });
 
-  it('reports a disabled or read-only field as retryable not-interactable (disabled)', async () => {
-    const { session } = setup({
+  it('falls back to the tag when the focused element cannot be read any more', async () => {
+    for (const [what, role, nativeType] of [
+      ['button', 'button', 'button'],
+      ['input[type=checkbox]', 'checkbox', 'input'],
+    ] as const) {
+      const { session } = setup({
+        handlers: {
+          'Runtime.callFunctionOn': () => ({
+            result: { value: { status: 'not-editable', selected: false, what } },
+          }),
+          'Runtime.evaluate': (params) =>
+            params['expression'] === FOCUSED_ELEMENT_EXPRESSION
+              ? { result: { type: 'object', subtype: 'null', value: null } }
+              : { result: { objectId: 'doc' } },
+        },
+      });
+      const err = await session.type?.(undefined, 'a').catch((e: unknown) => e);
+      expect(err).toMatchObject({
+        reason: 'not-editable',
+        retryable: false,
+        details: { found: { role, nativeType, name: null } },
+      });
+    }
+  });
+
+  it('reports a disabled or read-only focused field as retryable disabled', async () => {
+    const answer = (value: Record<string, unknown>) =>
+      setup({
+        handlers: { 'Runtime.callFunctionOn': () => ({ result: { value } }) },
+      }).session.type?.(undefined, 'a');
+    const readOnly = await answer({
+      status: 'disabled',
+      readOnly: true,
+      selected: false,
+      what: 'textarea',
+    }).catch((e: unknown) => e);
+    expect(readOnly).toMatchObject({
+      code: 'not-interactable',
+      reason: 'disabled',
+      retryable: true,
+      details: { readOnly: true },
+    });
+    expect((readOnly as Error).message).toContain('read-only');
+    const disabled = await answer({
+      status: 'disabled',
+      readOnly: false,
+      selected: false,
+      what: 'input',
+    }).catch((e: unknown) => e);
+    expect(disabled).toMatchObject({ reason: 'disabled', retryable: true });
+    expect((disabled as PrismError).details).not.toHaveProperty('readOnly');
+  });
+
+  it('answers retryable element-not-found with focused: null when nothing has focus', async () => {
+    const { session, transport } = setup({
       handlers: {
         'Runtime.callFunctionOn': () => ({
-          result: { value: { status: 'readonly', selected: false, what: 'input' } },
+          result: { value: { status: 'nothing-focused', selected: false, what: null } },
         }),
       },
     });
     const err = await session.type?.(undefined, 'a').catch((e: unknown) => e);
-    expect(err).toMatchObject({ code: 'not-interactable', reason: 'disabled', retryable: true });
+    expect(err).toMatchObject({
+      code: 'element-not-found',
+      retryable: true,
+      details: { focused: null },
+    });
+    expect((err as PrismError).details).not.toHaveProperty('locator');
+    expect(transport.methods()).not.toContain('Input.dispatchKeyEvent');
+  });
+
+  it('refuses focus in a cross-origin frame as unsupported', async () => {
+    const { session, transport } = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => ({
+          result: { value: { status: 'cross-origin-frame', selected: false, what: 'iframe' } },
+        }),
+      },
+    });
+    const err = await session.type?.(undefined, 'a').catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'unsupported',
+      retryable: false,
+      details: { feature: 'cross-origin-frame' },
+    });
+    expect(transport.methods()).not.toContain('Input.dispatchKeyEvent');
   });
 });
 
@@ -555,29 +729,76 @@ describe('ChromiumSession.navigate', () => {
     await expect(session.navigate?.('#top')).resolves.toBeUndefined();
   });
 
-  it('reports network errors as app-not-running with the browser’s reason', async () => {
+  it('reports network failures as navigation-failed (final) with the browser’s reason', async () => {
+    for (const errorText of [
+      'net::ERR_CONNECTION_REFUSED',
+      'net::ERR_NAME_NOT_RESOLVED',
+      'net::ERR_CERT_AUTHORITY_INVALID',
+    ]) {
+      const { session } = setup({
+        handlers: { 'Page.navigate': () => ({ frameId: 'F', loaderId: 'L1', errorText }) },
+      });
+      const err = await session.navigate?.('https://shop.test/').catch((e: unknown) => e);
+      expect(err).toMatchObject({
+        code: 'navigation-failed',
+        retryable: false,
+        details: { url: 'https://shop.test/', errorText },
+      });
+      expect((err as Error).message).toContain(errorText);
+      expect((err as Error).message).toContain('server is running');
+    }
+  });
+
+  it('masks userinfo and secret parameters in the message and details (§11 rule 9)', async () => {
     const { session } = setup({
       handlers: {
         'Page.navigate': () => ({ frameId: 'F', errorText: 'net::ERR_CONNECTION_REFUSED' }),
       },
     });
-    const err = await session.navigate?.('http://127.0.0.1:1/').catch((e: unknown) => e);
+    const err = await session
+      .navigate?.('https://ada:s3cret@shop.test/login?next=/cart&token=abc123#access_token=xyz')
+      .catch((e: unknown) => e);
     expect(err).toMatchObject({
-      code: 'app-not-running',
-      details: { errorText: 'net::ERR_CONNECTION_REFUSED' },
+      code: 'navigation-failed',
+      details: { url: 'https://***@shop.test/login?next=/cart&token=***#access_token=***' },
     });
-  });
+    const text = `${(err as Error).message} ${JSON.stringify((err as PrismError).details)}`;
+    expect(text).not.toMatch(/s3cret|abc123|xyz/);
+    expect((err as Error).message).toContain('https://***@shop.test/login?next=/cart&token=***');
 
-  it('reports bad URLs and unsupported schemes as invalid-request', async () => {
-    const scheme = setup({
+    const invalid = setup({
       handlers: {
-        'Page.navigate': () => ({ frameId: 'F', errorText: 'net::ERR_UNKNOWN_URL_SCHEME' }),
+        'Page.navigate': () => {
+          throw new FakeCdpError(-32000, 'Cannot navigate to invalid URL');
+        },
       },
     });
-    await expect(scheme.session.navigate?.('foo://x')).rejects.toMatchObject({
+    const bad = await invalid.session
+      .navigate?.('http://ada:pw@exa mple/?apiKey=k1')
+      .catch((e: unknown) => e);
+    expect(bad).toMatchObject({
       code: 'invalid-request',
-      details: { errorText: 'net::ERR_UNKNOWN_URL_SCHEME' },
+      details: { url: 'http://***@exa mple/?apiKey=***' },
     });
+    expect((bad as Error).message).not.toMatch(/pw@|k1/);
+  });
+
+  it('reports bad URLs, unsafe ports and unsupported schemes as invalid-request', async () => {
+    for (const [url, errorText] of [
+      ['foo://x', 'net::ERR_UNKNOWN_URL_SCHEME'],
+      ['http://127.0.0.1:1/', 'net::ERR_UNSAFE_PORT'],
+      ['mailto:ada@example.com', 'net::ERR_ABORTED'],
+      ['javascript:void(0)', 'net::ERR_ABORTED'],
+    ] as const) {
+      const { session } = setup({
+        handlers: { 'Page.navigate': () => ({ frameId: 'F', errorText }) },
+      });
+      await expect(session.navigate?.(url)).rejects.toMatchObject({
+        code: 'invalid-request',
+        retryable: false,
+        details: { url, errorText },
+      });
+    }
     const invalid = setup({
       handlers: {
         'Page.navigate': () => {
@@ -590,14 +811,121 @@ describe('ChromiumSession.navigate', () => {
     });
   });
 
-  it('times out with the caller’s budget', async () => {
+  it('succeeds at once for a download and for a 204/205 response (net::ERR_ABORTED)', async () => {
+    const download = setup({
+      handlers: {
+        'Page.navigate': () => ({
+          frameId: 'F',
+          loaderId: 'L1',
+          errorText: 'net::ERR_ABORTED',
+          isDownload: true,
+        }),
+      },
+    });
+    await expect(download.session.navigate?.('https://shop.test/report.csv')).resolves.toBe(
+      undefined,
+    );
+    for (const status of [204, 205]) {
+      const noContent = setup();
+      noContent.transport.handlers['Page.navigate'] = () => {
+        // The main document's response arrives before Page.navigate answers.
+        noContent.transport.emit(
+          'Network.responseReceived',
+          { type: 'Document', loaderId: 'L2', frameId: 'F', response: { status } },
+          'S1',
+        );
+        return { frameId: 'F', loaderId: 'L2', errorText: 'net::ERR_ABORTED', isDownload: false };
+      };
+      await expect(noContent.session.navigate?.('https://shop.test/ping')).resolves.toBe(undefined);
+      const methods = noContent.transport.methods();
+      expect(methods.indexOf('Network.enable')).toBeLessThan(methods.indexOf('Page.navigate'));
+      expect(methods.indexOf('Network.disable')).toBeGreaterThan(methods.indexOf('Page.navigate'));
+    }
+  });
+
+  it('treats an abort without a 204/205 or a download as navigation-failed', async () => {
+    const { session, transport } = setup();
+    transport.handlers['Page.navigate'] = () => {
+      // A response of another loader, and another session's, do not count.
+      transport.emit(
+        'Network.responseReceived',
+        { type: 'Document', loaderId: 'OTHER', response: { status: 204 } },
+        'S1',
+      );
+      transport.emit(
+        'Network.responseReceived',
+        { type: 'Document', loaderId: 'L3', response: { status: 204 } },
+        'S2',
+      );
+      return { frameId: 'F', loaderId: 'L3', errorText: 'net::ERR_ABORTED', isDownload: false };
+    };
+    await expect(session.navigate?.('https://shop.test/')).rejects.toMatchObject({
+      code: 'navigation-failed',
+      details: { errorText: 'net::ERR_ABORTED' },
+    });
+  });
+
+  it('waits for the page of an HTTP error status without a body, which is a success', async () => {
+    const { session, transport } = setup();
+    transport.handlers['Page.navigate'] = () => {
+      setTimeout(
+        () => transport.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'L4' }, 'S1'),
+        5,
+      );
+      return { frameId: 'F', loaderId: 'L4', errorText: 'net::ERR_HTTP_RESPONSE_CODE_FAILURE' };
+    };
+    await expect(session.navigate?.('https://shop.test/missing')).resolves.toBeUndefined();
+  });
+
+  it('times out with the caller’s budget, not retryable (the navigation may have happened)', async () => {
     const { session } = setup({
       handlers: { 'Page.navigate': () => ({ frameId: 'F', loaderId: 'L9' }) },
     });
     const err = await session
       .navigate?.('https://slow.test/', { timeoutMs: 20 })
       .catch((e: unknown) => e);
-    expect(err).toMatchObject({ code: 'timeout' });
+    expect(err).toMatchObject({ code: 'timeout', retryable: false });
+  });
+});
+
+describe('navigationOutcome', () => {
+  const none = new Map<string, number>();
+  it('maps Page.navigate answers to protocol outcomes (§6.3)', () => {
+    expect(navigationOutcome('https://a.test/', { loaderId: 'L' }, none)).toBe('loads');
+    expect(
+      navigationOutcome(
+        'https://a.test/',
+        { loaderId: 'L', errorText: 'net::ERR_HTTP_RESPONSE_CODE_FAILURE' },
+        none,
+      ),
+    ).toBe('loads');
+    expect(
+      navigationOutcome('https://a.test/', { errorText: 'net::ERR_CONNECTION_RESET' }, none),
+    ).toBe('navigation-failed');
+    expect(
+      navigationOutcome('https://a.test/', { errorText: 'net::ERR_BLOCKED_BY_CLIENT' }, none),
+    ).toBe('navigation-failed');
+    expect(navigationOutcome('http://a.test:1/', { errorText: 'net::ERR_UNSAFE_PORT' }, none)).toBe(
+      'invalid-request',
+    );
+    expect(
+      navigationOutcome(
+        'https://a.test/',
+        { loaderId: 'L', errorText: 'net::ERR_ABORTED' },
+        new Map([['L', 205]]),
+      ),
+    ).toBe('stays');
+    expect(
+      navigationOutcome(
+        'https://a.test/',
+        { loaderId: 'L', errorText: 'net::ERR_ABORTED' },
+        new Map([['L', 200]]),
+      ),
+    ).toBe('navigation-failed');
+    expect(navigationOutcome('FTP://a.test/', { errorText: 'net::ERR_ABORTED' }, none)).toBe(
+      'invalid-request',
+    );
+    expect(navigationOutcome('', { errorText: 'net::ERR_ABORTED' }, none)).toBe('invalid-request');
   });
 });
 

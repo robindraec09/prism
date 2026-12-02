@@ -9,7 +9,13 @@ import { existsSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { isPrismError, type DriverSession, type NodeRef, type UiNode } from '@prismtest/core';
+import {
+  isPrismError,
+  type DriverSession,
+  type NodeRef,
+  type PrismError,
+  type UiNode,
+} from '@prismtest/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { CdpConnection } from './cdp/connection.js';
@@ -69,6 +75,8 @@ const PAGE = `<!doctype html>
   <p id="out" data-testid="out">Not paid</p>
   <input type="checkbox" data-testid="agree" aria-label="Agree">
   <input data-testid="locked" readonly value="fixed" aria-label="Locked">
+  <input data-testid="name-off" disabled aria-label="Name off">
+  <div data-testid="note-ro" contenteditable="true" aria-readonly="true" aria-label="Note">fixed note</div>
   <input type="foo" data-testid="odd" aria-label="Odd">
   <ul id="list" data-testid="list"><li data-testid="row">Order 1</li></ul>
   <button data-testid="rename" onclick="document.querySelector('[data-testid=row]').textContent = 'Order 2'">Rename</button>
@@ -99,7 +107,39 @@ const PAGES: Record<string, string> = {
 <script>setInterval(() => { const b = document.querySelector('button'); b.dataset.n = String(+b.dataset.n + 1); }, 5);</script>`,
   '/redirect': REDIRECTING(250),
   '/landed': '<!doctype html><title>Landed</title><p data-testid="landed">Landed</p>',
+  // Both report the body's text as the document title, which is the tree root's name.
+  '/editable-body': `<!doctype html><title>Editable body</title><body contenteditable="true"><p>Note:</p>
+<script>document.addEventListener('input', () => { document.title = document.body.textContent; });</script></body>`,
+  '/design-mode': `<!doctype html><title>Design mode</title><body><p>Doc</p>
+<script>document.designMode = 'on'; document.addEventListener('input', () => { document.title = document.body.textContent; });</script></body>`,
+  // A same-origin frame: its input reports its value to the parent page.
+  '/frames': `<!doctype html><title>Frames</title>
+<p data-testid="mirror"></p>
+<button data-testid="focus-inner" onclick="document.querySelector('iframe').contentDocument.getElementById('inner').focus()">Focus inner</button>
+<button data-testid="focus-frame" onclick="const f = document.querySelector('iframe'); f.contentDocument.activeElement.blur(); f.contentWindow.focus()">Focus frame</button>
+<iframe srcdoc="<input id='inner' oninput='parent.document.querySelector(&quot;[data-testid=mirror]&quot;).textContent = this.value'>"></iframe>`,
 };
+
+/** Responses that are not a 200 HTML page (protocol.md §6.3, navigation-failed). */
+const SPECIAL: Record<string, { status: number; headers?: Record<string, string>; body?: string }> =
+  {
+    '/missing': {
+      status: 404,
+      headers: { 'content-type': 'text/html' },
+      body: '<!doctype html><title>Missing</title><p data-testid="missing">Not here</p>',
+    },
+    '/broken': { status: 500 },
+    '/no-content': { status: 204 },
+    '/reset-content': { status: 205 },
+    '/download': {
+      status: 200,
+      headers: {
+        'content-type': 'text/plain',
+        'content-disposition': 'attachment; filename="report.txt"',
+      },
+      body: 'report',
+    },
+  };
 
 describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', () => {
   let server: Server;
@@ -108,6 +148,23 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
 
   beforeAll(async () => {
     server = createServer((req, res) => {
+      const special = SPECIAL[req.url ?? '/'];
+      if (special !== undefined) {
+        res.writeHead(special.status, special.headers ?? {});
+        res.end(special.body ?? '');
+        return;
+      }
+      if (req.url?.startsWith('/xframe') === true) {
+        // The same server under another origin (localhost vs 127.0.0.1) serves the frame.
+        const port = (server.address() as AddressInfo).port;
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(
+          req.url === '/xframe/inner'
+            ? '<!doctype html><input id="far-inner" style="width:200px;height:40px">'
+            : `<!doctype html><title>Cross-origin frame</title><iframe style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" src="http://localhost:${port}/xframe/inner"></iframe>`,
+        );
+        return;
+      }
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(PAGES[req.url ?? '/'] ?? PAGE);
     });
@@ -308,20 +365,137 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     await fresh();
     const agree = await ref('agree');
     const checkbox = await session.type?.({ node: agree.ref }, 'x').catch((e: unknown) => e);
-    expect(checkbox).toMatchObject({ code: 'not-interactable', retryable: false });
-    expect((checkbox as Error).message).toContain('input[type=checkbox]');
+    expect(checkbox).toMatchObject({
+      code: 'not-interactable',
+      reason: 'not-editable',
+      retryable: false,
+      details: { found: { role: 'checkbox', nativeType: 'input', name: 'Agree' } },
+    });
+    expect((checkbox as PrismError).details).not.toHaveProperty('notEditable');
+    expect((checkbox as Error).message).toContain('checkbox "Agree"');
+    // Refused before the click: the checkbox was not toggled.
+    expect((await ref('agree')).node.checked).toBe(false);
     const locked = await ref('locked');
     const readonly = await session.type?.({ node: locked.ref }, 'x').catch((e: unknown) => e);
     expect(readonly).toMatchObject({
       code: 'not-interactable',
       reason: 'disabled',
       retryable: true,
+      details: { readOnly: true },
     });
+    expect((readonly as Error).message).toContain('read-only');
     expect((await ref('locked')).node.value).toBe('fixed');
+    // A disabled field is `disabled` without readOnly.
+    const off = await ref('name-off');
+    const disabled = await session.type?.({ node: off.ref }, 'x').catch((e: unknown) => e);
+    expect(disabled).toMatchObject({
+      code: 'not-interactable',
+      reason: 'disabled',
+      retryable: true,
+    });
+    expect((disabled as PrismError).details).not.toHaveProperty('readOnly');
+    // An aria-readonly contenteditable is read-only too.
+    const note = await ref('note-ro');
+    const ariaReadOnly = await session.type?.({ node: note.ref }, 'x').catch((e: unknown) => e);
+    expect(ariaReadOnly).toMatchObject({ reason: 'disabled', details: { readOnly: true } });
     // An unknown type behaves as a text field in browsers, and so here.
     const odd = await ref('odd');
     await session.type?.({ node: odd.ref }, 'ok');
     expect((await ref('odd')).node.value).toBe('ok');
+  });
+
+  it('types without a target into the focused field only (§7.4)', async () => {
+    await fresh();
+    // Nothing focused yet: retryable element-not-found with details.focused null.
+    const nothing = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    expect(nothing).toMatchObject({
+      code: 'element-not-found',
+      retryable: true,
+      details: { focused: null },
+    });
+    // A focused checkbox is not a text field: final not-editable naming it.
+    await session.tap({ locator: { kind: 'testId', value: 'agree' } });
+    const checkbox = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    expect(checkbox).toMatchObject({
+      code: 'not-interactable',
+      reason: 'not-editable',
+      retryable: false,
+      details: { found: { role: 'checkbox', nativeType: 'input', name: 'Agree' } },
+    });
+  });
+
+  it('types into a contenteditable body and into designMode documents', async () => {
+    await session.navigate?.(`${url}editable-body`);
+    await session.type?.(undefined, ' done');
+    expect((await session.tree()).root.name).toContain('Note: done');
+
+    await session.navigate?.(`${url}design-mode`);
+    await session.type?.(undefined, ' edited');
+    expect((await session.tree()).root.name).toContain('Doc edited');
+  });
+
+  it('follows focus into same-origin frames and refuses cross-origin ones honestly', async () => {
+    await session.navigate?.(`${url}frames`);
+    await session.tap({ locator: { kind: 'testId', value: 'focus-inner' } });
+    await session.type?.(undefined, 'in frame');
+    expect(await textOf('mirror')).toBe('in frame');
+    // Focus in the frame's document, but on its body: nothing focused.
+    await session.tap({ locator: { kind: 'testId', value: 'focus-frame' } });
+    const nothing = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    expect(nothing).toMatchObject({ code: 'element-not-found', details: { focused: null } });
+
+    // A cross-origin frame cannot be read from the page; the driver says so.
+    await session.navigate?.(`${url}xframe`);
+    await session.tap({ point: { x: 100, y: 20 } });
+    const cross = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    expect(cross).toMatchObject({
+      code: 'unsupported',
+      retryable: false,
+      details: { feature: 'cross-origin-frame' },
+    });
+  });
+
+  it('applies filter and nth to css and xpath finds (§3.2)', async () => {
+    await fresh();
+    const visible = { visible: true } as const;
+    // Elements with a test ID, in document order: the overlay is hidden, "far" is off-screen.
+    const xpathLast = await session.find?.({
+      kind: 'xpath',
+      expr: '//*[@data-testid]',
+      filter: visible,
+      nth: -1,
+    });
+    expect(xpathLast?.matches.map((m) => m.node.testId)).toEqual(['far']);
+    const xpathOnScreen = await session.find?.({
+      kind: 'xpath',
+      expr: '//*[@data-testid]',
+      filter: { visible: true, onScreen: true },
+      nth: -1,
+    });
+    expect(xpathOnScreen?.matches.map((m) => m.node.testId)).toEqual(['remove']);
+    const xpathEnabled = await session.find?.({
+      kind: 'xpath',
+      expr: '//button',
+      filter: { enabled: true },
+      nth: 1,
+    });
+    expect(xpathEnabled?.matches.map((m) => m.node.testId)).toEqual(['cover']);
+    const cssOnScreen = await session.find?.({
+      kind: 'css',
+      selector: 'button',
+      filter: { onScreen: true },
+      nth: -1,
+    });
+    expect(cssOnScreen?.matches.map((m) => m.node.testId)).toEqual(['remove']);
+    const cssDisabled = await session.find?.({
+      kind: 'css',
+      selector: 'button, input',
+      filter: { enabled: false },
+      nth: 0,
+    });
+    expect(cssDisabled?.matches.map((m) => m.node.testId)).toEqual(['off']);
+    const none = await session.find?.({ kind: 'css', selector: 'button', nth: 99 });
+    expect(none?.matches).toEqual([]);
   });
 
   it('finds below a scope with css, xpath and testId', async () => {
@@ -360,7 +534,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     expect(err).toMatchObject({ code: 'stale-node', retryable: true });
   });
 
-  it('reports an unreachable server as app-not-running and a bad scheme as invalid-request', async () => {
+  it('reports an unreachable server as navigation-failed and a bad URL as invalid-request', async () => {
     // A port that was free a moment ago: connection refused (port 1 would be an unsafe port).
     const probe = createServer();
     await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
@@ -369,15 +543,62 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     const refused = await session
       .navigate?.(`http://127.0.0.1:${freePort}/`)
       .catch((e: unknown) => e);
-    expect(refused).toMatchObject({ code: 'app-not-running' });
-    expect((refused as { details: { errorText: string } }).details.errorText).toMatch(/^net::ERR_/);
+    expect(refused).toMatchObject({
+      code: 'navigation-failed',
+      retryable: false,
+      details: {
+        url: `http://127.0.0.1:${freePort}/`,
+        errorText: 'net::ERR_CONNECTION_REFUSED',
+      },
+    });
+    expect((refused as Error).message).toContain('server is running');
+    // DNS failure (.invalid never resolves).
+    const dns = await session.navigate?.('http://prism-test.invalid/').catch((e: unknown) => e);
+    expect(dns).toMatchObject({
+      code: 'navigation-failed',
+      retryable: false,
+      details: { url: 'http://prism-test.invalid/', errorText: 'net::ERR_NAME_NOT_RESOLVED' },
+    });
+    // Secrets in the URL never reach the message or details (§11 rule 9).
+    const secret = await session
+      .navigate?.(`http://ada:s3cret@127.0.0.1:${freePort}/login?next=/cart&token=abc123`)
+      .catch((e: unknown) => e);
+    expect(secret).toMatchObject({
+      code: 'navigation-failed',
+      details: { url: `http://***@127.0.0.1:${freePort}/login?next=/cart&token=***` },
+    });
+    expect(JSON.stringify((secret as PrismError).details)).not.toMatch(/s3cret|abc123/);
+    expect((secret as Error).message).not.toMatch(/s3cret|abc123/);
+
     const invalid = await session.navigate?.('http://exa mple:abc/').catch((e: unknown) => e);
-    expect(invalid).toMatchObject({ code: 'invalid-request' });
-    const unsafe = await session.navigate?.('http://127.0.0.1:1/').catch((e: unknown) => e);
+    expect(invalid).toMatchObject({ code: 'invalid-request', retryable: false });
+    const unsafe = await session
+      .navigate?.('http://ada:pw@127.0.0.1:1/?key=k1')
+      .catch((e: unknown) => e);
     expect(unsafe).toMatchObject({
       code: 'invalid-request',
-      details: { errorText: 'net::ERR_UNSAFE_PORT' },
+      details: { url: 'http://***@127.0.0.1:1/?key=***', errorText: 'net::ERR_UNSAFE_PORT' },
     });
+    expect((unsafe as Error).message).not.toMatch(/pw@|k1/);
+    // Schemes the browser hands to the system are not network failures.
+    for (const other of ['foo://bar', 'mailto:ada@example.com', 'javascript:void(0)']) {
+      const scheme = await session.navigate?.(other).catch((e: unknown) => e);
+      expect(scheme).toMatchObject({ code: 'invalid-request' });
+    }
+  });
+
+  it('treats HTTP error statuses, downloads and 204/205 responses as successful navigations', async () => {
+    await session.navigate?.(`${url}missing`);
+    expect((await session.find?.({ kind: 'testId', value: 'missing' }))?.total).toBe(1);
+    // A 500 without a body shows the browser's own page; the navigation still succeeded.
+    await expect(session.navigate?.(`${url}broken`)).resolves.toBeUndefined();
+
+    await fresh();
+    for (const path of ['download', 'no-content', 'reset-content']) {
+      await expect(session.navigate?.(`${url}${path}`)).resolves.toBeUndefined();
+      // The page stayed in place.
+      expect((await session.find?.({ kind: 'testId', value: 'pay' }))?.total).toBe(1);
+    }
   });
 
   it('does not leave the DOM agent streaming events after find and tap', async () => {
