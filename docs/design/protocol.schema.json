@@ -84,6 +84,7 @@
       ]
     },
     "KnownErrorCode": {
+      "description": "Error codes defined in 1.0 (protocol.md 6.3). navigation-failed (revision 5) comes only from navigate in a web:* context: network or load failure, details.url (masked, protocol.md 11 rule 9) and details.errorText, not retryable. element-not-found with details.focused null: action.type without a target while nothing has focus (retryable).",
       "enum": [
         "invalid-request",
         "unknown-command",
@@ -100,6 +101,7 @@
         "stale-snapshot",
         "not-interactable",
         "context-not-found",
+        "navigation-failed",
         "timeout",
         "app-not-running",
         "app-crashed",
@@ -108,6 +110,7 @@
       ]
     },
     "KnownNotInteractableReason": {
+      "description": "Values of details.reason for not-interactable (protocol.md 6.3, 9.2). Not retryable: outside-within, not-editable (revision 5: action.type on a resolved target or focused element that is not a text field), keyboard-unavailable. A read-only text field is disabled with details.readOnly true.",
       "enum": [
         "not-visible",
         "off-screen",
@@ -118,6 +121,7 @@
         "keyboard-covering",
         "keyboard-unavailable",
         "outside-within",
+        "not-editable",
         "system-alert"
       ]
     },

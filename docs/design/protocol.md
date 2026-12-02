@@ -2,11 +2,12 @@
 
 | | |
 | --- | --- |
-| Task | P0-02, P0-02a |
+| Task | P0-02, P0-02a, P0-02b |
 | Requirements | CORE-2, CORE-3, CORE-4, CORE-5, CORE-9, AND-2, IOS-1, IOS-4, HYB-1, HYB-2, HEAL-1, VIS-1..3, PERF-9 |
 | Protocol version | **1.0.0** (draft: changes before human approval do not bump the version). Changes are logged in §15 |
-| Status | Proposed, revision 4 (P0-02a follow-ups, §15), pending human merge. Revision 3 was accepted: reviewer approved; open questions answered by the maintainer on 2026-11-27 (§14) |
+| Status | Proposed, revision 5 (P0-02b: decisions the maintainer approved on 2026-11-30, §15), pending human merge. Revision 4 (P0-02a) was merged; revision 3 was accepted: reviewer approved; open questions answered by the maintainer on 2026-11-27 (§14) |
 | Machine-readable schema | [`protocol.schema.json`](./protocol.schema.json) (JSON Schema 2020-12) |
+| Conformance fixtures | [`protocol-fixtures/`](./protocol-fixtures/README.md) (locator matching, §3.3) |
 | Consumers | `@prismtest/core`, `web`, `android`, `android-agent`, `ios`, `ios-runner`, `heal`, `visual`, `perf` |
 
 The key words MUST, SHOULD and MAY are used as in RFC 2119. "Host" means the Node.js driver; "agent" means the on-device Android APK or the iOS XCTest runner.
@@ -257,10 +258,10 @@ Keys are camelCase. Consumers MUST NOT require any `raw` key; `raw` is for debug
 | `kind` | Fields | Matches |
 | --- | --- | --- |
 | `role` | `role`, optional `name` (TextMatch) | `role` equal, and `name` matches if given |
-| `text` | TextMatch fields | Nodes whose `text` matches; if none match, nodes whose `name` matches. Innermost rule applies (§3.3) |
-| `label` | TextMatch fields | `name` matches (`by.label`). Innermost rule applies |
-| `testId` | `value` | `testId` equal; on Android also equal to the part after `:id/` |
-| `css` | `selector` | Web contexts only, evaluated by the browser |
+| `text` | TextMatch fields | Nodes whose `text` matches; if none in the leaf's pool match, nodes whose `name` matches (§3.3.2). Innermost rule applies (§3.3.1) |
+| `label` | TextMatch fields | `name` matches (`by.label`). Innermost rule applies (§3.3.1) |
+| `testId` | `value` | `testId` equal; on Android, in the `native` context only, also equal to the part after `:id/` (web `data-testid` values have no package prefix) |
+| `css` | `selector` | Web contexts only, evaluated by the browser. Every driver that exposes a `web:*` context MUST resolve it there (§3.2) |
 | `xpath` | `expr` | Web: by the browser on the DOM. Native: host-side on the XML projection (§3.5) |
 | `native` | `engine` (`uiautomator`, `nspredicate`, `classchain`), `query` | Agent-side only |
 | `and` / `or` | `of: Locator[]` | Nodes matched by all / any |
@@ -275,14 +276,14 @@ Every locator MAY carry `filter: { visible?, enabled?, onScreen? }`, `nth` (0-ba
 
 | Locator | Phase 0 | Phase 1+ | Notes |
 | --- | --- | --- | --- |
-| `role`, `text`, `testId`, `label`, `and`, `or`, `within` | Host, on a snapshot | Agent (`element.find`) when it advertises `find.agent`; host otherwise | One canonical implementation in `core` (P0-04); agents MUST give identical results, checked by shared conformance fixtures |
+| `role`, `text`, `testId`, `label`, `and`, `or`, `within` | Host, on a snapshot | Agent (`element.find`) when it advertises `find.agent`; host otherwise | One canonical implementation in `core` (P0-04, `findInSnapshot`); agents MUST give identical results, checked by the shared conformance fixtures in [`protocol-fixtures/`](./protocol-fixtures/README.md) |
 | `text`/`label` with `regex` | Host | Agent only with `find.regex` and a pattern in the portable subset (§3.4); otherwise host | |
 | `xpath` (native) | Host | Host | Avoids three XPath engines with different quirks |
-| `xpath`, `css` (web) | Browser | Browser | Shadow DOM piercing is the web driver's job |
+| `xpath`, `css` (web) | Browser | Browser | **Every driver that exposes a `web:*` context MUST implement `find` for a `css` or `xpath` locator, with its `filter` and `nth`, in each such context**: web drivers for browser pages and their frames, and Android and iOS host drivers, through their web backend (§4.5), for the web contexts of hybrid apps (HYB-1), because the host cannot evaluate them on a snapshot and has no fallback (`driver-interface.md` §4). A locator that combines them with other kinds (`within(css, role)`) is sent to the driver whole; the driver MAY answer `unsupported`, and the call then fails with `unsupported`. Shadow DOM piercing is the web driver's job |
 | `native` | — | Agent only | `uiautomator` = `UiSelector`/`By` syntax; `nspredicate`, `classchain` = XCTest query syntax |
 | `platform` | Host | Host | Picks a branch, then resolves that branch as above |
 
-**Agent fast paths.** `element.find` MAY narrow candidates with native queries before applying canonical matching, so a full serialised snapshot is not needed: Android `findAccessibilityNodeInfosByViewId` (testId), `findAccessibilityNodeInfosByText` (text/label); iOS `descendants(matching: .any).matching(identifier:)` (testId) and `NSPredicate` `label CONTAINS[c]` (text). A fast path is only a pre-filter. The agent MUST apply §3.3 to the candidates, and to their subtrees for the innermost rule.
+**Agent fast paths.** `element.find` MAY narrow candidates with native queries before applying canonical matching, so a full serialised snapshot is not needed: Android `findAccessibilityNodeInfosByViewId` (testId), `findAccessibilityNodeInfosByText` (text/label); iOS `descendants(matching: .any).matching(identifier:)` (testId) and `NSPredicate` `label CONTAINS[c]` (text). A fast path is only a pre-filter. The agent MUST apply §3.3 to the candidates, and to their subtrees for the innermost rule. A `text` leaf may fall back to `name` only once the agent knows that no node in the leaf's pool (§3.3.2) has a matching `text`; a pre-filter that can miss `text` matches cannot establish that, so the agent checks the pool in full first.
 
 Fast paths are **not** supersets of canonical matches:
 
@@ -295,17 +296,61 @@ So: **if a fast path yields no match after canonical filtering, the agent MUST r
 
 **Fallback.** If an agent answers `element.find` with `unsupported`, the host calls `tree.get` and matches locally.
 
-**Override selection (CORE-3).** The host picks the branch by the context being searched: a `web:*` context uses `web`; `native` uses `android` or `ios` by device platform; if that key is absent, `default`; if neither exists, `unsupported` names the missing key. With automatic context switching in hybrid apps (HYB-2), the host searches `native` first, then each web context, unless the locator is web-only (`css`) or native-only (`native`).
+**Override selection (CORE-3).** The host picks the branch by the context being searched: a `web:*` context uses `web`; `native` uses `android` or `ios` by device platform; if that key is absent, `default`; if neither exists, `unsupported` names the missing key. `nth`, `filter` and `includeWebContent` set on the `platform` node itself apply to the chosen branch's result: the host sends the branch wrapped in a one-operand `and` that carries them, so agents never see a `platform` node. The wrapper is transparent to the innermost rule: it carries the branch's `or` provenance (§3.3.1 rule 5), so the options change nothing but what they say. With automatic context switching in hybrid apps (HYB-2), the host searches `native` first, then each web context, unless the locator is web-only (`css`) or native-only (`native`).
 
 ### 3.3 Matching order
 
-For one context, in this order:
+For one context, each locator is evaluated in this order:
 
-1. **Candidates:** every node in pre-order (document order), skipping `webContent` nodes unless `includeWebContent`.
-2. **Match** by `kind`.
+1. **Candidates:** every node of the searched context in pre-order (document order). A search with no explicit context covers the snapshot root's kind: `native`, or every `web:*` context (the page and all its frames). `webContent` nodes are skipped where a leaf is evaluated, unless `includeWebContent` is in effect for that leaf: set on the leaf itself or on any locator that contains it (an `and`, an `or`, or a `within`, whose flag reaches the leaves of both its `scope` and its `target`). An operand's own flag is never lost under a combinator, and the flag of a `scope` applies to the scope only.
+2. **Match** by `kind`. For `text`, the `name` fallback is decided here, before `filter`, over the leaf's pool (§3.3.2). So a `text` match that `filter` later drops still blocks the fallback.
 3. **Filter:** drop matches failing `filter`.
-4. **Innermost** (`text` and `label` only): drop any match that has a matching descendant. So `by.text('Sign in')` returns the `StaticText` inside an iOS button, not both. Actions retarget it to the button (§9.2), so on both platforms checks run against the element that actually receives the tap.
-5. **`nth`** picks one match from what is left; out of range means `element-not-found`.
+4. **Innermost:** applied once, by the owner of the subtree (§3.3.1). So `by.text('Sign in')` returns the `StaticText` inside an iOS button, not both. Actions retarget it to the button (§9.2), so on both platforms checks run against the element that actually receives the tap.
+5. **`nth`** picks one match from what is left.
+
+**No match.** When nothing is left, or `nth` is out of range, the result is "no match":
+
+- On the wire, `element.find` answers `element-not-found` (§6.3), and a `{ locator }` target fails the action the same way.
+- The host's matching API (`findInSnapshot` and `findElements` in `@prismtest/core`) returns an empty result (`total: 0`, no matches) and does not throw. `findElements` maps a driver's `element-not-found` to the same empty result, so both resolution paths (§3.2) return one shape. Auto-wait (§9.3) turns "nothing yet" into `element-not-found`, with `details.nearest`, when its timeout expires.
+
+`searched` in the `element.find` result counts the candidates of step 1. It includes `webContent` nodes only when some locator in the tree sets `includeWebContent`.
+
+#### 3.3.1 The innermost rule and combinators
+
+A locator **holds a text leaf** when it is `text` or `label`, an `and` or `or` with an operand that holds one, or a `within` whose `target` holds one. A `within` scope does not count: it only delimits a region.
+
+1. A locator that holds a text leaf tells its operands (and a `within` target) to defer the innermost step. A `within` scope is evaluated as an independent locator: it is not told to defer, it is not restricted (§3.3.2), and it inherits only `includeWebContent`.
+2. The **owner** applies the innermost step: a locator that holds a text leaf and either was not told to defer or has its own `nth`. So the owner is the outermost locator in a chain of `and`, `or` and `within`-target links without `nth`, and a locator with `nth` always owns its own subtree, because `nth` counts after the innermost step.
+3. The owner drops each of its matches that has a descendant among **its own** matches. This happens after its `filter` and before its `nth`.
+4. **Exception for `or`.** An `or` records, for each of its matches, whether it is **text-derived** (it came from an operand that holds a text leaf) or **other** (it came from an operand that holds none); a node matched by both kinds of operand is both. When the owner's result carries this provenance, a match that is other always survives, and a match that is only text-derived is dropped when it has a text-derived descendant among the owner's matches. An `and` with two or more operands carries no provenance and follows rule 3.
+5. **Provenance passes through** (pending maintainer confirmation, §15): a one-operand `and` (the host's wrapper for options on a `platform` node, §3.2) and a `within` carry the provenance of their operand or `target`, and an `or` operand that carries provenance contributes it match by match instead of counting as text-holding as a whole. So wrapping a locator in a one-operand `and` or a `within` never changes which of its matches survive, and a nested `or` gives the same result as the flat one: `or(A, or(B, C))` equals `or(A, B, C)`.
+
+On the iOS snapshot of §12.3 (button `n3` "Sign in" with its `StaticText` `n4`):
+
+| Locator | Matches | Why |
+| --- | --- | --- |
+| `text 'Sign in'` | `n4` | The leaf owns itself; `n3` has the descendant `n4` among the matches |
+| `and(role button, text 'Sign in')` | `n3` | The `and` owns the step; its own matches are only `n3` |
+| `and(role button, or(text 'Sign in', text 'Anmelden'))` | `n3` | Nested combinators defer to the outer `and` |
+| `and(role button, within(role application, text 'Sign in'))` | `n3` | A `within` target defers too |
+| `or(text 'Sign in', testId 'signInButton')` | `n3`, `n4` | `n3` comes from the `testId` operand, which holds no text leaf (rule 4) |
+| `or(text 'Sign in', label 'Sign in')` | `n4` | Both operands hold text leaves, so `n3` is dropped for its descendant `n4` |
+| `and(role button, text('Sign in', { nth: 0 }))` | none | The `text` operand owns its subtree because of `nth`: its only match is `n4`, which is not a button |
+| `and(or(text 'Sign in', testId 'signInButton'))` (one operand, as for `by.platform(…, { filter })`) | `n3`, `n4` | The one-operand `and` carries the `or`'s provenance (rule 5) |
+| `within(role application, or(text 'Sign in', testId 'signInButton'))` | `n3`, `n4` | `within` carries its target's provenance (rule 5) |
+| `or(label 'Sign in', or(text 'Sign in', testId 'signInButton'))` | `n3`, `n4` | Same as the flat `or(label, text, testId)`: `n3` is other through the nested `testId` (rule 5) |
+
+#### 3.3.2 Where the `text` → `name` fallback is decided
+
+A `text` leaf matches nodes whose `text` matches; only if **none of the nodes in its pool** match does it match nodes whose `name` matches. The pool is the set of nodes the leaf may match:
+
+- At the top level: the candidates of step 1 (under `element.find { scope }`, the scope node's descendants; a `scope` delimits a region and is never restricted further).
+- Under `within`: the descendants of any `scope` match. So `within(role dialog, text 'OK')` does not fail because some other node outside the dialog has the text "OK".
+- Under `and`: operands that hold a text leaf and have no `nth` are evaluated last, and every leaf inside them considers only the nodes in the **intersection of the other operands' matches**. So `and(role button, text 'Save')` finds an Android `ImageButton` named "Save" even when a heading's text says "Unsaved changes". If every operand holds a text leaf (`and(text 'Pay', text 'now')`), there is nothing to restrict to, and each fallback is decided over the full pool the `and` sees. Text operands do not restrict each other.
+- Under `or`: each operand uses the pool the `or` sees.
+- A locator with its own `nth` ignores any restriction from an enclosing `and`, because `nth` counts its own matches.
+
+The result never depends on operand order. The restriction only changes where the fallback is decided: the `and` intersects all operands' matches anyway.
 
 ### 3.4 Text normalisation, case folding and regex
 
@@ -480,12 +525,13 @@ HTTP status is `200` for every protocol-level response, including errors. Non-20
 | `session-active` | `session.start` while another session is active | false | Stop it, or send `replace: true` |
 | `busy` | The executor is still running another command (`details.runningId`, `runningCmd`, `runningForMs`) | true | Poll `/v1/health` until `running` is null (no fixed backoff), then retry; give up at the command's timeout |
 | `cancelled` | Stopped by `session.stop` | false | Expected during teardown |
-| `element-not-found` | Locator matched nothing | true | Auto-wait retries until the action timeout, then fails with `details.nearest` |
+| `element-not-found` | Locator matched nothing; or `action.type` without a target found no focused element (`details.focused: null`, §7.4) | true | Auto-wait retries until the action timeout, then fails with `details.nearest` (for a locator) or says that nothing took focus (for `details.focused: null`). Consumers of `element-not-found` that look for a locator or candidates (auto-wait's `nearest` suggestions, HEAL-2 healing) MUST check `details.focused === null` first: that error has no locator to heal and no candidates to rank |
 | `ambiguous` | An action's locator matched more than one node | false | Strictness error; fail listing the matches |
 | `stale-node` | The node no longer exists, or its fingerprint changed (§7.2) | true | Re-resolve the locator, then retry |
 | `stale-snapshot` | Snapshot evicted from the agent cache, or from another `instanceId` | true | Take a new snapshot / re-find |
-| `not-interactable` | Found but failed an actionability check. `details.reason` (precedence in §9.2): `off-screen`, `not-visible`, `zero-size`, `disabled`, `keyboard-covering`, `system-alert`, `obscured`, `unstable`, `outside-within`, `keyboard-unavailable` | true, except `outside-within` and `keyboard-unavailable` (false) | Auto-wait retries; `off-screen` → `element.scrollIntoView` first (§9.3) |
+| `not-interactable` | Found but failed an actionability check. `details.reason` (precedence in §9.2): `off-screen`, `not-visible`, `zero-size`, `disabled`, `keyboard-covering`, `system-alert`, `obscured`, `unstable`, `outside-within`, `not-editable`, `keyboard-unavailable`. `not-editable`: `action.type` resolved its target, or found a focused element, and that node is not a text field (§7.4) | true, except `outside-within`, `not-editable` and `keyboard-unavailable` (false) | Auto-wait retries; `off-screen` → `element.scrollIntoView` first (§9.3) |
 | `context-not-found` | Web context missing or gone | true | WebViews appear late; retry until timeout |
+| `navigation-failed` | A navigation could not load the page: a network failure (DNS, refused or reset connection, TLS, no network) or a load failure the browser reports (aborted, blocked). Raised by `navigate` in any `web:*` context (standalone browsers and hybrid web contexts); no agent command produces it in 1.0. `details.url` (the requested URL, masked by §11 rule 9, as is the message) and `details.errorText` (the browser's error string, for example `net::ERR_CONNECTION_REFUSED`). **Not failures, so `navigate` succeeds:** an HTTP error status (404, 500), because the page loaded; a response that leaves the page in place, that is a download (Content-Disposition attachment or a type the browser does not render) or a 204/205 status, which Chromium reports as `net::ERR_ABORTED` and which the driver tells apart from a real abort by the response it saw. A malformed URL or unsupported scheme is `invalid-request`; a load that exceeds the call's budget is `timeout` | false | Fail at once with the URL and the browser's error. Auto-wait waits for UI state, not for servers: waiting for a server to come up belongs in the runner's configuration (a readiness check before the tests start). The message suggests checking that the server is running and the base URL |
 | `timeout` | The command exceeded `timeoutMs` | per command: `true` for commands that do not change state (`tree.get`, `element.find`, `element.hitTest`, `screen.screenshot`, `device.info`, `alert.get`, `keyboard.state`, `idle.wait`); `false` for everything else (`action.*`, `app.*`, `alert.accept`, …), because the effect may already have happened | Retry at most once, and only when `retryable` is true |
 | `app-not-running` | Target app not in the foreground or not launched | false | Fail; suggest `app.launch` |
 | `app-crashed` | App process died during the command | false | Fail the test; attach the crash log from `details` |
@@ -595,6 +641,27 @@ IDs with a different `instanceId` prefix, or from evicted snapshots, give `stale
 | Android | If every character is in the virtual `KeyCharacterMap`: injected key events (`method: keys`). Otherwise: read the current value and `ACTION_SET_TEXT(current + text)` (`method: setText`). For `password` targets the current value cannot be read, so non-key-mappable text gives `unsupported` (message: use `mode: "replace"`) | `ACTION_SET_TEXT(text)` (`method: setText`) |
 | iOS | `typeText` (`method: typeText`) on the focused element | Tap to focus (cursor at the end), type the delete key N times where N is the value's length (for secure fields: the number of bullet characters XCTest reports, read internally and never sent), check the value is empty (or the placeholder), then `typeText`. "Select all" through the edit menu is not used: it is slow and locale-dependent |
 
+**Editable targets.** `action.type` needs a **text field**:
+
+| Platform | Text field | Read-only text field |
+| --- | --- | --- |
+| Android | `isEditable()` (`raw.editable`) **or** `className` is `android.widget.EditText` or a subclass the agent recognises (`AppCompatEditText`, `TextInputEditText`, `AutoCompleteTextView`, `MultiAutoCompleteTextView`, `SearchView$SearchAutoComplete`, or any class name ending in `EditText`) | An `EditText` class whose node is not `isEditable()` |
+| iOS | `XCUIElementType` `TextField`, `SecureTextField`, `TextView` or `SearchField` | XCTest exposes no read-only flag; P0-10 checks what `typeText` reports for a non-editable `TextView` |
+| Web | `input` of a text type (`text`, `search`, `email`, `url`, `tel`, `password`, `number`, date and time types), `textarea`, or a `contenteditable` element | `readonly` attribute or `aria-readonly="true"` |
+
+The checks run after re-resolution and retargeting (§9.2), in this order:
+
+1. **Not a text field:** `not-interactable` with reason `not-editable`, `retryable: false`, naming the node in `details.found` (`role`, `nativeType`, `name`). Waiting cannot turn a checkbox into a text field.
+2. **Disabled or read-only text field:** `not-interactable` with reason `disabled` (retryable, because it may become editable); a read-only field adds `details.readOnly: true`, so the final message can say "read-only" instead of "disabled".
+
+Without a target, the agent types into the focused element. If that element is not a text field, rule 1 applies. If **nothing has focus yet**, the answer is `element-not-found` with `details.focused: null`, which is retryable. How "nothing has focus" is decided:
+
+- **Android:** no input-focused node (`findFocus(FOCUS_INPUT)` returns `null`).
+- **iOS:** only an agent that advertises `state.focused` checks focus before typing (no element with keyboard focus means nothing focused). An agent without `state.focused` cannot tell (§2.5), so it skips the check, calls `typeText` directly, and maps XCTest's failure "neither element nor any descendant has keyboard focus" to `element-not-found` with `details.focused: null`. For the same reason it cannot report `not-editable` for an untargeted `type`. Without that rule, every untargeted `type` on such an agent would wait out the auto-wait timeout and then fail.
+- **Web:** start at the top document's `activeElement` and, while it is a frame (`iframe`, `frame`) whose document is same-origin, continue with that document's `activeElement`. Nothing has focus when the final element is `null`, or is `body` and `body.isContentEditable` is false. A `body` that `isContentEditable` (`designMode` is on, or the body is `contenteditable`) is the focused text field. A cross-origin frame as the final element counts as focused, because its document cannot be read from the parent: the driver checks and types through that frame's own context.
+
+Focus focus often arrives asynchronously, after a tap or an animation, so auto-wait retries until its timeout (pending maintainer confirmation, §15). `element-not-found` is reused because the implicit target, "the focused element", resolved to nothing, which is what the code means and what auto-wait already retries; a new reason would be wrong under `not-interactable`, which means "found but failed a check".
+
 `setText` does not fire per-key listeners, so input validation driven by the IME may behave differently; `method` makes this visible in reports. On iOS, `typeText` fails while the simulator's hardware keyboard is connected. The host disables it before boot (simulator preference `ConnectHardwareKeyboard = false`). If typing still cannot proceed, the agent answers `not-interactable` with reason `keyboard-unavailable`.
 
 ## 8. Events
@@ -678,7 +745,7 @@ The host owns the retry loop; the agent owns the checks, because only the agent 
 7. `obscured`
 8. `unstable`
 
-`outside-within` comes from the `checks.within` revalidation (§7.1, step 3), which runs before this list, so it takes precedence over every reason in it. `keyboard-unavailable` comes only from typing (§7.4).
+`outside-within` comes from the `checks.within` revalidation (§7.1, step 3), which runs before this list, so it takes precedence over every reason in it. `not-editable` (`action.type` only, §7.4) is checked after re-resolution and retargeting and before this list: editability is a property of the node that waiting cannot change, so the host does not spend its auto-wait budget scrolling or waiting for a node it can never type into. A read-only text field is reported as `disabled` at its place in the list, with `details.readOnly: true`. `keyboard-unavailable` comes only from typing (§7.4), after every other check.
 
 The web driver applies the same rules inside the browser (retargeting, hit test with `elementFromPoint` through shadow roots).
 
@@ -688,7 +755,7 @@ Auto-wait is implemented once in `core` (P0-05). For each action, until the acti
 
 1. **One-round-trip path (phase 1+, `find.agent`, agent-resolvable locator):** `action.<verb> { target: { locator }, settle: { maxWaitMs: 200, quietMs: 50 }, checks: { visible, enabled, onScreen, unobscured, stableMs: 50 } }`. When settle succeeds, `stableMs` costs nothing extra (§7.1). The agent's `match` feeds HEAL-1.
 2. **Two-round-trip path** (phase 0, or the locator is host-only): resolve with `element.find { settle }` (or `tree.get { settle }` + local match), then `action.<verb> { target: { node }, checks }` with `stableMs: 0` if the resolving response had `idle.settled: true`, else `50`.
-3. **Retry** on `element-not-found`, `stale-*`, `context-not-found` or `not-interactable` (except `keyboard-unavailable` and `outside-within`): back off 0, 50, 100, 250, 500 ms, then every 500 ms, and go to step 1. Special cases:
+3. **Retry** on `element-not-found` (including `action.type` while nothing has focus, `details.focused: null`, §7.4), `stale-*`, `context-not-found` or `not-interactable` (except `keyboard-unavailable`, `not-editable` and `outside-within`): back off 0, 50, 100, 250, 500 ms, then every 500 ms, and go to step 1. Special cases:
    - `checks.within` outcomes (this case takes precedence over the others): `stale-node`, `stale-snapshot`, or `not-interactable` with reason `unstable`, each with `details.param: "checks.within"`, refresh per §7.1 (`context.list`, then the in-page steps of §4.5). `not-interactable` with reason `outside-within` fails at once (§7.1).
    - `off-screen`: first `element.scrollIntoView` on the node (or the locator).
    - `keyboard-covering`: `keyboard.hide`.
@@ -738,7 +805,7 @@ The host records a fingerprint on every successful find. Every match therefore c
 | Field | Meaning |
 | --- | --- |
 | `node` | The matched node without `children` (with `childCount`) |
-| `path` | Child-index path from the root, e.g. `[0, 0, 3, 1]` |
+| `path` | Child-index path from the root, e.g. `[0, 0, 3, 1]`. The root's own path is `[]` |
 | `siblingCount` | Number of children of the parent, **including** the node itself |
 | `ancestors` | Root-to-parent list of `{ role, nativeType, testId, name, index }` (when `ancestors: true`; always included in action `match` results) |
 
@@ -768,6 +835,7 @@ Full-screen captures include system bars; `screen.insets` lets `visual` mask the
 6. Agents shut down after 30 minutes without a request (configurable) and when the instrumentation/XCTest run ends.
 7. No telemetry. Agents make no outbound connections.
 8. Cloud farms that cannot use tunnelling would need explicit opt-in remote binding; that design is deferred to `cloud-farms.md` (P0-11).
+9. **URL masking.** Before a URL goes into an error message, `details.url` or any other `details` field, a log, a trace or a report, the host and the web backends mask it: the userinfo (`user:password@`) becomes `***@`, and the value of every query parameter whose name contains, ignoring case, `token`, `key`, `secret`, `pass`, `pwd`, `auth`, `sig`, `sess`, `code`, `credential` or `jwt` becomes `***` (`pass` covers `password` and `passwd`, `sig` covers `signature`, `sess` covers `session` and `PHPSESSID`). `sid` is masked only as a whole word of the name (split at every character that is not a letter or digit), because as a substring it would hit `side`, `inside` and `consider`. Pairs are separated by `&` or `;`. `name=value` pairs in the fragment are masked the same way, because OAuth's implicit flow puts `access_token` there. Matching by substring masks some harmless parameters too (`author`, `passenger`); that is deliberate. **Secrets in the path are not masked** (`/reset/<token>`): a path segment carries no name that marks it as secret, so tests that put secrets in paths must keep those URLs out of messages themselves. Everything else stays byte for byte as given. `@prismtest/core` exports `maskUrl`, which implements this rule, and every TypeScript driver uses it.
 
 ## 12. Worked examples
 
@@ -1056,7 +1124,7 @@ The host retries the first until the auto-wait timeout, then raises a test failu
 | R2 | iOS needs full app snapshots: `XCUIElementQuery` resolution (so fast paths save serialisation, not traversal), re-resolution by index path, the ancestor `enabled` walk, and the hit test. The iOS find + tap may exceed the 300 ms budget | Measure in P0-10; take **one** app snapshot per command and reuse it for re-resolution, ancestors and the hit test (§9.2), which never uses `isHittable` |
 | R3 | iOS hybrid needs a third web backend (WebKit Inspector Protocol + injected role/name script), on the simulator through `webinspectord` | Plan it as a separate phase-2 task for `web-driver-engineer`; reuse the injected accessibility script for the BiDi backend. Real devices (IOS-3) also need the lockdown `com.apple.webinspector` service over usbmux; that is a separate P1 task, not covered by R3 |
 | R4 | Android unobscured check misses overlays that have no accessibility node, and (for `within`) overlays that are neither clickable nor focusable | Document; visual diffs and the `system-alert` window check cover the common cases |
-| R5 | Locator semantics drift between the TypeScript, Kotlin and Swift implementations | Shared conformance fixtures (§14) run in all three test suites |
+| R5 | Locator semantics drift between the TypeScript, Kotlin and Swift implementations | Shared conformance fixtures ([`protocol-fixtures/`](./protocol-fixtures/README.md), §14 Q13) run in all three test suites; core runs them against `findInSnapshot` |
 
 ## 14. Resolved questions
 
@@ -1084,7 +1152,12 @@ Answered by the maintainer on 2026-11-27.
 | --- | --- | --- | --- |
 | 2026-11-27 | 3 | 1.0.0 | Accepted (PR #2) |
 | 2026-11-30 | 4 (P0-02a), proposed | 1.0.0, not bumped (see below) | 1. iOS `unobscured` and `within` use a hit test at the action point in the per-action app snapshot, with frames clipped to scrollable ancestors, never `isHittable`; provisional until P0-10 (§9.2). 2. The Android `within` rule counts only clickable or focusable nodes drawn over the WebView, with "drawn after" decided at the lowest common ancestor (§9.2). 3. `checks.within` stays a NodeRef, valid only with point targets (`invalid-request` otherwise). It is revalidated during re-resolution, before any §9.2 check: `stale-*`, `unstable` when the WebView moved, and the new reason `outside-within` (non-retryable, names the point and the WebView bounds) when P is outside it. The host's `context.list` refresh rule covers the three retryable outcomes; `outside-within` fails at once (§7.1, §9.2, §9.3). Adding the reason `outside-within` is a minor addition (§5.1), made under the same draft exemption. 4. The web backend waits for the element's rect to settle before reading it in hybrid actions, with its own budget and a timer fallback when rAF does not fire (§4.5, §9.3). 5. `direction` is the finger's movement for `action.swipe` and the viewport's movement for `action.scroll` and `element.scrollIntoView` (§7.3). 6. Normative capability list, including `locator.native.nspredicate` and `locator.native.classchain` (§5.4, schema `KnownCapability`). 7. `offset` only on `action.tap` and `action.doubleTap`, as the §7.1 table already said; the schema no longer defines it on `longPress`, `clear` and `setValue`, and the table now lists `checks`/`settle` on `setValue`, as the schema already did (§7.1) |
+| 2026-11-30 | 5 (P0-02b), proposed | 1.0.0, not bumped (maintainer sign-off, see below) | Requirements: CORE-2, CORE-3, CORE-4, CORE-5, WEB-1, HYB-1. Decisions the maintainer approved on 2026-11-30, from `locator-engine.md` P1–P3, plus review follow-ups. 1. **Innermost rule inside combinators (L3, P1):** applied once, by the owner of a subtree, over the owner's own matches; an `or` owner keeps every match of an operand that holds no text leaf (§3.3.1 rules 1–4). 1a. **Provenance passes through a one-operand `and`, a `within` and a nested `or`** (§3.3.1 rule 5, §3.2), so the `platform` options wrapper and `within` never drop an `or`'s non-text matches, and `or(A, or(B, C))` equals `or(A, B, C)`. *Pending maintainer confirmation:* chosen in review (PR #22) as the option most consistent with the approved rule. 2. **`text` → `name` fallback per pool (L1, L2, P2):** decided before `filter`, over the nodes the leaf may match: the scope's descendants under `within`, the intersection of the other operands' matches under `and` (§3.3.2); agent fast paths may not take the fallback without checking the whole pool (§3.2). 3. **No match on the host API (L4, P3):** `findInSnapshot` and `findElements` return an empty result; `element.find` still answers `element-not-found` (§3.3). 4. **`find` required for `css` and web `xpath`** in every `web:*` context a driver exposes, including hybrid web contexts of the Android and iOS drivers (§3.1, §3.2; `driver-interface.md` §4). 5. **New error code `navigation-failed`** (`navigate` in a `web:*` context, not retryable, `details.url`, `details.errorText`; HTTP errors, downloads and 204/205 responses are not failures) and **new `not-interactable` reason `not-editable`** (`action.type` on a resolved target or focused element that is not a text field, not retryable, checked before the §9.2 list) (§6.3, §7.4, §9.2, §9.3, schema `KnownErrorCode`, `KnownNotInteractableReason`). 5a. **`action.type` without a target while nothing has focus** answers `element-not-found` with `details.focused: null` (retryable), not `not-editable`; an iOS agent without `state.focused` maps XCTest's no-keyboard-focus failure to it instead of checking first; on web, focus is followed into same-origin frames and a content-editable `body` is a text field; heal and `nearest` consumers check `details.focused === null` (§6.3, §7.4, §9.3). *Pending maintainer confirmation:* chosen in review (PR #22). 5b. **Text fields per platform** (§7.4): Android `isEditable()` or an `EditText` class; a read-only field is reason `disabled` with `details.readOnly: true` on Android and web. 6. **URL masking** (§11 rule 9): userinfo and secret query and fragment values (pairs split on `&` and `;`, `sid` as a whole word) become `***` in messages, `details` and logs; path secrets are not masked; core exports `maskUrl`. 7. Clarifications: candidates of a search without a context (§3.3 step 1), `includeWebContent` inherited by every leaf below the locator that sets it, and `searched` (§3.3), Android `:id/` rule in the native context only (§3.1), options on a `platform` node (§3.2), root `path` `[]` (§10.1). 8. Shared conformance fixtures in [`protocol-fixtures/`](./protocol-fixtures/README.md) (§14 Q13), run by core against `findInSnapshot` |
 
 **Why revision 4 keeps 1.0.0.** The header still marks 1.0.0 as a draft whose changes before human approval do not bump the version, and no released host or agent implements anything changed here: the P0-09 Android agent answers `checks.within` with `unsupported`, implements none of swipe, scroll, long press, clear or set value, and advertises only `idle.signal`, `idle.noImplicit` and `state.focused`; the iOS runner does not exist yet. Judged by §5.1 alone, items 1 and 2 change the meaning of a check and items 3 and 6 add check outcomes and capability names, so a frozen 1.0.0 would need a bump.
 
-**Open item: end of the draft period (needs maintainer sign-off).** The note does not yet say when 1.0.0 stops being a draft. **Proposal**, not decided: end it at the first published release of a host driver or agent (npm package, APK or runner). From then on §5.1 applies to every change, and revision 4 would be the last change made without a version bump.
+**Why revision 5 keeps 1.0.0.** The maintainer signed off on keeping 1.0.0 on 2026-11-30. Items 4, 5 and 5a are minor additions (§5.1: an error code, a reason and a `details` field are added; web drivers are not agents and do not negotiate a version). Items 1–3 and 1a change which nodes `element.find` returns for combinators holding `text`/`label`, which §5.1 would treat as a change of meaning, but no agent implements them yet: the P0-09 Android agent answers `element.find` and `action.type` with `unsupported` and does not advertise `find.agent`, and the iOS runner does not exist. The only implementation is core's `findInSnapshot`, which already behaves this way. The P0-06 Chromium driver uses interim codes for the two new cases until P0-06a. Items 5b and 6 tighten what drivers report and log without changing any wire shape, and item 7 is clarification only. They are made under the draft exemption of the header.
+
+**Open item: `action.clear` on a node that is not a text field.** Revision 5 does not say what `action.clear` answers for a checkbox or a button. `not-editable` would fit, but it was approved for typing only, so this stays unspecified until the maintainer decides.
+
+**Open item: end of the draft period (needs maintainer sign-off).** The note does not yet say when 1.0.0 stops being a draft. **Proposal**, not decided: end it at the first published release of a host driver or agent (npm package, APK or runner). From then on §5.1 applies to every change, and revision 5 would be the last change made without a version bump.

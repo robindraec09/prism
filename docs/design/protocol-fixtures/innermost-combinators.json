@@ -1,0 +1,519 @@
+{
+  "description": "The innermost rule inside combinators: applied once by the owner of a subtree, with the exception for or (protocol.md 3.3.1). Snapshot: protocol.md 12.3, verbatim (iOS button n3 \"Sign in\" with its StaticText n4).",
+  "rules": ["3.3.1", "10.1", "L3", "L9"],
+  "snapshot": {
+    "snapshotId": "p3m7tz2a.s-9",
+    "capturedAt": "2026-11-27T10:20:11.090Z",
+    "platform": "ios",
+    "screen": {
+      "width": 393,
+      "height": 852,
+      "scale": 3,
+      "rotation": 0,
+      "orientation": "portrait",
+      "insets": {
+        "top": 59,
+        "right": 0,
+        "bottom": 34,
+        "left": 0
+      }
+    },
+    "nodeCount": 5,
+    "truncated": false,
+    "root": {
+      "id": "n0",
+      "role": "screen",
+      "name": null,
+      "text": null,
+      "value": null,
+      "testId": null,
+      "nativeType": "prism.Screen",
+      "bounds": {
+        "x": 0,
+        "y": 0,
+        "width": 393,
+        "height": 852
+      },
+      "visible": true,
+      "onScreen": true,
+      "enabled": true,
+      "focused": false,
+      "selected": false,
+      "checked": null,
+      "scrollable": false,
+      "password": false,
+      "webContent": false,
+      "context": "native",
+      "children": [
+        {
+          "id": "n1",
+          "role": "application",
+          "name": "Shop",
+          "text": null,
+          "value": null,
+          "testId": null,
+          "nativeType": "XCUIElementTypeApplication",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 393,
+            "height": 852
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "native",
+          "raw": {
+            "elementType": 2,
+            "label": "Shop",
+            "source": "app"
+          },
+          "children": [
+            {
+              "id": "n2",
+              "role": "switch",
+              "name": "Remember me",
+              "text": null,
+              "value": null,
+              "testId": "rememberMe",
+              "nativeType": "XCUIElementTypeSwitch",
+              "bounds": {
+                "x": 24,
+                "y": 440,
+                "width": 345,
+                "height": 31
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": true,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "native",
+              "raw": {
+                "elementType": 40,
+                "identifier": "rememberMe",
+                "label": "Remember me",
+                "value": "1"
+              },
+              "children": []
+            },
+            {
+              "id": "n3",
+              "role": "button",
+              "name": "Sign in",
+              "text": "Sign in",
+              "value": null,
+              "testId": "signInButton",
+              "nativeType": "XCUIElementTypeButton",
+              "bounds": {
+                "x": 24,
+                "y": 500,
+                "width": 345,
+                "height": 50
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": null,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "native",
+              "raw": {
+                "elementType": 9,
+                "identifier": "signInButton",
+                "label": "Sign in"
+              },
+              "children": [
+                {
+                  "id": "n4",
+                  "role": "text",
+                  "name": "Sign in",
+                  "text": "Sign in",
+                  "value": null,
+                  "testId": null,
+                  "nativeType": "XCUIElementTypeStaticText",
+                  "bounds": {
+                    "x": 160,
+                    "y": 514,
+                    "width": 73,
+                    "height": 22
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "raw": {
+                    "elementType": 48,
+                    "label": "Sign in"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "a text leaf owns itself: the StaticText, not the button",
+      "locator": {
+        "kind": "text",
+        "text": "Sign in"
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "and owns the step over its own matches: the button",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button"
+          },
+          {
+            "kind": "text",
+            "text": "Sign in"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3"]
+      }
+    },
+    {
+      "name": "a nested or defers to the enclosing and",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button"
+          },
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "text",
+                "text": "Anmelden"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3"]
+      }
+    },
+    {
+      "name": "a within target defers to the enclosing and",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button"
+          },
+          {
+            "kind": "within",
+            "scope": {
+              "kind": "role",
+              "role": "application"
+            },
+            "target": {
+              "kind": "text",
+              "text": "Sign in"
+            }
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3"]
+      }
+    },
+    {
+      "name": "or exception: a match from an operand without a text leaf always survives",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "text",
+            "text": "Sign in"
+          },
+          {
+            "kind": "testId",
+            "value": "signInButton"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "or with text-holding operands only: innermost over all of them",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "text",
+            "text": "Sign in"
+          },
+          {
+            "kind": "label",
+            "text": "Sign in"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "an operand with nth owns its own subtree, so the and finds nothing",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button"
+          },
+          {
+            "kind": "text",
+            "text": "Sign in",
+            "nth": 0
+          }
+        ]
+      },
+      "expect": {
+        "matches": []
+      }
+    },
+    {
+      "name": "a one-operand and (the platform options wrapper) keeps the or provenance",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "testId",
+                "value": "signInButton"
+              }
+            ]
+          }
+        ],
+        "filter": {
+          "visible": true
+        }
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "a within keeps the provenance of its or target",
+      "locator": {
+        "kind": "within",
+        "scope": {
+          "kind": "role",
+          "role": "application"
+        },
+        "target": {
+          "kind": "or",
+          "of": [
+            {
+              "kind": "text",
+              "text": "Sign in"
+            },
+            {
+              "kind": "testId",
+              "value": "signInButton"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "a nested or equals the flat or",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "label",
+            "text": "Sign in"
+          },
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "testId",
+                "value": "signInButton"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "the flat or that the nested one equals",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "label",
+            "text": "Sign in"
+          },
+          {
+            "kind": "text",
+            "text": "Sign in"
+          },
+          {
+            "kind": "testId",
+            "value": "signInButton"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3", "n4"]
+      }
+    },
+    {
+      "name": "root path is empty, and paths count child indices from it",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "role",
+            "role": "screen"
+          },
+          {
+            "kind": "role",
+            "role": "switch"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n0", "n2"],
+        "paths": [[], [0, 0]],
+        "searched": 5
+      }
+    },
+    {
+      "name": "a two-operand and carries no provenance, so and(X, X) differs from and(X)",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "testId",
+                "value": "signInButton"
+              }
+            ]
+          },
+          {
+            "kind": "or",
+            "of": [
+              {
+                "kind": "text",
+                "text": "Sign in"
+              },
+              {
+                "kind": "testId",
+                "value": "signInButton"
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "an or operand that is a two-operand and counts as text-derived as a whole",
+      "locator": {
+        "kind": "or",
+        "of": [
+          {
+            "kind": "and",
+            "of": [
+              {
+                "kind": "role",
+                "role": "button"
+              },
+              {
+                "kind": "or",
+                "of": [
+                  {
+                    "kind": "text",
+                    "text": "Sign in"
+                  },
+                  {
+                    "kind": "testId",
+                    "value": "signInButton"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "label",
+            "text": "Sign in"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    }
+  ]
+}

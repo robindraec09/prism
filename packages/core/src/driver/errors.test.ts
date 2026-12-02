@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  FINAL_NOT_INTERACTABLE_REASONS,
   KNOWN_ERROR_CODES,
+  NOT_INTERACTABLE_REASONS,
   PrismError,
   STATELESS_COMMANDS,
   defaultRetryable,
@@ -37,6 +39,50 @@ describe('defaultRetryable', () => {
 
   it('treats outside-within as final (a host conversion error, protocol.md §7.1)', () => {
     expect(defaultRetryable('not-interactable', { reason: 'outside-within' })).toBe(false);
+  });
+
+  it('treats not-editable as final: waiting does not make a checkbox a text field', () => {
+    expect(defaultRetryable('not-interactable', { reason: 'not-editable' })).toBe(false);
+    const err = new PrismError({
+      code: 'not-interactable',
+      message:
+        'The target (input[type=checkbox]) is not a text field. Target an input or textarea.',
+      details: { reason: 'not-editable' },
+    });
+    expect(err.reason).toBe('not-editable');
+    expect(err.retryable).toBe(false);
+  });
+
+  it('treats navigation-failed as final: auto-wait does not repeat navigations', () => {
+    expect(defaultRetryable('navigation-failed')).toBe(false);
+    const err = new PrismError({
+      code: 'navigation-failed',
+      message:
+        'Could not load http://localhost:3000/: net::ERR_CONNECTION_REFUSED. Check that the server is running.',
+      details: { url: 'http://localhost:3000/', errorText: 'net::ERR_CONNECTION_REFUSED' },
+    });
+    expect(err.retryable).toBe(false);
+    expect(isKnownErrorCode(err.code)).toBe(true);
+  });
+
+  it('retries every reason except the final ones', () => {
+    // protocol-sync.test.ts checks FINAL_NOT_INTERACTABLE_REASONS against protocol.md §6.3.
+    for (const reason of NOT_INTERACTABLE_REASONS) {
+      expect(defaultRetryable('not-interactable', { reason })).toBe(
+        !(FINAL_NOT_INTERACTABLE_REASONS as readonly string[]).includes(reason),
+      );
+    }
+  });
+
+  it('retries typing while nothing has focus yet (element-not-found, details.focused: null)', () => {
+    const err = new PrismError({
+      code: 'element-not-found',
+      message:
+        'Typing needs a focused text field, but nothing has focus yet. Waiting for focus; tap the field or pass it as the target.',
+      details: { focused: null },
+    });
+    expect(err.retryable).toBe(true);
+    expect(err.reason).toBeUndefined();
   });
 
   it.each([...STATELESS_COMMANDS])('retries a timeout of the stateless command %s', (cmd) => {

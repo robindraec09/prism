@@ -1,0 +1,200 @@
+{
+  "description": "The default search context (protocol.md 3.3 step 1): a web snapshot is searched in the page and all its frames unless a context is given; paths and searched follow the searched context. Web page web:T1 with a button \"Buy\" and an iframe (context web:T1/F2) with another button \"Buy\".",
+  "rules": ["2.8", "3.3", "10.1", "L8", "L9"],
+  "snapshot": {
+    "snapshotId": "fixtured.s-1",
+    "capturedAt": "2026-11-30T12:00:00.000Z",
+    "platform": "web",
+    "screen": {
+      "width": 1280,
+      "height": 720,
+      "scale": 1,
+      "rotation": 0,
+      "orientation": "landscape"
+    },
+    "nodeCount": 5,
+    "truncated": false,
+    "root": {
+      "id": "n0",
+      "role": "document",
+      "name": "Shop",
+      "text": null,
+      "value": null,
+      "testId": null,
+      "nativeType": "html",
+      "bounds": {
+        "x": 0,
+        "y": 0,
+        "width": 1280,
+        "height": 720
+      },
+      "visible": true,
+      "onScreen": true,
+      "enabled": true,
+      "focused": false,
+      "selected": false,
+      "checked": null,
+      "scrollable": false,
+      "password": false,
+      "webContent": false,
+      "context": "web:T1",
+      "children": [
+        {
+          "id": "n1",
+          "role": "button",
+          "name": "Buy",
+          "text": "Buy",
+          "value": null,
+          "testId": null,
+          "nativeType": "button",
+          "bounds": {
+            "x": 16,
+            "y": 16,
+            "width": 100,
+            "height": 32
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "web:T1",
+          "children": []
+        },
+        {
+          "id": "n2",
+          "role": "generic",
+          "name": null,
+          "text": null,
+          "value": null,
+          "testId": null,
+          "nativeType": "iframe",
+          "bounds": {
+            "x": 0,
+            "y": 100,
+            "width": 1280,
+            "height": 400
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "web:T1",
+          "children": [
+            {
+              "id": "n3",
+              "role": "document",
+              "name": "Payment",
+              "text": null,
+              "value": null,
+              "testId": null,
+              "nativeType": "html",
+              "bounds": {
+                "x": 0,
+                "y": 100,
+                "width": 1280,
+                "height": 400
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": null,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "web:T1/F2",
+              "children": [
+                {
+                  "id": "n4",
+                  "role": "button",
+                  "name": "Buy",
+                  "text": "Buy",
+                  "value": null,
+                  "testId": null,
+                  "nativeType": "button",
+                  "bounds": {
+                    "x": 16,
+                    "y": 120,
+                    "width": 100,
+                    "height": 32
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "web:T1/F2",
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "no context: the page and every frame",
+      "locator": {
+        "kind": "role",
+        "role": "button"
+      },
+      "expect": {
+        "matches": ["n1", "n4"],
+        "paths": [[0], [1, 0, 0]],
+        "searched": 5
+      }
+    },
+    {
+      "name": "the frame context only",
+      "context": "web:T1/F2",
+      "locator": {
+        "kind": "role",
+        "role": "button"
+      },
+      "expect": {
+        "matches": ["n4"],
+        "searched": 2
+      }
+    },
+    {
+      "name": "the page context only, without its frames",
+      "context": "web:T1",
+      "locator": {
+        "kind": "role",
+        "role": "button"
+      },
+      "expect": {
+        "matches": ["n1"],
+        "searched": 3
+      }
+    },
+    {
+      "name": "the root document has the empty path",
+      "locator": {
+        "kind": "role",
+        "role": "document"
+      },
+      "expect": {
+        "matches": ["n0", "n3"],
+        "paths": [[], [1, 0]]
+      }
+    }
+  ]
+}

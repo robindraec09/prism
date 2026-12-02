@@ -5,13 +5,14 @@
  * So far this package holds the platform-neutral driver contract (P0-03) that
  * the web, Android, iOS and cloud drivers implement, the locator engine
  * (`by.*`, platform overrides, matching on the normalised tree; P0-04), and
- * the `formatDuration` helper used for timings. See
+ * the `formatDuration` and `maskUrl` helpers used in logs, errors and reports. See
  * `docs/design/driver-interface.md` and `docs/design/locator-engine.md`.
  *
  * @packageDocumentation
  */
 
 export { formatDuration } from './format-duration.js';
+export { SECRET_URL_PARAM_NAMES, SECRET_URL_PARAM_WORDS, maskUrl } from './mask-url.js';
 
 export type { OpenString } from './driver/open-string.js';
 
@@ -137,6 +138,7 @@ export type {
 } from './driver/screenshot.js';
 
 export {
+  FINAL_NOT_INTERACTABLE_REASONS,
   KNOWN_ERROR_CODES,
   NOT_INTERACTABLE_REASONS,
   PrismError,

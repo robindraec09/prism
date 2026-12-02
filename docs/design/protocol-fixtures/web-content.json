@@ -1,0 +1,327 @@
+{
+  "description": "includeWebContent (protocol.md 2.8, 3.3 step 1): webContent nodes are skipped unless the flag is in effect for the leaf, set on it or inherited from an enclosing locator; a scope's own flag covers the scope only; searched counts webContent nodes only when some locator sets the flag. Android: a native button \"Pay\" and a WebView whose native accessibility nodes hold a web button \"Pay\" with its text.",
+  "rules": ["2.8", "3.3", "L6"],
+  "snapshot": {
+    "snapshotId": "fixturec.s-1",
+    "capturedAt": "2026-11-30T12:00:00.000Z",
+    "platform": "android",
+    "screen": {
+      "width": 360,
+      "height": 800,
+      "scale": 3,
+      "rotation": 0,
+      "orientation": "portrait"
+    },
+    "nodeCount": 7,
+    "truncated": false,
+    "root": {
+      "id": "n0",
+      "role": "screen",
+      "name": null,
+      "text": null,
+      "value": null,
+      "testId": null,
+      "nativeType": "prism.Screen",
+      "bounds": {
+        "x": 0,
+        "y": 0,
+        "width": 360,
+        "height": 800
+      },
+      "visible": true,
+      "onScreen": true,
+      "enabled": true,
+      "focused": false,
+      "selected": false,
+      "checked": null,
+      "scrollable": false,
+      "password": false,
+      "webContent": false,
+      "context": "native",
+      "children": [
+        {
+          "id": "n1",
+          "role": "window",
+          "name": "Shop",
+          "text": null,
+          "value": null,
+          "testId": null,
+          "nativeType": "prism.Window",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 360,
+            "height": 800
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "native",
+          "children": [
+            {
+              "id": "n2",
+              "role": "generic",
+              "name": null,
+              "text": null,
+              "value": null,
+              "testId": null,
+              "nativeType": "android.widget.LinearLayout",
+              "bounds": {
+                "x": 0,
+                "y": 0,
+                "width": 360,
+                "height": 800
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": null,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "native",
+              "children": [
+                {
+                  "id": "n3",
+                  "role": "button",
+                  "name": "Pay",
+                  "text": "Pay",
+                  "value": null,
+                  "testId": "com.example.shop:id/pay",
+                  "nativeType": "android.widget.Button",
+                  "bounds": {
+                    "x": 16,
+                    "y": 24,
+                    "width": 120,
+                    "height": 48
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "children": []
+                },
+                {
+                  "id": "n4",
+                  "role": "webview",
+                  "name": null,
+                  "text": null,
+                  "value": null,
+                  "testId": null,
+                  "nativeType": "android.webkit.WebView",
+                  "bounds": {
+                    "x": 0,
+                    "y": 100,
+                    "width": 360,
+                    "height": 700
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "children": [
+                    {
+                      "id": "n5",
+                      "role": "button",
+                      "name": "Pay",
+                      "text": null,
+                      "value": null,
+                      "testId": null,
+                      "nativeType": "android.widget.Button",
+                      "bounds": {
+                        "x": 16,
+                        "y": 200,
+                        "width": 120,
+                        "height": 48
+                      },
+                      "visible": true,
+                      "onScreen": true,
+                      "enabled": true,
+                      "focused": false,
+                      "selected": false,
+                      "checked": null,
+                      "scrollable": false,
+                      "password": false,
+                      "webContent": true,
+                      "context": "native",
+                      "children": [
+                        {
+                          "id": "n6",
+                          "role": "text",
+                          "name": "Pay",
+                          "text": "Pay",
+                          "value": null,
+                          "testId": null,
+                          "nativeType": "android.view.View",
+                          "bounds": {
+                            "x": 40,
+                            "y": 212,
+                            "width": 60,
+                            "height": 24
+                          },
+                          "visible": true,
+                          "onScreen": true,
+                          "enabled": true,
+                          "focused": false,
+                          "selected": false,
+                          "checked": null,
+                          "scrollable": false,
+                          "password": false,
+                          "webContent": true,
+                          "context": "native",
+                          "children": []
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "webContent nodes are skipped by default, and not counted in searched",
+      "locator": {
+        "kind": "role",
+        "role": "button"
+      },
+      "expect": {
+        "matches": ["n3"],
+        "searched": 5
+      }
+    },
+    {
+      "name": "a leaf flag includes them, and searched counts them",
+      "locator": {
+        "kind": "role",
+        "role": "button",
+        "includeWebContent": true
+      },
+      "expect": {
+        "matches": ["n3", "n5"],
+        "searched": 7
+      }
+    },
+    {
+      "name": "a flag on and is inherited by every operand",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button"
+          },
+          {
+            "kind": "label",
+            "text": "Pay"
+          }
+        ],
+        "includeWebContent": true
+      },
+      "expect": {
+        "matches": ["n3", "n5"],
+        "searched": 7
+      }
+    },
+    {
+      "name": "a flag on one operand covers that operand only",
+      "locator": {
+        "kind": "and",
+        "of": [
+          {
+            "kind": "role",
+            "role": "button",
+            "includeWebContent": true
+          },
+          {
+            "kind": "label",
+            "text": "Pay"
+          }
+        ]
+      },
+      "expect": {
+        "matches": ["n3"],
+        "searched": 7
+      }
+    },
+    {
+      "name": "a flag on within reaches the leaves of its target",
+      "locator": {
+        "kind": "within",
+        "scope": {
+          "kind": "role",
+          "role": "webview"
+        },
+        "target": {
+          "kind": "role",
+          "role": "button"
+        },
+        "includeWebContent": true
+      },
+      "expect": {
+        "matches": ["n5"]
+      }
+    },
+    {
+      "name": "a flag on the scope covers the scope only, so the target still skips webContent",
+      "locator": {
+        "kind": "within",
+        "scope": {
+          "kind": "role",
+          "role": "button",
+          "includeWebContent": true
+        },
+        "target": {
+          "kind": "text",
+          "text": "Pay"
+        }
+      },
+      "expect": {
+        "matches": []
+      }
+    },
+    {
+      "name": "the same within with the flag on its target",
+      "locator": {
+        "kind": "within",
+        "scope": {
+          "kind": "role",
+          "role": "button",
+          "includeWebContent": true
+        },
+        "target": {
+          "kind": "text",
+          "text": "Pay",
+          "includeWebContent": true
+        }
+      },
+      "expect": {
+        "matches": ["n6"]
+      }
+    }
+  ]
+}

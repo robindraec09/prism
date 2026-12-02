@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
+  FINAL_NOT_INTERACTABLE_REASONS,
   KNOWN_CAPABILITIES,
   KNOWN_ERROR_CODES,
   KNOWN_EVENT_SOURCES,
@@ -96,6 +97,39 @@ describe('protocol schema sync', () => {
     expect(withOffset).toEqual([
       { properties: { cmd: { pattern: String.raw`^action\.(tap|doubleTap)$` } } },
     ]);
+  });
+
+  it('lists every error code in the table of protocol.md §6.3, in the same order', () => {
+    const section = protocolMd.slice(
+      protocolMd.indexOf('### 6.3 Error codes'),
+      protocolMd.indexOf('## 7. Command set v1'),
+    );
+    const codes = [...section.matchAll(/^\| `([a-z]+(?:-[a-z]+)*)` \|/gm)].map((m) => m[1]);
+    expect(codes).toEqual([...KNOWN_ERROR_CODES]);
+  });
+
+  it('follows the reason precedence of protocol.md §9.2, then the reasons outside it', () => {
+    const section = protocolMd.slice(
+      protocolMd.indexOf('**Reason precedence.**'),
+      protocolMd.indexOf('### 9.3 '),
+    );
+    const ordered = [...section.matchAll(/^\d+\. `([a-z-]+)`/gm)].map((m) => m[1]);
+    expect(ordered).toEqual(NOT_INTERACTABLE_REASONS.slice(0, ordered.length));
+    expect(NOT_INTERACTABLE_REASONS.slice(ordered.length)).toEqual([
+      'outside-within',
+      'not-editable',
+      'keyboard-unavailable',
+    ]);
+  });
+
+  it('lists the non-retryable reasons of the not-interactable row of protocol.md §6.3', () => {
+    const row = protocolMd.split('\n').find((line) => line.startsWith('| `not-interactable` |'));
+    const cell = row?.split(' | ')[2] ?? '';
+    const match = /^true, except (.+) \(false\)$/.exec(cell);
+    expect(match).not.toBeNull();
+    const listed = [...(match?.[1] ?? '').matchAll(/`([a-z-]+)`/g)].map((m) => m[1]);
+    expect(listed.length).toBeGreaterThan(0);
+    expect([...FINAL_NOT_INTERACTABLE_REASONS].sort()).toEqual(listed.sort());
   });
 
   it('lists the same not-interactable reasons as KnownNotInteractableReason', () => {
