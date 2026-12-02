@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| Task | P0-09 Spike: Android agent |
+| Task | P0-09 Spike: Android agent; P0-20 single-APK instrumentation (licence) |
 | Requirements | AND-1, AND-2 (also touches AND-3, HYB-1 groundwork, PERF-9 groundwork, PRD "UI speed") |
-| Protocol | Implements a subset of protocol 1.0 (`docs/design/protocol.md`); no protocol changes |
+| Protocol | Implements a subset of protocol 1.0 (`docs/design/protocol.md`). P0-09 made no protocol changes; P0-20 changed the Android start command (§4.3, protocol revision 6) |
 | Status | **Code complete for the spike scope, not yet built or run on a device.** The environment it was written in had no Android SDK, emulator or network. See §6 for exactly what was and was not verified, and §7 for what a human must run |
 | Packages | `packages/android-agent` (Kotlin, Gradle), `packages/android` (TypeScript host side) |
 
@@ -14,13 +14,13 @@
 
 A Gradle (Kotlin DSL) Android project with one module, `agent`:
 
-- **App APK** `io.prismtest.agent` (minSdk 29, targetSdk 35): no activities, only the `INTERNET` permission (needed to open the loopback socket). It holds all agent code and has no third-party runtime dependencies (Kotlin stdlib only).
-- **Instrumentation APK** `io.prismtest.agent.test`, run by `androidx.test.runner.AndroidJUnitRunner` exactly as protocol §4.3 specifies. Its single JUnit "test", `PrismAgentEntry.serve()`:
-  1. reads `prismToken` (required, ≥ 32 characters), `prismPort` (default 7100) and `prismIdleTimeoutMs` (default 30 min) from the instrumentation arguments (Decision D4);
-  2. sets the UiAutomator `Configurator` timeouts to 0 (§9.1). The agent does not use `UiDevice` today, but later commands that do will inherit zero waits;
+- **One APK** `io.prismtest.agent` (minSdk 29, targetSdk 35): no activities, only the `INTERNET` permission (needed to open the loopback socket). It holds all agent code and has no third-party runtime dependencies (Kotlin stdlib only). Since P0-20 there is no separate test APK and no JUnit runner (§9).
+- **Entry point** `io.prismtest.agent.PrismInstrumentation`, a plain `android.app.Instrumentation` declared in the APK's own manifest and started exactly as protocol §4.3 specifies (`am instrument -w ... io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`). Its instrumentation thread:
+  1. reads `prismToken` (required, ≥ 32 characters), `prismPort` (default 7100, 1..65535) and `prismIdleTimeoutMs` (default 30 min, positive) from the instrumentation arguments (Decision D4; `AgentConfig.kt`, unit-tested). A bad argument ends the run with `PRISM_AGENT_FAILED <reason>` (protocol §4.3 step 5);
+  2. (P0-09 also set the UiAutomator `Configurator` timeouts to 0. The agent never used `UiDevice`, so P0-20 dropped the UiAutomator library; protocol §9.1 now requires the `Configurator` calls only from an agent that uses it);
   3. gets `UiAutomation` with `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES` and adds `FLAG_RETRIEVE_INTERACTIVE_WINDOWS` (required for `getWindows()`, §2.7), `FLAG_REPORT_VIEW_IDS` (fills `testId`) and `FLAG_INCLUDE_NOT_IMPORTANT_VIEWS` (keeps layout nodes, as uncompressed `uiautomator dump` does);
   4. binds `127.0.0.1:<port>` and prints `PRISM_AGENT_READY port=<n> instance=<id> protocol=1.0.0` through `Instrumentation.sendStatus` (stream result). It also writes it to logcat (tag `PrismAgent`). The token is never printed or logged;
-  5. serves until the idle timeout or until the process is killed (`am force-stop io.prismtest.agent`).
+  5. serves until the idle timeout, then finishes the instrumentation (`RESULT_OK`, stream result `Prism agent stopped: <reason>`), or until the process is killed (`am force-stop io.prismtest.agent`).
 
 Code structure. Everything above the `DeviceBackend` interface is plain Kotlin with no `android.*` imports, so it runs in JVM unit tests:
 
@@ -32,6 +32,8 @@ Code structure. Everything above the `DeviceBackend` interface is plain Kotlin w
 | `Protocol.kt` | Version parsing and negotiation (§5.1), `ProtocolError`, instance IDs (8 lower-case base32 characters), timestamps, typed parameter access that answers `invalid-request` naming the parameter (§5.2) |
 | `Dispatcher.kt` | Envelope validation, the single-command executor with `busy` and `timeout` handling (§4.2, §6.3), sessions, and the commands |
 | `TreeBuilder.kt`, `RoleMapper.kt` | Windows and nodes to the normalised tree (§2): synthetic `screen` and per-window nodes, role mapping (§2.3, §2.4), field sources (§2.5), DIP bounds (§2.6), `visible` and `onScreen` (§2.6.1), `webContent` pruning (§2.8), `raw` (§2.9), password masking, §3.4 text normalisation |
+| `AgentConfig.kt` | Instrumentation arguments (`AgentConfig.parse`) and the ready and failure lines (`AgentLines`); plain Kotlin, unit-tested |
+| `PrismInstrumentation.kt` | The entry point (§9.2): lifecycle, `UiAutomation` connection, wiring, ready line |
 | `UiAutomationDevice.kt` | The Android boundary: `getWindows()` (default display, sorted by layer), lazy `AccessibilityNodeInfo` adapters, display metrics and rotation, `waitForIdle`, and taps through `injectInputEvent` with its own `MotionEvent`s (§9.1) |
 
 ### 1.2 Protocol coverage
@@ -51,9 +53,9 @@ Code structure. Everything above the `DeviceBackend` interface is plain Kotlin w
 
 ### 1.3 Host side (`packages/android`)
 
-- `Adb`: `child_process`-based wrapper (no dependencies) with `devices`, `install -r -t`, `forward tcp:0 tcp:<port>` (adb picks the host port), `forward --remove`, `shell`, `force-stop` and `spawn`. Errors mask registered secrets.
+- `Adb`: `child_process`-based wrapper (no dependencies) with `devices`, `install -r -t` (one APK since P0-20), `forward tcp:0 tcp:<port>` (adb picks the host port), `forward --remove`, `shell`, `force-stop` and `spawn`. Errors mask registered secrets.
 - `buildInstrumentArgs` builds the §4.3 command. It refuses tokens outside the base64url alphabet, because `adb shell` joins arguments into one device shell line.
-- `launchAgent`: generates the token (32 random bytes, base64url), installs the APKs (optional), force-stops an old agent, starts `am instrument -w`, waits for the ready line (30 s default; handles plain and `-r` output; all output is masked), forwards the port, runs `hello`, checks that the `instanceId` matches the ready line, and fills `device.serial`. `stop()` stops the session, removes the forward and force-stops the agent.
+- `launchAgent`: generates the token (32 random bytes, base64url), installs the agent APK (optional), force-stops an old agent, starts `am instrument -w` with the `PrismInstrumentation` component, waits for the ready line (30 s default; handles plain and `-r` output; fails at once on `PRISM_AGENT_FAILED`; all output is masked), forwards the port, runs `hello`, checks that the `instanceId` matches the ready line, and fills `device.serial`. `stop()` stops the session, removes the forward and force-stops the agent.
 - `AgentClient`: `node:http` with keep-alive and `Accept-Encoding: gzip`, sends `Authorization` and never `Origin`. Transport failures and timeouts (`timeoutMs` + 2 s grace) become `agent-crashed` (§6.3). It records round-trip time, wire bytes, JSON bytes and agent `timing` for each call.
 - `spike.ts`: the measurement harness (§5).
 
@@ -80,7 +82,7 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 | --- | --- | --- |
 | F1 | The agent adds fields the note does not list: `raw.layer` on window nodes, `raw.webContentPruned: true` on `webview` nodes whose children were pruned, and `captureAttempts` (1 or 2) on `tree.get` results | Add the two `raw` keys to the §2.9 Android row, and either define `captureAttempts` as an optional Snapshot field or move it into `timing` (minor) |
 | F2 | §2.2 says `text` is "normalised as in §3.4". The agent normalises `text` only; `name`, `value` and `hint` are sent as the platform reports them (blank strings become `null`, except an empty editable `value`, which stays `""`) | Confirm that only `text` is normalised on the wire and that matching normalises everything (patch) |
-| F3 | `AndroidJUnitRunner` brings `junit:junit` (EPL 1.0) and the androidx.test runner (Apache 2.0) into the instrumentation APK that Prism would ship. EPL 1.0 is not on the CLAUDE.md list (MIT, BSD, Apache 2.0, ISC). **For the maintainer to decide; the spike keeps the runner from §4.3** | (a) Accept EPL 1.0 for the unmodified, test-only junit binary inside the instrumentation APK, with its licence notice. (b) Replace the runner with a plain `android.app.Instrumentation` subclass in a single APK (no JUnit, faster start). That changes the §4.3 start command and needs a protocol patch first |
+| F3 | `AndroidJUnitRunner` brings `junit:junit` (EPL 1.0) and the androidx.test runner (Apache 2.0) into the instrumentation APK that Prism would ship. EPL 1.0 is not on the CLAUDE.md list (MIT, BSD, Apache 2.0, ISC). **Decided 2026-11-29: option (b). Done in P0-20 (§9)** | (a) Accept EPL 1.0 for the unmodified, test-only junit binary inside the instrumentation APK, with its licence notice. (b) Replace the runner with a plain `android.app.Instrumentation` subclass in a single APK (no JUnit, faster start). That changes the §4.3 start command and needs a protocol patch first |
 | F4 | A command still running when its session stops cannot be interrupted on Android (UiAutomation calls are not cancellable). The executor stays busy until it returns | Implemented as §4.2 says for the waiter: it gets `cancelled`, never the result. Phase 1 may add interruption where a platform call allows it |
 
 ## 4. Known gaps (spike scope)
@@ -121,13 +123,16 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 | --- | --- | --- |
 | Pure Kotlin agent code compiles | Yes | Kotlin 2.0.21 compiler embedded in the local Gradle 8.14.3 distribution (same Kotlin version as the build), JVM target 17 |
 | Agent JVM unit tests (47) | All pass | Compiled with the same compiler and run by a minimal JUnit-compatible runner written for this check (real JUnit could not be downloaded). Gradle must re-run them with real JUnit: `./gradlew :agent:testDebugUnitTest` |
-| Android-facing Kotlin (`UiAutomationDevice.kt`, `PrismAgentEntry.kt`) compiles | Yes, **against hand-written stubs** of the Android and androidx.test classes it uses, written from the documented API. This catches Kotlin errors and inconsistencies, **not** wrong signatures or API levels. The real `android.jar`, AGP and Android Lint have not seen this code |
+| P0-09: Android-facing Kotlin (`UiAutomationDevice.kt`, `PrismAgentEntry.kt`, removed in P0-20) compiles | Yes, **against hand-written stubs** of the Android and androidx.test classes it uses, written from the documented API. This catches Kotlin errors and inconsistencies, **not** wrong signatures or API levels. The real `android.jar`, AGP and Android Lint have not seen this code |
 | Agent output matches the protocol schema | Yes | `hello`, `session.start`, `tree.get` (login screen; and a screen with a WebView, a list, a slider and a keyboard window), `action.tap`, an error response, `/version` and `/v1/health` produced by the real `Dispatcher` validated against `protocol.schema.json` (Draft 2020-12, Python `jsonschema`) |
 | TypeScript typecheck | Clean | `tsc` 7.0 (the project pins ^5.6; no TS 7-only features used) with the repo's strict base config |
 | TypeScript tests (33) | All pass | Run through a minimal Vitest-compatible shim (Vitest could not be installed). CI runs them with real Vitest |
 | Prettier | Clean | `prettier --check .` (3.8) |
 | ESLint | **Not run** | `typescript-eslint` is not installed in this environment; CI runs it |
 | Gradle build, Android Lint, APK install, on-device behaviour, all timings | **Not verified** | No Android SDK, emulator or network |
+| P0-20: pure Kotlin agent code and JVM tests (54, including `AgentConfigTest`) | All pass | Kotlin 2.0.21 compiler from the local Gradle 8.14.3 distribution with `-Werror`, run with the **real** JUnit 4.13.2 from the same distribution. CI's `testDebugUnitTest` is still the real check |
+| P0-20: `PrismInstrumentation.kt` compiles | Yes, **against hand-written stubs** | Stubs of `Instrumentation`, `Activity`, `UiAutomation`, `Bundle`, `Log` and `Context`, compiled with `-Werror`. Real `android.jar`, AGP, the manifest merger and Lint: CI only |
+| P0-20: TypeScript (`packages/android`) | Clean; 41 tests pass | tsc 7.0 typecheck, tests through the Vitest stand-in, Prettier, ESLint core rules on the emitted JS (`typescript-eslint` not installed; CI runs the real config) |
 
 The TypeScript fixtures in `packages/android/src/fixtures` are real `Dispatcher` output from the JVM run above, not device recordings.
 
@@ -135,21 +140,22 @@ The TypeScript fixtures in `packages/android/src/fixtures` are real `Dispatcher`
 
 Steps (details and commands in `packages/android/README.md`):
 
-1. `cd packages/android-agent && ./gradlew :agent:testDebugUnitTest :agent:lintDebug :agent:assembleDebug :agent:assembleDebugAndroidTest`. Expect: the build succeeds, the 47 unit tests pass and Lint reports no `NewApi` errors. Fix any compile errors in `UiAutomationDevice.kt` or `PrismAgentEntry.kt` from API signatures the stubs got wrong.
-2. Boot an emulator with API 34 (main) and one with API 29 (minimum, AND-3).
+1. `cd packages/android-agent && ./gradlew :agent:testDebugUnitTest :agent:lintDebug :agent:assembleDebug`. Expect: the build succeeds, the unit tests pass and Lint reports no `NewApi` errors (CI runs the same tasks since P0-19). There is no `assembleDebugAndroidTest` any more (P0-20).
+2. Boot an emulator with API 34 (main) and one with API 29 (minimum, AND-3). On a device that ran the P0-09 spike, remove the old test APK first: `adb uninstall io.prismtest.agent.test`.
+   **Single-APK checks (P0-20):** after `adb install -r -t agent-debug.apk`, `adb shell pm list instrumentation` lists `instrumentation:io.prismtest.agent/.PrismInstrumentation (target=io.prismtest.agent)`. Start the agent by hand without a token (`adb shell am instrument -w io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`): it must print `PRISM_AGENT_FAILED missing or short instrumentation argument prismToken ...` and `INSTRUMENTATION_CODE: 0`, and exit at once. With an app under test in the foreground, start the agent: the app must keep running (same PID in `adb shell pidof <pkg>` before and after), because the instrumentation targets the agent's own package.
 3. Run `packages/android/scripts/run-spike.sh --iterations 30` with Settings open. Expect: the ready line appears, `hello` returns `apiLevel` and `emulator: true`, and `tree.json` shows `screen` → windows (status bar and navigation bar as `system`, Settings as `application`) → views with sensible roles and `testId`s.
 4. Open a password field (for example Settings → Network → add Wi-Fi network → password). Run `tree.get` and confirm `value` and `text` are `null` and the typed characters appear nowhere in the JSON.
 5. Show the keyboard (focus a text field). Confirm a `keyboard` window node.
 6. Rotate the emulator to landscape. Confirm `screen.rotation` is 90 or 270, `width > height`, and a `--tap` at the centre of a visible button hits it. This checks the rotation sign in §2.1 and the DIP-to-pixel conversion in rotated mode.
 7. Security: `curl` without the token gets 401; with `-H 'Origin: http://x'` gets 403; with `-H 'Host: evil.com'` gets 403. From the device, `adb shell netstat -tln` (or `ss -tln`) shows `127.0.0.1:7100`, not `0.0.0.0`.
 8. Copy the measurements from `p0-09-results.json` into §5 of this note (or a results table in the PR), plus `--find-tap` on a static element and the Chromium procedure.
-9. Leave the agent running for 30 minutes with `tree.get` every 2 s (`--hold-seconds 1800 --hold-tree-every-ms 2000`) and record the agent process memory (`adb shell dumpsys meminfo io.prismtest.agent`) at the start and end. Separately, start the agent by hand (README) with `-e prismIdleTimeoutMs 60000`, send one request, and confirm the instrumentation exits about a minute later.
+9. Leave the agent running for 30 minutes with `tree.get` every 2 s (`--hold-seconds 1800 --hold-tree-every-ms 2000`) and record the agent process memory (`adb shell dumpsys meminfo io.prismtest.agent`) at the start and end. Separately, start the agent by hand (README) with `-e prismIdleTimeoutMs 60000`, send one request, and confirm the instrumentation exits about a minute later, printing `Prism agent stopped: no request for 60000 ms` and `INSTRUMENTATION_CODE: -1`, and that the agent process is gone (`adb shell pidof io.prismtest.agent` prints nothing).
 10. **Robustness:** start a long `tree.get` (a big screen, with `webContent: "include"`) with curl and press Ctrl-C before it answers; repeat 5 times. The agent must keep running (`/v1/health` answers, `PRISM_AGENT_READY` is not printed again, no crash in `adb logcat -d | grep -i -A5 FATAL`).
 11. **Token never on the device log:** `adb logcat -d | grep -F "$TOKEN"` prints nothing (the host's own output is masked too).
 12. **API 29:** repeat steps 3–7 on an API 29 emulator (AND-3).
 13. **Wrapper integrity:** compare `sha256sum packages/android-agent/gradle/wrapper/gradle-wrapper.jar` (`7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172` when generated) with https://services.gradle.org/distributions/gradle-8.14.3-wrapper.jar.sha256. Add `distributionSha256Sum` from https://services.gradle.org/distributions/gradle-8.14.3-bin.zip.sha256 to `gradle-wrapper.properties`, replacing the TODO comment. Neither could be fetched offline.
 14. **Snapshot retry rate:** record the `captureAttempts: 2` share on a quiet screen and on a spinner screen (§5).
-15. Decide F3 (EPL 1.0 in the instrumentation APK).
+15. ~~Decide F3 (EPL 1.0 in the instrumentation APK).~~ Decided 2026-11-29, done in P0-20 (§9).
 
 ## 8. Open questions and unknowns
 
@@ -157,3 +163,29 @@ Steps (details and commands in `packages/android/README.md`):
 - **`FLAG_INCLUDE_NOT_IMPORTANT_VIEWS`** roughly doubles node counts on view-based screens, but locators and healing need the layout nodes. Compare node counts and time with and without it in step 3, and decide in phase 1.
 - **Consistent-snapshot retry**: any content-change event raised during traversal (by its event time) triggers one retry; `captureAttempts` shows when. A screen with a constant animation (a spinner) will always retry once and report `idle.settled: false`, doubling `tree.get` time. Measure on such a screen. If it is costly, ignore events from nodes outside the captured windows or limit the retry to structural changes.
 - **Whether `UiAutomation` turns on Chromium's accessibility tree at all**: §5, step 2.
+
+## 9. Licences and the single-APK entry point (P0-20)
+
+### 9.1 Decision
+
+F3 (§3) was decided on 2026-11-29: replace `AndroidJUnitRunner`, which pulls `junit:junit` (EPL 1.0) into the APK that Prism ships, with a plain `android.app.Instrumentation` subclass in one APK. Protocol §4.3 was patched first (revision 6): the start command is now `am instrument -w -e prismPort <port> -e prismToken <token> io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`.
+
+### 9.2 Design
+
+- **Target package: the agent itself** (`android:targetPackage="${applicationId}"`, that is `io.prismtest.agent`). `UiAutomation` is a system-wide accessibility connection, so the agent sees and drives every window whatever the target is. Targeting the app under test instead would load the agent into that app's process: it would need the app's signing key, every agent start or `force-stop` would restart the app, and an app crash would take the agent down with it.
+- **UiAutomation access.** `am instrument` hands the process a `UiAutomationConnection`, and `Instrumentation.getUiAutomation(flags)` (API 24+) wraps it. That is base-class behaviour, so a plain subclass gets the same connection `AndroidJUnitRunner` got (the runner extends `Instrumentation` and does not replace this). It returns `null` only when the instrumentation was started some other way (`Context.startInstrumentation`); the agent then fails with `PRISM_AGENT_FAILED`. The flags stay `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES`; `UiAutomationDevice` adds the service-info flags as before. **To confirm on a device (P0-21).**
+- **Threads.** `onCreate(arguments)` runs on the main thread: it stores the arguments and calls `start()`, which runs `onStart()` on a new instrumentation thread (`AndroidJUnitRunner` does the same). Everything else happens there. Connecting `UiAutomation` from the main thread would block, because the connection callback and accessibility events are delivered on the main looper.
+- **Lifecycle.** `onStart()` connects, binds `127.0.0.1:<port>`, prints the ready line with `sendStatus` (stream result) and blocks until the server stops. Then it calls `finish(RESULT_OK)` with the stream result `Prism agent stopped: <reason>`; `finish` disconnects `UiAutomation`, `am instrument -w` returns and the system kills the process. Any start-up error ends with `finish(RESULT_CANCELED)` and the stream result `PRISM_AGENT_FAILED <reason>`: one line, at most 300 characters, with the token masked out. `onDestroy()` stops the server. The host stops the agent with `am force-stop io.prismtest.agent`, as before.
+
+### 9.3 What ships, and its licences
+
+The agent module declares no `implementation` dependencies. Its runtime classpath (`./gradlew :agent:dependencies --configuration debugRuntimeClasspath`, worked out from the build files; CI prints the real one) is:
+
+| Artifact | Licence | Why it is there |
+| --- | --- | --- |
+| `org.jetbrains.kotlin:kotlin-stdlib:2.0.21` | Apache 2.0 | Added by the Kotlin Android plugin |
+| `org.jetbrains:annotations:13.0` | Apache 2.0 | Dependency of `kotlin-stdlib` |
+
+Removed in P0-20: `androidx.test:runner` and `androidx.test.ext:junit` (both Apache 2.0; through them came `junit:junit`, EPL 1.0, and `org.hamcrest:hamcrest-core`, BSD-3), `androidx.test.uiautomator:uiautomator` (Apache 2.0; used only for `Configurator`, which had no effect because the agent does not use `UiDevice`), the `androidTest` source set with `PrismAgentEntry`, `testInstrumentationRunner` and `testApplicationId`.
+
+**JVM unit tests keep JUnit 4** (`testImplementation("junit:junit:4.13.2")`, EPL 1.0, with `hamcrest-core`, BSD-3). `testImplementation` is only on the unit-test classpath that `testDebugUnitTest` uses on the build machine. It is never packaged into the APK, so no EPL code ships. The CI job checks this: it prints `debugRuntimeClasspath` and fails if `junit`, `hamcrest` or `androidx.test` appears in it.

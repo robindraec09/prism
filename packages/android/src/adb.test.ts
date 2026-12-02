@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   Adb,
+  AGENT_INSTRUMENTATION,
   buildInstrumentArgs,
   maskSecrets,
   parseDevices,
+  parseFailedLine,
   parseForwardPort,
   parseReadyLine,
   resolveAdbPath,
@@ -24,8 +26,17 @@ describe('buildInstrumentArgs', () => {
       '-e',
       'prismToken',
       token,
-      'io.prismtest.agent.test/androidx.test.runner.AndroidJUnitRunner',
+      'io.prismtest.agent/io.prismtest.agent.PrismInstrumentation',
     ]);
+  });
+
+  it('starts the instrumentation declared in the agent APK, not a test APK runner', () => {
+    expect(AGENT_INSTRUMENTATION).toBe(
+      'io.prismtest.agent/io.prismtest.agent.PrismInstrumentation',
+    );
+    const args = buildInstrumentArgs({ token });
+    expect(args.at(-1)).toBe(AGENT_INSTRUMENTATION);
+    expect(args.join(' ')).not.toMatch(/androidx\.test|AndroidJUnitRunner|agent\.test/);
   });
 
   it('passes a custom port and idle timeout', () => {
@@ -64,6 +75,25 @@ describe('parseReadyLine', () => {
     expect(
       parseReadyLine('PRISM_AGENT_READY port=7100 instance=K7Q2XM4P protocol=1.0.0'),
     ).toBeUndefined();
+  });
+});
+
+describe('parseFailedLine', () => {
+  it('reads the plain and the -r forms', () => {
+    expect(parseFailedLine('PRISM_AGENT_FAILED invalid prismPort "x" (need 1..65535)')).toBe(
+      'invalid prismPort "x" (need 1..65535)',
+    );
+    expect(parseFailedLine('INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED bind failed')).toBe(
+      'bind failed',
+    );
+    expect(parseFailedLine('PRISM_AGENT_FAILED')).toBe('unknown error');
+  });
+
+  it('ignores other output', () => {
+    expect(parseFailedLine('PRISM_AGENT_READY port=7100 instance=k7q2xm4p protocol=1.0.0')).toBe(
+      undefined,
+    );
+    expect(parseFailedLine('INSTRUMENTATION_CODE: 0')).toBeUndefined();
   });
 });
 

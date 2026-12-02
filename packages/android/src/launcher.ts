@@ -5,6 +5,7 @@ import {
   buildInstrumentArgs,
   DEFAULT_DEVICE_PORT,
   maskSecrets,
+  parseFailedLine,
   parseReadyLine,
   type Adb,
   type ReadyLine,
@@ -25,8 +26,9 @@ export function generateToken(): string {
 }
 
 /**
- * Resolves with the ready line once it appears on `stream`, or rejects on timeout or when the
- * stream ends first (the instrumentation exited). Every line is passed to `onLine` already masked.
+ * Resolves with the ready line once it appears on `stream`. Rejects on timeout, when the stream
+ * ends first (the instrumentation exited), or at once when the agent prints its start-failure line
+ * (protocol.md §4.3 step 5). Every line is passed to `onLine` already masked.
  *
  * @example
  * ```ts
@@ -56,6 +58,12 @@ export function waitForReady(
         buffer = buffer.slice(nl + 1);
         seen = (seen + line + '\n').slice(-2000);
         onLine?.(line);
+        const failed = parseFailedLine(line);
+        if (failed !== undefined) {
+          cleanup();
+          reject(new Error(`Agent failed to start: ${failed}. Output:\n${seen}`));
+          return;
+        }
         const ready = parseReadyLine(line);
         if (ready) {
           cleanup();
@@ -133,12 +141,26 @@ export function createLineMasker(
   };
 }
 
+/** The part of {@link Adb} that {@link launchAgent} uses. */
+export type LauncherAdb = Pick<
+  Adb,
+  | 'serial'
+  | 'addSecret'
+  | 'argsFor'
+  | 'install'
+  | 'forceStop'
+  | 'spawn'
+  | 'forward'
+  | 'removeForward'
+>;
+
 export interface LaunchOptions {
-  adb: Adb;
-  /** Agent APK (`agent-debug.apk`). Installed when given together with `testApk`. */
+  adb: LauncherAdb;
+  /**
+   * Agent APK (`agent-debug.apk`), installed with `adb install -r -t` when given. It is the only
+   * APK: the instrumentation is declared inside it (protocol.md §4.3).
+   */
   agentApk?: string;
-  /** Instrumentation APK (`agent-debug-androidTest.apk`). */
-  testApk?: string;
   devicePort?: number;
   /** Default 30 s (protocol.md §9.5). */
   readyTimeoutMs?: number;
@@ -161,12 +183,13 @@ export interface RunningAgent {
 }
 
 /**
- * Installs (optionally) and starts the agent, forwards its port and performs `hello`
- * (protocol.md §4.3).
+ * Installs the agent APK (optionally), starts it with `am instrument -w ...
+ * io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`, forwards its port and performs
+ * `hello` (protocol.md §4.3).
  *
  * @example
  * ```ts
- * const agent = await launchAgent({ adb: new Adb(), agentApk, testApk });
+ * const agent = await launchAgent({ adb: new Adb(), agentApk });
  * await agent.client.sessionStart();
  * console.log((await agent.client.treeGet()).nodeCount);
  * await agent.stop();
@@ -179,10 +202,9 @@ export async function launchAgent(opts: LaunchOptions): Promise<RunningAgent> {
   const token = generateToken();
   adb.addSecret(token);
 
-  if (opts.agentApk && opts.testApk) {
-    log(`installing ${opts.agentApk} and ${opts.testApk}`);
+  if (opts.agentApk) {
+    log(`installing ${opts.agentApk}`);
     await adb.install(opts.agentApk);
-    await adb.install(opts.testApk);
   }
   // A previous agent would hold the device port.
   await adb.forceStop(AGENT_PACKAGE);

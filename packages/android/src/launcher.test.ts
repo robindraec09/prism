@@ -1,6 +1,13 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { createLineMasker, generateToken, waitForReady } from './launcher.js';
+import {
+  createLineMasker,
+  generateToken,
+  launchAgent,
+  waitForReady,
+  type LauncherAdb,
+} from './launcher.js';
 
 describe('generateToken', () => {
   it('returns 32 random bytes as base64url', () => {
@@ -26,6 +33,13 @@ describe('waitForReady', () => {
     const ready = waitForReady(out, 1000, ['SECRET']);
     out.end('INSTRUMENTATION_RESULT: shortMsg=Process crashed SECRET\n');
     await expect(ready).rejects.toThrow(/exited before it was ready[\s\S]*Process crashed \*\*\*/);
+  });
+
+  it('rejects at once on the start-failure line, masked', async () => {
+    const out = new PassThrough();
+    const ready = waitForReady(out, 60_000, ['SECRET']);
+    out.write('INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED bad SECRET\n');
+    await expect(ready).rejects.toThrow(/^Agent failed to start: bad \*\*\*\./);
   });
 
   it('times out', async () => {
@@ -67,5 +81,65 @@ describe('createLineMasker', () => {
     for (let i = 0; i < 100; i++) m.push('a'.repeat(10_000));
     m.flush();
     expect(emitted).toBe(1_000_000);
+  });
+});
+
+/** A fake adb that records calls; the spawned instrumentation prints `output` and exits. */
+function fakeAdb(output: string): { adb: LauncherAdb; calls: string[][] } {
+  const calls: string[][] = [];
+  const adb: LauncherAdb = {
+    serial: 'emulator-5554',
+    addSecret: () => undefined,
+    argsFor: (args) => ['-s', 'emulator-5554', ...args],
+    install: (apk) => {
+      calls.push(['install', apk]);
+      return Promise.resolve();
+    },
+    forceStop: (pkg) => {
+      calls.push(['force-stop', pkg]);
+      return Promise.resolve();
+    },
+    forward: () => Promise.reject(new Error('not expected')),
+    removeForward: () => Promise.resolve(),
+    spawn: (args) => {
+      calls.push(['spawn', ...args]);
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      setImmediate(() => {
+        stdout.end(output);
+        stderr.end();
+      });
+      const child = { stdout, stderr, kill: () => true };
+      return child as unknown as ChildProcessWithoutNullStreams;
+    },
+  };
+  return { adb, calls };
+}
+
+describe('launchAgent', () => {
+  it('installs the one agent APK and starts PrismInstrumentation', async () => {
+    const { adb, calls } = fakeAdb('PRISM_AGENT_FAILED test stop\n');
+    const log: string[] = [];
+    await expect(
+      launchAgent({ adb, agentApk: 'agent-debug.apk', log: (l) => log.push(l) }),
+    ).rejects.toThrow(/Agent failed to start: test stop/);
+
+    expect(calls.map((c) => c[0])).toEqual(['install', 'force-stop', 'spawn', 'force-stop']);
+    expect(calls[0]).toEqual(['install', 'agent-debug.apk']);
+    expect(calls[1]).toEqual(['force-stop', 'io.prismtest.agent']);
+    const spawn = calls[2] ?? [];
+    expect(spawn.slice(1, 5)).toEqual(['shell', 'am', 'instrument', '-w']);
+    expect(spawn.at(-1)).toBe('io.prismtest.agent/io.prismtest.agent.PrismInstrumentation');
+    // The token is passed to the device but never logged.
+    const token = spawn[spawn.indexOf('prismToken') + 1] ?? '';
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(log.join('\n')).not.toContain(token);
+    expect(log.join('\n')).toContain('-e prismToken ***');
+  });
+
+  it('skips the install when no APK is given', async () => {
+    const { adb, calls } = fakeAdb('INSTRUMENTATION_CODE: 0\n');
+    await expect(launchAgent({ adb })).rejects.toThrow(/exited before it was ready/);
+    expect(calls.map((c) => c[0])).toEqual(['force-stop', 'spawn', 'force-stop']);
   });
 });

@@ -2,7 +2,7 @@
  * P0-09 measurement harness. Run on a machine with adb and an emulator:
  *
  * ```
- * node packages/android/dist/spike.js --agent-apk <agent.apk> --test-apk <test.apk> \
+ * node packages/android/dist/spike.js --agent-apk <agent.apk> \
  *   [--serial emulator-5554] [--iterations 30] [--find-tap <testId>] [--tap 180,400] \
  *   [--hold-seconds 60 [--hold-tree-every-ms 1000]] [--dump-tree tree.json] [--out results.json]
  * ```
@@ -73,7 +73,6 @@ async function main(): Promise<void> {
     options: {
       serial: { type: 'string' },
       'agent-apk': { type: 'string' },
-      'test-apk': { type: 'string' },
       iterations: { type: 'string', default: '30' },
       'find-tap': { type: 'string' },
       tap: { type: 'string' },
@@ -92,7 +91,6 @@ async function main(): Promise<void> {
   const agent = await launchAgent({
     adb,
     ...(values['agent-apk'] !== undefined ? { agentApk: values['agent-apk'] } : {}),
-    ...(values['test-apk'] !== undefined ? { testApk: values['test-apk'] } : {}),
     log,
   });
   const launchMs = performance.now() - launchStarted;

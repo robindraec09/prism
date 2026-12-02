@@ -4,13 +4,13 @@
  */
 export {
   Adb,
+  AGENT_INSTRUMENTATION,
   AGENT_PACKAGE,
-  AGENT_RUNNER,
-  AGENT_TEST_PACKAGE,
   buildInstrumentArgs,
   DEFAULT_DEVICE_PORT,
   maskSecrets,
   parseDevices,
+  parseFailedLine,
   parseForwardPort,
   parseReadyLine,
   resolveAdbPath,
@@ -31,6 +31,7 @@ export {
   launchAgent,
   waitForReady,
   type LaunchOptions,
+  type LauncherAdb,
   type RunningAgent,
 } from './launcher.js';
 export {

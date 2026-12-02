@@ -73,7 +73,20 @@ jobs:
       # Task names without a project path run in every module that defines them.
       # --continue runs the remaining tasks after a failure, so one run shows
       # every test, lint and compile problem.
-      - run: ./gradlew --stacktrace --continue testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest
+      # Since P0-20 the agent is one APK (no androidTest / test APK), so there is no
+      # assembleDebugAndroidTest.
+      - run: ./gradlew --stacktrace --continue testDebugUnitTest lintDebug assembleDebug
+      # Licence guard (CLAUDE.md, P0-20): what ships in the APK is its runtime classpath. Only the
+      # Kotlin standard library belongs there; JUnit (EPL 1.0) and androidx.test must never come
+      # back. JVM unit-test dependencies are on a different configuration and are not listed.
+      - name: Check the APK's runtime dependencies
+        run: |
+          deps=$(./gradlew -q :agent:dependencies --configuration debugRuntimeClasspath)
+          echo "$deps"
+          if echo "$deps" | grep -E -i 'junit|androidx\.test|hamcrest'; then
+            echo "::error::A test framework is on the agent APK's runtime classpath (see P0-20)."
+            exit 1
+          fi
       # Print the full lint findings, warnings included, to the job log.
       - name: Print lint report
         if: ${{ !cancelled() }}
