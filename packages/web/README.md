@@ -34,7 +34,7 @@ Linux as root (containers) `--no-sandbox` is added automatically.
 | `DriverSession` member | How |
 | --- | --- |
 | `tree` | `DOMSnapshot.captureSnapshot` (structure, layout, styles) joined with `Accessibility.getFullAXTree` (roles, names, states), mapped to the normalised tree of `docs/design/protocol.md` §2 |
-| `find` | `css` (`DOM.querySelectorAll`) and `xpath` (`document.evaluate`) in the browser, `testId` on the snapshot, all optionally below a `scope` node; other kinds answer `unsupported` so core's locator engine (P0-04) matches them on `tree()` |
+| `find` | `css` (`querySelectorAll`), `xpath` (`document.evaluate`) and `testId` evaluated in the page, optionally below a `scope` node, without a full snapshot: one walk of the page numbers the nodes, then only the matches and their ancestors get DOM facts, `DOM.describeNode` and `Accessibility.getPartialAXTree`, through the same field rules as `tree()` (see below). Other kinds answer `unsupported` so core's locator engine (P0-04) matches them on `tree()` |
 | `tap` | One-shot checks in the page (§9.2: off-screen, not-visible, zero-size, disabled, obscured via `elementFromPoint` through shadow roots, unstable), retargeting, staleness check (§7.2), then `Input.dispatchMouseEvent` |
 | `type`, `pressKey` | `Input.dispatchKeyEvent` per character (`method: 'keys'`) into text fields (text-like `<input>` types, `<textarea>`, contenteditable); `replace` selects the current value first |
 | `navigate` | `Page.navigate`, waits for that navigation's `load` |
@@ -72,8 +72,95 @@ Protocol 1.0 has no codes for some web failures yet. Until it does, the driver a
 - Dialogs are not handled: an open `alert()`, `confirm()` or `prompt()` blocks page script,
   so calls time out until it is closed (WEB-4).
 - No downloads, uploads or network interception yet (WEB-4, WEB-5).
-- `find` and `tree` fetch the whole accessibility tree each time; on a 400-node page that is
-  about 40 ms.
+- `tree()` fetches the whole accessibility tree each time: about 40 ms on a 400-node page and
+  well over a second on an 8,000-node page. `find` does not (P0-06b).
+
+## How `find` stays fast (P0-06b)
+
+`find` (and `tap`/`type` with a locator target) answers from the page instead of from a full
+`DOMSnapshot.captureSnapshot` + `Accessibility.getFullAXTree`, so its cost follows the number
+of matches, not the size of the page:
+
+1. One page script evaluates the locator and walks the normalised tree once (flat tree for open
+   shadow roots, as the snapshot does) to get document order, the scope check and `searched`.
+2. The driver applies `filter` and `nth` (`filter.enabled` fetches one partial accessibility
+   node per candidate) and cuts to `max`.
+3. A second script returns the selected matches and their ancestors with their DOM facts;
+   `DOM.describeNode` and `Accessibility.getPartialAXTree` per element add backend IDs, roles,
+   names and states. A third computes their text once the roles are known.
+
+The result is a *partial snapshot*: it has a normal snapshot ID, counts toward
+`snapshotRetain`, and holds the matches and their ancestors, so node refs, the staleness check,
+scopes, retargeting and `ancestors` work as with `tree()`. Fields come from the same rules
+(`elementRole`/`elementNode` in `tree.ts`); an integration test checks that every element on a
+page full of edge cases gets exactly the node `tree()` gives it. `find` is not cut at 5,000
+nodes: it searches the whole page (`truncated: false`).
+
+Page script cannot see closed shadow roots, so `find` falls back to a full snapshot when:
+
+- a `testId` find runs on a document that has a closed shadow root anywhere (scripted or
+  declarative). A test ID inside a closed tree is found, and counts for `total`, `nth` and
+  `searched`, exactly as in `tree()`. To know, every `testId` find also reads the whole DOM
+  with `DOM.describeNode` (`depth: -1`, `pierce`), which does not enable the DOM agent; that
+  costs about 5 ms on a 400-node page and 90 ms on an 8,000-node page;
+- a match's ancestor chain has a closed shadow root (`css` and `xpath` cannot match inside
+  closed trees, as before);
+- a scope cannot be reached from the page.
+
+The page can change between the round trips of a find. The first script starts a
+`MutationObserver` (document and open shadow roots: child lists and `slot` attributes), and
+the later ones also check that candidates are still connected where the walk found them. If
+anything moved, the driver asks again, up to three times, then answers from a full snapshot.
+A changing page never makes `find` fail.
+
+`filter.enabled` is decided in the page when it is certain (no `:disabled` element, no
+`aria-disabled` attribute and no custom element on the candidate or its ancestors, since
+custom elements can set `ariaDisabled` through `ElementInternals`, which page script cannot
+read; or `aria-disabled="true"` on the candidate itself); only the other candidates get a
+partial accessibility node. Bounds are rounded as the snapshot rounds them (enclosing
+rectangle in 1/64 px).
+
+Content that `content-visibility` skips (an off-screen `auto` section, a closed `<details>`,
+`hidden="until-found"`) has no box on either path. The page scripts never measure it or read
+its style, because that makes Chrome lay it out, and later `tree()` calls would see it.
+`checkVisibility()` is only called with `contentVisibilityAuto: true`; without that option it
+lays the content out as well. One case is approximate: a `content-visibility: auto` element
+with no child element that has a box (text only) is treated as skipped when it is more than
+half a viewport away from the visible area, which is Chrome's rule.
+
+**Cost of the closed-root check.** A `testId` find on a large page costs about 120 ms instead of
+about 15 ms, because of the whole-DOM `DOM.describeNode` that keeps it exact. That is still
+over ten times faster than a full snapshot (about 1.4 s on 8,000 nodes). `css` and `xpath`
+finds do not pay it.
+
+Median latency, headless Chrome 153 on a 2-core Linux container (`pnpm --filter
+@prismtest/web bench`, 30 iterations):
+
+| Call | 406 nodes, before | after | 8,006 nodes, before | after |
+| --- | --- | --- | --- | --- |
+| `find(css)` | 47.4 ms | 4.8 ms | 1560 ms | 57.2 ms (2,001 matches) |
+| `find(css)`, `filter.enabled` | 46.3 ms | 6.0 ms | 1767 ms | 49.7 ms |
+| `find(testId)` | 37.7 ms | 13.0 ms | 1446 ms | 116.3 ms |
+| `find(testId)` + `tap(node)` | 47.2 ms | 17.0 ms | 1416 ms | 123.7 ms |
+| `find(css)` + `tap(node)` | 44.1 ms | 16.7 ms | 1407 ms | 33.3 ms |
+| `tap(testId locator)` | 50.0 ms | 17.2 ms | 1378 ms | 127.5 ms |
+| `tree()` | 39–52 ms | 44–54 ms (unchanged) | 1344–1649 ms | 1595–1771 ms (unchanged) |
+
+`testId` rows include the closed-shadow-root check above.
+
+Follow-ups for `find`:
+
+- An incremental closed-root check, so that `testId` on large pages no longer pays the
+  whole-DOM `describeNode` (about 90 ms on 8,000 nodes): hook `attachShadow` with
+  `Page.addScriptToEvaluateOnNewDocument` to record closed roots as they are attached, plus a
+  `MutationObserver` over added subtrees for declarative ones (`template[shadowrootmode]`).
+  Needs care because the hook runs in the page's world.
+- The walk calls `MutationObserver.observe` once per open shadow root it meets, on every
+  find. That is cheap for a few roots but grows with pages built from many shadow hosts;
+  measure on such a page, and observe shadow roots lazily if it shows.
+
+A tap costs one or two 16.7 ms frames: input events are delivered on the next frame, so a
+short `find` before it often fits in the same frame.
 
 ## Scripts
 

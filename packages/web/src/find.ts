@@ -16,7 +16,8 @@ import type { BuiltSnapshot, NodeEntry } from './tree.js';
  *
  * - `browser`: the browser evaluates it on the DOM (`css`, `xpath`, protocol.md §3.2). This is
  *   the driver's permanent job.
- * - `snapshot`: matched on the driver's own snapshot by a field equality (`testId`).
+ * - `snapshot`: matched by a field equality of the normalised tree (`testId`); the driver
+ *   evaluates it in the page with the snapshot's rules, or on a full snapshot as a fallback.
  * - `core`: not resolved here; the driver answers `unsupported` and core's locator engine
  *   (P0-04) matches on {@link DriverSession.tree} instead. That keeps one canonical
  *   implementation of `role`, `text`, `label`, `and`, `or` and `within` (§3.2).
@@ -76,7 +77,10 @@ export const BROWSER_QUERY_SOURCE = String.raw`function (kind, query) {
   return out;
 }`;
 
-function passesFilter(node: UiNode, filter: LocatorFilter | undefined): boolean {
+function passesFilter(
+  node: Pick<UiNode, 'visible' | 'enabled' | 'onScreen'>,
+  filter: LocatorFilter | undefined,
+): boolean {
   if (filter === undefined) return true;
   if (filter.visible !== undefined && node.visible !== filter.visible) return false;
   if (filter.enabled !== undefined && node.enabled !== filter.enabled) return false;
@@ -88,11 +92,13 @@ function passesFilter(node: UiNode, filter: LocatorFilter | undefined): boolean 
  * A snapshot node as a find match: no `children`, with `childCount` (protocol.md §2.2).
  *
  * @param node - A snapshot node.
+ * @param childCount - Its number of children; default `node.children.length` (a partial
+ *   snapshot's nodes have no `children`, so it passes the entry's count).
  * @returns The node without children.
  */
-export function toMatchedNode(node: UiNode): MatchedNode {
-  const { children, ...rest } = node;
-  return { ...rest, childCount: children.length };
+export function toMatchedNode(node: UiNode, childCount = node.children.length): MatchedNode {
+  const { children: _children, ...rest } = node;
+  return { ...rest, childCount };
 }
 
 /**
@@ -109,11 +115,10 @@ export function buildMatch(
   entry: NodeEntry,
   withAncestors: boolean,
 ): NodeMatch {
-  const parent = entry.parentId === undefined ? undefined : built.entries.get(entry.parentId);
   const match: NodeMatch = {
-    node: toMatchedNode(entry.node),
+    node: toMatchedNode(entry.node, entry.childCount),
     path: entry.path,
-    siblingCount: parent === undefined ? 1 : parent.node.children.length,
+    siblingCount: entry.siblingCount,
   };
   if (!withAncestors) return match;
   const chain: Ancestor[] = [];
@@ -157,18 +162,59 @@ export function toFindResult(
   locator: ResolvedLocator,
   options: { readonly max?: number; readonly ancestors?: boolean },
 ): FindResult {
-  let matches = candidates.filter((entry) => passesFilter(entry.node, locator.filter));
-  if (locator.nth !== undefined) {
-    const picked = matches.at(locator.nth);
-    matches = picked === undefined ? [] : [picked];
-  }
-  const max = options.max ?? 20;
+  const matches = selectMatches(candidates, locator, (entry) => entry.node);
+  return findResultOf(built, matches.slice(0, options.max ?? 20), matches.length, options);
+}
+
+/**
+ * Applies a locator's `filter`, then its `nth`, to candidates in document order.
+ *
+ * @param candidates - Candidates in document order.
+ * @param locator - The locator (for `filter` and `nth`).
+ * @param stateOf - The `visible`, `enabled` and `onScreen` state of a candidate.
+ * @returns The selected candidates: all that pass the filter, or the `nth` of them.
+ *
+ * @example
+ * ```ts
+ * import { selectMatches } from './find.js'; // internal module
+ *
+ * const states = [{ visible: false, enabled: true, onScreen: false }, { visible: true, enabled: true, onScreen: true }];
+ * selectMatches(states, { kind: 'css', selector: 'a', filter: { visible: true } }, (s) => s); // [states[1]]
+ * ```
+ */
+export function selectMatches<T>(
+  candidates: readonly T[],
+  locator: ResolvedLocator,
+  stateOf: (candidate: T) => Pick<UiNode, 'visible' | 'enabled' | 'onScreen'>,
+): T[] {
+  const passing = candidates.filter((candidate) =>
+    passesFilter(stateOf(candidate), locator.filter),
+  );
+  if (locator.nth === undefined) return passing;
+  const picked = passing.at(locator.nth);
+  return picked === undefined ? [] : [picked];
+}
+
+/**
+ * The {@link FindResult} for matches already selected (filtered, `nth` applied and cut to
+ * `max`).
+ *
+ * @param built - The snapshot the matches belong to.
+ * @param matches - At most `max` entries, in document order.
+ * @param total - Matches before the `max` cut.
+ * @param options - `ancestors`.
+ * @returns The find result.
+ */
+export function findResultOf(
+  built: BuiltSnapshot,
+  matches: readonly NodeEntry[],
+  total: number,
+  options: { readonly ancestors?: boolean },
+): FindResult {
   return {
     snapshotId: built.snapshot.snapshotId,
-    matches: matches
-      .slice(0, max)
-      .map((entry) => buildMatch(built, entry, options.ancestors === true)),
-    total: matches.length,
+    matches: matches.map((entry) => buildMatch(built, entry, options.ancestors === true)),
+    total,
     truncated: built.snapshot.truncated,
     searched: built.snapshot.nodeCount,
     ...(built.snapshot.idle === undefined ? {} : { idle: built.snapshot.idle }),
