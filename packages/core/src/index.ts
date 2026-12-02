@@ -4,9 +4,11 @@
  *
  * So far this package holds the platform-neutral driver contract (P0-03) that
  * the web, Android, iOS and cloud drivers implement, the locator engine
- * (`by.*`, platform overrides, matching on the normalised tree; P0-04), and
+ * (`by.*`, platform overrides, matching on the normalised tree; P0-04),
+ * auto-wait for actions (`act`) and retrying assertions (`expect`; P0-05), and
  * the `formatDuration` and `maskUrl` helpers used in logs, errors and reports. See
- * `docs/design/driver-interface.md` and `docs/design/locator-engine.md`.
+ * `docs/design/driver-interface.md`, `docs/design/locator-engine.md` and
+ * `docs/design/auto-wait.md`.
  *
  * @packageDocumentation
  */
@@ -96,6 +98,35 @@ export { describeLocator, findInSnapshot, isHostResolvable } from './locator/mat
 export type { SnapshotFindOptions } from './locator/match.js';
 export { findElements } from './locator/find.js';
 export type { FindElementsResult } from './locator/find.js';
+
+export {
+  DEFAULT_ACTION_TIMEOUT_MS,
+  DEFAULT_EXPECT_TIMEOUT_MS,
+  getAutoWaitDefaults,
+  setAutoWaitDefaults,
+} from './wait/config.js';
+export type { AutoWaitDefaults } from './wait/config.js';
+export { AUTO_WAIT_BACKOFF_MS } from './wait/retry.js';
+export { act } from './wait/act.js';
+export type {
+  ActOutcome,
+  AutoWaitAction,
+  AutoWaitOptions,
+  ClearAction,
+  LongPressAction,
+  SetValueAction,
+  TapAction,
+  TypeAction,
+} from './wait/act.js';
+export { expect } from './wait/expect.js';
+export type {
+  BoundLocator,
+  ExpectOptions,
+  LocatorAssertions,
+  TextExpectOptions,
+} from './wait/expect.js';
+export { nearestCandidates } from './wait/nearest.js';
+export type { NearestCandidate } from './wait/nearest.js';
 
 export { isLocatorTarget, isNodeTarget, isPointTarget } from './driver/actions.js';
 export type {
