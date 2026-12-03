@@ -1,13 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Needed to open the loopback server socket (127.0.0.1 only, see protocol.md section 11). -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- No activities: the agent runs only under `am instrument`. -->
+    <!--
+      No activities: the agent runs only under `am instrument`.
+      - Backup: the agent stores no data. allowBackup="false" turns backup off on Android 10 and
+        11 (minSdk 29). From Android 12 it no longer stops device-to-device transfer, so
+        dataExtractionRules (res/xml/data_extraction_rules.xml) excludes every domain from both
+        cloud backup and device transfer (Lint DataExtractionRules). tools:targetApi="31": the
+        attribute exists from API 31 and older releases ignore it.
+      - Icon: no launcher entry and nothing for a user to open, so no icon. The ignore is scoped to
+        this element and to MissingApplicationIcon only.
+    -->
     <application
         android:allowBackup="false"
-        android:label="Prism agent" />
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:label="Prism agent"
+        tools:ignore="MissingApplicationIcon"
+        tools:targetApi="31" />
 
     <!--
       The agent's entry point (protocol.md section 4.3): a plain android.app.Instrumentation in

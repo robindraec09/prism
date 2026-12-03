@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The agent keeps no data worth restoring: its only state is the session token and port, which
+  live in memory for one `am instrument` run. Exclude every storage domain from both cloud backup
+  and device-to-device transfer (Android 12+). On Android 12+ android:allowBackup="false" alone
+  turns off cloud backup but not device transfer, which is why this file exists; the manifest
+  keeps allowBackup="false" for Android 10 and 11, where these rules are not read.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="external" path="." />
+    </device-transfer>
+</data-extraction-rules>

@@ -75,7 +75,9 @@ jobs:
       # every test, lint and compile problem.
       # Since P0-20 the agent is one APK (no androidTest / test APK), so there is no
       # assembleDebugAndroidTest.
-      - run: ./gradlew --stacktrace --continue testDebugUnitTest lintDebug assembleDebug
+      # --warning-mode all names each Gradle deprecation in the log (Gradle 9 readiness, P0-19b)
+      # instead of only the one-line summary; it does not fail the build.
+      - run: ./gradlew --stacktrace --continue --warning-mode all testDebugUnitTest lintDebug assembleDebug
       # Licence guard (CLAUDE.md, P0-20). An allowlist: the APK's runtime classpath may hold only
       # the Kotlin standard library and its annotations (both Apache 2.0). JVM unit-test
       # dependencies (JUnit, EPL 1.0) are on another configuration and never ship. The dex scan
