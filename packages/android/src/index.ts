@@ -8,6 +8,7 @@ export {
   AGENT_PACKAGE,
   buildInstrumentArgs,
   DEFAULT_DEVICE_PORT,
+  LEGACY_TEST_PACKAGE,
   maskSecrets,
   parseDevices,
   parseFailedLine,

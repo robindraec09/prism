@@ -76,17 +76,53 @@ jobs:
       # Since P0-20 the agent is one APK (no androidTest / test APK), so there is no
       # assembleDebugAndroidTest.
       - run: ./gradlew --stacktrace --continue testDebugUnitTest lintDebug assembleDebug
-      # Licence guard (CLAUDE.md, P0-20): what ships in the APK is its runtime classpath. Only the
-      # Kotlin standard library belongs there; JUnit (EPL 1.0) and androidx.test must never come
-      # back. JVM unit-test dependencies are on a different configuration and are not listed.
-      - name: Check the APK's runtime dependencies
+      # Licence guard (CLAUDE.md, P0-20). An allowlist: the APK's runtime classpath may hold only
+      # the Kotlin standard library and its annotations (both Apache 2.0). JVM unit-test
+      # dependencies (JUnit, EPL 1.0) are on another configuration and never ship. The dex scan
+      # also catches classes that reach the APK without a Maven coordinate (file jars).
+      - name: Check the APK's runtime dependencies (allowlist)
+        shell: bash
         run: |
-          deps=$(./gradlew -q :agent:dependencies --configuration debugRuntimeClasspath)
-          echo "$deps"
-          if echo "$deps" | grep -E -i 'junit|androidx\.test|hamcrest'; then
-            echo "::error::A test framework is on the agent APK's runtime classpath (see P0-20)."
+          set -euo pipefail
+          if ! deps=$(./gradlew -q :agent:dependencies --configuration debugRuntimeClasspath); then
+            echo "::error::Gradle failed to list debugRuntimeClasspath."
             exit 1
           fi
+          echo "$deps"
+          # Every dependency line ("+--- g:a:v", "\--- g:a:v -> v2 (*)", "+--- project :x") reduced
+          # to group:artifact; anything without a coordinate stays as is and fails the allowlist.
+          found=$(printf '%s\n' "$deps" | sed -n 's/^.*[+\\]--- //p' | awk '{print $1}' \
+            | awk -F: 'NF >= 2 { print $1 ":" $2; next } { print }' | sort -u)
+          if [ -z "$found" ]; then
+            echo "::error::No dependencies parsed from the Gradle output; the format may have changed."
+            exit 1
+          fi
+          echo "Runtime dependencies:"; echo "$found"
+          bad=$(printf '%s\n' "$found" \
+            | grep -v -x -E 'org\.jetbrains\.kotlin:kotlin-stdlib|org\.jetbrains:annotations' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Not on the agent APK allowlist (see P0-20): $(echo $bad)"
+            exit 1
+          fi
+          apk=agent/build/outputs/apk/debug/agent-debug.apk
+          if [ ! -f "$apk" ]; then
+            echo "::error::$apk was not built."
+            exit 1
+          fi
+          unzip -p "$apk" 'classes*.dex' > "$RUNNER_TEMP/agent-classes.dex"
+          # Proves the scan reads real dex: the entry point must be there.
+          if ! grep -a -q -F 'Lio/prismtest/agent/PrismInstrumentation;' "$RUNNER_TEMP/agent-classes.dex"; then
+            echo "::error::PrismInstrumentation not found in the APK's dex; the scan is not reading it."
+            exit 1
+          fi
+          hits=$(grep -a -o -E 'L(org/junit|org/hamcrest|androidx/test)/[A-Za-z0-9_/$]*' \
+            "$RUNNER_TEMP/agent-classes.dex" | sort -u || true)
+          if [ -n "$hits" ]; then
+            echo "$hits" | head -20
+            echo "::error::Test framework classes in the agent APK's dex (see P0-20)."
+            exit 1
+          fi
+          echo "Allowlist and dex scan passed."
       # Print the full lint findings, warnings included, to the job log.
       - name: Print lint report
         if: ${{ !cancelled() }}

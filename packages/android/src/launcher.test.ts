@@ -85,7 +85,10 @@ describe('createLineMasker', () => {
 });
 
 /** A fake adb that records calls; the spawned instrumentation prints `output` and exits. */
-function fakeAdb(output: string): { adb: LauncherAdb; calls: string[][] } {
+function fakeAdb(
+  output: string,
+  opts: { uninstallFails?: boolean } = {},
+): { adb: LauncherAdb; calls: string[][] } {
   const calls: string[][] = [];
   const adb: LauncherAdb = {
     serial: 'emulator-5554',
@@ -94,6 +97,12 @@ function fakeAdb(output: string): { adb: LauncherAdb; calls: string[][] } {
     install: (apk) => {
       calls.push(['install', apk]);
       return Promise.resolve();
+    },
+    uninstall: (pkg) => {
+      calls.push(['uninstall', pkg]);
+      return opts.uninstallFails
+        ? Promise.reject(new Error('adb uninstall failed: DELETE_FAILED_INTERNAL_ERROR'))
+        : Promise.resolve();
     },
     forceStop: (pkg) => {
       calls.push(['force-stop', pkg]);
@@ -124,10 +133,17 @@ describe('launchAgent', () => {
       launchAgent({ adb, agentApk: 'agent-debug.apk', log: (l) => log.push(l) }),
     ).rejects.toThrow(/Agent failed to start: test stop/);
 
-    expect(calls.map((c) => c[0])).toEqual(['install', 'force-stop', 'spawn', 'force-stop']);
-    expect(calls[0]).toEqual(['install', 'agent-debug.apk']);
-    expect(calls[1]).toEqual(['force-stop', 'io.prismtest.agent']);
-    const spawn = calls[2] ?? [];
+    expect(calls.map((c) => c[0])).toEqual([
+      'uninstall',
+      'install',
+      'force-stop',
+      'spawn',
+      'force-stop',
+    ]);
+    expect(calls[0]).toEqual(['uninstall', 'io.prismtest.agent.test']);
+    expect(calls[1]).toEqual(['install', 'agent-debug.apk']);
+    expect(calls[2]).toEqual(['force-stop', 'io.prismtest.agent']);
+    const spawn = calls[3] ?? [];
     expect(spawn.slice(1, 5)).toEqual(['shell', 'am', 'instrument', '-w']);
     expect(spawn.at(-1)).toBe('io.prismtest.agent/io.prismtest.agent.PrismInstrumentation');
     // The token is passed to the device but never logged.
@@ -135,6 +151,17 @@ describe('launchAgent', () => {
     expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(log.join('\n')).not.toContain(token);
     expect(log.join('\n')).toContain('-e prismToken ***');
+  });
+
+  it('ignores a failed uninstall of the stale spike test APK', async () => {
+    const { adb, calls } = fakeAdb('PRISM_AGENT_FAILED test stop\n', { uninstallFails: true });
+    await expect(launchAgent({ adb, agentApk: 'agent-debug.apk' })).rejects.toThrow(
+      /Agent failed to start: test stop/,
+    );
+    expect(calls.slice(0, 2)).toEqual([
+      ['uninstall', 'io.prismtest.agent.test'],
+      ['install', 'agent-debug.apk'],
+    ]);
   });
 
   it('skips the install when no APK is given', async () => {

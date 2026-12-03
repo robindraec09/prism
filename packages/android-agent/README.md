@@ -40,4 +40,4 @@ To start it on a device, see `packages/android/README.md`.
 | `prismPort` | `7100` | Loopback port to bind |
 | `prismIdleTimeoutMs` | `1800000` (30 min) | Stop after this long without an authorised request |
 
-A missing or invalid argument ends the run at once with `PRISM_AGENT_FAILED <reason>` (the reason never contains the token).
+A missing or invalid argument, or any other start-up failure, ends the run at once with `PRISM_AGENT_FAILED <reason>`; this line never appears after the ready line (the reason never contains the token).

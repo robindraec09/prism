@@ -4,6 +4,7 @@ import {
   AGENT_PACKAGE,
   buildInstrumentArgs,
   DEFAULT_DEVICE_PORT,
+  LEGACY_TEST_PACKAGE,
   maskSecrets,
   parseFailedLine,
   parseReadyLine,
@@ -141,13 +142,23 @@ export function createLineMasker(
   };
 }
 
-/** The part of {@link Adb} that {@link launchAgent} uses. */
+/**
+ * The part of {@link Adb} that {@link launchAgent} uses. An {@link Adb} satisfies it; tests pass a
+ * fake.
+ *
+ * @example
+ * ```ts
+ * const adb: LauncherAdb = new Adb({ serial: 'emulator-5554' });
+ * const agent = await launchAgent({ adb, agentApk: 'agent-debug.apk' });
+ * ```
+ */
 export type LauncherAdb = Pick<
   Adb,
   | 'serial'
   | 'addSecret'
   | 'argsFor'
   | 'install'
+  | 'uninstall'
   | 'forceStop'
   | 'spawn'
   | 'forward'
@@ -203,6 +214,12 @@ export async function launchAgent(opts: LaunchOptions): Promise<RunningAgent> {
   adb.addSecret(token);
 
   if (opts.agentApk) {
+    // Best effort: the P0-09 spike's test APK may still be on the device. It is usually absent,
+    // so a failure here is expected and ignored.
+    await adb.uninstall(LEGACY_TEST_PACKAGE).then(
+      () => log(`uninstalled stale ${LEGACY_TEST_PACKAGE}`),
+      () => undefined,
+    );
     log(`installing ${opts.agentApk}`);
     await adb.install(opts.agentApk);
   }

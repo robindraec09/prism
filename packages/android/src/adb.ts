@@ -8,6 +8,11 @@ export const AGENT_PACKAGE = 'io.prismtest.agent';
  * `android.app.Instrumentation` declared in the agent APK itself. There is no separate test APK.
  */
 export const AGENT_INSTRUMENTATION = `${AGENT_PACKAGE}/${AGENT_PACKAGE}.PrismInstrumentation`;
+/**
+ * Test APK of the P0-09 spike (`AndroidJUnitRunner`). No longer used; the launcher uninstalls it,
+ * best effort, before installing the agent so a stale copy cannot interfere.
+ */
+export const LEGACY_TEST_PACKAGE = 'io.prismtest.agent.test';
 /** Device-side port the agent binds on 127.0.0.1 (protocol.md §4.3, §14 Q3). */
 export const DEFAULT_DEVICE_PORT = 7100;
 
@@ -239,6 +244,13 @@ export class Adb {
     const out = await this.run(['install', '-r', '-t', apkPath], 180_000);
     if (!/Success/.test(out))
       throw new Error(`adb install ${apkPath} did not report Success: ${out.trim()}`);
+  }
+
+  /** `adb uninstall <pkg>`. Rejects when adb fails or does not report Success. */
+  async uninstall(pkg: string): Promise<void> {
+    const out = await this.run(['uninstall', pkg]);
+    if (!/Success/.test(out))
+      throw new Error(`adb uninstall ${pkg} did not report Success: ${out.trim()}`);
   }
 
   /** Lets adb pick a free host port forwarding to `tcp:<devicePort>`; returns the host port. */

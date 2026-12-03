@@ -37,7 +37,7 @@ node packages/android/dist/spike.js \
   --out packages/android/.spike-out/p0-09-results.json
 ```
 
-`packages/android/.spike-out/` is gitignored, so tree dumps (which contain whatever is on screen) are never committed by accident. Leave out `--agent-apk` to skip installing. Devices that ran the P0-09 spike still have the old test APK; remove it with `adb uninstall io.prismtest.agent.test`. `startupMs` in the report covers `am instrument` to the `hello` answer only; `launchWithInstallMs` includes the installs.
+`packages/android/.spike-out/` is gitignored, so tree dumps (which contain whatever is on screen) are never committed by accident. Leave out `--agent-apk` to skip installing. When installing, the launcher first removes the P0-09 spike's old test APK (`adb uninstall io.prismtest.agent.test`, errors ignored). `startupMs` in the report covers `am instrument` to the `hello` answer only; `launchWithInstallMs` includes the installs.
 
 `scripts/run-spike.sh` runs steps 2, 3 and 5. Add `--find-tap <testId>` to measure find + tap end to end. Pick a `testId` from `.spike-out/tree.json` whose tap does not change the screen (for example a static title). Add `--tap x,y` to measure bare taps at a point in DIP, and `--serial <serial>` when more than one device is attached.
 
