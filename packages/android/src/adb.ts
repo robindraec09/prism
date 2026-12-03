@@ -3,10 +3,16 @@ import { join } from 'node:path';
 
 /** Application ID of the agent APK (protocol.md §14 Q3). */
 export const AGENT_PACKAGE = 'io.prismtest.agent';
-/** Application ID of the instrumentation (test) APK. */
-export const AGENT_TEST_PACKAGE = 'io.prismtest.agent.test';
-/** Instrumentation runner (protocol.md §4.3). */
-export const AGENT_RUNNER = 'androidx.test.runner.AndroidJUnitRunner';
+/**
+ * Instrumentation component that starts the agent (protocol.md §4.3): a plain
+ * `android.app.Instrumentation` declared in the agent APK itself. There is no separate test APK.
+ */
+export const AGENT_INSTRUMENTATION = `${AGENT_PACKAGE}/${AGENT_PACKAGE}.PrismInstrumentation`;
+/**
+ * Test APK of the P0-09 spike (`AndroidJUnitRunner`). No longer used; the launcher uninstalls it,
+ * best effort, before installing the agent so a stale copy cannot interfere.
+ */
+export const LEGACY_TEST_PACKAGE = 'io.prismtest.agent.test';
 /** Device-side port the agent binds on 127.0.0.1 (protocol.md §4.3, §14 Q3). */
 export const DEFAULT_DEVICE_PORT = 7100;
 
@@ -38,7 +44,7 @@ const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,}$/;
  * ```ts
  * buildInstrumentArgs({ token, devicePort: 7100 });
  * // ['shell', 'am', 'instrument', '-w', '-e', 'prismPort', '7100', '-e', 'prismToken', token,
- * //  'io.prismtest.agent.test/androidx.test.runner.AndroidJUnitRunner']
+ * //  'io.prismtest.agent/io.prismtest.agent.PrismInstrumentation']
  * ```
  */
 export function buildInstrumentArgs(opts: {
@@ -60,7 +66,7 @@ export function buildInstrumentArgs(opts: {
     }
     args.push('-e', 'prismIdleTimeoutMs', String(opts.idleTimeoutMs));
   }
-  args.push('-e', 'prismToken', opts.token, `${AGENT_TEST_PACKAGE}/${AGENT_RUNNER}`);
+  args.push('-e', 'prismToken', opts.token, AGENT_INSTRUMENTATION);
   return args;
 }
 
@@ -80,6 +86,22 @@ export function parseReadyLine(text: string): ReadyLine | undefined {
   );
   if (!m) return undefined;
   return { port: Number(m[1]), instanceId: m[2] ?? '', protocol: m[3] ?? '' };
+}
+
+/**
+ * Finds the agent's start-failure line (protocol.md §4.3 step 5) and returns its reason. Handles
+ * the plain form and the `-r` form (`INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED ...`).
+ *
+ * @example
+ * ```ts
+ * parseFailedLine('PRISM_AGENT_FAILED missing or short instrumentation argument prismToken');
+ * // 'missing or short instrumentation argument prismToken'
+ * ```
+ */
+export function parseFailedLine(text: string): string | undefined {
+  const m = /PRISM_AGENT_FAILED(?: (.*))?$/.exec(text);
+  if (!m) return undefined;
+  return (m[1] ?? '').trim() || 'unknown error';
 }
 
 /**
@@ -217,11 +239,18 @@ export class Adb {
     return parseDevices(await this.run(['devices', '-l']));
   }
 
-  /** `adb install -r -t <apk>` (replace, allow test APKs). */
+  /** `adb install -r -t <apk>` (replace; `-t` also accepts APKs marked `testOnly`). */
   async install(apkPath: string): Promise<void> {
     const out = await this.run(['install', '-r', '-t', apkPath], 180_000);
     if (!/Success/.test(out))
       throw new Error(`adb install ${apkPath} did not report Success: ${out.trim()}`);
+  }
+
+  /** `adb uninstall <pkg>`. Rejects when adb fails or does not report Success. */
+  async uninstall(pkg: string): Promise<void> {
+    const out = await this.run(['uninstall', pkg]);
+    if (!/Success/.test(out))
+      throw new Error(`adb uninstall ${pkg} did not report Success: ${out.trim()}`);
   }
 
   /** Lets adb pick a free host port forwarding to `tcp:<devicePort>`; returns the host port. */

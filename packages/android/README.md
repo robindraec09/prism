@@ -3,7 +3,7 @@
 Host side of the Prism Android driver (Node.js). Status: **P0-09 spike**. It contains:
 
 - `src/adb.ts`: a dependency-free `adb` wrapper (`child_process`), command builders and output parsers.
-- `src/launcher.ts`: installs and starts the on-device agent (`packages/android-agent`) with a per-launch token, waits for its ready line, runs `adb forward tcp:0 tcp:7100` and performs `hello`.
+- `src/launcher.ts`: installs the on-device agent APK (`packages/android-agent`, one APK) and starts its `PrismInstrumentation` with a per-launch token, waits for its ready line, runs `adb forward tcp:0 tcp:7100` and performs `hello`.
 - `src/client.ts`: protocol client (`/version`, `/v1/health`, `hello`, `session.*`, `tree.get`, `action.tap`) on `node:http` with keep-alive and gzip.
 - `src/spike.ts`: the P0-09 measurement harness.
 
@@ -18,9 +18,9 @@ Prerequisites: JDK 17 or 21, Android SDK with `platform-tools` and an emulator i
 $ANDROID_HOME/emulator/emulator -avd Pixel_API_34 -no-snapshot-load &
 adb wait-for-device
 
-# 2. Build the agent APKs (from the repository root).
+# 2. Build the agent APK (from the repository root).
 cd packages/android-agent
-./gradlew :agent:testDebugUnitTest :agent:assembleDebug :agent:assembleDebugAndroidTest
+./gradlew :agent:testDebugUnitTest :agent:assembleDebug
 cd ../..
 
 # 3. Build this package.
@@ -30,15 +30,14 @@ pnpm --filter @prismtest/android build
 # 4. Put a screen on the emulator, for example Settings.
 adb shell am start -a android.settings.SETTINGS
 
-# 5. Run the harness: installs both APKs, starts the agent, measures, stops it.
+# 5. Run the harness: installs the agent APK, starts the agent, measures, stops it.
 node packages/android/dist/spike.js \
   --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk \
-  --test-apk packages/android-agent/agent/build/outputs/apk/androidTest/debug/agent-debug-androidTest.apk \
   --iterations 30 --dump-tree packages/android/.spike-out/tree.json \
   --out packages/android/.spike-out/p0-09-results.json
 ```
 
-`packages/android/.spike-out/` is gitignored, so tree dumps (which contain whatever is on screen) are never committed by accident. Leave out `--agent-apk` and `--test-apk` to skip installing. `startupMs` in the report covers `am instrument` to the `hello` answer only; `launchWithInstallMs` includes the installs.
+`packages/android/.spike-out/` is gitignored, so tree dumps (which contain whatever is on screen) are never committed by accident. Leave out `--agent-apk` to skip installing. When installing, the launcher first removes the P0-09 spike's old test APK (`adb uninstall io.prismtest.agent.test`, errors ignored). `startupMs` in the report covers `am instrument` to the `hello` answer only; `launchWithInstallMs` includes the installs.
 
 `scripts/run-spike.sh` runs steps 2, 3 and 5. Add `--find-tap <testId>` to measure find + tap end to end. Pick a `testId` from `.spike-out/tree.json` whose tap does not change the screen (for example a static title). Add `--tap x,y` to measure bare taps at a point in DIP, and `--serial <serial>` when more than one device is attached.
 
@@ -47,10 +46,10 @@ node packages/android/dist/spike.js \
 ```sh
 TOKEN=$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")
 adb install -r -t packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk
-adb install -r -t packages/android-agent/agent/build/outputs/apk/androidTest/debug/agent-debug-androidTest.apk
 adb shell am instrument -w -e prismPort 7100 -e prismToken "$TOKEN" \
-  io.prismtest.agent.test/androidx.test.runner.AndroidJUnitRunner &
+  io.prismtest.agent/io.prismtest.agent.PrismInstrumentation &
 # Wait for: PRISM_AGENT_READY port=7100 instance=<id> protocol=1.0.0
+# (PRISM_AGENT_FAILED <reason> means it could not start, for example a short token.)
 PORT=$(adb forward tcp:0 tcp:7100)
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:$PORT/version
 curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \

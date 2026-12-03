@@ -8,4 +8,17 @@
     <application
         android:allowBackup="false"
         android:label="Prism agent" />
+
+    <!--
+      The agent's entry point (protocol.md section 4.3): a plain android.app.Instrumentation in
+      this APK, started with
+        am instrument -w -e prismPort <port> -e prismToken <token> io.prismtest.agent/io.prismtest.agent.PrismInstrumentation
+      It targets this package, not the app under test: UiAutomation sees every window on the
+      device whatever the target is, and a self-target means starting or stopping the agent never
+      restarts the app under test. No test APK and no JUnit runner (docs/design/android-agent.md).
+    -->
+    <instrumentation
+        android:name=".PrismInstrumentation"
+        android:label="Prism agent"
+        android:targetPackage="${applicationId}" />
 </manifest>

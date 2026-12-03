@@ -4,7 +4,7 @@
 set -eu
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$ROOT/packages/android-agent"
-./gradlew :agent:testDebugUnitTest :agent:assembleDebug :agent:assembleDebugAndroidTest
+./gradlew :agent:testDebugUnitTest :agent:assembleDebug
 cd "$ROOT"
 pnpm --filter @prismtest/android build
 OUT="$ROOT/packages/android-agent/agent/build/outputs/apk"
@@ -13,5 +13,4 @@ RESULTS="$ROOT/packages/android/.spike-out"
 mkdir -p "$RESULTS"
 node packages/android/dist/spike.js \
   --agent-apk "$OUT/debug/agent-debug.apk" \
-  --test-apk "$OUT/androidTest/debug/agent-debug-androidTest.apk" \
   --dump-tree "$RESULTS/tree.json" --out "$RESULTS/p0-09-results.json" "$@"
