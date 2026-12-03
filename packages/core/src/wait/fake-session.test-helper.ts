@@ -66,6 +66,8 @@ export interface FakeOptions {
   readonly hang?: readonly string[];
   /** `tree()` calls from this index on (0-based) never settle. */
   readonly hangTreeFrom?: number;
+  /** How long each `tree()` call takes, in ms (uses `setTimeout`, so fake timers apply). */
+  readonly treeDelayMs?: number;
 }
 
 export interface Fake {
@@ -95,6 +97,8 @@ export function fakeSession(options: FakeOptions = {}): Fake {
     const i = trees.length;
     trees.push(opts);
     if (hang.has('tree') || i >= (options.hangTreeFrom ?? Infinity)) return never;
+    const delay = options.treeDelayMs ?? 0;
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     const error = options.treeErrors?.[i];
     if (error !== undefined) throw error;
     const root = roots[Math.min(i, roots.length - 1)] ?? screen();

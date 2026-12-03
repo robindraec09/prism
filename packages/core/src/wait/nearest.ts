@@ -9,11 +9,14 @@ import { NEAREST_BUDGET_MS, guard } from './retry.js';
 
 /**
  * A node that looks like what a locator asked for, with a similarity score
- * between 0 and 1. Same shape as `details.nearest` in a wire
- * `element-not-found` (protocol.md §12.5). `snapshotId` is present only when
- * the snapshot is one the caller holds (from {@link nearestCandidates}); the
- * candidates auto-wait computes from its own throw-away snapshot have none,
- * because their node IDs cannot be used as targets or scopes later.
+ * between 0 and 1. Same fields as a `details.nearest` entry of a wire
+ * `element-not-found` (protocol.md §12.5), with one difference: on the wire
+ * `snapshotId` is always present, here it is **optional**. It is present
+ * when the snapshot is one the caller holds (from {@link nearestCandidates},
+ * or a driver's own candidates); the candidates auto-wait computes from its
+ * own throw-away snapshot have none, because their node IDs cannot be used
+ * as targets or scopes later. Code that forwards these candidates as wire
+ * `nearest` must not assume a `snapshotId`.
  *
  * @example
  * ```ts
@@ -25,6 +28,11 @@ import { NEAREST_BUDGET_MS, guard } from './retry.js';
  * ```
  */
 export interface NearestCandidate {
+  /**
+   * The snapshot `nodeId` belongs to. Optional, unlike the wire shape of
+   * protocol.md §12.5: absent for candidates core ranked on a snapshot it
+   * does not keep.
+   */
   readonly snapshotId?: string;
   readonly nodeId: string;
   readonly role: string;

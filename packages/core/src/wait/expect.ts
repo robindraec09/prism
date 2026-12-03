@@ -12,7 +12,7 @@ import { describeNode } from './nearest.js';
 import {
   HOST_GRACE_MS,
   RESOLVE_SETTLE,
-  callBudget,
+  budgetUntil,
   guard,
   poll,
   shouldRetry,
@@ -257,10 +257,10 @@ async function assert(
   const strict = spec.strict(negated);
   let timeouts = 0;
 
-  const attempt = async (_n: number, remaining: number): Promise<Attempt<undefined, Failure>> => {
+  const attempt = async (_n: number, deadline: number): Promise<Attempt<undefined, Failure>> => {
     let found: FindElementsResult;
     try {
-      const budget = callBudget(remaining);
+      const budget = budgetUntil(deadline);
       found = await guard(
         findElements(session, locator, {
           max: spec.max ?? 5,

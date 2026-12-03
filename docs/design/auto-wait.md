@@ -117,13 +117,15 @@ The PRD requires configurable timeouts (CORE-5) but gives no values, and protoco
 | --- | --- | --- |
 | Action auto-wait | **10 s** (pending confirmation) | Mobile screens on CI emulators often need several seconds after a navigation or transition; equal to the protocol's per-command default, and well inside a typical 30 s test timeout |
 | `expect` | **5 s** (pending confirmation) | Assertions usually check a screen that is already there; failing faster keeps red runs short (the Jest/Playwright convention) |
-| Per driver call inside an attempt | time left, at least 1 s; actions add their gesture duration (long press: `durationMs`, default 800 ms) | Sent as `CallOptions.timeoutMs`, so the agent's own deadline matches auto-wait's |
-| Core stops waiting for a driver call | that budget + 2 s (the host transport grace of §9.5) | Bounds a stuck device or a driver that ignores `timeoutMs` |
-| `nearest` lookup after a timeout | 500 ms (core stops waiting after 1 s) | Small, because it runs after the deadline |
+| Per driver call inside an attempt | time left until the deadline, read right before the call (so a slow lookup shrinks the action's budget), at least 1 s | Sent as `CallOptions.timeoutMs`, so the agent's own deadline matches auto-wait's. The agent adds a gesture's duration itself (protocol.md §9.1 point 5), so core does not add it to `timeoutMs` |
+| Core stops waiting for a driver call | that budget + the gesture's duration (long press: `durationMs`, default 800 ms) + 2 s (the host transport grace of §9.5) | Bounds a stuck device or a driver that ignores `timeoutMs` |
+| `nearest` lookup after a timeout | 500 ms (core stops waiting after 1 s) | Small, because it runs after the deadline. **Revisit after P0-10** measures iOS app-snapshot times (risk R2): a full iOS snapshot may not fit in 500 ms, which would only lose the candidates, not fail the test |
 
 Precedence for the auto-wait timeout: per call (`{ timeoutMs }`) > `setAutoWaitDefaults()` > built-in default. The defaults are **process-global**: they apply to every session and test in the process (and module copy), including concurrent tests; restore the returned value to scope a change to one test. The runner (P0-07) will map its config file and per-test overrides onto them. Values must be finite and >= 0, and unknown keys are rejected (`invalid-request`).
 
 **How far past the deadline a call can end.** The deadline is checked between attempts, and each driver call gets at least 1 s, so an attempt that starts just before the deadline can end up to about 1 s later (plus a gesture), or 3 s later if the driver does not answer at all. After a timeout on a missing element, the `nearest` lookup adds at most 1 s. Errors report the time actually waited (`elapsedMs`) next to the timeout.
+
+**An abandoned call keeps running.** When core stops waiting for a call (its give-up limit, or an abort), it cannot stop the call itself: the agent or browser may still be working on it, and its late answer is ignored. Drivers serialise calls per session (driver-interface.md §3), so the **next** call on that session — the next attempt, the `nearest` lookup, the next test step or a failure-dump screenshot — queues behind the abandoned one and spends its own budget waiting. After a give-up `timeout`, the session should be treated as suspect; the runner (P0-07) decides whether to close it.
 
 ## 5. Not in this task
 

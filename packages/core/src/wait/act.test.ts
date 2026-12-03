@@ -480,11 +480,11 @@ describe('act: typing', () => {
 });
 
 describe('act: deadlines and stuck drivers', () => {
-  it('gives each driver call the time left, at least 1 s, plus the gesture for long press', async () => {
+  it('gives each driver call the time left, at least 1 s; the agent adds the gesture itself', async () => {
     const fake = fakeSession();
     await act(fake.session, pay, { kind: 'longPress', durationMs: 900 }, { timeoutMs: 5_000 });
     expect(fake.trees[0]?.timeoutMs).toBe(5_000);
-    expect(fake.actions[0]?.options?.['timeoutMs']).toBe(5_900);
+    expect(fake.actions[0]?.options?.['timeoutMs']).toBe(5_000);
     await act(fake.session, pay, { kind: 'tap' }, { timeoutMs: 200 });
     expect(fake.trees[1]?.timeoutMs).toBe(1_000);
     expect(fake.actions[1]?.options?.['timeoutMs']).toBe(1_000);
@@ -503,6 +503,35 @@ describe('act: deadlines and stuck drivers', () => {
       'tap on role=button name~"Pay" failed: the driver did not answer tap() within 3.0s',
     );
     expect(fake.actions).toHaveLength(1);
+  });
+
+  it('budgets the action from the time left after a slow lookup', async () => {
+    const fake = fakeSession({ hang: ['tap'], treeDelayMs: 4_000 });
+    const start = Date.now();
+    const run = track(act(fake.session, pay, { kind: 'tap' }, { timeoutMs: 5_000 }));
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(fake.actions).toHaveLength(1);
+    // 1 s left after the 4 s lookup: the action gets 1 s, not the 5 s left before the lookup.
+    expect(fake.actions[0]?.options?.['timeoutMs']).toBe(1_000);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(run.done()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run.error().code).toBe('timeout');
+    expect(Date.now() - start).toBe(7_000); // lookup 4 s + budget 1 s + grace 2 s
+    expect(run.error().message).toContain('did not answer tap() within 3.0s');
+  });
+
+  it('gives up on a long press after budget + gesture + grace', async () => {
+    const fake = fakeSession({ hang: ['longPress'] });
+    const run = track(
+      act(fake.session, pay, { kind: 'longPress', durationMs: 900 }, { timeoutMs: 1_000 }),
+    );
+    await vi.advanceTimersByTimeAsync(3_899);
+    expect(fake.actions[0]?.options?.['timeoutMs']).toBe(1_000);
+    expect(run.done()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run.error().code).toBe('timeout');
+    expect(run.error().message).toContain('within 3.9s');
   });
 
   it('stops waiting for a lookup that never answers', async () => {
@@ -640,6 +669,7 @@ describe('act: sessions and secrets', () => {
     const run = track(act(fake.session, undefined, { kind: 'type', text: '10', secret: true }));
     await vi.advanceTimersByTimeAsync(0);
     const error = run.error();
+    expect(error.code).toBe('internal');
     expect(error.message).toContain('PIN *** rejected after *** tries.');
     expect(error.details).toMatchObject({
       tries: 10,
@@ -654,8 +684,38 @@ describe('act: sessions and secrets', () => {
     const run = track(act(fake.session, undefined, { kind: 'type', text: 'a', secret: true }));
     await vi.advanceTimersByTimeAsync(0);
     const error = run.error();
+    expect(error.code).toBe('internal');
     expect(error.details['label']).toBe('***');
     expect(Object.keys(error.details)).toContain('label');
+  });
+
+  it('keeps code, retryable and reason intact when the secret is part of them ("not")', async () => {
+    const notVisible = new PrismError({
+      code: 'not-interactable',
+      reason: 'not-visible',
+      message: 'field is not visible',
+    });
+    const notEditable = new PrismError({
+      code: 'not-interactable',
+      reason: 'not-editable',
+      message: 'button is not a text field',
+      details: { found: { name: 'not now' } },
+    });
+    const fake = fakeSession({
+      roots: [screen(n('pw', { role: 'textbox', name: 'PIN', password: true }))],
+      outcomes: [notVisible, notEditable],
+    });
+    const run = track(act(fake.session, by.label('PIN'), { kind: 'type', text: 'not' }));
+    await vi.advanceTimersByTimeAsync(0);
+    const error = run.error();
+    // The first error was still recognised as retryable not-visible, so a second attempt ran.
+    expect(fake.actions).toHaveLength(2);
+    expect(error.code).toBe('not-interactable');
+    expect(error.reason).toBe('not-editable');
+    expect(error.retryable).toBe(false);
+    expect(error.details['reason']).toBe('not-editable');
+    expect(error.message).toContain('button is *** a text field');
+    expect(error.details['found']).toEqual({ name: '*** now' });
   });
 
   it('masks errors that are not PrismErrors and drops their cause', async () => {

@@ -36,21 +36,31 @@ function walk(value: unknown, secret: string, seen: WeakSet<object>): unknown {
 }
 
 /**
- * Masks `secret` in a thrown value. A `PrismError` is rebuilt from its
- * redacted wire form; any other `Error` becomes a plain `Error` with the
- * same name and a redacted message and stack. With a secret, `cause` is
+ * Masks `secret` in a thrown value. A `PrismError` is rebuilt with its
+ * `message` and `details` values redacted, while `code`, `retryable` and
+ * `reason` (`details.reason`) stay as they are: they are protocol
+ * vocabulary that decides retries, never user data. Any other `Error`
+ * becomes a plain `Error` with the same name and a redacted message and
+ * stack. With a secret, `cause` is
  * always dropped, because it may hold the secret in a form this cannot see.
  * Without a secret, the value is returned unchanged.
  */
 export function redactError(error: unknown, secret: string | undefined): unknown {
   if (secret === undefined || secret === '') return error;
   if (isPrismError(error)) {
-    const wire = redactValue(error.toJSON(), secret);
+    // `code`, `retryable` and `reason` are protocol vocabulary that drives retries, never
+    // user data: keep them as they are, so a secret such as "not" cannot turn
+    // `not-interactable` into `***-interactable`.
+    const { reason: _reason, ...rest } = error.details;
     return new PrismError({
-      code: wire.code,
-      message: wire.message,
-      retryable: wire.retryable,
-      details: wire.details ?? {},
+      code: error.code,
+      message: redactValue(error.message, secret),
+      retryable: error.retryable,
+      ...(error.reason === undefined ? {} : { reason: error.reason }),
+      details: {
+        ...redactValue(rest, secret),
+        ...(error.reason === undefined ? {} : { reason: error.reason }),
+      },
     });
   }
   if (error instanceof Error) {

@@ -13,7 +13,7 @@ import { redactError } from './redact.js';
 import {
   HOST_GRACE_MS,
   RESOLVE_SETTLE,
-  callBudget,
+  budgetUntil,
   cancelledError,
   guard,
   poll,
@@ -139,9 +139,9 @@ export type ActOutcome<A extends AutoWaitAction> = A extends TypeAction ? TypeRe
  * Per-call auto-wait options.
  *
  * `timeoutMs` here is the auto-wait budget for the whole action, retries
- * included. Each driver call inside it gets the time left as its own
- * per-command `CallOptions.timeoutMs` (at least 1 s, plus the gesture's
- * duration for actions).
+ * included. Each driver call inside it gets the time left, read just
+ * before the call, as its own per-command `CallOptions.timeoutMs` (at least
+ * 1 s). The agent adds a gesture's duration to that itself.
  *
  * @example
  * ```ts
@@ -530,9 +530,10 @@ async function timeoutError(
  *    250, 500 ms, then every 500 ms. A retryable `timeout` is retried once.
  *    Anything else fails at once.
  *
- * Each driver call gets the time left as its `timeoutMs` (at least 1 s;
- * actions add their gesture duration), and core stops waiting for it 2 s
- * after that, with a non-retryable `timeout`. An aborted `signal` rejects
+ * Each driver call gets the time left, read just before it, as its
+ * `timeoutMs` (at least 1 s; the agent adds a gesture's duration itself,
+ * protocol.md §9.1), and core stops waiting for it after that budget, plus
+ * the gesture's duration, plus 2 s, with a non-retryable `timeout`. An aborted `signal` rejects
  * with `cancelled` at once, even while a driver call is pending.
  *
  * Phase 0 has no `scrollIntoView` or `keyboard.hide`: an `off-screen` or
@@ -620,31 +621,31 @@ export async function act<A extends AutoWaitAction>(
   const callAction = (
     target: NodeTarget | undefined,
     checks: Checks | undefined,
-    remaining: number,
+    deadline: number,
   ) => {
-    const budget = callBudget(remaining) + gestureMs;
+    // Read the clock now: the lookup before this call may have used most of the time.
+    // The agent adds the gesture's duration to timeoutMs itself (protocol.md §9.1 point 5),
+    // so only core's own give-up limit includes it.
+    const budget = budgetUntil(deadline);
     return guard(
       invoke(target, { checks, secret: secretText !== undefined, timeoutMs: budget, signal }),
       `${action.kind}()`,
-      budget + HOST_GRACE_MS,
+      budget + gestureMs + HOST_GRACE_MS,
       signal,
     );
   };
 
-  const attempt = async (
-    _n: number,
-    remaining: number,
-  ): Promise<Attempt<ActionResult, Failure>> => {
+  const attempt = async (_n: number, deadline: number): Promise<Attempt<ActionResult, Failure>> => {
     if (locator === undefined) {
       try {
-        return { ok: true, value: await callAction(undefined, undefined, remaining) };
+        return { ok: true, value: await callAction(undefined, undefined, deadline) };
       } catch (error) {
         return onError(error);
       }
     }
     let found: FindElementsResult;
     try {
-      const budget = callBudget(remaining);
+      const budget = budgetUntil(deadline);
       found = await guard(
         findElements(session, locator, {
           max: 5,
@@ -670,7 +671,7 @@ export async function act<A extends AutoWaitAction>(
     try {
       return {
         ok: true,
-        value: await callAction(target, checksFor(stableMs), Math.max(0, remaining)),
+        value: await callAction(target, checksFor(stableMs), deadline),
       };
     } catch (error) {
       return onError(error, match);

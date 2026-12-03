@@ -59,6 +59,15 @@ export function callBudget(remainingMs: number): number {
   return Math.max(remainingMs, MIN_CALL_BUDGET_MS);
 }
 
+/**
+ * {@link callBudget} for the time left until `deadline` (epoch ms), read
+ * now. Call it right before each driver call, so a slow earlier call in the
+ * same attempt does not inflate the next one's budget.
+ */
+export function budgetUntil(deadline: number): number {
+  return callBudget(Math.max(0, deadline - Date.now()));
+}
+
 /** Codes auto-wait retries while time is left (protocol.md §9.3 step 3). */
 const RETRY_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
   'element-not-found',
@@ -207,13 +216,13 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
 /**
  * Runs `attempt` until it succeeds or the deadline passes, pausing per
  * {@link AUTO_WAIT_BACKOFF_MS}. There is always at least one attempt, and
- * one last attempt at the deadline. `attempt` gets the time left, so it can
- * budget its driver calls. An attempt that throws ends the loop with that
- * error (fail fast). An aborted `signal` ends it with `cancelled`, also in
- * the middle of an attempt.
+ * one last attempt at the deadline. `attempt` gets the deadline (epoch ms),
+ * so it can budget each driver call with {@link budgetUntil}. An attempt
+ * that throws ends the loop with that error (fail fast). An aborted
+ * `signal` ends it with `cancelled`, also in the middle of an attempt.
  */
 export async function poll<T, F>(
-  attempt: (n: number, remainingMs: number) => Promise<Attempt<T, F>>,
+  attempt: (n: number, deadline: number) => Promise<Attempt<T, F>>,
   options: PollOptions,
 ): Promise<PollResult<T, F>> {
   const { timeoutMs, signal, what } = options;
@@ -225,7 +234,7 @@ export async function poll<T, F>(
     attempts++;
     let out: Attempt<T, F>;
     try {
-      out = await attempt(attempts, Math.max(0, deadline - Date.now()));
+      out = await attempt(attempts, deadline);
     } catch (error) {
       if (aborted(signal)) throw cancelledError(what, attempts, Date.now() - start, signal);
       throw error;
