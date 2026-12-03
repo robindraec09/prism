@@ -1,0 +1,75 @@
+/**
+ * Messages between the host (`runTests`) and its worker processes, over
+ * Node's IPC channel. Internal to one package version, so not versioned
+ * (runner.md §5).
+ */
+import type { AttemptStatus, SerializedError, SourceLocation } from './types.js';
+
+/** Settings a worker gets once, at start-up. */
+export interface WorkerConfig {
+  readonly workerIndex: number;
+  readonly timeoutMs: number;
+  readonly retries: number;
+  readonly actionTimeoutMs?: number;
+  readonly expectTimeoutMs?: number;
+  readonly secrets: readonly string[];
+}
+
+export type HostMessage =
+  | { readonly type: 'init'; readonly config: WorkerConfig }
+  | { readonly type: 'runFile'; readonly file: string }
+  | { readonly type: 'stop' };
+
+/** A test as the worker collected it. */
+export interface CollectedTest {
+  readonly index: number;
+  readonly title: string;
+  readonly titlePath: readonly string[];
+  readonly location?: SourceLocation;
+  readonly retries: number;
+  readonly timeoutMs: number;
+}
+
+/** One attempt as a worker reports it; the host adds output. */
+export interface AttemptReport {
+  readonly attempt: number;
+  readonly status: AttemptStatus;
+  readonly durationMs: number;
+  readonly startTime: number;
+  readonly errors: readonly SerializedError[];
+}
+
+export type WorkerMessage =
+  | { readonly type: 'ready' }
+  | {
+      readonly type: 'fileCollected';
+      readonly file: string;
+      readonly tests: readonly CollectedTest[];
+      /** `true` when the file uses `test.only` or `describe.only`. */
+      readonly hasOnly: boolean;
+      /** Where they were used, as far as the call sites are known. */
+      readonly onlyAt: readonly SourceLocation[];
+    }
+  | {
+      readonly type: 'testBegin';
+      readonly file: string;
+      readonly index: number;
+      readonly attempt: number;
+    }
+  | {
+      readonly type: 'testEnd';
+      readonly file: string;
+      readonly index: number;
+      readonly result: AttemptReport;
+    }
+  | {
+      readonly type: 'output';
+      readonly stream: 'stdout' | 'stderr';
+      readonly text: string;
+      readonly file?: string;
+      readonly index?: number;
+      readonly attempt?: number;
+    }
+  | { readonly type: 'error'; readonly error: SerializedError; readonly file?: string }
+  | { readonly type: 'fileDone'; readonly file: string }
+  | { readonly type: 'stopped' };
