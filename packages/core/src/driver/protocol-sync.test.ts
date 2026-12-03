@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   FINAL_NOT_INTERACTABLE_REASONS,
+  HOST_ERROR_CODES,
   KNOWN_CAPABILITIES,
   KNOWN_ERROR_CODES,
   KNOWN_EVENT_SOURCES,
@@ -106,6 +107,19 @@ describe('protocol schema sync', () => {
     );
     const codes = [...section.matchAll(/^\| `([a-z]+(?:-[a-z]+)*)` \|/gm)].map((m) => m[1]);
     expect(codes).toEqual([...KNOWN_ERROR_CODES]);
+  });
+
+  it('keeps host-only error codes out of the protocol and documents them in §6.3', () => {
+    const section = protocolMd.slice(
+      protocolMd.indexOf('### 6.3 Error codes'),
+      protocolMd.indexOf('## 7. Command set v1'),
+    );
+    const wire: readonly string[] = KNOWN_ERROR_CODES;
+    for (const code of Object.values(HOST_ERROR_CODES)) {
+      expect(wire.includes(code)).toBe(false);
+      expect(knownValues('KnownErrorCode').includes(code)).toBe(false);
+      expect(section).toContain(`\`${code}\``);
+    }
   });
 
   it('follows the reason precedence of protocol.md §9.2, then the reasons outside it', () => {
