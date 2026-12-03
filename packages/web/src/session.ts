@@ -2,6 +2,7 @@ import {
   PrismError,
   isLocatorTarget,
   isNodeTarget,
+  maskUrl,
   type ActedOn,
   type ActionMatch,
   type ActionOptions,
@@ -43,11 +44,13 @@ import {
   unsupportedLocator,
 } from './find.js';
 import { imageSize } from './image.js';
+import { maskUrlsIn } from './mask.js';
 import {
   FIND_CHAIN_SOURCE,
   FIND_DONE_SOURCE,
   FIND_SOURCE,
   FIND_TEXT_SOURCE,
+  FOCUSED_ELEMENT_EXPRESSION,
   IDLE_SOURCE,
   INSPECT_SOURCE,
   PREPARE_TYPING_SOURCE,
@@ -182,6 +185,87 @@ const BAD_URL_ERRORS = [
   'net::ERR_DISALLOWED_URL_SCHEME',
 ];
 
+/**
+ * Schemes the browser loads itself as a page. `navigate` refuses any other scheme with
+ * `invalid-request` before it sends anything: Chromium hands `mailto:`, `ftp:` or an unknown
+ * scheme to the operating system (which can open another app), and runs `javascript:` URLs
+ * in the current page.
+ */
+const LOADED_SCHEMES: ReadonlySet<string> = new Set([
+  'http',
+  'https',
+  'file',
+  'data',
+  'about',
+  'blob',
+  'filesystem',
+  'view-source',
+  'chrome',
+  'chrome-untrusted',
+  'devtools',
+  'edge',
+]);
+
+/**
+ * The scheme of a URL, lower-cased, or `undefined` when it has none (a relative URL).
+ *
+ * @param url - A URL as the test gave it.
+ * @returns For example `https` or `mailto`.
+ *
+ * @example
+ * ```ts
+ * urlScheme('HTTPS://shop.test/'); // 'https'
+ * ```
+ */
+export function urlScheme(url: string): string | undefined {
+  return /^\s*([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(url)?.[1]?.toLowerCase();
+}
+
+/** HTTP statuses that leave the current page in place (no content to show). */
+const NO_CONTENT_STATUSES: ReadonlySet<number> = new Set([204, 205]);
+
+/**
+ * What a `Page.navigate` answer means for `navigate` (protocol.md §6.3, `navigation-failed`).
+ *
+ * - `loads`: a new document is loading; wait for its `load` event. HTTP error statuses
+ *   (404, 500) load a page, so they are here, including Chromium's own page for an error
+ *   status without a body (`net::ERR_HTTP_RESPONSE_CODE_FAILURE`).
+ * - `stays`: the response leaves the page in place, a download or a 204/205 status, which
+ *   Chromium reports as `net::ERR_ABORTED`; `navigate` succeeds at once.
+ * - `invalid-request`: a malformed URL, an unsupported scheme or a blocked port.
+ * - `navigation-failed`: a network or load failure (DNS, refused or reset connection, TLS,
+ *   a real abort).
+ *
+ * @param url - The URL as the test gave it.
+ * @param result - The `Page.navigate` result.
+ * @param documentStatus - The main document's response status per loader ID, as seen by the
+ *   `Network` domain during the navigation.
+ * @returns The outcome.
+ *
+ * @example
+ * ```ts
+ * navigationOutcome('https://shop.test/', { errorText: 'net::ERR_CONNECTION_REFUSED' }, new Map());
+ * // 'navigation-failed'
+ * ```
+ */
+export function navigationOutcome(
+  url: string,
+  result: { loaderId?: string; errorText?: string; isDownload?: boolean },
+  documentStatus: ReadonlyMap<string, number>,
+): 'loads' | 'stays' | 'invalid-request' | 'navigation-failed' {
+  const errorText = result.errorText ?? '';
+  if (errorText === '' || errorText === 'net::ERR_HTTP_RESPONSE_CODE_FAILURE') return 'loads';
+  if (BAD_URL_ERRORS.some((text) => errorText.startsWith(text))) return 'invalid-request';
+  if (errorText === 'net::ERR_ABORTED') {
+    if (result.isDownload === true) return 'stays';
+    const status = result.loaderId === undefined ? undefined : documentStatus.get(result.loaderId);
+    if (status !== undefined && NO_CONTENT_STATUSES.has(status)) return 'stays';
+    const scheme = urlScheme(url);
+    if (scheme === undefined || !LOADED_SCHEMES.has(scheme)) return 'invalid-request';
+  }
+  return 'navigation-failed';
+}
+
 /** Capabilities of a Chromium session (protocol.md §5.4). */
 export const CHROMIUM_CAPABILITIES: readonly Capability[] = [
   // Browsers have no implicit waits to switch off.
@@ -261,6 +345,8 @@ interface Inspection {
   readonly obscured?: boolean;
   readonly obscuredBy?: string | null;
   readonly stable?: boolean;
+  /** Typing only: `null` when the node is not a text field (protocol.md §7.4). */
+  readonly textField?: { readonly readOnly: boolean } | null;
   readonly fingerprint?: {
     nativeType: string;
     testId: string | null;
@@ -268,6 +354,21 @@ interface Inspection {
     /** Attributes the implicit role depends on, for nodes hidden from the AX tree. */
     roleAttrs?: [string, string][];
   };
+}
+
+/** What `PREPARE_TYPING_SOURCE` answers (see there). */
+interface PreparedTyping {
+  readonly status: 'ok' | 'disabled' | 'not-editable' | 'nothing-focused' | 'cross-origin-frame';
+  readonly selected: boolean;
+  readonly readOnly?: boolean;
+  readonly what?: string | null;
+}
+
+/** The node an error is about, as `details.found` names it (protocol.md §7.4). */
+interface FoundNode {
+  readonly role: string;
+  readonly nativeType: string;
+  readonly name: string | null;
 }
 
 /** The selected matches of a locator: `filter` and `nth` applied, cut to `max`. */
@@ -317,6 +418,35 @@ function notInteractable(
     message,
     details: { ...details, reason },
   });
+}
+
+/** `details.found` for a node of a snapshot. */
+function foundOf(entry: NodeEntry): FoundNode {
+  const { node } = entry;
+  // Names can quote a URL (a link's text, an aria-label); mask it (§11 rule 9).
+  return {
+    role: node.role,
+    nativeType: node.nativeType,
+    name: node.name === null ? null : maskUrlsIn(node.name),
+  };
+}
+
+/**
+ * `not-interactable` with reason `not-editable` (protocol.md §7.4 rule 1): final, because
+ * waiting cannot turn a checkbox into a text field.
+ */
+function notEditable(found: FoundNode, targeted: boolean): PrismError {
+  const what =
+    found.name === null || found.name === ''
+      ? `${found.role} <${found.nativeType}>`
+      : `${found.role} "${found.name}" <${found.nativeType}>`;
+  return notInteractable(
+    'not-editable',
+    targeted
+      ? `The target (${what}) is not a text field, so typing would go nowhere. Target an input, textarea or contenteditable element.`
+      : `Typing needs a focused text field, but the focused element (${what}) is not one. Tap the field first, or pass it as the target.`,
+    { found },
+  );
 }
 
 /**
@@ -441,7 +571,9 @@ export class ChromiumSession implements DriverSession {
       let objectId: string | undefined;
       try {
         if (target !== undefined) {
-          // Focus by clicking, with the caller's checks; typing has no offset.
+          // Focus by clicking, with the caller's checks; typing has no offset. The click
+          // refuses a target that is not a text field, or is disabled or read-only, before it
+          // clicks (protocol.md §7.4, §9.2).
           tapped = await this.click(
             target,
             {
@@ -449,14 +581,11 @@ export class ChromiumSession implements DriverSession {
               ...(options?.settle === undefined ? {} : { settle: options.settle }),
             },
             signal,
+            true,
           );
           objectId = this.lastTarget?.objectId;
         }
-        let prepared: {
-          status: 'ok' | 'readonly' | 'not-editable';
-          selected: boolean;
-          what?: string;
-        };
+        let prepared: PreparedTyping;
         try {
           prepared = await this.callOn(objectId, PREPARE_TYPING_SOURCE, [mode], signal);
         } catch (err) {
@@ -467,25 +596,10 @@ export class ChromiumSession implements DriverSession {
             cause: err,
           });
         }
-        if (prepared.status === 'readonly') {
-          throw new PrismError({
-            code: 'not-interactable',
-            reason: 'disabled',
-            message: `The text field (${prepared.what ?? 'element'}) is disabled or read-only. Wait for it to become editable, or check the test data.`,
-          });
-        }
         if (prepared.status !== 'ok') {
-          // Interim code: the protocol has no `not-editable` reason yet. Not retryable,
-          // because waiting does not turn a checkbox into a text field.
-          throw new PrismError({
-            code: 'not-interactable',
-            retryable: false,
-            message:
-              target === undefined
-                ? `Typing needs a focused text field, but the focused element (${prepared.what ?? 'none'}) is not one. Tap the field first, or pass it as the target.`
-                : `The target (${prepared.what ?? 'element'}) is not a text field, so typing would go nowhere. Target an input, textarea or contenteditable element.`,
-            details: { notEditable: prepared.what ?? null },
-          });
+          // With a target, the click checked it already; the page can still change before
+          // typing starts, so the answer is checked again.
+          throw await this.typingRefused(prepared, target, signal);
         }
         if (mode === 'replace' && prepared.selected) {
           await this.pressKeyDefinition(NAMED_KEYS['backspace'] as KeyDefinition, signal);
@@ -518,40 +632,76 @@ export class ChromiumSession implements DriverSession {
 
   readonly navigate = (url: string, options?: CallOptions): Promise<void> =>
     this.gate.run('navigate', options, TIMEOUTS.navigate, async (signal) => {
+      // Every URL that leaves this method, in a message or in details, is masked (§11 rule 9).
+      const masked = maskUrl(url);
       const loaded = new Set<string>();
+      // Status of the main document's response per loader, to tell a 204/205 (the page stays)
+      // from a real abort: Chromium reports both as net::ERR_ABORTED (protocol.md §6.3).
+      const documentStatus = new Map<string, number>();
       let onLoad: (() => void) | undefined;
-      const off = this.cdp.on('Page.lifecycleEvent', (params, sessionId) => {
+      const offLoad = this.cdp.on('Page.lifecycleEvent', (params, sessionId) => {
         if (sessionId !== this.sessionId || params['name'] !== 'load') return;
         loaded.add(String(params['loaderId']));
         onLoad?.();
       });
+      const offResponse = this.cdp.on('Network.responseReceived', (params, sessionId) => {
+        if (sessionId !== this.sessionId || params['type'] !== 'Document') return;
+        const status = (params['response'] as { status?: unknown } | undefined)?.status;
+        if (typeof status === 'number') documentStatus.set(String(params['loaderId']), status);
+      });
+      // The Network domain is on only until Page.navigate answers (the main document's
+      // response comes before that answer), so pages do not stream request events otherwise.
+      // The driver owns the domain: nothing else turns it on or off.
+      let networkOn = false;
+      const networkOff = (): void => {
+        if (!networkOn) return;
+        networkOn = false;
+        void this.cdp
+          .send('Network.disable', {}, { sessionId: this.sessionId })
+          .catch(() => undefined);
+      };
+      let navigating = false;
       try {
-        let result: { loaderId?: string; errorText?: string };
+        // Schemes the browser does not load itself are refused before anything is sent:
+        // Chromium would hand `mailto:` to the system and run `javascript:` in the page.
+        const scheme = urlScheme(url);
+        if (scheme !== undefined && !LOADED_SCHEMES.has(scheme)) {
+          throw new PrismError({
+            code: 'invalid-request',
+            message: `Cannot open ${JSON.stringify(masked)}: the scheme "${scheme}:" is not one a browser page loads. Use an absolute http, https, file, data or about URL (for example http://localhost:3000/ rather than localhost:3000/).`,
+            details: { url: masked, scheme },
+          });
+        }
+        networkOn = true;
+        await this.send('Network.enable', {}, signal);
+        let result: { loaderId?: string; errorText?: string; isDownload?: boolean };
         try {
+          navigating = true;
           result = await this.send('Page.navigate', { url }, signal);
+          navigating = false;
+          networkOff();
         } catch (err) {
           if (err instanceof CdpError && /invalid URL/i.test(err.detail)) {
             throw new PrismError({
               code: 'invalid-request',
-              message: `Cannot open ${JSON.stringify(url)}: it is not a valid URL.`,
-              details: { url, errorText: err.detail },
+              message: `Cannot open ${JSON.stringify(masked)}: it is not a valid URL.`,
+              details: { url: masked, errorText: err.detail },
               cause: err,
             });
           }
           throw err;
         }
-        const errorText = result.errorText;
-        if (errorText !== undefined && errorText !== '') {
-          // Interim codes until the protocol has `navigation-failed`: a malformed URL or
-          // unsupported scheme is the caller's mistake; anything else (DNS, refused, TLS) means
-          // the site under test is not reachable.
-          const badUrl = BAD_URL_ERRORS.some((text) => errorText.startsWith(text));
+        const outcome = navigationOutcome(url, result, documentStatus);
+        if (outcome === 'stays') return; // A download or a 204/205: the page stays in place.
+        if (outcome === 'invalid-request' || outcome === 'navigation-failed') {
+          const errorText = result.errorText ?? '';
           throw new PrismError({
-            code: badUrl ? 'invalid-request' : 'app-not-running',
-            message: badUrl
-              ? `Cannot open ${JSON.stringify(url)}: ${errorText}. Check the URL and its scheme.`
-              : `Could not load ${url}: ${errorText}. Check that the server is running and reachable.`,
-            details: { url, errorText },
+            code: outcome,
+            message:
+              outcome === 'invalid-request'
+                ? `Cannot open ${JSON.stringify(masked)}: ${errorText}. Check the URL and its scheme; the browser opens http, https, file, data and about URLs on unblocked ports.`
+                : `Could not load ${masked}: ${errorText}. Check that the server is running and that the base URL is right; start the server before the tests (a readiness check in the runner configuration), auto-wait does not wait for servers.`,
+            details: { url: masked, errorText },
           });
         }
         const loaderId = result.loaderId;
@@ -565,7 +715,17 @@ export class ChromiumSession implements DriverSession {
           });
         }
       } finally {
-        off();
+        offLoad();
+        offResponse();
+        if (navigating) {
+          // Page.navigate has not answered: the call timed out or was cancelled while the
+          // request was in flight. Chrome holds Network.disable until that navigation commits,
+          // and every later command would queue behind it, so the navigation is stopped first.
+          void this.cdp
+            .send('Page.stopLoading', {}, { sessionId: this.sessionId })
+            .catch(() => undefined);
+        }
+        networkOff();
       }
     });
 
@@ -641,7 +801,112 @@ export class ChromiumSession implements DriverSession {
   // -------------------------------------------------------------------------
 
   /** The element objects of the last resolved action target (for typing after the tap). */
-  private lastTarget: { objectId: string } | undefined;
+  private lastTarget: { objectId: string; entry: NodeEntry } | undefined;
+
+  /**
+   * The error for a `PREPARE_TYPING_SOURCE` answer other than `ok` (protocol.md §7.4). With a
+   * target, the node is the one the click checked; without one, the focused element is looked
+   * up to name it.
+   */
+  private async typingRefused(
+    prepared: PreparedTyping,
+    target: Target | undefined,
+    signal: AbortSignal,
+  ): Promise<PrismError> {
+    const what = prepared.what ?? 'element';
+    switch (prepared.status) {
+      case 'disabled':
+        return notInteractable(
+          'disabled',
+          prepared.readOnly === true
+            ? `The text field (${what}) is read-only. Wait for it to become editable, or check the test data.`
+            : `The text field (${what}) is disabled. Wait for it to become enabled, or check the test data.`,
+          prepared.readOnly === true ? { readOnly: true } : {},
+        );
+      case 'nothing-focused':
+        return new PrismError({
+          code: 'element-not-found',
+          message:
+            'Typing without a target needs a focused text field, but nothing has focus. Tap the field first, or pass it as the target.',
+          details: { focused: null },
+        });
+      case 'cross-origin-frame':
+        return new PrismError({
+          code: 'unsupported',
+          message:
+            'Focus is inside a cross-origin frame, and this driver cannot check or type into cross-origin frames yet (WEB-4). Type into fields of the page or of same-origin frames.',
+          details: { feature: 'cross-origin-frame' },
+        });
+      default: {
+        const entry = target === undefined ? undefined : this.lastTarget?.entry;
+        const found = entry === undefined ? await this.focusedFound(what, signal) : foundOf(entry);
+        if (found === 'closed-shadow-root') {
+          // document.activeElement stops at the host of a closed shadow root: the element
+          // that has focus inside it cannot be read, so it cannot be judged either.
+          return new PrismError({
+            code: 'unsupported',
+            message:
+              'Focus is inside a closed shadow root, which page script cannot read, so the driver cannot check the focused element or type into it. Pass a target outside the closed root, or use an open shadow root.',
+            details: { feature: 'closed-shadow-root' },
+          });
+        }
+        return notEditable(found, target !== undefined);
+      }
+    }
+  }
+
+  /**
+   * Role, tag and accessible name of the focused element, for `details.found`. Falls back to
+   * the tag alone when the element cannot be read any more (the page changed meanwhile).
+   * `closed-shadow-root` when the element is the host of a closed shadow root, which is where
+   * `activeElement` stops when focus is inside such a root.
+   */
+  private async focusedFound(
+    what: string,
+    signal: AbortSignal,
+  ): Promise<FoundNode | 'closed-shadow-root'> {
+    // `what` is `tag` or `tag[type=…]` (PREPARE_TYPING_SOURCE).
+    const [, tag = what, type] = /^([^[]*)(?:\[type=(.*)\])?$/.exec(what) ?? [];
+    const fallback: FoundNode = {
+      role: implicitRole(tag, new Map(type === undefined ? [] : [['type', type]])),
+      nativeType: tag,
+      name: null,
+    };
+    try {
+      const { result } = await this.send<{ result: { objectId?: string } }>(
+        'Runtime.evaluate',
+        { expression: FOCUSED_ELEMENT_EXPRESSION, objectGroup: 'prism' },
+        signal,
+      );
+      if (result.objectId === undefined) return fallback;
+      const { node } = await this.send<{
+        node: {
+          backendNodeId: number;
+          localName?: string;
+          attributes?: string[];
+          shadowRoots?: { shadowRootType?: string }[];
+        };
+      }>('DOM.describeNode', { objectId: result.objectId, depth: 1, pierce: true }, signal);
+      if (node.shadowRoots?.some((root) => root.shadowRootType === 'closed') === true) {
+        return 'closed-shadow-root';
+      }
+      const attrs = new Map<string, string>();
+      const list = node.attributes ?? [];
+      for (let i = 0; i + 1 < list.length; i += 2) {
+        attrs.set((list[i] ?? '').toLowerCase(), list[i + 1] ?? '');
+      }
+      const nativeType = node.localName ?? tag;
+      const ax = await this.axFacts(node.backendNodeId, signal);
+      return {
+        role: ax.role ?? implicitRole(nativeType, attrs),
+        nativeType,
+        name: ax.name === null ? null : maskUrlsIn(ax.name),
+      };
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return fallback;
+    }
+  }
 
   /**
    * Runs a stateless step again when the page navigates under it (the old document's context
@@ -669,9 +934,11 @@ export class ChromiumSession implements DriverSession {
     }>('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, signal);
     if (response.exceptionDetails !== undefined) {
       throw new Error(
-        response.exceptionDetails.exception?.description ??
-          response.exceptionDetails.text ??
-          'page script failed',
+        maskUrlsIn(
+          response.exceptionDetails.exception?.description ??
+            response.exceptionDetails.text ??
+            'page script failed',
+        ),
       );
     }
     return response.result.value as T;
@@ -713,9 +980,11 @@ export class ChromiumSession implements DriverSession {
     );
     if (response.exceptionDetails !== undefined) {
       throw new Error(
-        response.exceptionDetails.exception?.description ??
-          response.exceptionDetails.text ??
-          'page script failed',
+        maskUrlsIn(
+          response.exceptionDetails.exception?.description ??
+            response.exceptionDetails.text ??
+            'page script failed',
+        ),
       );
     }
     return response.result.value as T;
@@ -1029,7 +1298,7 @@ export class ChromiumSession implements DriverSession {
         'no result';
       throw new PrismError({
         code: 'invalid-request',
-        message: `The ${locator.kind} locator is not valid: ${detail}`,
+        message: `The ${locator.kind} locator is not valid: ${maskUrlsIn(detail)}`,
         details: { locator },
       });
     }
@@ -1252,7 +1521,7 @@ export class ChromiumSession implements DriverSession {
           'no result';
         throw new PrismError({
           code: 'invalid-request',
-          message: `The ${locator.kind} locator is not valid: ${detail}`,
+          message: `The ${locator.kind} locator is not valid: ${maskUrlsIn(detail)}`,
           details: { locator },
         });
       }
@@ -1361,13 +1630,19 @@ export class ChromiumSession implements DriverSession {
     }
   }
 
+  /**
+   * Checks and clicks a target. With `typing`, it first refuses a target that is not a text
+   * field (`not-editable`) and treats a disabled or read-only one as `disabled` whatever the
+   * checks say (protocol.md §7.4), so it never clicks a node it would not type into.
+   */
   private async click(
     target: Target,
     options: ActionOptions | undefined,
     signal: AbortSignal,
+    typing = false,
   ): Promise<ActionResult> {
     try {
-      return await this.clickOnce(target, options, signal);
+      return await this.clickOnce(target, options, signal, typing);
     } catch (err) {
       if (!isContextLost(err)) throw err;
       // The page navigated mid-action, so the element belongs to a document that is gone.
@@ -1385,6 +1660,7 @@ export class ChromiumSession implements DriverSession {
     target: Target,
     options: ActionOptions | undefined,
     signal: AbortSignal,
+    typing: boolean,
   ): Promise<ActionResult> {
     const started = performance.now();
     const checks: Checks = options?.checks ?? {};
@@ -1448,13 +1724,14 @@ export class ChromiumSession implements DriverSession {
             stableMs,
             testIdAttribute: this.testIdAttribute,
             deepText: isNameFromContent(resolved.entry.node.role),
+            typing,
           },
         ],
         signal,
       ),
       this.axFacts(resolved.entry.backendNodeId, signal),
     ]);
-    this.lastTarget = { objectId: checkedId };
+    this.lastTarget = { objectId: checkedId, entry: checked };
 
     const expected = fingerprintOf(resolved.entry.node);
     if (!inspection.connected) {
@@ -1486,14 +1763,21 @@ export class ChromiumSession implements DriverSession {
       });
     }
 
-    const reason = this.failedCheck(inspection, checks);
+    // Editability comes after re-resolution and retargeting, before the §9.2 list: waiting
+    // cannot turn a checkbox into a text field (protocol.md §7.4, §9.2).
+    if (typing && !inspection.textField) throw notEditable(foundOf(checked), true);
+    const readOnly =
+      typing && inspection.disabled !== true && inspection.textField?.readOnly === true;
+    const reason = this.failedCheck(inspection, checks, typing);
     if (reason !== undefined) {
       const what = describe(checked);
       const messages: Record<string, string> = {
         'off-screen': `${what} is outside the viewport or clipped by a scrolling container. Scroll it into view first.`,
         'not-visible': `${what} is hidden (display: none or visibility: hidden). Wait for it to appear.`,
         'zero-size': `${what} has zero width or height, so there is nothing to click.`,
-        disabled: `${what} is disabled. Wait for it to become enabled, or check the test data.`,
+        disabled: readOnly
+          ? `${what} is read-only. Wait for it to become editable, or check the test data.`
+          : `${what} is disabled. Wait for it to become enabled, or check the test data.`,
         obscured: `${what} is covered by ${inspection.obscuredBy ?? 'another element'} at the click point. Close the overlay first.`,
         unstable: `${what} moved during the ${stableMs} ms stability check (an animation or layout shift). Retrying when it stops.`,
       };
@@ -1504,6 +1788,7 @@ export class ChromiumSession implements DriverSession {
           ...(inspection.obscuredBy === null || inspection.obscuredBy === undefined
             ? {}
             : { obscuredBy: inspection.obscuredBy }),
+          ...(reason === 'disabled' && readOnly ? { readOnly: true } : {}),
         },
       );
     }
@@ -1528,12 +1813,21 @@ export class ChromiumSession implements DriverSession {
     };
   }
 
-  private failedCheck(inspection: Inspection, checks: Checks): NotInteractableReason | undefined {
+  private failedCheck(
+    inspection: Inspection,
+    checks: Checks,
+    typing: boolean,
+  ): NotInteractableReason | undefined {
     // Precedence of protocol.md §9.2; keyboard and system alerts do not exist on desktop web.
     if (checks.onScreen === true && inspection.offScreen === true) return 'off-screen';
     if (checks.visible === true && inspection.visible === false) return 'not-visible';
     if ((checks.visible === true || checks.onScreen === true) && inspection.zeroSize === true) {
       return 'zero-size';
+    }
+    // Typing always needs an editable field: a disabled or read-only one is `disabled` at its
+    // place in the list (protocol.md §7.4 rule 2), whether or not `enabled` was asked for.
+    if (typing && (inspection.disabled === true || inspection.textField?.readOnly === true)) {
+      return 'disabled';
     }
     if (checks.enabled === true && inspection.disabled === true) return 'disabled';
     if (checks.unobscured === true && inspection.obscured === true) return 'obscured';

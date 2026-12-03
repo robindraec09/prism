@@ -417,10 +417,73 @@ export const IDLE_SOURCE = String.raw`function (quietMs, maxWaitMs) {
 }`;
 
 /**
+ * Defines `textFieldOf(el)`: what protocol.md §7.4 calls a text field on the web. Returns
+ * `null` for anything else (a checkbox, a button, a text node), else `{ readOnly }`, where
+ * read-only means the `readonly` attribute or `aria-readonly="true"`. Text fields are `input`s
+ * of a text type (a missing or unknown `type` reads as `text`), `textarea` and contenteditable
+ * elements, including a contenteditable `body` (`designMode`).
+ */
+const TEXT_FIELD_SOURCE = String.raw`
+  const TEXT_INPUT_TYPES = ['text', 'search', 'email', 'url', 'tel', 'password', 'number',
+    'date', 'datetime-local', 'month', 'time', 'week'];
+  const textFieldOf = (el) => {
+    if (!el || el.nodeType !== 1) return null;
+    const tag = el.localName;
+    const ariaReadOnly = el.getAttribute('aria-readonly') === 'true';
+    if (tag === 'textarea' ||
+        (tag === 'input' && TEXT_INPUT_TYPES.includes(String(el.type).toLowerCase()))) {
+      return { readOnly: el.readOnly === true || ariaReadOnly };
+    }
+    if (el.isContentEditable) return { readOnly: ariaReadOnly };
+    return null;
+  };`;
+
+/**
+ * Defines `focusedElement()`: the element typing without a target goes to (protocol.md §7.4,
+ * web). Starts at the top document's `activeElement`, follows open shadow roots, and
+ * continues into same-origin `iframe`/`frame` documents. Returns `{ el }` with the final
+ * element, `{ el: null }` when nothing has focus (no active element, or a `body` or root
+ * element that is not contenteditable), or `{ crossOrigin: true }` when focus is inside a
+ * frame whose document page script cannot read.
+ */
+const FOCUSED_ELEMENT_SOURCE = String.raw`
+  const focusedElement = () => {
+    let doc = document;
+    let el = doc.activeElement;
+    for (;;) {
+      while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+      if (!el || (el.localName !== 'iframe' && el.localName !== 'frame')) break;
+      let inner = null;
+      try { inner = el.contentDocument; } catch (e) { inner = null; }
+      if (!inner) return { crossOrigin: true };
+      doc = inner;
+      el = doc.activeElement;
+    }
+    if (!el) return { el: null };
+    if ((el === doc.body || el === doc.documentElement) && !el.isContentEditable) {
+      return { el: null };
+    }
+    return { el };
+  };`;
+
+/**
+ * The focused element as an object (for `details.found` when it is not a text field), or
+ * `null` when nothing that page script can reach has focus. Evaluated with
+ * `Runtime.evaluate`.
+ */
+export const FOCUSED_ELEMENT_EXPRESSION = String.raw`(() => {
+  ${FOCUSED_ELEMENT_SOURCE}
+  const focused = focusedElement();
+  return focused.el || null;
+})()`;
+
+/**
  * Inspects an element just before an action, in one round trip (protocol.md §9.2 on the web).
  * Called with `Runtime.callFunctionOn` on the element the action is checked against (after
  * retargeting), with arguments: the originally matched element, and options
- * `{ offset, stableMs, testIdAttribute, deepText }`.
+ * `{ offset, stableMs, testIdAttribute, deepText, typing }`. With `typing`, the result also
+ * has `textField` (see `textFieldOf`), and a target that is not a text field skips the
+ * stability sample: it fails before that check (protocol.md §9.2).
  *
  * Returns facts, not a verdict; the host applies the requested checks in the protocol's
  * precedence order. The original element's tag, test ID and text come back for the staleness
@@ -431,8 +494,10 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   ${NORMALISE_TEXT_SOURCE}
   ${FLAT_TREE_SOURCE}
   ${RENDERED_TEXT_SOURCE}
+  ${TEXT_FIELD_SOURCE}
   const target = this;
   if (!target.isConnected || !original.isConnected) return { connected: false };
+  const textField = opts.typing ? textFieldOf(target) : undefined;
   const root = document.documentElement;
   const vw = root.clientWidth || window.innerWidth;
   const vh = root.clientHeight || window.innerHeight;
@@ -476,9 +541,12 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
     }
   }
 
+  // A disabled fieldset is skipped as an ancestor: its form controls match :disabled
+  // themselves, except those in its first legend, which stay enabled.
   let disabled = false;
   for (let n = target; n; n = parentOf(n)) {
-    if ((typeof n.matches === 'function' && n.matches(':disabled')) ||
+    if ((typeof n.matches === 'function' && n.matches(':disabled') &&
+         (n === target || n.localName !== 'fieldset')) ||
         (n.getAttribute && n.getAttribute('aria-disabled') === 'true')) {
       disabled = true;
       break;
@@ -501,7 +569,7 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   }
 
   let stable = true;
-  if (opts.stableMs > 0) {
+  if (opts.stableMs > 0 && textField !== null) {
     await new Promise((resolve) => setTimeout(resolve, opts.stableMs));
     const after = rectOf(target);
     stable = after.x === rect.x && after.y === rect.y &&
@@ -520,6 +588,7 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   return {
     connected: true,
     rect, point, visible, zeroSize, offScreen, disabled, obscured, obscuredBy, stable,
+    ...(opts.typing ? { textField } : {}),
     fingerprint: {
       nativeType: tag,
       testId: testId === null || testId === '' ? null : testId,
@@ -530,49 +599,69 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
 }`;
 
 /**
- * Prepares the focused editable for typing. `mode` is `replace` (select everything, so the
- * next key replaces it) or `append` (caret to the end). Called on the element with
- * `Runtime.callFunctionOn`, or on `document` for typing into the focused element.
+ * Prepares a text field for typing (protocol.md §7.4). `mode` is `replace` (select everything,
+ * so the next key replaces it) or `append` (caret to the end). Called on the element with
+ * `Runtime.callFunctionOn`, or on `document` to type into the focused element, found by
+ * `focusedElement()`.
  *
- * Returns `status`: `ok`; `readonly` (a text field that is disabled or read-only, which may
- * change); or `not-editable` (not a text field at all, for example a checkbox or a button).
+ * Returns `status`:
+ * - `ok`, with `selected` (whether a selection will be replaced by the next key);
+ * - `disabled`: a text field that is disabled, or read-only (`readOnly: true`); may change;
+ * - `not-editable`: not a text field at all, for example a checkbox or a button;
+ * - `nothing-focused`: no target, and nothing has focus;
+ * - `cross-origin-frame`: no target, and focus is inside a frame page script cannot read.
+ *
  * `what` describes the element for error messages.
  */
 export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
-  const TEXT_TYPES = ['text', 'search', 'email', 'url', 'tel', 'password', 'number',
-    'date', 'datetime-local', 'month', 'time', 'week'];
+  ${TEXT_FIELD_SOURCE}
+  ${FOCUSED_ELEMENT_SOURCE}
   let el = this;
   if (el === document || el === undefined || el === null) {
-    el = document.activeElement;
-    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    const focused = focusedElement();
+    if (focused.crossOrigin) return { status: 'cross-origin-frame', selected: false, what: 'iframe' };
+    if (!focused.el) return { status: 'nothing-focused', selected: false, what: null };
+    el = focused.el;
   }
-  if (!el || el === document.body) return { status: 'not-editable', selected: false, what: null };
   // el.type is normalised: a missing or unknown type attribute (type=foo) reads as 'text'.
   const type = el.localName === 'input' ? String(el.type).toLowerCase() : '';
-  const what = el.localName + (type && type !== 'text' ? '[type=' + type + ']' : '');
-  const isField = el.localName === 'textarea' ||
-    (el.localName === 'input' && TEXT_TYPES.includes(type));
-  if (isField) {
-    if (el.disabled || el.readOnly) return { status: 'readonly', selected: false, what };
+  const what = (el.localName || el.nodeName) + (type && type !== 'text' ? '[type=' + type + ']' : '');
+  const field = textFieldOf(el);
+  if (!field) return { status: 'not-editable', selected: false, what };
+  const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  // As in INSPECT_SOURCE: a disabled fieldset ancestor counts through :disabled on the field
+  // itself, which respects the first-legend exception.
+  for (let n = el; n; n = parentOf(n)) {
+    if ((n.matches(':disabled') && (n === el || n.localName !== 'fieldset')) ||
+        n.getAttribute('aria-disabled') === 'true') {
+      return { status: 'disabled', readOnly: false, selected: false, what };
+    }
+  }
+  if (field.readOnly) return { status: 'disabled', readOnly: true, selected: false, what };
+  const doc = el.ownerDocument;
+  // Key events reach the field only while its window has focus too; a page (or frame) that
+  // never had focus would type nothing and report success.
+  if (!doc.hasFocus() && doc.defaultView) doc.defaultView.focus();
+  if (el.localName === 'input' || el.localName === 'textarea') {
     if (el.getRootNode().activeElement !== el) el.focus();
     const length = String(el.value).length;
     if (mode === 'replace') {
-      try { el.select(); } catch (e) { document.execCommand('selectAll'); }
+      try { el.select(); } catch (e) { doc.execCommand('selectAll'); }
       return { status: 'ok', selected: length > 0, what };
     }
     try { el.setSelectionRange(length, length); } catch (e) { /* email/number have no caret API */ }
     return { status: 'ok', selected: false, what };
   }
-  if (el.isContentEditable) {
-    const selection = el.ownerDocument.getSelection();
-    const range = el.ownerDocument.createRange();
-    range.selectNodeContents(el);
-    if (mode !== 'replace') range.collapse(false);
-    selection.removeAllRanges();
-    selection.addRange(range);
-    return { status: 'ok', selected: mode === 'replace' && (el.textContent || '').length > 0, what };
-  }
-  return { status: 'not-editable', selected: false, what };
+  // The editing host (a contenteditable element, or the body in designMode) is focused
+  // even when it is already the active element: a body is active without having focus.
+  el.focus({ preventScroll: true });
+  const selection = doc.getSelection();
+  const range = doc.createRange();
+  range.selectNodeContents(el);
+  if (mode !== 'replace') range.collapse(false);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  return { status: 'ok', selected: mode === 'replace' && (el.textContent || '').length > 0, what };
 }`;
 
 /** Viewport facts for snapshots and session info. */

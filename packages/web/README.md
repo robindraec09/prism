@@ -36,8 +36,8 @@ Linux as root (containers) `--no-sandbox` is added automatically.
 | `tree` | `DOMSnapshot.captureSnapshot` (structure, layout, styles) joined with `Accessibility.getFullAXTree` (roles, names, states), mapped to the normalised tree of `docs/design/protocol.md` §2 |
 | `find` | `css` (`querySelectorAll`), `xpath` (`document.evaluate`) and `testId` evaluated in the page, optionally below a `scope` node, without a full snapshot: one walk of the page numbers the nodes, then only the matches and their ancestors get DOM facts, `DOM.describeNode` and `Accessibility.getPartialAXTree`, through the same field rules as `tree()` (see below). Other kinds answer `unsupported` so core's locator engine (P0-04) matches them on `tree()` |
 | `tap` | One-shot checks in the page (§9.2: off-screen, not-visible, zero-size, disabled, obscured via `elementFromPoint` through shadow roots, unstable), retargeting, staleness check (§7.2), then `Input.dispatchMouseEvent` |
-| `type`, `pressKey` | `Input.dispatchKeyEvent` per character (`method: 'keys'`) into text fields (text-like `<input>` types, `<textarea>`, contenteditable); `replace` selects the current value first |
-| `navigate` | `Page.navigate`, waits for that navigation's `load` |
+| `type`, `pressKey` | `Input.dispatchKeyEvent` per character (`method: 'keys'`) into text fields (§7.4: text-like `<input>` types, `<textarea>`, contenteditable elements and a contenteditable `body`); `replace` selects the current value first. With a target, editability is checked with the tap's other checks, before the click. Without one, the focused element is found from the top document's `activeElement` through open shadow roots and same-origin frames. The field's window and the field are focused before the first key, so typing works on a page that never had focus |
+| `navigate` | Refuses schemes a page does not load (see below) before sending anything, then `Page.navigate` and a wait for that navigation's `load`. The `Network` domain is on only until `Page.navigate` answers, to see the main document's status (a 204/205 is told apart from a real abort that way). If the call times out or is cancelled before `Page.navigate` answers, the driver sends `Page.stopLoading` first, so the session is usable at once |
 | `screenshot` | `Page.captureScreenshot` (PNG or JPEG, optional DIP region) |
 | `waitForIdle`, `settle` | DOM quiet for `quietMs` (MutationObserver), up to `maxWaitMs` |
 | `close` | `Browser.close`, then kills the process group and removes the profile |
@@ -50,28 +50,50 @@ core's auto-wait re-resolves.
 A call that times out or is cancelled stops waiting, but script already running inside the
 page (a settle wait, a stability sample, an input event being handled) runs to completion.
 
-## Error codes (interim choices)
+**The driver owns the CDP `Network` domain** of its page session. It turns the domain on and
+off around each `navigate` and assumes nothing else does: code that enables `Network` on the
+same session (a future network capture, WEB-5, or a test that reaches into the connection)
+must coordinate with `navigate`, or its events stop after the next navigation.
 
-Protocol 1.0 has no codes for some web failures yet. Until it does, the driver answers:
+## Error codes
+
+The driver answers with the codes of protocol revision 5 (§6.3, §7.4). Every URL in a message
+or in `details` goes through core's `maskUrl` first (§11 rule 9): userinfo becomes `***@` and
+secret query and fragment parameters become `***`. Every error a session call rejects with
+passes through one place that masks the URLs in its message and in every string of its
+`details`, so URLs quoted by a locator (`details.locator.selector`), a node name
+(`details.found.name`), a fingerprint or an exception from the page are masked too, as is
+browser output in a launch error. Snapshots are not masked: `raw.href` (with
+`include.raw`) keeps the link as the page has it.
 
 | Situation | Code | Notes |
 | --- | --- | --- |
-| `navigate` to a malformed URL or unsupported scheme (`ERR_INVALID_URL`, `ERR_UNKNOWN_URL_SCHEME`, `ERR_DISALLOWED_URL_SCHEME`) | `invalid-request` | `details.url`, `details.errorText` |
-| `navigate` fails on the network (DNS, refused, TLS, …) | `app-not-running` | `details.errorText` from Chrome. Proposal: `navigation-failed` |
-| `type` into something that is not a text field (checkbox, button, nothing focused) | `not-interactable`, `retryable: false`, no reason | `details.notEditable` names the element. Proposal: reason `not-editable` |
-| `type` into a disabled or read-only text field | `not-interactable`, reason `disabled` (retryable) | |
+| `navigate` fails on the network or the load fails: DNS, refused or reset connection, TLS, a real abort | `navigation-failed` (not retryable) | `details.url` (masked), `details.errorText` from Chrome (`net::ERR_CONNECTION_REFUSED`, …). The message says to check that the server is running and the base URL |
+| `navigate` to a URL whose scheme a page does not load: anything but `http`, `https`, `file`, `data`, `about`, `blob`, `filesystem`, `view-source` and the browser's own (`chrome`, `chrome-untrusted`, `devtools`, `edge`). That includes `mailto:` and `ftp:`, which Chromium would hand to the operating system (possibly opening another app), `javascript:`, which it would run in the page, and `localhost:3000/` without `http://` | `invalid-request`, before anything is sent to the browser | `details.url` (masked), `details.scheme` |
+| `navigate` to a malformed URL, a scheme the browser rejects (`ERR_INVALID_URL`, `ERR_UNKNOWN_URL_SCHEME`, `ERR_DISALLOWED_URL_SCHEME`) or a blocked port (`ERR_UNSAFE_PORT`) | `invalid-request` | `details.url` (masked), `details.errorText` |
+| `navigate` runs out of time, or is cancelled | `timeout` (not retryable), or `cancelled` | A navigation still waiting for the server is stopped (`Page.stopLoading`) |
+| `navigate` gets an HTTP error status (404, 500), including Chrome's own page for one without a body (`ERR_HTTP_RESPONSE_CODE_FAILURE`) | success | The page loaded; `navigate` waits for its `load` |
+| `navigate` to a download, or to a 204/205 response (both `ERR_ABORTED`) | success, at once | The page stays in place. Downloads are refused (`Browser.setDownloadBehavior` `deny`), so nothing is written to disk |
+| `type` into a target that is not a text field, or with no target while the focused element is not one | `not-interactable`, reason `not-editable` (not retryable) | `details.found`: `{ role, nativeType, name }`. Checked before the click and before the other checks |
+| `type` into a disabled text field | `not-interactable`, reason `disabled` (retryable) | Whatever the requested checks, at its place in the §9.2 order |
+| `type` into a read-only text field (`readonly`, `aria-readonly="true"`) | `not-interactable`, reason `disabled` (retryable) | `details.readOnly: true`; the message says read-only |
+| `type` with no target while nothing has focus (`activeElement` is null, or a `body` that is not contenteditable) | `element-not-found` (retryable) | `details.focused: null`; no locator |
+| `type` with no target while focus is inside a cross-origin frame | `unsupported` (not retryable) | `details.feature: 'cross-origin-frame'`. §7.4 counts such a frame as focused and has the driver check and type through the frame's own context; this driver does not attach to frame targets yet (WEB-4), so it cannot check the element and does not type blind |
+| `type` with no target while focus is inside a closed shadow root (`activeElement` is the host of a closed root) | `unsupported` (not retryable) | `details.feature: 'closed-shadow-root'`: page script cannot read the focused element, so the driver cannot check it |
 | No browser found at launch | `unsupported` | `details.feature: 'browser'`, `details.searched` |
 | Browser would not start | `app-not-running` | |
 
 ## Phase 0 limits
 
 - One tab, main frame only: an `iframe` is a leaf node; frames are not searched (WEB-4).
+  `type` without a target does follow focus into same-origin frames; focus in a cross-origin
+  frame gives `unsupported` (see above).
 - `css` and `xpath` do not pierce shadow roots (WEB-4). `tree()` and `testId` do include
   open shadow trees.
 - `settle` and `waitForIdle` watch DOM mutations of the document only, not inside shadow roots.
 - Dialogs are not handled: an open `alert()`, `confirm()` or `prompt()` blocks page script,
   so calls time out until it is closed (WEB-4).
-- No downloads, uploads or network interception yet (WEB-4, WEB-5).
+- No downloads, uploads or network interception yet (WEB-4, WEB-5). Downloads are refused.
 - `tree()` fetches the whole accessibility tree each time: about 40 ms on a 400-node page and
   well over a second on an 8,000-node page. `find` does not (P0-06b).
 

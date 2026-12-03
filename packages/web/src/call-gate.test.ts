@@ -13,6 +13,25 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 describe('CallGate', () => {
+  it('masks URLs in the message and details of every error it rejects with (§11 rule 9)', async () => {
+    const gate = new CallGate();
+    const err = await gate
+      .run('element.find', undefined, 1_000, () => {
+        throw new PrismError({
+          code: 'element-not-found',
+          message: 'Nothing matched a[href="https://shop.test/?token=abc"].',
+          details: { locator: { kind: 'css', selector: 'a[href="https://shop.test/?token=abc"]' } },
+        });
+      })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'element-not-found',
+      retryable: true,
+      details: { locator: { selector: 'a[href="https://shop.test/?token=***"]' } },
+    });
+    expect((err as Error).message).not.toContain('abc');
+  });
+
   it('runs calls one at a time, in order', async () => {
     const gate = new CallGate();
     const log: string[] = [];
