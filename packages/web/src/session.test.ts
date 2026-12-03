@@ -581,6 +581,68 @@ describe('ChromiumSession.type', () => {
     expect(transport.methods()).not.toContain('Input.dispatchKeyEvent');
   });
 
+  it('masks URLs in the focused element’s name (§11 rule 9)', async () => {
+    const { session } = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => ({
+          result: { value: { status: 'not-editable', selected: false, what: 'a' } },
+        }),
+        'Runtime.evaluate': (params) =>
+          params['expression'] === FOCUSED_ELEMENT_EXPRESSION
+            ? { result: { objectId: 'focused' } }
+            : { result: { objectId: 'doc' } },
+        'DOM.describeNode': () => ({ node: { backendNodeId: 5, localName: 'a', attributes: [] } }),
+        'Accessibility.getPartialAXTree': () => ({
+          nodes: [
+            {
+              nodeId: '1',
+              ignored: false,
+              backendDOMNodeId: 5,
+              role: { value: 'link' },
+              name: { value: 'Reset at https://ada:pw@shop.test/r?token=t0k' },
+            },
+          ],
+        }),
+      },
+    });
+    const err = await session.type?.(undefined, 'a').catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      reason: 'not-editable',
+      details: { found: { role: 'link', name: 'Reset at https://***@shop.test/r?token=***' } },
+    });
+    expect((err as Error).message).not.toMatch(/pw@|t0k/);
+  });
+
+  it('answers unsupported when focus is inside a closed shadow root', async () => {
+    const { session, transport } = setup({
+      handlers: {
+        'Runtime.callFunctionOn': () => ({
+          result: { value: { status: 'not-editable', selected: false, what: 'x-field' } },
+        }),
+        'Runtime.evaluate': (params) =>
+          params['expression'] === FOCUSED_ELEMENT_EXPRESSION
+            ? { result: { objectId: 'focused' } }
+            : { result: { objectId: 'doc' } },
+        'DOM.describeNode': () => ({
+          node: {
+            backendNodeId: 6,
+            localName: 'x-field',
+            attributes: [],
+            shadowRoots: [{ shadowRootType: 'closed' }],
+          },
+        }),
+      },
+    });
+    const err = await session.type?.(undefined, 'a').catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'unsupported',
+      retryable: false,
+      details: { feature: 'closed-shadow-root' },
+    });
+    const describe = transport.sent.find((c) => c.method === 'DOM.describeNode');
+    expect(describe?.params).toMatchObject({ pierce: true });
+  });
+
   it('falls back to the tag when the focused element cannot be read any more', async () => {
     for (const [what, role, nativeType] of [
       ['button', 'button', 'button'],
@@ -785,10 +847,9 @@ describe('ChromiumSession.navigate', () => {
 
   it('reports bad URLs, unsafe ports and unsupported schemes as invalid-request', async () => {
     for (const [url, errorText] of [
-      ['foo://x', 'net::ERR_UNKNOWN_URL_SCHEME'],
       ['http://127.0.0.1:1/', 'net::ERR_UNSAFE_PORT'],
-      ['mailto:ada@example.com', 'net::ERR_ABORTED'],
-      ['javascript:void(0)', 'net::ERR_ABORTED'],
+      ['chrome://bad', 'net::ERR_INVALID_URL'],
+      ['chrome://bad', 'net::ERR_DISALLOWED_URL_SCHEME'],
     ] as const) {
       const { session } = setup({
         handlers: { 'Page.navigate': () => ({ frameId: 'F', errorText }) },
@@ -798,6 +859,23 @@ describe('ChromiumSession.navigate', () => {
         retryable: false,
         details: { url, errorText },
       });
+    }
+    // Schemes a page does not load are refused before anything reaches the browser:
+    // `javascript:` would run in the page and `mailto:` could open another app.
+    for (const [url, scheme] of [
+      ['foo://x', 'foo'],
+      ['mailto:ada@example.com', 'mailto'],
+      ['JavaScript:alert(1)', 'javascript'],
+      ['localhost:3000/', 'localhost'],
+    ] as const) {
+      const { session, transport } = setup();
+      const err = await session.navigate?.(url).catch((e: unknown) => e);
+      expect(err).toMatchObject({
+        code: 'invalid-request',
+        retryable: false,
+        details: { url, scheme },
+      });
+      expect(transport.methods()).toEqual([]);
     }
     const invalid = setup({
       handlers: {
@@ -875,6 +953,42 @@ describe('ChromiumSession.navigate', () => {
       return { frameId: 'F', loaderId: 'L4', errorText: 'net::ERR_HTTP_RESPONSE_CODE_FAILURE' };
     };
     await expect(session.navigate?.('https://shop.test/missing')).resolves.toBeUndefined();
+  });
+
+  it('stops a navigation that never answered before turning Network off', async () => {
+    for (const how of ['timeout', 'cancel'] as const) {
+      const { session, transport } = setup();
+      transport.held.add('Page.navigate');
+      const controller = new AbortController();
+      const pending = session.navigate?.(
+        'https://hanging.test/',
+        how === 'timeout' ? { timeoutMs: 20 } : { signal: controller.signal },
+      );
+      if (how === 'cancel') setTimeout(() => controller.abort(), 10);
+      await expect(pending).rejects.toMatchObject({
+        code: how === 'timeout' ? 'timeout' : 'cancelled',
+      });
+      // Chrome holds Network.disable until a pending navigation commits, and every later
+      // command queues behind it: the navigation must be stopped first.
+      await new Promise((resolve) => setImmediate(resolve));
+      const methods = transport.methods();
+      const stop = methods.indexOf('Page.stopLoading');
+      expect(stop).toBeGreaterThan(methods.indexOf('Page.navigate'));
+      expect(methods.indexOf('Network.disable')).toBeGreaterThan(stop);
+      // The session keeps working.
+      expect((await session.tree()).nodeCount).toBeGreaterThan(0);
+    }
+  });
+
+  it('does not stop the page when Page.navigate answered and only the load timed out', async () => {
+    const { session, transport } = setup({
+      handlers: { 'Page.navigate': () => ({ frameId: 'F', loaderId: 'L9' }) },
+    });
+    await expect(session.navigate?.('https://slow.test/', { timeoutMs: 20 })).rejects.toMatchObject(
+      { code: 'timeout' },
+    );
+    expect(transport.methods()).not.toContain('Page.stopLoading');
+    expect(transport.methods()).toContain('Network.disable');
   });
 
   it('times out with the caller’s budget, not retryable (the navigation may have happened)', async () => {

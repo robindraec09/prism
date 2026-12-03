@@ -186,9 +186,10 @@ const BAD_URL_ERRORS = [
 ];
 
 /**
- * Schemes the browser loads itself. Chromium hands any other scheme (`mailto:`, `ftp:`,
- * `foo:`) to the operating system, or ignores it (`javascript:`), and `Page.navigate` reports
- * `net::ERR_ABORTED`: for a test that is an unsupported scheme, not a network failure.
+ * Schemes the browser loads itself as a page. `navigate` refuses any other scheme with
+ * `invalid-request` before it sends anything: Chromium hands `mailto:`, `ftp:` or an unknown
+ * scheme to the operating system (which can open another app), and runs `javascript:` URLs
+ * in the current page.
  */
 const LOADED_SCHEMES: ReadonlySet<string> = new Set([
   'http',
@@ -204,6 +205,21 @@ const LOADED_SCHEMES: ReadonlySet<string> = new Set([
   'devtools',
   'edge',
 ]);
+
+/**
+ * The scheme of a URL, lower-cased, or `undefined` when it has none (a relative URL).
+ *
+ * @param url - A URL as the test gave it.
+ * @returns For example `https` or `mailto`.
+ *
+ * @example
+ * ```ts
+ * urlScheme('HTTPS://shop.test/'); // 'https'
+ * ```
+ */
+export function urlScheme(url: string): string | undefined {
+  return /^\s*([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(url)?.[1]?.toLowerCase();
+}
 
 /** HTTP statuses that leave the current page in place (no content to show). */
 const NO_CONTENT_STATUSES: ReadonlySet<number> = new Set([204, 205]);
@@ -244,7 +260,7 @@ export function navigationOutcome(
     if (result.isDownload === true) return 'stays';
     const status = result.loaderId === undefined ? undefined : documentStatus.get(result.loaderId);
     if (status !== undefined && NO_CONTENT_STATUSES.has(status)) return 'stays';
-    const scheme = /^\s*([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(url)?.[1]?.toLowerCase();
+    const scheme = urlScheme(url);
     if (scheme === undefined || !LOADED_SCHEMES.has(scheme)) return 'invalid-request';
   }
   return 'navigation-failed';
@@ -407,7 +423,12 @@ function notInteractable(
 /** `details.found` for a node of a snapshot. */
 function foundOf(entry: NodeEntry): FoundNode {
   const { node } = entry;
-  return { role: node.role, nativeType: node.nativeType, name: node.name };
+  // Names can quote a URL (a link's text, an aria-label); mask it (§11 rule 9).
+  return {
+    role: node.role,
+    nativeType: node.nativeType,
+    name: node.name === null ? null : maskUrlsIn(node.name),
+  };
 }
 
 /**
@@ -630,6 +651,7 @@ export class ChromiumSession implements DriverSession {
       });
       // The Network domain is on only until Page.navigate answers (the main document's
       // response comes before that answer), so pages do not stream request events otherwise.
+      // The driver owns the domain: nothing else turns it on or off.
       let networkOn = false;
       const networkOff = (): void => {
         if (!networkOn) return;
@@ -638,12 +660,25 @@ export class ChromiumSession implements DriverSession {
           .send('Network.disable', {}, { sessionId: this.sessionId })
           .catch(() => undefined);
       };
+      let navigating = false;
       try {
+        // Schemes the browser does not load itself are refused before anything is sent:
+        // Chromium would hand `mailto:` to the system and run `javascript:` in the page.
+        const scheme = urlScheme(url);
+        if (scheme !== undefined && !LOADED_SCHEMES.has(scheme)) {
+          throw new PrismError({
+            code: 'invalid-request',
+            message: `Cannot open ${JSON.stringify(masked)}: the scheme "${scheme}:" is not one a browser page loads. Use an absolute http, https, file, data or about URL (for example http://localhost:3000/ rather than localhost:3000/).`,
+            details: { url: masked, scheme },
+          });
+        }
         networkOn = true;
         await this.send('Network.enable', {}, signal);
         let result: { loaderId?: string; errorText?: string; isDownload?: boolean };
         try {
+          navigating = true;
           result = await this.send('Page.navigate', { url }, signal);
+          navigating = false;
           networkOff();
         } catch (err) {
           if (err instanceof CdpError && /invalid URL/i.test(err.detail)) {
@@ -682,6 +717,14 @@ export class ChromiumSession implements DriverSession {
       } finally {
         offLoad();
         offResponse();
+        if (navigating) {
+          // Page.navigate has not answered: the call timed out or was cancelled while the
+          // request was in flight. Chrome holds Network.disable until that navigation commits,
+          // and every later command would queue behind it, so the navigation is stopped first.
+          void this.cdp
+            .send('Page.stopLoading', {}, { sessionId: this.sessionId })
+            .catch(() => undefined);
+        }
         networkOff();
       }
     });
@@ -797,6 +840,16 @@ export class ChromiumSession implements DriverSession {
       default: {
         const entry = target === undefined ? undefined : this.lastTarget?.entry;
         const found = entry === undefined ? await this.focusedFound(what, signal) : foundOf(entry);
+        if (found === 'closed-shadow-root') {
+          // document.activeElement stops at the host of a closed shadow root: the element
+          // that has focus inside it cannot be read, so it cannot be judged either.
+          return new PrismError({
+            code: 'unsupported',
+            message:
+              'Focus is inside a closed shadow root, which page script cannot read, so the driver cannot check the focused element or type into it. Pass a target outside the closed root, or use an open shadow root.',
+            details: { feature: 'closed-shadow-root' },
+          });
+        }
         return notEditable(found, target !== undefined);
       }
     }
@@ -805,8 +858,13 @@ export class ChromiumSession implements DriverSession {
   /**
    * Role, tag and accessible name of the focused element, for `details.found`. Falls back to
    * the tag alone when the element cannot be read any more (the page changed meanwhile).
+   * `closed-shadow-root` when the element is the host of a closed shadow root, which is where
+   * `activeElement` stops when focus is inside such a root.
    */
-  private async focusedFound(what: string, signal: AbortSignal): Promise<FoundNode> {
+  private async focusedFound(
+    what: string,
+    signal: AbortSignal,
+  ): Promise<FoundNode | 'closed-shadow-root'> {
     // `what` is `tag` or `tag[type=…]` (PREPARE_TYPING_SOURCE).
     const [, tag = what, type] = /^([^[]*)(?:\[type=(.*)\])?$/.exec(what) ?? [];
     const fallback: FoundNode = {
@@ -822,8 +880,16 @@ export class ChromiumSession implements DriverSession {
       );
       if (result.objectId === undefined) return fallback;
       const { node } = await this.send<{
-        node: { backendNodeId: number; localName?: string; attributes?: string[] };
-      }>('DOM.describeNode', { objectId: result.objectId }, signal);
+        node: {
+          backendNodeId: number;
+          localName?: string;
+          attributes?: string[];
+          shadowRoots?: { shadowRootType?: string }[];
+        };
+      }>('DOM.describeNode', { objectId: result.objectId, depth: 1, pierce: true }, signal);
+      if (node.shadowRoots?.some((root) => root.shadowRootType === 'closed') === true) {
+        return 'closed-shadow-root';
+      }
       const attrs = new Map<string, string>();
       const list = node.attributes ?? [];
       for (let i = 0; i + 1 < list.length; i += 2) {
@@ -831,7 +897,11 @@ export class ChromiumSession implements DriverSession {
       }
       const nativeType = node.localName ?? tag;
       const ax = await this.axFacts(node.backendNodeId, signal);
-      return { role: ax.role ?? implicitRole(nativeType, attrs), nativeType, name: ax.name };
+      return {
+        role: ax.role ?? implicitRole(nativeType, attrs),
+        nativeType,
+        name: ax.name === null ? null : maskUrlsIn(ax.name),
+      };
     } catch (err) {
       if (signal.aborted) throw err;
       return fallback;

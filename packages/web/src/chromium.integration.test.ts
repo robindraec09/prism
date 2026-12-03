@@ -6,7 +6,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import {
@@ -102,6 +102,9 @@ const DOM_EVENTS = [
   'DOM.setChildNodes',
 ];
 
+/** Flags for every session these tests launch. */
+const LAUNCH_ARGS = ['--no-proxy-server'];
+
 const PAGES: Record<string, string> = {
   '/busy': `<!doctype html><title>Busy</title><button data-testid="tick" data-n="0">Tick</button>
 <script>setInterval(() => { const b = document.querySelector('button'); b.dataset.n = String(+b.dataset.n + 1); }, 5);</script>`,
@@ -118,6 +121,22 @@ const PAGES: Record<string, string> = {
 <button data-testid="focus-inner" onclick="document.querySelector('iframe').contentDocument.getElementById('inner').focus()">Focus inner</button>
 <button data-testid="focus-frame" onclick="const f = document.querySelector('iframe'); f.contentDocument.activeElement.blur(); f.contentWindow.focus()">Focus frame</button>
 <iframe srcdoc="<input id='inner' oninput='parent.document.querySelector(&quot;[data-testid=mirror]&quot;).textContent = this.value'>"></iframe>`,
+  // Requests every 20 ms, so an enabled Network domain would stream events.
+  '/polling': `<!doctype html><title>Polling</title><p>Polling</p>
+<script>setInterval(() => { fetch('/landed').catch(() => {}); }, 20);</script>`,
+  // A text field inside a closed shadow root, focused by script.
+  '/closed-shadow': `<!doctype html><title>Closed shadow</title><x-field></x-field>
+<script>
+  const root = document.querySelector('x-field').attachShadow({ mode: 'closed' });
+  root.innerHTML = '<input aria-label="Hidden field">';
+  root.querySelector('input').focus();
+</script>`,
+  // A field in the first legend of a disabled fieldset stays enabled; others are disabled.
+  '/fieldset': `<!doctype html><title>Fieldset</title>
+<fieldset disabled>
+  <legend><input data-testid="in-legend" aria-label="In legend"></legend>
+  <input data-testid="in-body" aria-label="In body">
+</fieldset>`,
 };
 
 /** Responses that are not a 200 HTML page (protocol.md §6.3, navigation-failed). */
@@ -145,6 +164,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   let server: Server;
   let url: string;
   let session: DriverSession;
+  const hanging: ServerResponse[] = [];
 
   beforeAll(async () => {
     server = createServer((req, res) => {
@@ -160,9 +180,18 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(
           req.url === '/xframe/inner'
-            ? '<!doctype html><input id="far-inner" style="width:200px;height:40px">'
-            : `<!doctype html><title>Cross-origin frame</title><iframe style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" src="http://localhost:${port}/xframe/inner"></iframe>`,
+            ? // Tells the parent that it loaded and when its input gets focus.
+              `<!doctype html><input id="far-inner" style="width:200px;height:40px" onfocus="parent.postMessage('focused', '*')">
+<script>parent.postMessage('loaded', '*');</script>`
+            : `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
+<script>addEventListener('message', (e) => { document.querySelector('[data-testid=frame-state]').textContent = String(e.data); });</script>
+<iframe style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" src="http://localhost:${port}/xframe/inner"></iframe>`,
         );
+        return;
+      }
+      if (req.url === '/hang') {
+        // Never answers; the socket is destroyed in afterAll.
+        hanging.push(res);
         return;
       }
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -170,11 +199,13 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-    session = await chromium.launch({ headless: true });
+    // No system proxy: the DNS test must see the browser's own resolver error on every OS.
+    session = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
   }, 60_000);
 
   afterAll(async () => {
     await session?.close();
+    for (const res of hanging) res.destroy();
     await new Promise((resolve) => server?.close(resolve));
   });
 
@@ -190,6 +221,20 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
       ref: { snapshotId: found.snapshotId, nodeId: node.id },
       node: { ...node, children: [] },
     };
+  }
+
+  /**
+   * Reads a value until it equals `expected` or 5 s pass, pacing with the driver's own idle
+   * wait (no fixed sleeps). Returns the last value read.
+   */
+  async function eventually<T>(read: () => Promise<T>, expected: T): Promise<T> {
+    const deadline = Date.now() + 5_000;
+    let value = await read();
+    while (value !== expected && Date.now() < deadline) {
+      await session.waitForIdle?.({ maxWaitMs: 100, quietMs: 50 });
+      value = await read();
+    }
+    return value;
   }
 
   async function textOf(testId: string): Promise<string | null> {
@@ -424,15 +469,23 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     });
   });
 
-  it('types into a contenteditable body and into designMode documents', async () => {
-    await session.navigate?.(`${url}editable-body`);
-    await session.type?.(undefined, ' done');
-    expect((await session.tree()).root.name).toContain('Note: done');
+  it('types into a contenteditable body and into designMode documents, even on a page that never had focus', async () => {
+    // A session of its own: nothing has tapped or focused its page, whatever ran before.
+    const unfocused = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
+    try {
+      await unfocused.navigate?.(`${url}editable-body`);
+      await unfocused.type?.(undefined, ' done');
+      // The page's input listener copies the body text into the title (the root's name), so
+      // this also checks that input events fired.
+      expect((await unfocused.tree()).root.name).toContain('Note: done');
 
-    await session.navigate?.(`${url}design-mode`);
-    await session.type?.(undefined, ' edited');
-    expect((await session.tree()).root.name).toContain('Doc edited');
-  });
+      await unfocused.navigate?.(`${url}design-mode`);
+      await unfocused.type?.(undefined, ' edited');
+      expect((await unfocused.tree()).root.name).toContain('Doc edited');
+    } finally {
+      await unfocused.close();
+    }
+  }, 60_000);
 
   it('follows focus into same-origin frames and refuses cross-origin ones honestly', async () => {
     await session.navigate?.(`${url}frames`);
@@ -444,15 +497,40 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     const nothing = await session.type?.(undefined, 'x').catch((e: unknown) => e);
     expect(nothing).toMatchObject({ code: 'element-not-found', details: { focused: null } });
 
-    // A cross-origin frame cannot be read from the page; the driver says so.
+    // A cross-origin frame cannot be read from the page; the driver says so. The frame
+    // reports (by postMessage) that it loaded and that its input got focus.
     await session.navigate?.(`${url}xframe`);
+    expect(await eventually(() => textOf('frame-state'), 'loaded')).toBe('loaded');
     await session.tap({ point: { x: 100, y: 20 } });
+    expect(await eventually(() => textOf('frame-state'), 'focused')).toBe('focused');
     const cross = await session.type?.(undefined, 'x').catch((e: unknown) => e);
     expect(cross).toMatchObject({
       code: 'unsupported',
       retryable: false,
       details: { feature: 'cross-origin-frame' },
     });
+  });
+
+  it('answers unsupported when focus is inside a closed shadow root', async () => {
+    await session.navigate?.(`${url}closed-shadow`);
+    const err = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'unsupported',
+      retryable: false,
+      details: { feature: 'closed-shadow-root' },
+    });
+  });
+
+  it('keeps a field in the first legend of a disabled fieldset enabled', async () => {
+    await session.navigate?.(`${url}fieldset`);
+    const legend = await ref('in-legend');
+    await session.type?.({ node: legend.ref }, 'ok', { checks: allChecks });
+    expect((await ref('in-legend')).node.value).toBe('ok');
+    const body = await ref('in-body');
+    const err = await session.type?.({ node: body.ref }, 'x').catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'not-interactable', reason: 'disabled', retryable: true });
+    // Tapping applies the same rule.
+    await session.tap({ node: (await ref('in-legend')).ref }, { checks: allChecks });
   });
 
   it('applies filter and nth to css and xpath finds (§3.2)', async () => {
@@ -584,6 +662,48 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     for (const other of ['foo://bar', 'mailto:ada@example.com', 'javascript:void(0)']) {
       const scheme = await session.navigate?.(other).catch((e: unknown) => e);
       expect(scheme).toMatchObject({ code: 'invalid-request' });
+    }
+    // javascript: URLs are refused before they reach the page, so they never run.
+    await fresh();
+    const script = await session
+      .navigate?.("javascript:document.title='PWNED'")
+      .catch((e: unknown) => e);
+    expect(script).toMatchObject({ code: 'invalid-request', details: { scheme: 'javascript' } });
+    expect((await session.tree()).root.name).toBe('Prism test page');
+  });
+
+  it('recovers at once after a navigation that timed out while the server hung', async () => {
+    const started = Date.now();
+    const err = await session.navigate?.(`${url}hang`, { timeoutMs: 300 }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'timeout', retryable: false });
+    await session.navigate?.(url, { timeoutMs: 5_000 });
+    const snapshot = await session.tree({ timeoutMs: 5_000 });
+    expect(snapshot.root.name).toBe('Prism test page');
+    expect(Date.now() - started).toBeLessThan(5_000);
+    // A cancelled navigation too.
+    const controller = new AbortController();
+    const cancelled = session.navigate?.(`${url}hang`, { signal: controller.signal });
+    setTimeout(() => controller.abort(), 100);
+    await expect(cancelled).rejects.toMatchObject({ code: 'cancelled' });
+    await session.navigate?.(url, { timeoutMs: 5_000 });
+    expect((await session.tree({ timeoutMs: 5_000 })).root.name).toBe('Prism test page');
+  });
+
+  it('leaves the Network domain off after navigate', async () => {
+    await session.navigate?.(`${url}polling`);
+    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    let networkEvents = 0;
+    const offs = [
+      'Network.requestWillBeSent',
+      'Network.responseReceived',
+      'Network.loadingFinished',
+    ].map((name) => cdp.on(name, () => networkEvents++));
+    try {
+      // The page fetches every 20 ms; with the domain on, each fetch is several events.
+      await session.waitForIdle?.({ maxWaitMs: 300, quietMs: 300 });
+      expect(networkEvents).toBe(0);
+    } finally {
+      for (const off of offs) off();
     }
   });
 

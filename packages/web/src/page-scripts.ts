@@ -541,9 +541,12 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
     }
   }
 
+  // A disabled fieldset is skipped as an ancestor: its form controls match :disabled
+  // themselves, except those in its first legend, which stay enabled.
   let disabled = false;
   for (let n = target; n; n = parentOf(n)) {
-    if ((typeof n.matches === 'function' && n.matches(':disabled')) ||
+    if ((typeof n.matches === 'function' && n.matches(':disabled') &&
+         (n === target || n.localName !== 'fieldset')) ||
         (n.getAttribute && n.getAttribute('aria-disabled') === 'true')) {
       disabled = true;
       break;
@@ -626,13 +629,19 @@ export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
   const field = textFieldOf(el);
   if (!field) return { status: 'not-editable', selected: false, what };
   const parentOf = (n) => n.parentElement || (n.parentNode && n.parentNode.host) || null;
+  // As in INSPECT_SOURCE: a disabled fieldset ancestor counts through :disabled on the field
+  // itself, which respects the first-legend exception.
   for (let n = el; n; n = parentOf(n)) {
-    if (n.matches(':disabled') || n.getAttribute('aria-disabled') === 'true') {
+    if ((n.matches(':disabled') && (n === el || n.localName !== 'fieldset')) ||
+        n.getAttribute('aria-disabled') === 'true') {
       return { status: 'disabled', readOnly: false, selected: false, what };
     }
   }
   if (field.readOnly) return { status: 'disabled', readOnly: true, selected: false, what };
   const doc = el.ownerDocument;
+  // Key events reach the field only while its window has focus too; a page (or frame) that
+  // never had focus would type nothing and report success.
+  if (!doc.hasFocus() && doc.defaultView) doc.defaultView.focus();
   if (el.localName === 'input' || el.localName === 'textarea') {
     if (el.getRootNode().activeElement !== el) el.focus();
     const length = String(el.value).length;
@@ -643,6 +652,9 @@ export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
     try { el.setSelectionRange(length, length); } catch (e) { /* email/number have no caret API */ }
     return { status: 'ok', selected: false, what };
   }
+  // The editing host (a contenteditable element, or the body in designMode) is focused
+  // even when it is already the active element: a body is active without having focus.
+  el.focus({ preventScroll: true });
   const selection = doc.getSelection();
   const range = doc.createRange();
   range.selectNodeContents(el);
