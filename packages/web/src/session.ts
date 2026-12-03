@@ -54,6 +54,7 @@ import {
   IDLE_SOURCE,
   INSPECT_SOURCE,
   PREPARE_TYPING_SOURCE,
+  SCROLL_SIZES_SOURCE,
   VIEWPORT_SOURCE,
 } from './page-scripts.js';
 import {
@@ -74,6 +75,7 @@ import {
   implicitRole,
   isNameFromContent,
   mapAxRole,
+  scrollCandidates,
   type BuiltSnapshot,
   type CdpAxNode,
   type CdpCaptureSnapshot,
@@ -1050,19 +1052,31 @@ export class ChromiumSession implements DriverSession {
   ): Promise<BuiltSnapshot> {
     const { settle, idle: given, ...buildOptions } = options;
     const idle = settle === undefined ? given : await this.settle(settle, signal);
-    const [dom, ax, viewport] = await Promise.all([
-      this.send<CdpCaptureSnapshot>(
-        'DOMSnapshot.captureSnapshot',
-        { computedStyles: [...SNAPSHOT_STYLES], includeDOMRects: true },
-        signal,
-      ),
+    // No DOM rects: they cost about as much again as the rest of the DOM capture (offset,
+    // scroll and client rects of every node), and only `scrollable` reads them. The sizes of the
+    // few elements that can scroll are read in the page while the browser builds the
+    // accessibility tree, so they add no time (P0-06c).
+    const capture = this.send<CdpCaptureSnapshot>(
+      'DOMSnapshot.captureSnapshot',
+      { computedStyles: [...SNAPSHOT_STYLES] },
+      signal,
+    );
+    const [dom, ax, viewport, scrollSizes] = await Promise.all([
+      capture,
       this.send<{ nodes: CdpAxNode[] }>('Accessibility.getFullAXTree', {}, signal),
       this.viewport(signal),
+      capture.then((captured) =>
+        // A capture with DOM rects (a recorded fixture) has the sizes already.
+        captured.documents[0]?.layout.scrollRects === undefined
+          ? this.scrollSizes(scrollCandidates(captured), signal)
+          : new Map<number, readonly number[]>(),
+      ),
     ]);
     const built = buildSnapshot({
       dom,
       ax: ax.nodes,
       viewport,
+      scrollSizes,
       snapshotId: this.nextSnapshotId(),
       capturedAt: new Date().toISOString(),
       context: this.context,
@@ -1078,6 +1092,70 @@ export class ChromiumSession implements DriverSession {
     }
     this.register(built);
     return built;
+  }
+
+  /**
+   * `[scrollWidth, clientWidth, scrollHeight, clientHeight]` of elements, by backend node ID, for
+   * a capture without DOM rects ({@link scrollCandidates}). Uses `DOM.resolveNode` and
+   * `Runtime.callFunctionOn`, which do not enable the DOM agent. An element that is gone, or
+   * inside skipped content, is left out (not scrollable).
+   */
+  private async scrollSizes(
+    backendNodeIds: readonly number[],
+    signal: AbortSignal,
+  ): Promise<Map<number, readonly number[]>> {
+    const sizes = new Map<number, readonly number[]>();
+    if (backendNodeIds.length === 0) return sizes;
+    const group = 'prism-scroll';
+    try {
+      const resolved = await Promise.all(
+        backendNodeIds.map((backendNodeId) =>
+          this.send<{ object: { objectId?: string } }>(
+            'DOM.resolveNode',
+            { backendNodeId, objectGroup: group },
+            signal,
+          ).then(
+            (r) => r.object.objectId,
+            (err: unknown) => {
+              if (signal.aborted || isContextLost(err)) throw err;
+              return undefined;
+            },
+          ),
+        ),
+      );
+      const present = backendNodeIds.flatMap((id, k) => {
+        const objectId = resolved[k];
+        return objectId === undefined ? [] : [{ id, objectId }];
+      });
+      if (present.length === 0) return sizes;
+      const doc = await this.send<CallResponse>(
+        'Runtime.evaluate',
+        { expression: 'document', objectGroup: group },
+        signal,
+      );
+      const answer = await this.send<CallResponse>(
+        'Runtime.callFunctionOn',
+        {
+          objectId: doc.result.objectId,
+          functionDeclaration: SCROLL_SIZES_SOURCE,
+          arguments: present.map((p) => ({ objectId: p.objectId })),
+          returnByValue: true,
+        },
+        signal,
+      );
+      const values = answer.result.value;
+      if (answer.exceptionDetails === undefined && Array.isArray(values)) {
+        present.forEach((p, k) => {
+          const value: unknown = values[k];
+          if (Array.isArray(value)) sizes.set(p.id, value as number[]);
+        });
+      }
+      return sizes;
+    } finally {
+      void this.cdp
+        .send('Runtime.releaseObjectGroup', { objectGroup: group }, { sessionId: this.sessionId })
+        .catch(() => undefined);
+    }
   }
 
   private lookup(ref: NodeRef): { built: BuiltSnapshot; entry: NodeEntry } {

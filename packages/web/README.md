@@ -33,7 +33,7 @@ Linux as root (containers) `--no-sandbox` is added automatically.
 
 | `DriverSession` member | How |
 | --- | --- |
-| `tree` | `DOMSnapshot.captureSnapshot` (structure, layout, styles) joined with `Accessibility.getFullAXTree` (roles, names, states), mapped to the normalised tree of `docs/design/protocol.md` §2 |
+| `tree` | `DOMSnapshot.captureSnapshot` (structure, layout, styles; no DOM rects) joined with `Accessibility.getFullAXTree` (roles, names, states), mapped to the normalised tree of `docs/design/protocol.md` §2. The scroll and client sizes that `scrollable` needs are read in the page for the few elements with a scrolling `overflow` (P0-06c) |
 | `find` | `css` (`querySelectorAll`), `xpath` (`document.evaluate`) and `testId` evaluated in the page, optionally below a `scope` node, without a full snapshot: one walk of the page numbers the nodes, then only the matches and their ancestors get DOM facts, `DOM.describeNode` and `Accessibility.getPartialAXTree`, through the same field rules as `tree()` (see below). Other kinds answer `unsupported` so core's locator engine (P0-04) matches them on `tree()` |
 | `tap` | One-shot checks in the page (§9.2: off-screen, not-visible, zero-size, disabled, obscured via `elementFromPoint` through shadow roots, unstable), retargeting, staleness check (§7.2), then `Input.dispatchMouseEvent` |
 | `type`, `pressKey` | `Input.dispatchKeyEvent` per character (`method: 'keys'`) into text fields (§7.4: text-like `<input>` types, `<textarea>`, contenteditable elements and a contenteditable `body`); `replace` selects the current value first. With a target, editability is checked with the tap's other checks, before the click. Without one, the focused element is found from the top document's `activeElement` through open shadow roots and same-origin frames. The field's window and the field are focused before the first key, so typing works on a page that never had focus |
@@ -94,8 +94,9 @@ browser output in a launch error. Snapshots are not masked: `raw.href` (with
 - Dialogs are not handled: an open `alert()`, `confirm()` or `prompt()` blocks page script,
   so calls time out until it is closed (WEB-4).
 - No downloads, uploads or network interception yet (WEB-4, WEB-5). Downloads are refused.
-- `tree()` fetches the whole accessibility tree each time: about 40 ms on a 400-node page and
-  well over a second on an 8,000-node page. `find` does not (P0-06b).
+- `tree()` fetches the whole accessibility tree each time: about 35 ms on a 400-node page and
+  about 1.3 s on an 8,000-node page, most of it inside Chrome (see "Where `tree()` spends its
+  time"). `find` does not (P0-06b).
 
 ## How `find` stays fast (P0-06b)
 
@@ -146,9 +147,30 @@ Content that `content-visibility` skips (an off-screen `auto` section, a closed 
 `hidden="until-found"`) has no box on either path. The page scripts never measure it or read
 its style, because that makes Chrome lay it out, and later `tree()` calls would see it.
 `checkVisibility()` is only called with `contentVisibilityAuto: true`; without that option it
-lays the content out as well. One case is approximate: a `content-visibility: auto` element
-with no child element that has a box (text only) is treated as skipped when it is more than
-half a viewport away from the visible area, which is Chrome's rule.
+lays the content out as well.
+
+Chrome keeps the layout objects of content it rendered once and skips now (a `<details>` opened
+and closed again, an element switched to `content-visibility: hidden`), and `DOMSnapshot`
+reports their old boxes and text. Since P0-06c `tree()` gives content that a closed `<details>`
+or `content-visibility: hidden` (also `hidden="until-found"`) skips no box and no text, whatever
+was rendered before, as `find` does; before, `tree()` called such content visible.
+
+**`content-visibility: auto` stays approximate on both paths (no sound fix found).** Whether
+Chrome skips an `auto` element's content right now is not visible to page script without
+laying it out, and `DOMSnapshot` reports stale layout for content that was rendered once and is
+now far away. So:
+
+- a text-only `auto` element (no child element with a box) is treated by `find` as skipped when
+  it is more than half a viewport away from the visible area, Chrome's rule for content never
+  rendered;
+- content of an `auto` element that was rendered once and is now far away is skipped for `find`
+  (`checkVisibility`) but keeps its old box and text in `tree()`.
+
+Options checked that do not work: the `contentvisibilityautostatechange` event (fires after the
+state changed, and a forced layout such as `DOMSnapshot`'s changes the state first), paint
+order in `DOMSnapshot` (unchanged for stale content), and falling back to a full snapshot
+whenever skipped `auto` content is involved (sound, but most finds on the long pages that use
+`content-visibility: auto` would then cost a full snapshot).
 
 **Cost of the closed-root check.** A `testId` find on a large page costs about 120 ms instead of
 about 15 ms, because of the whole-DOM `DOM.describeNode` that keeps it exact. That is still
@@ -172,14 +194,125 @@ Median latency, headless Chrome 153 on a 2-core Linux container (`pnpm --filter
 
 Follow-ups for `find`:
 
-- An incremental closed-root check, so that `testId` on large pages no longer pays the
-  whole-DOM `describeNode` (about 90 ms on 8,000 nodes): hook `attachShadow` with
-  `Page.addScriptToEvaluateOnNewDocument` to record closed roots as they are attached, plus a
-  `MutationObserver` over added subtrees for declarative ones (`template[shadowrootmode]`).
-  Needs care because the hook runs in the page's world.
+- An incremental closed-root check (P0-06c, not built yet), so that `testId` on large pages no
+  longer pays the whole-DOM `describeNode` (about 80 ms on 8,000 nodes). See "Incremental
+  closed-root check: design" for what makes it sound.
 - The walk calls `MutationObserver.observe` once per open shadow root it meets, on every
   find. That is cheap for a few roots but grows with pages built from many shadow hosts;
   measure on such a page, and observe shadow roots lazily if it shows.
+
+## Where `tree()` spends its time (P0-06c)
+
+Measured on the 8,006-node bench page (headless Chrome 153, 2-core Linux container):
+
+| Part | Time | Notes |
+| --- | --- | --- |
+| `Accessibility.getFullAXTree` | 1.1–1.4 s, 10.7 MB | Inside Chrome: about 870 ms building 30,010 accessibility nodes (10,001 `StaticText` and 10,001 `InlineTextBox` among them, which the driver does not use) and about 220 ms serialising them. No CDP option leaves those out; `Accessibility.enable` does not make it faster |
+| `DOMSnapshot.captureSnapshot` with DOM rects | 225–275 ms | About 120 ms without DOM rects: the offset, scroll and client rects of every node cost as much as the rest |
+| JSON parsing in Node | about 60 ms | Both answers |
+| Mapping (`buildSnapshot`) | 35–60 ms | Not worth a rewrite |
+
+Both captures run one after the other on the page's main thread, so dropping the DOM rects
+saves their whole cost. `tree()` now captures without them and reads `scrollWidth`,
+`clientWidth`, `scrollHeight` and `clientHeight` only for elements with a scrolling
+`overflow`, through `DOM.resolveNode` and one `Runtime.callFunctionOn`, which run while Chrome
+builds the accessibility tree. An integration test checks on several pages (scroll containers
+in open and closed shadow roots, a `textarea`, a list box, the recorded fixture page, the
+8,000-node page; cut at 5,000 nodes and not) that the snapshot is exactly the one the capture
+with DOM rects gave.
+
+Median of 30 (`pnpm --filter @prismtest/web bench`). The `find` and `tap` rows do not change
+by design and show the noise of the machine:
+
+| Call | 406 nodes, before | after | 8,006 nodes, before | after |
+| --- | --- | --- | --- | --- |
+| `tree()` | 46.0 ms | 32.9 ms | 1579 ms | 1301 ms |
+| `find(css)` | 8.2 ms | 6.1 ms | 43.5 ms | 41.0 ms |
+| `find(testId)` | 11.8 ms | 12.2 ms | 106.5 ms | 90.0 ms |
+| `tap(testId locator)` | 17.4 ms | 16.7 ms | 136.0 ms | 111.9 ms |
+| `find(testId)` + `tap(node)` | 17.4 ms | 16.8 ms | 119.4 ms | 108.1 ms |
+| `find(css)` + `tap(node)` | 16.6 ms | 16.6 ms | 31.0 ms | 31.5 ms |
+
+The rest of `tree()` on large pages is Chrome's accessibility tree. Role and text locators
+resolve on `tree()` (core's matcher, protocol §3.2), so they cost about as much.
+
+## Role and name in the browser: `queryAXTree` (P0-06c prototype, not used)
+
+`node bench/query-ax.mjs` (after a build) measures `Accessibility.queryAXTree` and prints where
+its answers differ from core's matcher on `tree()`. The driver does not use it: role and text
+still answer `unsupported`, so core matches them on `tree()`.
+
+| Page | `tree()` | `queryAXTree` role | role + name | one `<li>` subtree |
+| --- | --- | --- | --- | --- |
+| 406 nodes | 33–90 ms | 16–22 ms | 16 ms | 17 ms |
+| 8,006 nodes | 1.2–1.6 s | 700–980 ms | 730–900 ms | 17 ms |
+
+`queryAXTree` waits for a frame (16.7 ms at least) and walks the whole accessibility tree below
+its node, so on a whole page it saves less than half of `tree()`, and on a large page it stays
+far from 50 ms. Scoped to a small subtree it is cheap.
+
+Gaps against core's matcher (all shown by the script's `gaps` page):
+
+- **Roles:** Chrome's roles, not the protocol's. `cell` needs `cell`, `gridcell`,
+  `columnheader` and `rowheader`; `image` needs `img` and `image`; `grid`, `dialog`,
+  `menuitem`, `option`, `listbox` and `document` also map from several Chrome roles. Roles that
+  come from the parent (`listitem` for a generic child of a list, `tab` for a button in a
+  tablist) are not there at all.
+- **Hidden nodes:** nodes without a usable accessibility node (`display: none`,
+  `aria-hidden`) are in `tree()` with their implicit role and count for `total`, `nth` and
+  `searched`; `queryAXTree` does not return them.
+- **Names:** `accessibleName` is an exact, case-sensitive match on the raw name; core matches
+  after §3.4 normalisation, case-insensitive substring by default, or a regex. A driver would
+  query by role only and match names itself.
+- **`text`, the `text` → `name` fallback, the innermost rule, `and`/`or`/`within`, filters:**
+  none exist in the browser; they need the matches' subtrees and the whole pool.
+- **Frames:** it crosses into same-process iframes, which `tree()` keeps as leaves.
+
+Proposal for core-engineer and the maintainer (nothing changed):
+
+1. Protocol §3.2: allow a web backend a role **fast path** under the same rule as the agents'
+   fast paths. Wording: "A web backend MAY resolve a `role` leaf (with or without `name`)
+   through `Accessibility.queryAXTree` on the scope's subtree, querying every Chromium role that
+   maps to the requested protocol role, and then MUST apply name matching, `filter`, the
+   innermost rule and `nth` with the canonical matcher on a partial snapshot of the candidates
+   and their ancestors. It MUST answer `unsupported` when the locator could match a node
+   without a usable accessibility node (a role with an implicit or parent-derived mapping) or
+   holds a `text` leaf."
+2. Core: export the canonical matcher so a driver can run it on a partial snapshot (matches,
+   ancestors, subtree text) with the same results as `findInSnapshot`, plus a conformance
+   fixture that runs both on the same page.
+3. Where it pays: `within(scope, role …)` with a small scope (17 ms against a full `tree()`),
+   and role locators on small and medium pages (about 3 times faster). On whole large pages
+   the browser's accessibility tree stays the cost; a scoped `tree({ root })` that fetches only
+   the subtree's accessibility nodes would help there more.
+
+## Incremental closed-root check: design
+
+Not built in P0-06c: every `testId` find still reads the whole DOM with `DOM.describeNode`.
+What a sound version needs, found while prototyping in Chrome 153:
+
+- `Page.addScriptToEvaluateOnNewDocument` (with `runImmediately`) runs in every frame of the
+  tab, including `about:blank`, `srcdoc` and sandboxed frames, before page script, so an
+  `attachShadow` hook there sees every attach from those realms. Wrapping it in a `Proxy`
+  keeps `name` and `length`; `toString()` gives `function () { [native code] }` instead of
+  `function attachShadow() { [native code] }`. State can live in a top-level `const` of that
+  script, which page script cannot enumerate.
+- An attach through a frame's realm on an element of the main document must reach the main
+  document's state (an event with a secret type works across realms), and `document.open()`
+  erases event listeners, so the listener must be checked and re-added on every find, marking
+  the state dirty when it was gone.
+- A document `MutationObserver` does not see mutations inside shadow roots: every open root has
+  to be observed (from the hook, and by walking added subtrees for declarative ones).
+- The HTML parser attaches declarative roots after it inserted the host, without a mutation
+  record: while `document.readyState` is `loading`, every find reads the whole DOM, and a check
+  made during loading does not count.
+- Popups that can reach the page (`window.open`, links with `rel=opener` or a named target)
+  bring realms the hook never ran in; their `attachShadow` on the page's elements is not seen.
+  The session has to fall back for good once such a target appears (`Target.setDiscoverTargets`,
+  `canAccessOpener`). Extensions' isolated worlds have the same gap (only when launch flags
+  enable extensions).
+- Added subtrees are read with `DOM.describeNode` (`pierce`) each; many of them, or a document
+  with a closed root, fall back to the whole-DOM read.
 
 A tap costs one or two 16.7 ms frames: input events are delivered on the next frame, so a
 short `find` before it often fits in the same frame.
@@ -189,5 +322,6 @@ short `find` before it often fits in the same frame.
 - `pnpm --filter @prismtest/web test`: unit tests (recorded CDP fixtures, fake transport) and
   the real-browser integration test, which is skipped with a message when no browser is found.
 - `pnpm --filter @prismtest/web bench`: action latency against a local browser (after `build`).
+- `node packages/web/bench/query-ax.mjs`: the `queryAXTree` prototype (after `build`).
 - `node packages/web/scripts/record-fixture.mjs`: re-records `src/fixtures/fixture-page.cdp.json`
   from `scripts/fixture-page.html` (after `build`).

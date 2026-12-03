@@ -7,6 +7,7 @@ import {
   buildSnapshot,
   fingerprintOf,
   mapAxRole,
+  scrollCandidates,
   type BuildSnapshotInput,
   type CdpAxNode,
   type CdpCaptureSnapshot,
@@ -312,5 +313,53 @@ describe('mapAxRole (protocol.md §2.4, web)', () => {
     ['navigation', 'generic'],
   ])('maps %s to %s', (axRole, role) => {
     expect(mapAxRole(axRole)).toBe(role);
+  });
+});
+
+/** The fixture as the driver captures it since P0-06c: without DOM rects. */
+function withoutRects(): CdpCaptureSnapshot {
+  const doc = fixture.dom.documents[0];
+  if (doc === undefined) throw new Error('no document');
+  const { scrollRects: _s, clientRects: _c, ...layout } = doc.layout;
+  return { ...fixture.dom, documents: [{ ...doc, layout }] };
+}
+
+describe('scroll sizes instead of DOM rects (P0-06c)', () => {
+  it('lists the elements with a scrolling overflow, once each, without pseudo-elements', () => {
+    const candidates = scrollCandidates(fixture.dom);
+    expect(candidates.length).toBeGreaterThan(0);
+    expect(new Set(candidates).size).toBe(candidates.length);
+    const { entries } = build();
+    // The document's own scrollable comes from its content size, not from scroll sizes.
+    const scrollers = [...entries.values()].filter(
+      (e) => e.node.scrollable && e.node.role !== 'document',
+    );
+    expect(scrollers.length).toBeGreaterThan(0);
+    // Every scrollable element is a candidate; candidates are few.
+    for (const entry of scrollers) expect(candidates).toContain(entry.backendNodeId);
+    expect(candidates.length).toBeLessThan(10);
+  });
+
+  it('builds the same snapshot from the candidates’ sizes as from DOM rects', () => {
+    const doc = fixture.dom.documents[0];
+    if (doc === undefined) throw new Error('no document');
+    const layoutOf = new Map<number, number>();
+    doc.layout.nodeIndex.forEach((n, l) => {
+      if (!layoutOf.has(n)) layoutOf.set(n, l);
+    });
+    const scrollSizes = new Map<number, readonly number[]>();
+    for (const backendNodeId of scrollCandidates(fixture.dom)) {
+      const nodeIndex = (doc.nodes.backendNodeId ?? []).indexOf(backendNodeId);
+      const l = layoutOf.get(nodeIndex) ?? -1;
+      const [, , sw = 0, sh = 0] = doc.layout.scrollRects?.[l] ?? [];
+      const [, , cw = 0, ch = 0] = doc.layout.clientRects?.[l] ?? [];
+      scrollSizes.set(backendNodeId, [sw, cw, sh, ch]);
+    }
+    const withRects = build({ includeRaw: true }).snapshot;
+    const withSizes = build({ dom: withoutRects(), scrollSizes, includeRaw: true }).snapshot;
+    expect(withSizes).toEqual(withRects);
+    // Without sizes nothing scrolls, so the sizes are what decides.
+    const none = build({ dom: withoutRects(), includeRaw: true }).snapshot;
+    expect(all(none.root).some((n) => n.scrollable && n.role !== 'document')).toBe(false);
   });
 });

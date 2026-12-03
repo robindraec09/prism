@@ -664,6 +664,21 @@ export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
   return { status: 'ok', selected: mode === 'replace' && (el.textContent || '').length > 0, what };
 }`;
 
+/**
+ * Scroll and client sizes of the elements passed as arguments, for `tree()`: one
+ * `[scrollWidth, clientWidth, scrollHeight, clientHeight]` per element, or `null` for an element
+ * inside content that `content-visibility` skips (measuring it would make Chrome lay it out, and
+ * skipped content has no box, so it is not scrollable). Called with `Runtime.callFunctionOn`
+ * on the document, with the elements as object arguments (`DOM.resolveNode`, which reaches
+ * closed shadow trees too).
+ */
+export const SCROLL_SIZES_SOURCE = String.raw`function (...els) {
+  return els.map((el) =>
+    typeof el.checkVisibility === 'function' && !el.checkVisibility({ contentVisibilityAuto: true })
+      ? null
+      : [el.scrollWidth, el.clientWidth, el.scrollHeight, el.clientHeight]);
+}`;
+
 /** Viewport facts for snapshots and session info. */
 export const VIEWPORT_SOURCE = String.raw`({
   width: window.innerWidth,

@@ -5,11 +5,16 @@ import { describe, expect, it } from 'vitest';
 
 import { CdpConnection } from './cdp/connection.js';
 import { BROWSER_QUERY_SOURCE } from './find.js';
-import { FIND_DONE_SOURCE, FIND_SOURCE, FOCUSED_ELEMENT_EXPRESSION } from './page-scripts.js';
+import {
+  FIND_DONE_SOURCE,
+  FIND_SOURCE,
+  FOCUSED_ELEMENT_EXPRESSION,
+  SCROLL_SIZES_SOURCE,
+} from './page-scripts.js';
 import { ChromiumSession, keyForChar, navigationOutcome } from './session.js';
 import { FakeCdpError, FakeTransport, type Handler } from './test-utils/fake-cdp.js';
 import { FakePage } from './test-utils/fake-page.js';
-import type { CdpAxNode, CdpCaptureSnapshot } from './tree.js';
+import { scrollCandidates, type CdpAxNode, type CdpCaptureSnapshot } from './tree.js';
 
 const fixture = JSON.parse(
   readFileSync(new URL('./fixtures/fixture-page.cdp.json', import.meta.url), 'utf8'),
@@ -192,6 +197,46 @@ describe('ChromiumSession.tree', () => {
     const { ref } = pick((n) => n.testId === 'save');
     const sub = await session.tree({ root: ref });
     expect(sub.root.testId).toBe('save');
+  });
+
+  it('captures without DOM rects and reads the scroll sizes of the scroll candidates only', async () => {
+    const doc = fixture.dom.documents[0];
+    if (doc === undefined) throw new Error('no document');
+    const { scrollRects, clientRects, ...layout } = doc.layout;
+    const bare: CdpCaptureSnapshot = { ...fixture.dom, documents: [{ ...doc, layout }] };
+    const layoutOf = (backendNodeId: number) =>
+      doc.layout.nodeIndex.indexOf((doc.nodes.backendNodeId ?? []).indexOf(backendNodeId));
+    const reference = await setup().session.tree({ include: { raw: true } });
+    const { session, transport } = setup({
+      handlers: {
+        'DOMSnapshot.captureSnapshot': () => bare,
+        'Runtime.callFunctionOn': (params) => {
+          if (params['functionDeclaration'] !== SCROLL_SIZES_SOURCE) return { result: {} };
+          const args = params['arguments'] as { objectId: string }[];
+          return {
+            result: {
+              value: args.map(({ objectId }) => {
+                const l = layoutOf(Number(objectId.slice(3)));
+                const [, , sw, sh] = scrollRects?.[l] ?? [];
+                const [, , cw, ch] = clientRects?.[l] ?? [];
+                return [sw, cw, sh, ch];
+              }),
+            },
+          };
+        },
+      },
+    });
+    const snapshot = await session.tree({ include: { raw: true } });
+    const capture = transport.sent.find((c) => c.method === 'DOMSnapshot.captureSnapshot');
+    expect(capture?.params['includeDOMRects']).toBeUndefined();
+    const resolved = transport.sent
+      .filter((c) => c.method === 'DOM.resolveNode')
+      .map((c) => c.params['backendNodeId']);
+    expect(resolved).toEqual(scrollCandidates(bare));
+    expect(transport.methods()).not.toContain('DOM.enable');
+    const { snapshotId: _a, capturedAt: _b, ...fields } = snapshot;
+    const { snapshotId: _c, capturedAt: _d, ...expected } = reference;
+    expect(fields).toEqual(expected);
   });
 });
 
