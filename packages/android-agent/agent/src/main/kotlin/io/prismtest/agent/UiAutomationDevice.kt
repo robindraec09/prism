@@ -40,6 +40,12 @@ private const val STABILITY_EVENT_MASK: Int =
         AccessibilityEvent.TYPE_VIEW_SCROLLED
 
 /**
+ * True when an accessibility event of [type] (`AccessibilityEvent.getEventType()`) moves the
+ * stability clock; see [STABILITY_EVENT_MASK]. Pure Kotlin, so JVM unit tests can pin the set.
+ */
+internal fun isStabilityEvent(type: Int): Boolean = (type and STABILITY_EVENT_MASK) != 0
+
+/**
  * [DeviceBackend] on `UiAutomation`, following protocol.md 9.1: trees come from
  * `UiAutomation.getWindows()` / `AccessibilityNodeInfo` directly (never
  * `UiDevice.dumpWindowHierarchy`, which waits for idle), and taps are injected with
@@ -64,7 +70,7 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
             // Only the event types in STABILITY_EVENT_MASK move the stability clock; every other
             // type is ignored on purpose. A mask test instead of a `when` over the @EventType
             // IntDef: the set is deliberately partial, which Lint's SwitchIntDef check would flag.
-            if ((e.eventType and STABILITY_EVENT_MASK) != 0) {
+            if (isStabilityEvent(e.eventType)) {
                 // getEventTime() is on the uptimeMillis() clock, like the traversal start time, so
                 // an event raised during a traversal but delivered after it still counts.
                 val t = e.eventTime

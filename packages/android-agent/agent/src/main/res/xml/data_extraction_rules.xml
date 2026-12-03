@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  The agent keeps no data worth restoring: its only state is the session token and port, which
-  live in memory for one `am instrument` run. Exclude every storage domain from both cloud backup
-  and device-to-device transfer (Android 12+). On Android 12+ android:allowBackup="false" alone
-  turns off cloud backup but not device transfer, which is why this file exists; the manifest
-  keeps allowBackup="false" for Android 10 and 11, where these rules are not read.
+  Backup rules for Android 12 and later (API 31+), referenced by android:dataExtractionRules.
+  Android 10 and 11 read backup_rules.xml (android:fullBackupContent) instead. The agent keeps no
+  data worth restoring: its only state is the session token and port, which live in memory for
+  one `am instrument` run. Exclude every storage domain from both cloud backup and
+  device-to-device transfer. On Android 12+ android:allowBackup="false" alone turns off cloud
+  backup but not device transfer, which is why this file exists.
 -->
 <data-extraction-rules>
     <cloud-backup>
