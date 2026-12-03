@@ -1,7 +1,8 @@
 /**
  * Messages between the host (`runTests`) and its worker processes, over
  * Node's IPC channel. Internal to one package version, so not versioned
- * (runner.md §5).
+ * (runner.md §5). Routing fields (`type`, `file`, `index`, `stream`) are
+ * never masked; only free text is (runner.md §7).
  */
 import type { AttemptStatus, SerializedError, SourceLocation } from './types.js';
 
@@ -13,11 +14,24 @@ export interface WorkerConfig {
   readonly actionTimeoutMs?: number;
   readonly expectTimeoutMs?: number;
   readonly secrets: readonly string[];
+  /** How often to send `alive`; 0 for never. */
+  readonly heartbeatMs: number;
+}
+
+/** One test to run in a job, and which attempt it is. */
+export interface JobEntry {
+  readonly index: number;
+  readonly attempt: number;
 }
 
 export type HostMessage =
   | { readonly type: 'init'; readonly config: WorkerConfig }
-  | { readonly type: 'runFile'; readonly file: string }
+  | {
+      readonly type: 'runFile';
+      readonly file: string;
+      /** `all`: every test, first attempt. Otherwise only these tests (a resumed file). */
+      readonly run: 'all' | readonly JobEntry[];
+    }
   | { readonly type: 'stop' };
 
 /** A test as the worker collected it. */
@@ -41,6 +55,9 @@ export interface AttemptReport {
 
 export type WorkerMessage =
   | { readonly type: 'ready' }
+  | { readonly type: 'alive' }
+  /** A secret registered in the worker (for example by `act()`), so the host masks it too. */
+  | { readonly type: 'secret'; readonly text: string }
   | {
       readonly type: 'fileCollected';
       readonly file: string;
@@ -71,5 +88,10 @@ export type WorkerMessage =
       readonly attempt?: number;
     }
   | { readonly type: 'error'; readonly error: SerializedError; readonly file?: string }
-  | { readonly type: 'fileDone'; readonly file: string }
+  | {
+      readonly type: 'fileDone';
+      readonly file: string;
+      /** The worker must be replaced: a test timed out or failed with retries left (runner.md §4). */
+      readonly retire: boolean;
+    }
   | { readonly type: 'stopped' };

@@ -16,7 +16,7 @@
 
 export { formatDuration } from './format-duration.js';
 export { SECRET_URL_PARAM_NAMES, SECRET_URL_PARAM_WORDS, maskUrl } from './mask-url.js';
-export { maskSecrets, registerSecret } from './secrets.js';
+export { MIN_SECRET_LENGTH, maskSecrets, registerSecret } from './secrets.js';
 
 export * from './runner/index.js';
 

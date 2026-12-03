@@ -280,6 +280,11 @@ export interface FixtureOptions {
   readonly scope?: 'test' | 'worker';
   /** Set up for every test (or, for a worker fixture, every worker), even when no one asks for it. */
   readonly auto?: boolean;
+  /**
+   * Setup time limit of a worker fixture, separate from the timeout of the
+   * test or hook that first needs it. Default: the config's `timeoutMs`.
+   */
+  readonly timeoutMs?: number;
 }
 
 /**

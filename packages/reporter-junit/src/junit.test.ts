@@ -145,7 +145,7 @@ describe('toJUnitXml', () => {
 
   it('writes one testsuite per file, with counts', () => {
     expect(xml).toMatch(
-      /<testsuite name="cart\.test\.ts" tests="3" failures="1" errors="0" skipped="0" time="6\.000" timestamp="2026-12-03T10:00:00" hostname="[^"]*">/,
+      /<testsuite name="cart\.test\.ts" tests="3" failures="1" errors="0" skipped="0" time="6\.000" timestamp="2026-12-03T10:00:00">/,
     );
     expect(xml).toContain(
       '<testsuite name="other.test.ts" tests="2" failures="0" errors="1" skipped="1"',
@@ -196,6 +196,49 @@ describe('toJUnitXml', () => {
   });
 });
 
+describe('toJUnitXml edge cases', () => {
+  it('puts the first run of a failed test in <failure> and later runs in rerun elements', () => {
+    const xml = toJUnitXml(
+      result({
+        tests: [
+          testCase({
+            outcome: 'failed',
+            attempts: [
+              attempt({ status: 'failed', errors: [assertion], stdout: ['run 1\n'] }),
+              attempt({
+                attempt: 1,
+                status: 'failed',
+                errors: [{ name: 'TypeError', message: 'x is undefined' }],
+                stdout: ['run 2\n'],
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+    expect(xml).toContain('failures="1" errors="0"');
+    expect(xml.indexOf('<failure ')).toBeLessThan(xml.indexOf('<rerunError '));
+    expect(xml).toContain('<rerunError message="x is undefined" type="TypeError">');
+    // The testcase's own output is the first run's, like its <failure>.
+    expect(xml).toContain('</rerunError>\n      <system-out>run 1\n</system-out>');
+  });
+
+  it('keeps counts and elements consistent for a failed test without attempts', () => {
+    const xml = toJUnitXml(result({ tests: [testCase({ outcome: 'failed', attempts: [] })] }));
+    expect(xml).toContain('tests="1" failures="0" errors="1"');
+    expect(xml).toContain(
+      '<error message="The test failed without a recorded attempt." type="Error">',
+    );
+  });
+
+  it('writes hostname only when asked', () => {
+    const run = result({ tests: [testCase({})] });
+    expect(toJUnitXml(run)).not.toContain('hostname=');
+    expect(toJUnitXml(run, { hostname: 'ci-runner-7' })).toContain('hostname="ci-runner-7"');
+    expect(toJUnitXml(run, { hostname: true })).toMatch(/hostname="[^"]+"/);
+  });
+});
+
 describe('escapeXml', () => {
   it('escapes markup, strips ANSI colours and drops characters XML forbids', () => {
     const esc = String.fromCharCode(27);
@@ -204,6 +247,10 @@ describe('escapeXml', () => {
       '&lt;a href=&quot;x&quot;&gt;&amp;&apos;&lt;/a&gt;',
     );
     expect(escapeXml(`${esc}[31mred${esc}[0m`)).toBe('red');
+    // Private parameters ("?") and non-letter final bytes ("~", "@") end a sequence too.
+    expect(escapeXml(`${esc}[?25lhidden${esc}[1;2~ ${esc}[2@x`)).toBe('hidden x');
+    // An unfinished sequence loses only the ESC.
+    expect(escapeXml(`${esc}[12`)).toBe('[12');
     expect(escapeXml(`a${nul}b\tc\n`)).toBe('ab\tc\n');
     expect(escapeXml('emoji \u{1F600} lone \uD800 end')).toBe('emoji \u{1F600} lone  end');
   });
@@ -220,8 +267,7 @@ describe('junitReporter with a real multi-worker run', () => {
     await writeFile(
       join(dir, 'a.test.mjs'),
       `import { PrismAssertionError, test } from '${CORE}';
-let n = 0;
-test('flaky', () => { n++; if (n === 1) throw new Error('first'); });
+test('flaky', (_, testInfo) => { if (testInfo.retry === 0) throw new Error('first'); });
 test('asserts', () => {
   throw new PrismAssertionError({ message: 'toHaveCount failed.', matcher: 'toHaveCount', negated: false, expected: 3, actual: 2 });
 });

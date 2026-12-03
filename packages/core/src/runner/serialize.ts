@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 
 import { HOST_ERROR_CODES } from '../driver/errors.js';
-import { maskSecrets } from '../secrets.js';
+import { globalSecrets, type SecretRegistry } from '../secrets.js';
 import type { SerializedError } from './types.js';
 
 const INSPECT = { depth: 4, breakLength: Infinity, maxArrayLength: 50, maxStringLength: 2_000 };
@@ -24,12 +24,36 @@ function trimStack(stack: string): string {
 
 /**
  * Turns anything thrown into a {@link SerializedError} that can cross the
- * worker/host boundary, with registered secrets masked. Assertion errors
- * (`PrismAssertionError`, Node's `AssertionError`) keep `expected`/`actual`
- * as `util.inspect` text.
+ * worker/host boundary, with registered secrets masked in its free text.
+ * Assertion errors (`PrismAssertionError`, Node's `AssertionError`) keep
+ * `expected`/`actual` as `util.inspect` text.
  */
-export function serializeError(error: unknown): SerializedError {
-  return maskSecrets(toSerialized(error));
+export function serializeError(
+  error: unknown,
+  secrets: SecretRegistry = globalSecrets(),
+): SerializedError {
+  return maskSerializedError(toSerialized(error), secrets);
+}
+
+/**
+ * Masks secrets in the free text of an error only: `message`, `stack`,
+ * `details`, `expected` and `actual`. `name`, `code` and the flags are
+ * vocabulary that reporters and the runner act on, so they stay intact
+ * whatever the secret is.
+ */
+export function maskSerializedError(
+  error: SerializedError,
+  secrets: SecretRegistry = globalSecrets(),
+): SerializedError {
+  const out: { -readonly [K in keyof SerializedError]: SerializedError[K] } = {
+    ...error,
+    message: secrets.mask(error.message),
+  };
+  if (error.stack !== undefined) out.stack = secrets.mask(error.stack);
+  if (error.details !== undefined) out.details = secrets.mask(error.details);
+  if (error.expected !== undefined) out.expected = secrets.mask(error.expected);
+  if (error.actual !== undefined) out.actual = secrets.mask(error.actual);
+  return out;
 }
 
 function toSerialized(error: unknown): SerializedError {

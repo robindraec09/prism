@@ -1,9 +1,20 @@
 import { PrismError } from '../driver/errors.js';
 import { formatDuration } from '../format-duration.js';
 import { setAutoWaitDefaults, type AutoWaitDefaults } from '../wait/config.js';
-import { whileRunning, type HookKind, type SuiteNode, type TestNode } from './collect.js';
-import { FixturePool } from './fixtures.js';
-import type { AttemptReport, CollectedTest, WorkerMessage } from './messages.js';
+import {
+  whileRunning,
+  type HookKind,
+  type HookNode,
+  type SuiteNode,
+  type TestNode,
+} from './collect.js';
+import {
+  FixturePool,
+  workerFixturesFor,
+  type FixtureRegistry,
+  type Requested,
+} from './fixtures.js';
+import type { AttemptReport, CollectedTest, JobEntry, WorkerMessage } from './messages.js';
 import { serializeError } from './serialize.js';
 import type { AttemptStatus, SourceLocation, TestDetails, TestInfo, WorkerInfo } from './types.js';
 
@@ -25,6 +36,8 @@ export interface Current {
   attempt?: number;
   /** Errors of the running attempt; an unhandled error is added here. */
   errors?: unknown[];
+  /** Title of the last test that ran, to explain an error that arrives after it ended. */
+  lastTitle?: string;
 }
 
 /** Resolved settings of a test: config, then describes outer to inner, then the test. */
@@ -76,10 +89,6 @@ function checkDetails(e: Effective): void {
   }
 }
 
-function effectiveFor(ctx: ExecContext, test: TestNode): Effective {
-  return effective(ctx, [...chainOf(test.parent).map((s) => s.details), test.details]);
-}
-
 function titlePath(test: TestNode): string[] {
   return [
     ...chainOf(test.parent)
@@ -89,11 +98,13 @@ function titlePath(test: TestNode): string[] {
   ];
 }
 
+type Outcome = { kind: 'ok' } | { kind: 'error'; error: unknown } | { kind: 'timeout' };
+
 /** Runs `run` with a time limit; `0` means none. Never rejects. */
-async function withTimeout(
-  run: () => Promise<void>,
+export async function withTimeout(
+  run: () => Promise<unknown>,
   timeoutMs: number,
-): Promise<{ kind: 'ok' } | { kind: 'error'; error: unknown } | { kind: 'timeout' }> {
+): Promise<Outcome> {
   const work = run().then(
     () => ({ kind: 'ok' as const }),
     (error: unknown) => ({ kind: 'error' as const, error }),
@@ -124,10 +135,53 @@ function applyAutoWait(e: Effective): () => void {
   return () => setAutoWaitDefaults(previous);
 }
 
+/** A failed or timed-out step, ready to be reported. */
+interface StepFailure {
+  readonly error: unknown;
+  readonly timedOut: boolean;
+}
+
 /**
- * Runs the tests of one collected file (runner.md §4) and reports through
- * `ctx.emit`. Never rejects: failures become test results or `error`
- * messages.
+ * Sets up the worker fixtures `users` need, each in its own time-limited
+ * step (the fixture's `timeoutMs`, else `defaultTimeoutMs`), so a slow
+ * worker fixture does not eat the first test's or hook's time (runner.md §4).
+ */
+async function setUpWorkerFixtures(
+  pool: FixturePool,
+  pairs: readonly { registry: FixtureRegistry; requested: Requested }[],
+  withAutoTestFixtures: boolean,
+  defaultTimeoutMs: number,
+  user: string,
+): Promise<StepFailure | undefined> {
+  for (const { registry, requested } of pairs) {
+    for (const def of workerFixturesFor(registry, [requested], withAutoTestFixtures)) {
+      const limit = def.timeoutMs ?? defaultTimeoutMs;
+      const outcome = await withTimeout(() => pool.setUpWorkerFixture(def, registry, user), limit);
+      if (outcome.kind === 'error') return { error: outcome.error, timedOut: false };
+      if (outcome.kind === 'timeout') {
+        return {
+          timedOut: true,
+          error: new PrismError({
+            code: 'timeout',
+            retryable: false,
+            message: `Worker fixture "${def.name}" did not finish setting up within ${formatDuration(limit)}. Make its setup faster, or give it more time with [fn, { scope: 'worker', timeoutMs: ${Math.max(limit * 2, 1_000)} }].`,
+            details: { fixture: def.name, timeoutMs: limit },
+          }),
+        };
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Runs the selected tests of one collected file (runner.md §4) and reports
+ * through `ctx.emit`. Each selected test runs once, as the attempt the host
+ * asked for. Stops early, and asks for the worker to be replaced, after an
+ * attempt timed out or failed with retries left: the host then resumes the
+ * file in a fresh worker. Never rejects.
+ *
+ * @returns `retire: true` when the worker must not run more tests.
  */
 export async function runFile(
   file: string,
@@ -135,9 +189,19 @@ export async function runFile(
   tests: readonly TestNode[],
   ctx: ExecContext,
   current: Current,
-): Promise<void> {
+  run: 'all' | readonly JobEntry[] = 'all',
+): Promise<{ retire: boolean }> {
   const focused = hasFocus(root);
   const runnable = new Set(tests.filter((t) => isRunnable(t, focused)));
+  const selected = new Map<TestNode, number>();
+  const byIndex = new Map(tests.map((t) => [t.index, t]));
+  if (run === 'all') for (const t of tests) selected.set(t, 0);
+  else {
+    for (const entry of run) {
+      const t = byIndex.get(entry.index);
+      if (t !== undefined) selected.set(t, entry.attempt);
+    }
+  }
 
   const collected: CollectedTest[] = [];
   const effectiveOf = new Map<TestNode, Effective>();
@@ -145,7 +209,7 @@ export async function runFile(
   for (const t of tests) {
     let e: Effective;
     try {
-      e = effectiveFor(ctx, t);
+      e = effective(ctx, [...chainOf(t.parent).map((s) => s.details), t.details]);
     } catch (error) {
       badDetails.set(t, error);
       e = { timeoutMs: ctx.timeoutMs, retries: 0 };
@@ -168,62 +232,106 @@ export async function runFile(
     onlyAt: onlyLocations(root),
   });
 
+  let retire = false;
+  const effectiveFor = (t: TestNode) =>
+    effectiveOf.get(t) ?? { timeoutMs: ctx.timeoutMs, retries: 0 };
+  /** After this attempt, must the rest of the file run in a fresh worker? */
+  const needsFreshWorker = (t: TestNode, status: AttemptStatus, attempt: number) =>
+    status === 'timedOut' || (status === 'failed' && attempt < effectiveFor(t).retries);
+
+  const reportSkipped = (t: TestNode) => {
+    ctx.emit({
+      type: 'testEnd',
+      file,
+      index: t.index,
+      result: { attempt: 0, status: 'skipped', durationMs: 0, startTime: Date.now(), errors: [] },
+    });
+  };
+
+  const runWorkerHook = async (hook: HookNode, name: string, timeoutMs: number) => {
+    const label = `a ${hook.kind} hook of ${name}`;
+    const setup = await setUpWorkerFixtures(
+      ctx.workerPool,
+      [{ registry: hook.registry, requested: hook.requested }],
+      false,
+      ctx.timeoutMs,
+      label,
+    );
+    if (setup !== undefined) return setup;
+    const outcome = await withTimeout(async () => {
+      const fixtures = await ctx.workerPool.prepare(hook.registry, hook.requested, label);
+      await hook.fn(fixtures, ctx.workerInfo);
+    }, timeoutMs);
+    if (outcome.kind === 'ok') return undefined;
+    if (outcome.kind === 'error') return { error: outcome.error, timedOut: false };
+    return {
+      timedOut: true,
+      error: new PrismError({
+        code: 'timeout',
+        retryable: false,
+        message: `The ${hook.kind} hook${where(hook.location)} of ${name} timed out after ${formatDuration(timeoutMs)}. Make it faster, or raise timeoutMs in the config or with test.describe('…', { timeoutMs: 60_000 }, …).`,
+        details: { timeoutMs, hook: hook.kind },
+      }),
+    };
+  };
+
   const runSuite = async (suite: SuiteNode): Promise<void> => {
-    const inside = testsIn(suite);
+    const inside = testsIn(suite).filter((t) => selected.has(t));
     if (!inside.some((t) => runnable.has(t))) {
       for (const t of inside) reportSkipped(t);
       return;
     }
-    const suiteEffective = (() => {
-      try {
-        return effective(
-          ctx,
-          chainOf(suite).map((s) => s.details),
-        );
-      } catch {
-        return { timeoutMs: ctx.timeoutMs, retries: 0 };
-      }
-    })();
-    const name = suite.title === '' ? 'the file' : `describe "${suite.title}"`;
-    let beforeAllError: unknown;
-    for (const hook of suite.hooks.filter((h) => h.kind === 'beforeAll')) {
-      const error = await runWorkerHook(hook, name, suiteEffective.timeoutMs);
-      if (error !== undefined) {
-        beforeAllError = error;
-        break;
-      }
+    let suiteTimeout = ctx.timeoutMs;
+    try {
+      suiteTimeout = effective(
+        ctx,
+        chainOf(suite).map((s) => s.details),
+      ).timeoutMs;
+    } catch {
+      // Reported on each test.
     }
-    if (beforeAllError === undefined) {
+    const name = suite.title === '' ? 'the file' : `describe "${suite.title}"`;
+    let beforeAllFailure: StepFailure | undefined;
+    for (const hook of suite.hooks.filter((h) => h.kind === 'beforeAll')) {
+      beforeAllFailure = await runWorkerHook(hook, name, suiteTimeout);
+      if (beforeAllFailure !== undefined) break;
+    }
+    if (beforeAllFailure === undefined) {
       for (const entry of suite.entries) {
+        if (retire) break;
         if (entry.type === 'suite') await runSuite(entry);
+        else if (!selected.has(entry)) continue;
         else if (runnable.has(entry)) await runTest(entry);
         else reportSkipped(entry);
       }
     } else {
-      const s = serializeError(beforeAllError);
+      const s = serializeError(beforeAllFailure.error);
       const error = {
         ...s,
         message: `A beforeAll hook of ${name} failed, so this test did not run: ${s.message}`,
       };
+      const status: AttemptStatus = beforeAllFailure.timedOut ? 'timedOut' : 'failed';
       for (const t of inside) {
         if (!runnable.has(t)) {
           reportSkipped(t);
           continue;
         }
-        const startTime = Date.now();
-        ctx.emit({ type: 'testBegin', file, index: t.index, attempt: 0 });
+        const attempt = selected.get(t) ?? 0;
+        ctx.emit({ type: 'testBegin', file, index: t.index, attempt });
         ctx.emit({
           type: 'testEnd',
           file,
           index: t.index,
-          result: { attempt: 0, status: 'failed', durationMs: 0, startTime, errors: [error] },
+          result: { attempt, status, durationMs: 0, startTime: Date.now(), errors: [error] },
         });
+        if (needsFreshWorker(t, status, attempt)) retire = true;
       }
     }
     for (const hook of suite.hooks.filter((h) => h.kind === 'afterAll')) {
-      const error = await runWorkerHook(hook, name, suiteEffective.timeoutMs);
-      if (error !== undefined) {
-        const s = serializeError(error);
+      const failure = await runWorkerHook(hook, name, suiteTimeout);
+      if (failure !== undefined) {
+        if (failure.timedOut) retire = true;
+        const s = serializeError(failure.error);
         ctx.emit({
           type: 'error',
           file,
@@ -236,53 +344,23 @@ export async function runFile(
     }
   };
 
-  const runWorkerHook = async (
-    hook: SuiteNode['hooks'][number],
-    name: string,
-    timeoutMs: number,
-  ): Promise<unknown> => {
-    const label = `a ${hook.kind} hook of ${name}`;
-    const outcome = await withTimeout(async () => {
-      const fixtures = await ctx.workerPool.prepare(hook.registry, hook.requested, label);
-      await hook.fn(fixtures, ctx.workerInfo);
-    }, timeoutMs);
-    if (outcome.kind === 'ok') return undefined;
-    if (outcome.kind === 'error') return outcome.error;
-    return new PrismError({
-      code: 'timeout',
-      retryable: false,
-      message: `The ${hook.kind} hook${where(hook.location)} of ${name} timed out after ${formatDuration(timeoutMs)}. Make it faster, or raise timeoutMs in the config or with test.describe('…', { timeoutMs: 60_000 }, …).`,
-      details: { timeoutMs, hook: hook.kind },
-    });
-  };
-
-  const reportSkipped = (t: TestNode) => {
-    ctx.emit({
-      type: 'testEnd',
-      file,
-      index: t.index,
-      result: { attempt: 0, status: 'skipped', durationMs: 0, startTime: Date.now(), errors: [] },
-    });
-  };
-
   const runTest = async (t: TestNode): Promise<void> => {
-    const e = effectiveOf.get(t) ?? { timeoutMs: ctx.timeoutMs, retries: 0 };
+    const attempt = selected.get(t) ?? 0;
+    const e = effectiveFor(t);
     const bad = badDetails.get(t);
-    for (let attempt = 0; attempt <= e.retries; attempt++) {
-      ctx.emit({ type: 'testBegin', file, index: t.index, attempt });
-      const result =
-        bad === undefined
-          ? await runAttempt(t, attempt, e)
-          : {
-              attempt,
-              status: 'failed' as const,
-              durationMs: 0,
-              startTime: Date.now(),
-              errors: [serializeError(bad)],
-            };
-      ctx.emit({ type: 'testEnd', file, index: t.index, result });
-      if (result.status === 'passed') break;
-    }
+    ctx.emit({ type: 'testBegin', file, index: t.index, attempt });
+    const result: AttemptReport =
+      bad === undefined
+        ? await runAttempt(t, attempt, e)
+        : {
+            attempt,
+            status: 'failed',
+            durationMs: 0,
+            startTime: Date.now(),
+            errors: [serializeError(bad)],
+          };
+    ctx.emit({ type: 'testEnd', file, index: t.index, result });
+    if (bad === undefined && needsFreshWorker(t, result.status, attempt)) retire = true;
   };
 
   const runAttempt = async (t: TestNode, attempt: number, e: Effective): Promise<AttemptReport> => {
@@ -305,39 +383,63 @@ export async function runFile(
     const chain = chainOf(t.parent);
     const hooksOf = (kind: HookKind, suites: SuiteNode[]) =>
       suites.flatMap((s) => s.hooks.filter((h) => h.kind === kind));
+    const timedOut = (message: string, details: Record<string, unknown>) =>
+      new PrismError({ code: 'timeout', retryable: false, message, details });
     current.file = file;
     current.index = t.index;
     current.attempt = attempt;
     current.errors = errors;
+    current.lastTitle = t.title;
     const restore = applyAutoWait(e);
     try {
+      // Step 0: worker fixtures this attempt needs, each with its own limit.
+      const users = [
+        ...hooksOf('beforeEach', chain),
+        ...hooksOf('afterEach', chain),
+        { registry: t.registry, requested: t.requested },
+      ].map((u) => ({ registry: u.registry, requested: u.requested }));
+      const setup = await setUpWorkerFixtures(
+        ctx.workerPool,
+        users,
+        true,
+        ctx.timeoutMs,
+        `test "${t.title}"`,
+      );
+      if (setup !== undefined) {
+        status = setup.timedOut ? 'timedOut' : 'failed';
+        errors.unshift(setup.error);
+      }
+
+      // Phase 1: beforeEach hooks, test fixtures, body.
       let step = 'starting';
-      const before = await withTimeout(async () => {
-        for (const hook of hooksOf('beforeEach', chain)) {
-          step = `a beforeEach hook${where(hook.location)}`;
-          const fixtures = await pool.prepare(hook.registry, hook.requested, step);
-          await hook.fn(fixtures, info);
-        }
-        step = 'setting up fixtures';
-        const fixtures = await pool.prepare(t.registry, t.requested, `test "${t.title}"`);
-        step = 'the test body';
-        await t.fn(fixtures, info);
-      }, e.timeoutMs);
+      const before =
+        setup !== undefined
+          ? ({ kind: 'ok' } as const)
+          : await withTimeout(async () => {
+              for (const hook of hooksOf('beforeEach', chain)) {
+                step = `a beforeEach hook${where(hook.location)}`;
+                const fixtures = await pool.prepare(hook.registry, hook.requested, step);
+                await hook.fn(fixtures, info);
+              }
+              step = 'setting up fixtures';
+              const fixtures = await pool.prepare(t.registry, t.requested, `test "${t.title}"`);
+              step = 'the test body';
+              await t.fn(fixtures, info);
+            }, e.timeoutMs);
       if (before.kind === 'error') {
         status = 'failed';
         errors.unshift(before.error);
       } else if (before.kind === 'timeout') {
         status = 'timedOut';
-        const error = new PrismError({
-          code: 'timeout',
-          retryable: false,
-          message: `Test "${t.title}" timed out after ${formatDuration(e.timeoutMs)} while running ${step}. Find what it was waiting for, pass testInfo.signal to act() and expect() so they stop with the test, or raise the limit with test('…', { timeoutMs: ${Math.max(e.timeoutMs * 2, 1_000)} }, …) or the config's timeoutMs.`,
-          details: { timeoutMs: e.timeoutMs, step },
-        });
+        const error = timedOut(
+          `Test "${t.title}" timed out after ${formatDuration(e.timeoutMs)} while running ${step}. Find what it was waiting for, pass testInfo.signal to act() and expect() so they stop with the test, or raise the limit with test('…', { timeoutMs: ${Math.max(e.timeoutMs * 2, 1_000)} }, …) or the config's timeoutMs.`,
+          { timeoutMs: e.timeoutMs, step },
+        );
         errors.unshift(error);
         controller.abort(error);
       }
 
+      // Phase 2: afterEach hooks, even after a failure.
       const after = await withTimeout(async () => {
         for (const hook of hooksOf('afterEach', [...chain].reverse())) {
           const label = `an afterEach hook${where(hook.location)}`;
@@ -348,17 +450,32 @@ export async function runFile(
             errors.push(error);
           }
         }
-        errors.push(...(await pool.teardown()));
       }, e.timeoutMs);
       if (after.kind === 'error') errors.push(after.error);
       if (after.kind === 'timeout') {
+        if (status === 'passed') status = 'timedOut';
         errors.push(
-          new PrismError({
-            code: 'timeout',
-            retryable: false,
-            message: `afterEach hooks and fixture teardown of test "${t.title}" did not finish within ${formatDuration(e.timeoutMs)}. Check teardown code that waits for something, for example closing a session.`,
-            details: { timeoutMs: e.timeoutMs },
-          }),
+          timedOut(
+            `afterEach hooks of test "${t.title}" did not finish within ${formatDuration(e.timeoutMs)}. Check hook code that waits for something.`,
+            { timeoutMs: e.timeoutMs, step: 'afterEach' },
+          ),
+        );
+      }
+
+      // Phase 3: test fixture teardown, with its own limit.
+      let teardownErrors: unknown[] = [];
+      const teardown = await withTimeout(async () => {
+        teardownErrors = await pool.teardown();
+      }, e.timeoutMs);
+      errors.push(...teardownErrors);
+      if (teardown.kind === 'error') errors.push(teardown.error);
+      if (teardown.kind === 'timeout') {
+        if (status === 'passed') status = 'timedOut';
+        errors.push(
+          timedOut(
+            `Fixture teardown of test "${t.title}" did not finish within ${formatDuration(e.timeoutMs)}. Check teardown code after "await use(…)", for example closing a session.`,
+            { timeoutMs: e.timeoutMs, step: 'teardown' },
+          ),
         );
       }
     } finally {
@@ -373,11 +490,12 @@ export async function runFile(
       status,
       durationMs: Math.round(performance.now() - started),
       startTime,
-      errors: errors.map(serializeError),
+      errors: errors.map((error) => serializeError(error)),
     };
   };
 
   await whileRunning(file, () => runSuite(root));
+  return { retire };
 }
 
 function testsIn(suite: SuiteNode): TestNode[] {

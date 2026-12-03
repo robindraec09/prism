@@ -109,6 +109,26 @@ describe('FixturePool', () => {
     );
   });
 
+  it('does not cache a failed setup: the next user tries again', async () => {
+    let calls = 0;
+    const registry = defineFixtures(new Map(), {
+      flaky: [
+        async (_: unknown, use: (v: number) => Promise<void>) => {
+          calls++;
+          if (calls === 1) throw new Error('first setup fails');
+          await use(calls);
+        },
+        { scope: 'worker' },
+      ],
+    });
+    const pool = new FixturePool('worker', { workerIndex: 0 });
+    const requested = { all: false, names: ['flaky'] };
+    await expect(pool.prepare(registry, requested, 'x')).rejects.toThrow('first setup fails');
+    const second = await pool.prepare(registry, requested, 'y');
+    expect(second['flaky']).toBe(2);
+    await pool.teardown();
+  });
+
   it('refuses a fixture that calls use() twice', async () => {
     let second: unknown;
     const registry = defineFixtures(new Map(), {

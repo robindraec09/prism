@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -70,6 +70,36 @@ describe('findTestFiles', () => {
       testIgnore: 'skip/**',
     });
     expect(files.map((f) => relativeTo(dir, f))).toEqual(['b.test.ts', 'nested/c.test.js']);
+  });
+
+  it('prunes ignored directories without reading them, and skips unreadable ones', async () => {
+    // A directory that cannot be read: pruned by testIgnore, or skipped when unreadable.
+    const locked = join(dir, 'locked');
+    await mkdir(join(locked, 'inner'), { recursive: true });
+    await writeFile(join(locked, 'inner', 'g.test.ts'), '');
+    await chmod(locked, 0o000);
+    try {
+      const canRead = await readdir(locked).then(
+        () => true,
+        () => false,
+      );
+      const ignored = await findTestFiles({ testDir: dir, testIgnore: 'locked/**' });
+      expect(ignored.map((f) => relativeTo(dir, f))).not.toContain('locked/inner/g.test.ts');
+      if (!canRead) {
+        // Running as a user who really cannot read it (not root): it is skipped, not fatal.
+        const all = await findTestFiles({ testDir: dir });
+        expect(all.map((f) => relativeTo(dir, f))).toContain('b.test.ts');
+      }
+    } finally {
+      await chmod(locked, 0o755);
+      await rm(locked, { recursive: true, force: true });
+    }
+  });
+
+  it('sorts by the / relative path, so the order is the same on every OS', async () => {
+    const files = await findTestFiles({ testDir: dir, testMatch: '**/*.{ts,js}' });
+    const rel = files.map((f) => relativeTo(dir, f));
+    expect(rel).toEqual([...rel].sort());
   });
 
   it('explains an unreadable testDir', async () => {

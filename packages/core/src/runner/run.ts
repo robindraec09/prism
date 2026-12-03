@@ -1,15 +1,21 @@
-import { fork, type ChildProcess } from 'node:child_process';
+import { fork, spawn, type ChildProcess } from 'node:child_process';
 import { availableParallelism } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { PrismError } from '../driver/errors.js';
 import { formatDuration } from '../format-duration.js';
-import { maskSecrets, registerSecret } from '../secrets.js';
+import { SecretRegistry } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
 import { DEFAULT_TEST_IGNORE, DEFAULT_TEST_MATCH, findTestFiles, relativeTo } from './glob.js';
-import type { CollectedTest, HostMessage, WorkerConfig, WorkerMessage } from './messages.js';
-import { serializeError } from './serialize.js';
+import type {
+  CollectedTest,
+  HostMessage,
+  JobEntry,
+  WorkerConfig,
+  WorkerMessage,
+} from './messages.js';
+import { maskSerializedError, serializeError } from './serialize.js';
 import type {
   Reporter,
   RunConfig,
@@ -24,12 +30,12 @@ import type {
   TestOutput,
 } from './types.js';
 
-/** Default time limit of a test phase, hook or worker fixture teardown: 30 s. */
+/** Default time limit of a test phase, hook or worker fixture step: 30 s. */
 export const DEFAULT_TEST_TIMEOUT_MS = 30_000;
 
 /** How long the host waits for a stopped worker to exit before killing it. */
 const EXIT_GRACE_MS = 5_000;
-/** Added to twice the test timeout before the host kills a worker that stopped answering. */
+/** Added to twice the test timeout for the default `workerWatchdogMs`. */
 const WATCHDOG_GRACE_MS = 5_000;
 /** How much of a worker's raw stderr is kept for crash reports. */
 const STDERR_TAIL = 4_000;
@@ -65,22 +71,127 @@ function checkShard(shard: Shard): Shard {
   return { current, total };
 }
 
-/** Node cannot load `.ts` without type stripping, which is off by default before Node 22.18. */
-function needsStripFlag(entry: string, files: readonly string[]): boolean {
-  const features = process.features as { typescript?: unknown };
-  if (features.typescript !== undefined && features.typescript !== false) return false;
-  return [entry, ...files].some((f) => /\.[mc]?ts$/.test(f));
+/** `true` when the CI environment variable is set to something other than "", "0" or "false". */
+function isCI(): boolean {
+  const value = process.env['CI'];
+  return value !== undefined && value !== '' && value !== '0' && value.toLowerCase() !== 'false';
+}
+
+/** Node strips TypeScript types by default from 22.18 (22.x) and 23.6 on. */
+function stripsTypesByDefault(version = process.versions.node): boolean {
+  const [major = 0, minor = 0] = version.split('.').map(Number);
+  if (major === 22) return minor >= 18;
+  if (major === 23) return minor >= 6;
+  return major > 23;
+}
+
+const INSPECTOR_FLAG =
+  /^--(inspect|inspect-brk|inspect-wait|inspect-port|debug-port|debug|debug-brk|inspect-publish-uid)(=|$)/;
+
+/**
+ * Flags that describe how the host itself was started, not how code should
+ * load: with them a worker would run the host's `-e` script, a REPL, the
+ * test runner or a file watcher instead of its entry point.
+ */
+const HOST_ONLY_FLAGS = new Set([
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '-i',
+  '--interactive',
+  '-c',
+  '--check',
+  '--input-type',
+  '--test',
+  '--watch',
+  '--watch-path',
+  '--watch-preserve-output',
+  '--run',
+]);
+
+/** Host-only and inspector flags whose value may be the next argument. */
+const FLAGS_WITH_VALUE = new Set([
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '--input-type',
+  '--watch-path',
+  '--run',
+  '--inspect-port',
+  '--debug-port',
+]);
+
+/**
+ * Node flags for the workers (runner.md §5.1): the host's own flags (so
+ * `--import`, `--conditions`, `--require`, loaders and memory limits carry
+ * over) without inspector flags (each worker would fight for the debugger
+ * port), plus `--experimental-strip-types` on Node versions that need it for
+ * TypeScript files, unless the host already decided about type stripping.
+ * `process.features.typescript` alone cannot tell: it is `'strip'` both by
+ * default and when the host passed the flag itself.
+ */
+export function workerExecArgv(
+  hostArgv: readonly string[],
+  extra: readonly string[],
+  nodeVersion = process.versions.node,
+): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < hostArgv.length; i++) {
+    const arg = hostArgv[i] ?? '';
+    const name = arg.split('=')[0] ?? arg;
+    if (INSPECTOR_FLAG.test(arg) || HOST_ONLY_FLAGS.has(name) || name.startsWith('--test-')) {
+      // `--inspect-port 9230`, `-e "code"`: the value is a separate argument.
+      if (!arg.includes('=') && FLAGS_WITH_VALUE.has(name)) i++;
+      continue;
+    }
+    out.push(arg);
+  }
+  out.push(...extra);
+  const decided = out.some((a) =>
+    /^--(no-)?experimental-(strip|transform)-types$/.test(a.split('=')[0] ?? ''),
+  );
+  if (!decided && !stripsTypesByDefault(nodeVersion)) out.unshift('--experimental-strip-types');
+  return out;
+}
+
+/** Kills a worker and, where the OS allows, everything it started (browsers, adb, …). */
+function killTree(child: ChildProcess): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  if (process.platform === 'win32') {
+    const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    killer.on('error', () => child.kill('SIGKILL'));
+    return;
+  }
+  try {
+    // Workers are started detached, so each leads its own process group.
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    child.kill('SIGKILL');
+  }
+}
+
+/** After a worker exited: kill what it left behind in its process group (POSIX). */
+function reapGroup(child: ChildProcess): void {
+  if (process.platform === 'win32' || child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    // Nothing left.
+  }
 }
 
 interface FileState {
   readonly file: string;
   readonly relativeFile: string;
-  /** Tests by index, once the worker collected the file. */
+  /** Tests by index, once a worker collected the file. */
   tests?: Map<number, TestEntry>;
-  done: boolean;
 }
 
 interface TestEntry {
+  readonly index: number;
   readonly info: TestCaseInfo;
   readonly attempts: TestAttemptResult[];
   /** Output of the running attempt. */
@@ -89,27 +200,43 @@ interface TestEntry {
   running?: { attempt: number; startTime: number; workerIndex: number };
 }
 
+/** A file to run: all of it, or the tests a previous worker did not finish (with their attempt). */
+interface Job {
+  readonly state: FileState;
+  readonly run: 'all' | readonly JobEntry[];
+}
+
 interface WorkerHandle {
   readonly index: number;
   readonly child: ChildProcess;
   ready: boolean;
   stopping: boolean;
   stopped: boolean;
-  file?: FileState;
+  job?: Job;
+  /** Attempts recorded during the current job: a job that records none must not be resumed again. */
+  jobAttempts: number;
   stderrTail: string;
-  /** Kills the worker if a test attempt never ends (runner.md §5). */
-  watchdog?: NodeJS.Timeout;
-  /** Set when the watchdog killed it. */
+  /** `Date.now()` of the last message: the watchdog's measure of life. */
+  lastSeen: number;
+  /** Set when the watchdog killed it: how long it had been silent. */
   hungMs?: number;
+}
+
+/** A test is final when it passed, was skipped, or used all its attempts. */
+function isFinal(entry: TestEntry): boolean {
+  const last = entry.attempts[entry.attempts.length - 1];
+  if (last === undefined) return false;
+  if (last.status === 'passed' || last.status === 'skipped') return true;
+  return entry.attempts.length > entry.info.retries;
 }
 
 /**
  * Runs test files in worker processes and reports the results (RUN-1,
  * runner.md). Collects files under `testDir` by glob, keeps this shard,
  * hands files to `workers` child processes as they become idle, retries
- * failed tests, and calls `reporters`. Resolves when every worker has
- * stopped and every reporter's `onEnd` has finished; it rejects only for
- * invalid options. Test failures are in the result, not thrown.
+ * failed tests in fresh workers, and calls `reporters`. Resolves when every
+ * worker has stopped and every reporter's `onEnd` has finished; it rejects
+ * only for invalid options. Test failures are in the result, not thrown.
  *
  * @param config - Where the tests are and how to run them; see {@link RunConfig}.
  * @returns The results of every test, run errors and counts.
@@ -137,6 +264,12 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   const retries = checkWhole(config.retries ?? 0, 'retries', 0, 'Use retries: 0 for no retries.');
   if (config.actionTimeoutMs !== undefined) checkTimeout(config.actionTimeoutMs, 'actionTimeoutMs');
   if (config.expectTimeoutMs !== undefined) checkTimeout(config.expectTimeoutMs, 'expectTimeoutMs');
+  const watchdogMs = checkTimeout(
+    config.workerWatchdogMs ?? (timeoutMs === 0 ? 0 : 2 * timeoutMs + WATCHDOG_GRACE_MS),
+    'workerWatchdogMs',
+  );
+  const heartbeatMs =
+    watchdogMs === 0 ? 0 : Math.max(20, Math.min(1_000, Math.floor(watchdogMs / 4)));
   const maxWorkers = checkWhole(
     config.workers ?? Math.max(1, Math.floor(availableParallelism() / 2)),
     'workers',
@@ -144,8 +277,10 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     'Use workers: 1 to run files one after another.',
   );
   const shard = config.shard === undefined ? undefined : checkShard(config.shard);
-  const secrets = (config.secrets ?? []).filter((s) => typeof s === 'string' && s !== '');
-  for (const secret of secrets) registerSecret(secret);
+  const forbidOnly = config.forbidOnly ?? isCI();
+  // Secrets of this run only: config.secrets plus what workers register while running.
+  const secrets = new SecretRegistry();
+  for (const secret of config.secrets ?? []) secrets.add(secret);
   const reporters = [...(config.reporters ?? [])];
   const testDir = resolve(config.testDir ?? process.cwd());
 
@@ -155,33 +290,34 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     ...(config.testIgnore === undefined ? {} : { testIgnore: config.testIgnore }),
   });
   const found = files.length;
+  // findTestFiles sorts by the `/` relative path, so shards are the same on every OS.
   if (shard !== undefined) files = files.filter((_, i) => i % shard.total === shard.current - 1);
 
   const errors: RunError[] = [];
   const fileStates = new Map<string, FileState>(
-    files.map((file) => [file, { file, relativeFile: relativeTo(testDir, file), done: false }]),
+    files.map((file) => [file, { file, relativeFile: relativeTo(testDir, file) }]),
   );
   const workerCount = Math.min(maxWorkers, files.length);
 
   // Reporter calls run one after another, in event order.
   let reporting = Promise.resolve();
-  const report = (call: (r: Reporter) => void | Promise<void> | undefined): void => {
+  const report = (call: (r: Reporter) => unknown): void => {
     reporting = reporting.then(async () => {
       for (const reporter of reporters) {
         try {
           await call(reporter);
         } catch (error) {
-          const s = serializeError(error);
+          const s = serializeError(error, secrets);
           errors.push({ error: { ...s, message: `A reporter failed: ${s.message}` } });
         }
       }
     });
   };
   const addError = (error: SerializedError, file?: string): void => {
-    const runError: RunError = maskSecrets({
-      error,
+    const runError: RunError = {
+      error: maskSerializedError(error, secrets),
       ...(file === undefined ? {} : { file, relativeFile: relativeTo(testDir, file) }),
-    });
+    };
     errors.push(runError);
     report((r) => r.onError?.(runError));
   };
@@ -257,42 +393,63 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   }
 
   async function runPool(): Promise<void> {
-    const queue = [...files];
+    const queue: Job[] = files.flatMap((file) => {
+      const state = fileStates.get(file);
+      return state === undefined ? [] : [{ state, run: 'all' as const }];
+    });
     const here = import.meta.url;
     const entry = fileURLToPath(
       new URL(here.endsWith('.ts') ? './worker-entry.ts' : './worker-entry.js', here),
     );
-    const execArgv = [
-      ...(needsStripFlag(entry, files) ? ['--experimental-strip-types'] : []),
-      '--disable-warning=ExperimentalWarning',
-      ...(config.execArgv ?? []),
-    ];
+    const execArgv = workerExecArgv(process.execArgv, config.execArgv ?? []);
     let nextIndex = 0;
+    let startupFailed = false;
     const live = new Set<WorkerHandle>();
     let finish!: () => void;
     const finished = new Promise<void>((r) => (finish = r));
+
+    const watchdog =
+      watchdogMs === 0
+        ? undefined
+        : setInterval(() => {
+            const now = Date.now();
+            for (const w of live) {
+              if (w.stopped || w.hungMs !== undefined) continue;
+              if (now - w.lastSeen > watchdogMs) {
+                w.hungMs = now - w.lastSeen;
+                killTree(w.child);
+              }
+            }
+          }, heartbeatMs);
 
     const sendTo = (w: WorkerHandle, message: HostMessage) => {
       try {
         w.child.send(message);
       } catch {
-        // The exit handler reports a worker that is gone.
+        // The close handler reports a worker that is gone.
       }
     };
 
+    const stopWorker = (w: WorkerHandle) => {
+      if (w.stopping) return;
+      w.stopping = true;
+      sendTo(w, { type: 'stop' });
+    };
+
     const dispatch = (w: WorkerHandle) => {
-      const file = queue.shift();
-      if (file === undefined) {
-        if (!w.stopping) {
-          w.stopping = true;
-          sendTo(w, { type: 'stop' });
-        }
+      const job = queue.shift();
+      if (job === undefined) {
+        stopWorker(w);
         return;
       }
-      const state = fileStates.get(file);
-      if (state === undefined) return;
-      w.file = state;
-      sendTo(w, { type: 'runFile', file });
+      w.job = job;
+      w.jobAttempts = 0;
+      sendTo(w, { type: 'runFile', file: job.state.file, run: job.run });
+    };
+
+    const maybeSpawn = () => {
+      const active = () => [...live].filter((w) => !w.stopping).length;
+      while (!startupFailed && queue.length > 0 && active() < workerCount) spawnWorker();
     };
 
     const spawnWorker = () => {
@@ -301,6 +458,8 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         execArgv,
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         serialization: 'advanced',
+        // Its own process group on POSIX, so killTree reaches what tests started.
+        detached: process.platform !== 'win32',
       });
       const w: WorkerHandle = {
         index,
@@ -308,7 +467,9 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         ready: false,
         stopping: false,
         stopped: false,
+        jobAttempts: 0,
         stderrTail: '',
+        lastSeen: Date.now(),
       };
       live.add(w);
       child.stdout?.setEncoding('utf8');
@@ -318,17 +479,19 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         w.stderrTail = (w.stderrTail + text).slice(-STDERR_TAIL);
         rawOutput(w, 'stderr', text);
       });
-      child.on('message', (message: WorkerMessage) => onMessage(w, message));
-      child.on('error', (error) => {
-        addError(serializeError(error));
+      child.on('message', (message: WorkerMessage) => {
+        w.lastSeen = Date.now();
+        onMessage(w, message);
       });
+      child.on('error', (error) => addError(serializeError(error, secrets)));
       // 'close' comes after the IPC channel and stdio are drained, so every message is in.
-      child.on('close', (code, signal) => onExit(w, code, signal));
+      child.on('close', (code, signal) => onClose(w, code, signal));
       const workerConfig: WorkerConfig = {
         workerIndex: index,
         timeoutMs,
         retries,
-        secrets,
+        secrets: config.secrets ?? [],
+        heartbeatMs,
         ...(config.actionTimeoutMs === undefined
           ? {}
           : { actionTimeoutMs: config.actionTimeoutMs }),
@@ -340,12 +503,52 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     };
 
     const rawOutput = (w: WorkerHandle, stream: 'stdout' | 'stderr', text: string) => {
-      const output: TestOutput = maskSecrets({
+      const output: TestOutput = {
         stream,
-        text,
-        ...(w.file === undefined ? {} : { file: w.file.file }),
-      });
+        text: secrets.mask(text),
+        ...(w.job === undefined ? {} : { file: w.job.state.file }),
+      };
       report((r) => r.onOutput?.(output));
+    };
+
+    const recordAttempt = (entry: TestEntry, attempt: TestAttemptResult) => {
+      entry.attempts.push(attempt);
+      entry.stdout = [];
+      entry.stderr = [];
+      entry.running = undefined;
+      const info = entry.info;
+      report((r) => r.onTestEnd?.(info, attempt));
+    };
+
+    const notRun = (entry: TestEntry, workerIndex: number, message: string) => {
+      recordAttempt(entry, {
+        attempt: entry.attempts.length,
+        status: 'failed',
+        durationMs: 0,
+        startTime: Date.now(),
+        errors: [{ name: 'PrismError', code: 'agent-crashed', message }],
+        workerIndex,
+        stdout: [],
+        stderr: [],
+      });
+    };
+
+    /**
+     * Queues the tests of `state` that are not final, as their next attempt, ahead of
+     * other files (runner.md §4). Without progress in the last job they are failed
+     * instead, so a file that kills every worker cannot loop forever.
+     */
+    const resume = (state: FileState, w: WorkerHandle, why: string) => {
+      const remaining = [...(state.tests?.values() ?? [])].filter((e) => !isFinal(e));
+      if (remaining.length === 0) return;
+      if (w.jobAttempts === 0) {
+        for (const e of remaining) notRun(e, w.index, `Not run: ${why}`);
+        return;
+      }
+      queue.unshift({
+        state,
+        run: remaining.map((e) => ({ index: e.index, attempt: e.attempts.length })),
+      });
     };
 
     const onMessage = (w: WorkerHandle, message: WorkerMessage) => {
@@ -356,16 +559,21 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
           w.ready = true;
           dispatch(w);
           return;
+        case 'alive':
+          return;
+        case 'secret':
+          secrets.add(message.text);
+          return;
         case 'fileCollected': {
-          if (state === undefined) return;
+          if (state === undefined || state.tests !== undefined) return;
           state.tests = new Map(message.tests.map((t) => [t.index, newEntry(state, t)] as const));
-          if (message.hasOnly && config.forbidOnly === true) {
+          if (message.hasOnly && forbidOnly) {
             const at = message.onlyAt.map((l) => `line ${l.line}`).join(', ');
             addError(
               {
                 name: 'PrismError',
                 code: 'invalid-request',
-                message: `${state.relativeFile} uses test.only or test.describe.only${at === '' ? '' : ` (${at})`}, but forbidOnly is set. Remove the .only before committing; it would silently skip the other tests.`,
+                message: `${state.relativeFile} uses test.only or test.describe.only${at === '' ? '' : ` (${at})`}, but forbidOnly is set${config.forbidOnly === undefined ? ' (it defaults to true when the CI environment variable is set)' : ''}. Remove the .only before committing; it would silently skip the other tests.`,
               },
               state.file,
             );
@@ -378,7 +586,6 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
           entry.stdout = [];
           entry.stderr = [];
           entry.running = { attempt: message.attempt, startTime: Date.now(), workerIndex: w.index };
-          armWatchdog(w, entry.info.timeoutMs);
           const attempt = message.attempt;
           report((r) => r.onTestBegin?.(entry.info, attempt));
           return;
@@ -386,26 +593,23 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         case 'testEnd': {
           const entry = state?.tests?.get(message.index);
           if (entry === undefined) return;
-          const attempt: TestAttemptResult = {
+          w.jobAttempts++;
+          recordAttempt(entry, {
             ...message.result,
+            errors: message.result.errors.map((e) => maskSerializedError(e, secrets)),
             workerIndex: w.index,
             stdout: entry.stdout,
             stderr: entry.stderr,
-          };
-          entry.attempts.push(attempt);
-          entry.stdout = [];
-          entry.stderr = [];
-          entry.running = undefined;
-          clearTimeout(w.watchdog);
-          report((r) => r.onTestEnd?.(entry.info, attempt));
+          });
           return;
         }
         case 'output': {
           const entry = message.index === undefined ? undefined : state?.tests?.get(message.index);
-          if (entry !== undefined) entry[message.stream].push(message.text);
+          const text = secrets.mask(message.text);
+          if (entry !== undefined) entry[message.stream].push(text);
           const output: TestOutput = {
             stream: message.stream,
-            text: message.text,
+            text,
             ...(entry === undefined
               ? {}
               : { testId: entry.info.id, attempt: message.attempt ?? 0 }),
@@ -418,13 +622,21 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
           addError(message.error, message.file);
           return;
         case 'fileDone':
-          if (state !== undefined) state.done = true;
-          w.file = undefined;
-          dispatch(w);
+          if (state !== undefined) {
+            resume(
+              state,
+              w,
+              'the previous worker stopped without running this test. See the run errors.',
+            );
+          }
+          w.job = undefined;
+          if (message.retire) stopWorker(w);
+          else dispatch(w);
+          maybeSpawn();
           return;
         case 'stopped': {
           w.stopped = true;
-          const timer = setTimeout(() => w.child.kill('SIGKILL'), EXIT_GRACE_MS);
+          const timer = setTimeout(() => killTree(w.child), EXIT_GRACE_MS);
           timer.unref();
           w.child.once('close', () => clearTimeout(timer));
           return;
@@ -432,105 +644,104 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       }
     };
 
-    /**
-     * Each phase of an attempt has its own time limit inside the worker, so an attempt
-     * that has not ended after both phases and a grace period means the worker's event
-     * loop is blocked (for example a synchronous endless loop): kill it.
-     */
-    const armWatchdog = (w: WorkerHandle, testTimeoutMs: number) => {
-      clearTimeout(w.watchdog);
-      if (testTimeoutMs === 0) return;
-      const limit = 2 * testTimeoutMs + WATCHDOG_GRACE_MS;
-      w.watchdog = setTimeout(() => {
-        w.hungMs = limit;
-        w.child.kill('SIGKILL');
-      }, limit);
-      w.watchdog.unref();
-    };
-
-    const onExit = (w: WorkerHandle, code: number | null, signal: NodeJS.Signals | null) => {
+    const onClose = (w: WorkerHandle, code: number | null, signal: NodeJS.Signals | null) => {
       live.delete(w);
-      clearTimeout(w.watchdog);
+      reapGroup(w.child);
       if (!w.stopped && !(w.stopping && code === 0)) {
         const how =
           w.hungMs !== undefined
-            ? `killed after ${formatDuration(w.hungMs)} without an answer: the test blocked the worker's event loop, for example with a synchronous endless loop`
+            ? `killed after ${formatDuration(w.hungMs)} without an answer: its event loop was blocked, for example by a synchronous endless loop`
             : signal === null
               ? `exit code ${String(code)}`
               : `signal ${signal}`;
-        const tail = maskSecrets(w.stderrTail.trim());
+        const tail = secrets.mask(w.stderrTail.trim());
         const stderr = tail === '' ? '' : ` Its last stderr output:\n${tail}`;
-        const state = w.file;
-        if (state === undefined) {
+        if (!w.ready) {
+          startupFailed = true;
           addError({
             name: 'PrismError',
             code: 'agent-crashed',
-            message: `Worker ${w.index} exited unexpectedly (${how}) ${w.ready ? 'between files' : 'before it was ready'}.${stderr}`,
+            message: `Worker ${w.index} exited (${how}) before it was ready. Check the Node.js flags (execArgv) and that @prismtest/core is installed correctly.${stderr}`,
+          });
+        } else if (w.job === undefined) {
+          addError({
+            name: 'PrismError',
+            code: 'agent-crashed',
+            message: `Worker ${w.index} exited unexpectedly (${how}) between files or while tearing down worker fixtures.${stderr}`,
           });
         } else {
-          failRemaining(state, w, how, stderr);
+          crashed(w, w.job.state, how, stderr);
         }
-        // Replace a worker that died while working, but not one that never started:
-        // its replacement would most likely fail the same way.
-        if (w.ready && queue.length > 0) spawnWorker();
       }
+      maybeSpawn();
       if (live.size === 0) {
-        for (const file of queue.splice(0)) {
-          addError(
-            {
-              name: 'PrismError',
-              code: 'agent-crashed',
-              message:
-                'This file did not run: no worker process could be started. See the earlier errors.',
-            },
-            file,
-          );
+        for (const job of queue.splice(0)) {
+          const why =
+            'no worker process could be started (see the run errors), so this did not run.';
+          if (job.state.tests === undefined) {
+            addError(
+              { name: 'PrismError', code: 'agent-crashed', message: `This file ${why}` },
+              job.state.file,
+            );
+          } else {
+            for (const e of job.state.tests.values()) {
+              if (!isFinal(e)) notRun(e, w.index, `Not run: ${why}`);
+            }
+          }
         }
+        if (watchdog !== undefined) clearInterval(watchdog);
         finish();
       }
     };
 
-    const failRemaining = (state: FileState, w: WorkerHandle, how: string, stderr: string) => {
-      state.done = true;
+    const crashed = (w: WorkerHandle, state: FileState, how: string, stderr: string) => {
+      const hung = w.hungMs !== undefined;
       if (state.tests === undefined) {
         addError(
           {
             name: 'PrismError',
             code: 'agent-crashed',
-            message: `The worker process exited unexpectedly (${how}) while loading this file. A top-level call to process.exit() or a crash in Node.js can cause this.${stderr}`,
+            message: hung
+              ? `The worker process was ${how} while loading this file. Look for a loop at the top level of the file or a module it imports.${stderr}`
+              : `The worker process exited unexpectedly (${how}) while loading this file. A top-level call to process.exit() or a crash in Node.js can cause this.${stderr}`,
           },
           state.file,
         );
         return;
       }
-      for (const entry of state.tests.values()) {
-        const ended = entry.attempts.length > 0 && entry.running === undefined;
-        if (ended) continue;
-        const running = entry.running;
-        const message =
-          running === undefined
-            ? `Not run: the worker running this file exited unexpectedly (${how}) before this test started.`
-            : w.hungMs !== undefined
-              ? `The worker process was ${how}. Look for a loop that never awaits in this test, its hooks or fixtures.${stderr}`
-              : `The worker process exited unexpectedly (${how}) while this test was running. The test (or code it called) may have called process.exit(), run out of memory or crashed Node.js.${stderr}`;
-        const attempt: TestAttemptResult = {
-          attempt: running?.attempt ?? 0,
-          status: 'failed',
-          durationMs: running === undefined ? 0 : Date.now() - running.startTime,
-          startTime: running?.startTime ?? Date.now(),
-          errors: [{ name: 'PrismError', code: 'agent-crashed', message }],
+      const running = [...state.tests.values()].find((e) => e.running?.workerIndex === w.index);
+      if (running?.running !== undefined) {
+        w.jobAttempts++;
+        recordAttempt(running, {
+          attempt: running.running.attempt,
+          status: hung ? 'timedOut' : 'failed',
+          durationMs: Date.now() - running.running.startTime,
+          startTime: running.running.startTime,
+          errors: [
+            {
+              name: 'PrismError',
+              code: 'agent-crashed',
+              message: hung
+                ? `The worker process was ${how}. Look for a loop that never awaits in this test, its hooks or fixtures.${stderr}`
+                : `The worker process exited unexpectedly (${how}) while this test was running. The test (or code it called) may have called process.exit(), run out of memory or crashed Node.js.${stderr}`,
+            },
+          ],
           workerIndex: w.index,
-          stdout: entry.stdout,
-          stderr: entry.stderr,
-        };
-        entry.attempts.push(attempt);
-        entry.running = undefined;
-        const info = entry.info;
-        report((r) => r.onTestEnd?.(info, attempt));
+          stdout: running.stdout,
+          stderr: running.stderr,
+        });
       }
+      resume(
+        state,
+        w,
+        hung
+          ? `the worker running this file was ${how} before this test started (in a beforeAll/afterAll hook or a worker fixture).${stderr}`
+          : `the worker running this file exited unexpectedly (${how}) before this test started.${stderr}`,
+      );
     };
 
     const newEntry = (state: FileState, t: CollectedTest): TestEntry => ({
+      index: t.index,
       info: {
         id: `${state.relativeFile}#${t.index}`,
         file: state.file,
@@ -546,14 +757,14 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       stderr: [],
     });
 
-    for (let i = 0; i < workerCount; i++) spawnWorker();
+    maybeSpawn();
     await finished;
   }
 }
 
 function outcomeOf(attempts: readonly TestAttemptResult[]): TestOutcome {
   const last = attempts[attempts.length - 1];
-  // No attempt at all should not happen (a crash fails the rest of the file); never hide it as a pass.
+  // No attempt at all should not happen; never hide it as a pass.
   if (last === undefined) return 'failed';
   if (last.status === 'skipped') return 'skipped';
   if (last.status === 'passed') return attempts.length > 1 ? 'flaky' : 'passed';

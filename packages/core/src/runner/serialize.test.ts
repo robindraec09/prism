@@ -84,6 +84,24 @@ describe('serializeError', () => {
     );
   });
 
+  it('masks only free text, never the name, code or flags', () => {
+    registerSecret('assertion');
+    registerSecret('PrismAssertionError');
+    const s = serializeError(
+      new PrismAssertionError({
+        message: 'assertion text',
+        matcher: 'toHaveText',
+        negated: false,
+        expected: 'a',
+        actual: 'b',
+      }),
+    );
+    expect(s.name).toBe('PrismAssertionError');
+    expect(s.code).toBe('assertion-failed');
+    expect(s.matcher).toBe('toHaveText');
+    expect(s.message).toBe('*** text');
+  });
+
   it('masks registered secrets everywhere, including expected and actual', () => {
     registerSecret('hunter2');
     const s = serializeError(

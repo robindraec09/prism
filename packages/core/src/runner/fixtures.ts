@@ -12,6 +12,8 @@ export interface FixtureDef {
   readonly name: string;
   readonly scope: 'test' | 'worker';
   readonly auto: boolean;
+  /** Own setup time limit (worker fixtures); default: the config's `timeoutMs`. */
+  readonly timeoutMs: number | undefined;
   /** A fixture function, or `undefined` for a constant `value`. */
   readonly fn: FixtureFn | undefined;
   readonly value: unknown;
@@ -130,13 +132,13 @@ export function defineFixtures(
   if (typeof definitions !== 'object' || definitions === null) {
     throw new PrismError({
       code: 'invalid-request',
-      message: `test.extend() needs an object of fixtures, but got ${String(definitions)}. Pass for example { db: async ({}, use) => use(await openDb()) }.`,
+      message: `test.extend() needs an object of fixtures, but got ${String(definitions)}. Pass for example { db: async (_, use) => use(await openDb()) }.`,
     });
   }
   const out = new Map(parent);
   for (const [name, raw] of Object.entries(definitions)) {
     let value: unknown = raw;
-    let options: { scope?: unknown; auto?: unknown } = {};
+    let options: { scope?: unknown; auto?: unknown; timeoutMs?: unknown } = {};
     if (Array.isArray(raw) && raw.length === 2 && isPlainObject(raw[1])) {
       value = raw[0];
       options = raw[1] as typeof options;
@@ -149,11 +151,23 @@ export function defineFixtures(
         details: { fixture: name },
       });
     }
+    const timeoutMs = options.timeoutMs;
+    if (
+      timeoutMs !== undefined &&
+      (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs < 0)
+    ) {
+      throw new PrismError({
+        code: 'invalid-request',
+        message: `Fixture "${name}" has timeoutMs ${String(timeoutMs)}. Pass a finite number of milliseconds >= 0, for example { scope: 'worker', timeoutMs: 60_000 }.`,
+        details: { fixture: name },
+      });
+    }
     const fn = typeof value === 'function' ? (value as FixtureFn) : undefined;
     out.set(name, {
       name,
       scope,
       auto: options.auto === true,
+      timeoutMs,
       fn,
       value: fn === undefined ? value : undefined,
       requested: fn === undefined ? NONE : requestedFixtures(fn),
@@ -168,22 +182,87 @@ function isPlainObject(value: unknown): boolean {
   return proto === Object.prototype || proto === null;
 }
 
-/** Identity of fixture instances: the function and name, so files that extend `test` with the same shared definitions share worker fixtures. */
-const keys = new WeakMap<FixtureFn, Map<string, object>>();
+/**
+ * The names a fixture user gets: what it destructures, and with a rest
+ * element (`...rest`) every *test* fixture. Worker fixtures are only set up
+ * when asked for by name (runner.md §3).
+ */
+function namesFor(registry: FixtureRegistry, requested: Requested): string[] {
+  if (!requested.all) return [...requested.names];
+  const names = new Set(requested.names);
+  for (const def of registry.values()) if (def.scope === 'test') names.add(def.name);
+  return [...names];
+}
 
-function keyOf(def: FixtureDef): object {
-  if (def.fn === undefined) return def;
-  let byName = keys.get(def.fn);
+/**
+ * The worker fixtures that the given users need, directly or through test
+ * fixtures, plus `auto` worker fixtures. The runner sets these up in their
+ * own time-limited step before an attempt or a hook (runner.md §4).
+ */
+export function workerFixturesFor(
+  registry: FixtureRegistry,
+  users: readonly Requested[],
+  withAutoTestFixtures: boolean,
+): FixtureDef[] {
+  const out = new Set<FixtureDef>();
+  const seen = new Set<FixtureDef>();
+  const visit = (def: FixtureDef) => {
+    if (seen.has(def)) return;
+    seen.add(def);
+    if (def.scope === 'worker') {
+      out.add(def);
+      return;
+    }
+    for (const name of namesFor(registry, def.requested)) {
+      const dep = registry.get(name);
+      if (dep !== undefined && dep !== def) visit(dep);
+    }
+  };
+  for (const def of registry.values()) {
+    if (def.auto && (def.scope === 'worker' || withAutoTestFixtures)) visit(def);
+  }
+  for (const user of users) {
+    for (const name of namesFor(registry, user)) {
+      const def = registry.get(name);
+      if (def !== undefined) visit(def);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * Identity of a fixture instance: its function and name, plus the values of
+ * the fixtures it uses (runner.md §3). Files that extend `test` with the same
+ * shared definitions share a worker fixture, but a `browser` set up with
+ * `browserName: 'chromium'` is not reused for `browserName: 'firefox'`.
+ */
+interface KeyNode {
+  readonly key: object;
+  readonly children: Map<unknown, KeyNode>;
+}
+
+const roots = new WeakMap<FixtureFn, Map<string, KeyNode>>();
+
+function keyOf(name: string, fn: FixtureFn, depValues: readonly unknown[]): object {
+  let byName = roots.get(fn);
   if (byName === undefined) {
     byName = new Map();
-    keys.set(def.fn, byName);
+    roots.set(fn, byName);
   }
-  let key = byName.get(def.name);
-  if (key === undefined) {
-    key = {};
-    byName.set(def.name, key);
+  let node: KeyNode | undefined = byName.get(name);
+  if (node === undefined) {
+    node = { key: {}, children: new Map() };
+    byName.set(name, node);
   }
-  return key;
+  for (const value of depValues) {
+    let child: KeyNode | undefined = node.children.get(value);
+    if (child === undefined) {
+      child = { key: {}, children: new Map() };
+      node.children.set(value, child);
+    }
+    node = child;
+  }
+  return node.key;
 }
 
 /** A set-up fixture and how to tear it down. */
@@ -203,6 +282,8 @@ export class FixturePool {
   private readonly scope: 'test' | 'worker';
   private readonly info: TestInfo | WorkerInfo;
   private readonly workerPool: FixturePool | undefined;
+  /** Set by `teardown()`: a fixture that calls use() after this is released at once. */
+  private closed = false;
 
   /**
    * @param scope - Which fixtures this pool owns.
@@ -229,8 +310,7 @@ export class FixturePool {
     for (const def of registry.values()) {
       if (def.auto && (this.scope === 'test' || def.scope === 'worker')) names.add(def.name);
     }
-    const wanted = requested.all ? [...registry.keys()] : requested.names;
-    for (const name of wanted) {
+    for (const name of namesFor(registry, requested)) {
       const def = registry.get(name);
       // With `...rest`, a worker-scope user simply does not get test fixtures.
       if (requested.all && def !== undefined && this.scope === 'worker' && def.scope === 'test') {
@@ -245,6 +325,15 @@ export class FixturePool {
       values[name] = await this.get(def, registry, [user]);
     }
     return guarded(values, registry, user);
+  }
+
+  /** Sets up one worker fixture (and what it needs) on its own; see {@link workerFixturesFor}. */
+  async setUpWorkerFixture(
+    def: FixtureDef,
+    registry: FixtureRegistry,
+    user: string,
+  ): Promise<void> {
+    await this.get(def, registry, [user]);
   }
 
   private async get(def: FixtureDef, registry: FixtureRegistry, chain: string[]): Promise<unknown> {
@@ -267,27 +356,11 @@ export class FixturePool {
         details: { fixture: def.name },
       });
     }
-    const key = keyOf(def);
-    let instance = this.instances.get(key);
-    if (instance === undefined) {
-      instance = this.setUp(def, registry, [...chain, `fixture "${def.name}"`]);
-      this.instances.set(key, instance);
-      // Avoid an unhandled rejection; the caller awaits it below.
-      instance.catch(() => undefined);
-    }
-    return (await instance).value;
-  }
-
-  private async setUp(
-    def: FixtureDef,
-    registry: FixtureRegistry,
-    chain: string[],
-  ): Promise<Instance> {
     const fn = def.fn;
-    if (fn === undefined) return { value: def.value, teardown: async () => undefined };
+    if (fn === undefined) return def.value;
+    const inner = [...chain, `fixture "${def.name}"`];
     const deps: Record<string, unknown> = {};
-    const wanted = def.requested.all ? [...registry.keys()] : def.requested.names;
-    for (const name of wanted) {
+    for (const name of namesFor(registry, def.requested)) {
       if (name === def.name) {
         throw new PrismError({
           code: 'invalid-request',
@@ -298,9 +371,28 @@ export class FixturePool {
       const dep = registry.get(name);
       if (dep === undefined) continue;
       if (def.requested.all && def.scope === 'worker' && dep.scope === 'test') continue;
-      deps[name] = await this.get(dep, registry, chain);
+      deps[name] = await this.get(dep, registry, inner);
     }
-    const args = guarded(deps, registry, `fixture "${def.name}"`);
+    const key = keyOf(def.name, fn, Object.values(deps));
+    let instance = this.instances.get(key);
+    if (instance === undefined) {
+      const created = this.setUp(def, fn, guarded(deps, registry, `fixture "${def.name}"`), key);
+      instance = created;
+      this.instances.set(key, created);
+      // A failed setup is not cached: the next user tries again.
+      created.catch(() => {
+        if (this.instances.get(key) === created) this.instances.delete(key);
+      });
+    }
+    return (await instance).value;
+  }
+
+  private async setUp(
+    def: FixtureDef,
+    fn: FixtureFn,
+    args: Record<string, unknown>,
+    key: object,
+  ): Promise<Instance> {
     let used = false;
     let release!: () => void;
     const released = new Promise<void>((r) => (release = r));
@@ -320,6 +412,9 @@ export class FixturePool {
       }
       used = true;
       provide(value);
+      // Too late: the pool was torn down while this fixture was still setting up (its
+      // test timed out). Return at once so its teardown code runs and frees what it made.
+      if (this.closed) return;
       await released;
     };
     const done = (async () => fn(args, use, this.info))();
@@ -340,7 +435,7 @@ export class FixturePool {
       },
     );
     const value = await provided;
-    this.order.push(keyOf(def));
+    this.order.push(key);
     return {
       value,
       teardown: async () => {
@@ -352,6 +447,7 @@ export class FixturePool {
 
   /** Tears down every fixture this pool set up, newest first. Returns the errors. */
   async teardown(): Promise<unknown[]> {
+    this.closed = true;
     const errors: unknown[] = [];
     for (const key of this.order.reverse()) {
       const instance = this.instances.get(key);
@@ -379,7 +475,7 @@ function guarded(
       if (typeof key === 'string' && !(key in target) && registry.has(key)) {
         throw new PrismError({
           code: 'invalid-request',
-          message: `Fixture "${key}" was not set up for ${user}: Prism sets up only the fixtures a function destructures in its first parameter. Write it as async ({ ${key} }) => … instead of reading it from a parameter object.`,
+          message: `Fixture "${key}" was not set up for ${user}: Prism sets up only the fixtures a function destructures in its first parameter (a rest element adds every test fixture, but no worker fixture). Write it as async ({ ${key} }) => … instead of reading it from a parameter object.`,
           details: { fixture: key },
         });
       }

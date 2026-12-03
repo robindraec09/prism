@@ -425,13 +425,31 @@ export interface RunConfig {
   readonly actionTimeoutMs?: number;
   /** Timeout of retrying assertions in the workers (`setAutoWaitDefaults`). */
   readonly expectTimeoutMs?: number;
-  /** Make any `test.only` or `describe.only` a run error. Meant for CI. */
+  /**
+   * Make any `test.only` or `describe.only` a run error, so a forgotten
+   * `.only` cannot silently skip tests. Default: `true` when the `CI`
+   * environment variable is set (and not `0` or `false`), else `false`.
+   */
   readonly forbidOnly?: boolean;
   /** Run only this shard of the files. */
   readonly shard?: Shard;
   readonly reporters?: readonly Reporter[];
-  /** Text to mask in everything reported, for example tokens from the environment. */
+  /**
+   * Text to mask in everything reported, for example tokens from the
+   * environment. Scoped to this run; entries shorter than 4 characters are
+   * ignored (`MIN_SECRET_LENGTH`).
+   */
   readonly secrets?: readonly string[];
-  /** Extra Node.js flags for the worker processes. */
+  /**
+   * Extra Node.js flags for the worker processes, after the host's own flags
+   * (inspector flags excepted).
+   */
   readonly execArgv?: readonly string[];
+  /**
+   * How long a worker may go without answering (its event loop blocked, for
+   * example by a synchronous endless loop) before the host kills it and
+   * fails what it was running. Default: twice `timeoutMs` plus 5 s; `0`
+   * turns the watchdog off (also the default when `timeoutMs` is 0).
+   */
+  readonly workerWatchdogMs?: number;
 }

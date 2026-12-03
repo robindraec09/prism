@@ -21,9 +21,11 @@ servers read:
   joined with ` › `, `classname` and `file` the file relative to `testDir`, `line` the call site);
 - assertion failures as `<failure>`, other errors as `<error>`, both with `Expected:` and
   `Received:` lines for assertions;
-- earlier attempts of a retried test as `<flakyFailure>`/`<flakyError>` when it passed in the end,
-  `<rerunFailure>`/`<rerunError>` when it never did, with `prism.outcome` and `prism.attempts`
+- retries as Surefire does: a test that failed every attempt has its first run in
+  `<failure>`/`<error>` and later runs in `<rerunFailure>`/`<rerunError>`; the failed runs of a test
+  that passed in the end are `<flakyFailure>`/`<flakyError>`; `prism.outcome` and `prism.attempts`
   properties;
+- no `hostname` unless you ask for it (`hostname: true`, or a name);
 - captured output in `<system-out>`/`<system-err>`;
 - run errors (a file that failed to load, a failing `afterAll`, a crashed worker) as a test case
   named `[run error]`.

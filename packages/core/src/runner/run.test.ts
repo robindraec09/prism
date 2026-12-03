@@ -1,10 +1,10 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { runTests } from './run.js';
+import { runTests, workerExecArgv } from './run.js';
 import type { Reporter, RunResult, TestCaseResult } from './types.js';
 
 /** Test files import core from its sources, as a user's files import `prismtest`. */
@@ -18,22 +18,33 @@ async function writeFiles(dir: string, files: Record<string, string>): Promise<v
   }
 }
 
-/** A file with two tests that take a while, so both workers get files. */
+/**
+ * A file whose first test waits at a barrier until two slow files have started, so
+ * the run proves that two workers ran at the same time without relying on sleeps.
+ */
 const slowFile = (name: string) => `
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { test } from '${CORE}';
 import { server } from './fixtures.js';
 
 const it = test.extend(server);
+const barrier = fileURLToPath(new URL('./barrier/', import.meta.url));
 
 it.describe('${name}', () => {
   it('one', async ({ server }) => {
     if (server.setups !== 1) throw new Error('worker fixture set up ' + server.setups + ' times');
     console.log('${name} pid=' + process.pid);
-    await new Promise((r) => setTimeout(r, 150));
+    mkdirSync(barrier, { recursive: true });
+    writeFileSync(barrier + '${name}', String(process.pid));
+    const deadline = Date.now() + 20_000;
+    while (readdirSync(barrier).length < 2) {
+      if (Date.now() > deadline) throw new Error('only one slow file started');
+      await new Promise((r) => setTimeout(r, 10));
+    }
   });
   it('two', async ({ server }, testInfo) => {
     if (server.workerIndex !== testInfo.workerIndex) throw new Error('wrong worker');
-    await new Promise((r) => setTimeout(r, 150));
   });
 });
 `;
@@ -60,16 +71,17 @@ test('exits the process', () => {
   console.error('about to exit');
   process.exit(3);
 });
-test('never runs', () => {});
+test.skip('stays skipped', () => {});
+test('runs after the crash', () => {});
 `,
   'c-slow.test.ts': slowFile('c'),
   'd-mixed.test.ts': `
 import { PrismAssertionError, act, test } from '${CORE}';
 
-let calls = 0;
-test('flaky', () => {
-  calls++;
-  if (calls === 1) throw new Error('first attempt fails');
+// Retries run in a fresh worker process, so module state starts over: use testInfo.retry.
+
+test('flaky', (_, testInfo) => {
+  if (testInfo.retry === 0) throw new Error('first attempt fails');
 });
 
 test('asserts', () => {
@@ -135,12 +147,14 @@ describe('runTests with real worker processes', () => {
     };
     result = await runTests({
       testDir: dir,
+      testIgnore: ['barrier/**'],
       workers: 2,
       retries: 1,
-      timeoutMs: 10_000,
+      timeoutMs: 30_000,
+      forbidOnly: false,
       reporters: [recorder],
     });
-  }, 60_000);
+  }, 90_000);
 
   afterAll(async () => {
     await rm(dir, { recursive: true, force: true });
@@ -152,7 +166,7 @@ describe('runTests with real worker processes', () => {
     return found;
   };
 
-  it('runs every matching file, in two worker processes, and fails the run', () => {
+  it('runs every matching file, two at a time in separate processes, and fails the run', () => {
     expect(result.files.map((f) => f.slice(dir.length + 1).replace(/\\/g, '/'))).toEqual([
       'a-slow.test.ts',
       'b-crash.test.ts',
@@ -164,12 +178,13 @@ describe('runTests with real worker processes', () => {
     expect(result.workers).toBe(2);
     const slow = result.tests.filter((t) => t.title === 'one' || t.title === 'two');
     expect(slow).toHaveLength(6);
-    expect(slow.every((t) => t.outcome === 'passed')).toBe(true);
+    expect(slow.map((t) => t.outcome)).toEqual(Array(6).fill('passed'));
+    // The barrier only opens when two slow files run at once, in two processes.
     const pids = new Set(outputs.flatMap((o) => /pid=(\d+)/.exec(o)?.[1] ?? []));
     expect(pids.size).toBeGreaterThanOrEqual(2);
   });
 
-  it('reports a flaky test, an assertion with expected/actual, and a skipped test', () => {
+  it('reports a flaky test, an assertion with expected/actual, and skipped tests', () => {
     expect(byTitle('flaky').outcome).toBe('flaky');
     expect(byTitle('flaky').attempts.map((a) => a.status)).toEqual(['failed', 'passed']);
     const asserts = byTitle('asserts');
@@ -184,7 +199,12 @@ describe('runTests with real worker processes', () => {
       actual: "'Pending'",
     });
     expect(byTitle('skipped').outcome).toBe('skipped');
-    expect(result.stats).toMatchObject({ passed: 6, flaky: 1, skipped: 1 });
+    expect(result.stats).toMatchObject({ passed: 7, flaky: 1, skipped: 2 });
+  });
+
+  it('runs each retry in a fresh worker process', () => {
+    const [first, retry] = byTitle('flaky').attempts;
+    expect(first?.workerIndex).not.toBe(retry?.workerIndex);
   });
 
   it('records call sites and relative IDs', () => {
@@ -194,20 +214,17 @@ describe('runTests with real worker processes', () => {
     expect(asserts.location).toMatchObject({ file: asserts.file, line: 10 });
   });
 
-  it('fails the test whose worker exited, marks the rest of its file not run, and carries on', () => {
+  it('fails the test whose worker exited, retries it, and runs the rest of the file in a replacement', () => {
     const exited = byTitle('exits the process');
     expect(exited.outcome).toBe('failed');
+    expect(exited.attempts.map((a) => a.status)).toEqual(['failed', 'failed']);
     expect(exited.attempts[0]?.errors[0]?.message).toContain(
       'The worker process exited unexpectedly (exit code 3) while this test was running',
     );
     expect(exited.attempts[0]?.stderr.join('')).toContain('about to exit');
-    expect(byTitle('never runs').attempts[0]?.errors[0]?.message).toContain(
-      'Not run: the worker running this file exited unexpectedly',
-    );
-    // Files after the crash still ran, in a replacement worker.
+    expect(byTitle('runs after the crash').outcome).toBe('passed');
+    expect(byTitle('stays skipped').outcome).toBe('skipped');
     expect(result.tests.filter((t) => t.relativeFile === 'e-slow.test.ts')).toHaveLength(2);
-    const workers = new Set(result.tests.flatMap((t) => t.attempts.map((a) => a.workerIndex)));
-    expect(workers.size).toBeGreaterThanOrEqual(3);
   });
 
   it('fails a test with an unhandled rejection it caused', () => {
@@ -245,6 +262,37 @@ describe('runTests with real worker processes', () => {
   });
 });
 
+describe('runTests with secrets that look like routing data', () => {
+  let dir = '';
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'prism-run-secret-'));
+    await writeFiles(dir, {
+      'ok.test.mjs': `import { test } from '${CORE}';\ntest('passes', () => { console.log('stdout fileDone testEnd'); });\n`,
+      'bad.test.mjs': `import { test } from '${CORE}';\ntest('fails', () => { throw new Error('testEnd failed'); });\n`,
+    });
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('masks only free text: message types, files, indexes and streams keep working', async () => {
+    const result = await runTests({
+      testDir: dir,
+      workers: 2,
+      forbidOnly: false,
+      // A path segment, message type names, a stream name and a one-letter secret.
+      secrets: [basename(dir), 'testEnd', 'fileDone', 'stdout', 'End', 'e'],
+    });
+    expect(result.stats).toMatchObject({ total: 2, passed: 1, failed: 1 });
+    expect(result.tests.map((t) => t.relativeFile).sort()).toEqual(['bad.test.mjs', 'ok.test.mjs']);
+    expect(result.tests.every((t) => t.file.includes(basename(dir)))).toBe(true);
+    const fails = result.tests.find((t) => t.title === 'fails');
+    expect(fails?.attempts[0]?.errors[0]?.message).toBe('*** failed');
+    const passes = result.tests.find((t) => t.title === 'passes');
+    expect(passes?.attempts[0]?.stdout.join('')).toBe('*** *** ***\n');
+  }, 30_000);
+});
+
 describe('runTests options', () => {
   let dir = '';
   beforeAll(async () => {
@@ -254,18 +302,38 @@ describe('runTests options', () => {
       'b.test.mjs': `import { test } from '${CORE}';\ntest.only('b', () => {});\ntest('b2', () => {});\n`,
       'c.test.mjs': `import { test } from '${CORE}';\ntest('c', () => {});\n`,
       'broken/x.test.mjs': `this is not javascript`,
+      'hang/spin.test.mjs': `import { test } from '${CORE}';
+test('spins', () => { for (;;) { /* never yields */ } });
+test('after', () => {});
+`,
+      'hang/before-all.test.mjs': `import { test } from '${CORE}';
+test.beforeAll(() => { for (;;) { /* never yields */ } });
+test('first', () => {});
+test('second', () => {});
+`,
+      'hang/top-level.test.mjs': `import { test } from '${CORE}';
+test('declared', () => {});
+for (;;) { /* never yields */ }
+`,
+      'crash/before-all.test.mjs': `import { test } from '${CORE}';
+test.beforeAll(() => process.exit(4));
+test('needs setup', () => {});
+`,
     });
   });
   afterAll(async () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  const ignoreExtras = ['broken/**', 'hang/**', 'crash/**'];
+
   it('runs one shard of the files, and applies only per file', async () => {
     const result = await runTests({
       testDir: dir,
-      testIgnore: ['broken/**', 'spin/**'],
+      testIgnore: ignoreExtras,
       shard: { current: 2, total: 2 },
       workers: 1,
+      forbidOnly: false,
     });
     expect(result.files.map((f) => f.slice(dir.length + 1))).toEqual(['b.test.mjs']);
     expect(result.tests.map((t) => `${t.title} ${t.outcome}`)).toEqual(['b passed', 'b2 skipped']);
@@ -289,19 +357,36 @@ describe('runTests options', () => {
     expect(result.errors[0]?.error.message).toMatch(/^Could not load the test file: /);
   }, 30_000);
 
-  it('kills a worker whose test blocks the event loop, after twice the timeout plus 5 s', async () => {
-    await writeFiles(dir, {
-      'spin/spin.test.mjs': `import { test } from '${CORE}';
-test('spins', { timeoutMs: 50 }, () => { for (;;) { /* never yields */ } });
-test('after', () => {});
-`,
+  it('kills a worker whose test, beforeAll hook or top-level code blocks the event loop', async () => {
+    const result = await runTests({
+      testDir: dir,
+      testMatch: 'hang/*.test.mjs',
+      workers: 3,
+      workerWatchdogMs: 1_500,
     });
-    const result = await runTests({ testDir: dir, testMatch: 'spin/*.test.mjs' });
-    const [spins, after] = result.tests;
-    expect(spins?.attempts[0]?.errors[0]?.message).toMatch(
-      /^The worker process was killed after 5\.1s without an answer: the test blocked the worker's event loop/,
+    const message = (title: string) =>
+      result.tests.find((t) => t.title === title)?.attempts[0]?.errors[0]?.message ?? '';
+    expect(message('spins')).toMatch(
+      /^The worker process was killed after \d+(\.\d)?s without an answer: its event loop was blocked/,
     );
-    expect(after?.attempts[0]?.errors[0]?.message).toContain('Not run');
+    // The test after the blocked one still runs, in a replacement worker.
+    expect(result.tests.find((t) => t.title === 'after')?.outcome).toBe('passed');
+    // A blocked beforeAll: no attempt was recorded, so the tests are not resumed again.
+    expect(message('first')).toMatch(/^Not run: the worker running this file was killed after/);
+    expect(message('second')).toContain('in a beforeAll/afterAll hook or a worker fixture');
+    const topLevel = result.errors.find((e) => e.relativeFile === 'hang/top-level.test.mjs');
+    expect(topLevel?.error.message).toMatch(
+      /^The worker process was killed after .* while loading this file\./,
+    );
+  }, 30_000);
+
+  it('does not resume a file whose worker dies before any test ran', async () => {
+    const result = await runTests({ testDir: dir, testMatch: 'crash/*.test.mjs', retries: 2 });
+    const [needsSetup] = result.tests;
+    expect(needsSetup?.attempts).toHaveLength(1);
+    expect(needsSetup?.attempts[0]?.errors[0]?.message).toContain(
+      'Not run: the worker running this file exited unexpectedly (exit code 4)',
+    );
   }, 30_000);
 
   it('fails the run when no file matches, naming the directory and patterns', async () => {
@@ -317,7 +402,67 @@ test('after', () => {});
     [{ retries: 1.5 }, 'runTests() option "retries" must be a whole number >= 0, but got 1.5.'],
     [{ timeoutMs: -1 }, 'timeoutMs must be a finite number of milliseconds >= 0, but got -1.'],
     [{ shard: { current: 3, total: 2 } }, 'shard.current cannot be more than shard.total'],
+    [{ workerWatchdogMs: -5 }, 'workerWatchdogMs must be a finite number'],
   ] as const)('rejects invalid options %o', async (options, message) => {
     await expect(runTests({ testDir: dir, ...options })).rejects.toThrow(message);
+  });
+});
+
+describe('workerExecArgv', () => {
+  it('keeps the host flags, drops inspector flags and adds type stripping on old Node', () => {
+    expect(
+      workerExecArgv(
+        [
+          '--import',
+          './register.mjs',
+          '--inspect-brk=9229',
+          '--conditions=dev',
+          '--inspect-port',
+          '9230',
+        ],
+        ['--max-old-space-size=4096'],
+        '22.12.0',
+      ),
+    ).toEqual([
+      '--experimental-strip-types',
+      '--import',
+      './register.mjs',
+      '--conditions=dev',
+      '--max-old-space-size=4096',
+    ]);
+  });
+
+  it('drops flags that only describe how the host started (eval, REPL, test runner, watch)', () => {
+    expect(
+      workerExecArgv(
+        [
+          '-e',
+          'runTests()',
+          '--no-warnings',
+          '--print=1',
+          '--test',
+          '--test-reporter=spec',
+          '--watch-path',
+          'src',
+          '--env-file=.env',
+        ],
+        [],
+        '24.0.0',
+      ),
+    ).toEqual(['--no-warnings', '--env-file=.env']);
+  });
+
+  it('adds nothing on Node versions that strip types by default', () => {
+    expect(workerExecArgv([], [], '22.18.0')).toEqual([]);
+    expect(workerExecArgv([], [], '24.1.0')).toEqual([]);
+  });
+
+  it('keeps the host decision when it already set type stripping either way', () => {
+    expect(workerExecArgv(['--experimental-strip-types'], [], '22.12.0')).toEqual([
+      '--experimental-strip-types',
+    ]);
+    expect(workerExecArgv(['--no-experimental-strip-types'], [], '22.12.0')).toEqual([
+      '--no-experimental-strip-types',
+    ]);
   });
 });

@@ -11,6 +11,11 @@ import { register } from 'node:module';
  * (`.mts`, `.cts`) file that does not exist is retried as `./x.ts`, the
  * convention of TypeScript's NodeNext resolution. Everything else is left to
  * Node. Registered from a `data:` URL so it needs no file of its own.
+ *
+ * Migration note: `module.register()` runs hooks on a separate thread. Node
+ * 22.15+ and 23.5+ also have the synchronous, in-thread
+ * `module.registerHooks()`; once the `engines` floor reaches 22.15, switch to
+ * it (same `resolve` logic, called synchronously) to drop the hooks thread.
  */
 const HOOKS = `
 export async function resolve(specifier, context, next) {
@@ -22,7 +27,7 @@ export async function resolve(specifier, context, next) {
       error?.code === 'ERR_MODULE_NOT_FOUND' &&
       /^\\.{1,2}\\//.test(specifier) &&
       /\\.[mc]?js$/.test(specifier) &&
-      /^file:.*\\.[mc]?ts$/.test(parent)
+      /^file:[^?#]*\\.[mc]?ts([?#].*)?$/.test(parent)
     ) {
       return next(specifier.replace(/\\.([mc]?)js$/, '.$1ts'), context);
     }

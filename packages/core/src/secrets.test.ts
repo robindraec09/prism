@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { act } from './wait/act.js';
-import { clearSecretsForTest, maskSecrets, registerSecret } from './secrets.js';
+import {
+  MIN_SECRET_LENGTH,
+  SecretRegistry,
+  clearSecretsForTest,
+  maskSecrets,
+  registerSecret,
+} from './secrets.js';
 import type { DriverSession } from './driver/driver.js';
 
 afterEach(() => {
@@ -23,9 +29,30 @@ describe('maskSecrets', () => {
   });
 
   it('masks the longer of two overlapping secrets whole', () => {
-    registerSecret('abc');
-    registerSecret('abcdef');
-    expect(maskSecrets('x abcdef y abc')).toBe('x *** y ***');
+    registerSecret('abcd');
+    registerSecret('abcdefg');
+    expect(maskSecrets('x abcdefg y abcd')).toBe('x *** y ***');
+  });
+
+  it('ignores secrets shorter than MIN_SECRET_LENGTH, which would hide unrelated text', () => {
+    expect(MIN_SECRET_LENGTH).toBe(4);
+    registerSecret('e');
+    registerSecret('End');
+    expect(maskSecrets('testEnd failed')).toBe('testEnd failed');
+    registerSecret('1234');
+    expect(maskSecrets('pin 1234')).toBe('pin ***');
+  });
+
+  it('keeps a separate registry per run, and tells listeners about new secrets', () => {
+    const run = new SecretRegistry();
+    const added: string[] = [];
+    run.onAdd((s) => added.push(s));
+    expect(run.add('run-only-token')).toBe(true);
+    expect(run.add('run-only-token')).toBe(false);
+    expect(run.add('abc')).toBe(false);
+    expect(added).toEqual(['run-only-token']);
+    expect(run.mask('t=run-only-token')).toBe('t=***');
+    expect(maskSecrets('t=run-only-token')).toBe('t=run-only-token');
   });
 
   it('ignores empty secrets and leaves class instances alone', () => {

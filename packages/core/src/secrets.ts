@@ -1,15 +1,85 @@
 const MASK = '***';
 
-const secrets = new Set<string>();
+/**
+ * Shortest secret that is masked: 4 characters. Shorter text (a 2-digit
+ * code, a single letter) would also hide unrelated words in every later
+ * report, which makes failures unreadable; it is ignored instead. Auto-wait
+ * still masks short typed text in its own errors (auto-wait.md §2.3).
+ *
+ * @example
+ * ```ts
+ * import { MIN_SECRET_LENGTH } from '@prismtest/core';
+ *
+ * MIN_SECRET_LENGTH; // 4
+ * ```
+ */
+export const MIN_SECRET_LENGTH = 4;
+
+/**
+ * A set of secrets and the masking that uses them. The process has one
+ * global registry ({@link registerSecret}); the runner's host keeps one per
+ * run. Internal: not exported from the package.
+ */
+export class SecretRegistry {
+  private readonly secrets = new Set<string>();
+  private ordered: string[] = [];
+  private readonly listeners = new Set<(secret: string) => void>();
+
+  /** Adds `text`; returns `false` when it is too short or already known. */
+  add(text: string): boolean {
+    if (typeof text !== 'string' || text === '' || this.secrets.has(text)) return false;
+    if (text.length < MIN_SECRET_LENGTH) {
+      if (process.env['PRISM_DEBUG']) {
+        process.stderr.write(
+          `prism: a secret of ${text.length} character(s) is not masked in reports; secrets shorter than ${MIN_SECRET_LENGTH} characters would hide unrelated text.\n`,
+        );
+      }
+      return false;
+    }
+    this.secrets.add(text);
+    // Longer first, so a secret that contains another is hidden whole.
+    this.ordered = [...this.secrets].sort((a, b) => b.length - a.length);
+    for (const listener of this.listeners) listener(text);
+    return true;
+  }
+
+  /** Calls `listener` for every secret added from now on. */
+  onAdd(listener: (secret: string) => void): void {
+    this.listeners.add(listener);
+  }
+
+  /** Masks every secret in the strings of `value` (see {@link maskSecrets}). */
+  mask<T>(value: T): T {
+    if (this.ordered.length === 0) return value;
+    return walk(value, this.ordered, new WeakSet()) as T;
+  }
+
+  clear(): void {
+    this.secrets.clear();
+    this.ordered = [];
+  }
+}
+
+const global = new SecretRegistry();
+
+/** The process-wide registry behind {@link registerSecret}. Internal. */
+export function globalSecrets(): SecretRegistry {
+  return global;
+}
 
 /**
  * Registers `text` as a secret for this process: from now on
- * {@link maskSecrets} replaces it with `***`. The runner masks everything a
- * worker sends to reporters (titles, errors, captured output), and `act()`
- * registers the text of every `type` action with `secret: true` or into a
- * password field, so passwords typed in a test never appear in a report.
+ * {@link maskSecrets} replaces it with `***`. The runner masks the free text
+ * a worker reports (error messages, stacks and details, captured output),
+ * and `act()` registers the text of every `type` action with `secret: true`
+ * or into a password field, so passwords typed in a test never appear in a
+ * report.
  *
- * Empty strings are ignored. Secrets stay registered until the process ends.
+ * Text shorter than {@link MIN_SECRET_LENGTH} (4) characters is ignored
+ * (set `PRISM_DEBUG=1` to see a note when that happens). Masking applies to
+ * what is reported after the call: output a test printed before the secret
+ * was registered is not masked. Register secrets you know in advance with
+ * the runner's `secrets` option instead.
  *
  * @param text - The secret, for example a token read from the environment.
  *
@@ -22,7 +92,7 @@ const secrets = new Set<string>();
  * ```
  */
 export function registerSecret(text: string): void {
-  if (typeof text === 'string' && text !== '') secrets.add(text);
+  global.add(text);
 }
 
 /**
@@ -45,9 +115,7 @@ export function registerSecret(text: string): void {
  * ```
  */
 export function maskSecrets<T>(value: T): T {
-  if (secrets.size === 0) return value;
-  const ordered = [...secrets].sort((a, b) => b.length - a.length);
-  return walk(value, ordered, new WeakSet()) as T;
+  return global.mask(value);
 }
 
 function maskString(text: string, ordered: readonly string[]): string {
@@ -78,7 +146,7 @@ function walk(value: unknown, ordered: readonly string[], seen: WeakSet<object>)
   return changed ? out : value;
 }
 
-/** Test helper: forgets every registered secret. Not exported from the package. */
+/** Test helper: forgets every secret in the global registry. Not exported from the package. */
 export function clearSecretsForTest(): void {
-  secrets.clear();
+  global.clear();
 }

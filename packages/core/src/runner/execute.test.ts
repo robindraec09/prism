@@ -3,36 +3,73 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { getAutoWaitDefaults } from '../wait/config.js';
-import { collectFile, test } from './collect.js';
+import { collectFile, test, type TestNode } from './collect.js';
 import { runFile } from './execute.js';
 import { FixturePool } from './fixtures.js';
-import type { AttemptReport, WorkerMessage } from './messages.js';
+import type { AttemptReport, JobEntry, WorkerMessage } from './messages.js';
 import type { TestInfo } from './types.js';
 
 // This file, so call sites (line numbers) are found as in a real test file.
 const FILE = fileURLToPath(import.meta.url);
 
-/** Collects `define` as a test file and runs it in this process, like one worker would. */
+/**
+ * Collects `define` as a test file and runs it in this process, like one worker would.
+ * When the worker asks to be replaced (`retire`), the not-final tests run again with
+ * their next attempt in a fresh "worker" (new worker pool, file collected again), as
+ * the host does (runner.md §4).
+ */
 async function runInline(
   define: () => void,
   options: { timeoutMs?: number; retries?: number; workerPool?: FixturePool } = {},
 ) {
-  const { root, tests } = await collectFile(FILE, define);
   const messages: WorkerMessage[] = [];
-  const workerPool = options.workerPool ?? new FixturePool('worker', { workerIndex: 0 });
-  await runFile(
-    FILE,
-    root,
-    tests,
-    {
-      workerInfo: { workerIndex: 0 },
-      workerPool,
-      timeoutMs: options.timeoutMs ?? 5_000,
-      retries: options.retries ?? 0,
-      emit: (m) => messages.push(m),
-    },
-    {},
-  );
+  let workerPool = options.workerPool ?? new FixturePool('worker', { workerIndex: 0 });
+  let run: 'all' | JobEntry[] = 'all';
+  let workers = 1;
+  let tests: TestNode[];
+  const finalAfter = new Map<number, number>();
+  for (;;) {
+    const collected = await collectFile(FILE, define);
+    tests = collected.tests;
+    const { retire } = await runFile(
+      FILE,
+      collected.root,
+      tests,
+      {
+        workerInfo: { workerIndex: workers - 1 },
+        workerPool,
+        timeoutMs: options.timeoutMs ?? 5_000,
+        retries: options.retries ?? 0,
+        emit: (m) => {
+          messages.push(m);
+          if (m.type === 'fileCollected') {
+            for (const t of m.tests) finalAfter.set(t.index, t.retries + 1);
+          }
+        },
+      },
+      {},
+      run,
+    );
+    if (!retire) break;
+    await workerPool.teardown();
+    workerPool = new FixturePool('worker', { workerIndex: workers });
+    workers++;
+    const remaining: JobEntry[] = [];
+    for (const t of tests) {
+      const done = messages.flatMap((m) =>
+        m.type === 'testEnd' && m.index === t.index ? [m.result] : [],
+      );
+      const last = done[done.length - 1];
+      const final =
+        last !== undefined &&
+        (last.status === 'passed' ||
+          last.status === 'skipped' ||
+          done.length >= (finalAfter.get(t.index) ?? 1));
+      if (!final) remaining.push({ index: t.index, attempt: done.length });
+    }
+    if (remaining.length === 0) break;
+    run = remaining;
+  }
   const titles = new Map(tests.map((t) => [t.index, t.title]));
   const attempts = (title: string): AttemptReport[] =>
     messages.flatMap((m) =>
@@ -41,7 +78,7 @@ async function runInline(
   const statuses = (title: string) => attempts(title).map((a) => a.status);
   const errors = messages.flatMap((m) => (m.type === 'error' ? [m.error] : []));
   const collected = messages.find((m) => m.type === 'fileCollected');
-  return { messages, attempts, statuses, errors, collected, workerPool };
+  return { messages, attempts, statuses, errors, collected, workerPool, workers };
 }
 
 describe('collection', () => {
@@ -157,7 +194,7 @@ describe('hooks', () => {
     ]);
   });
 
-  it('fails every test of a describe whose beforeAll failed, still runs afterAll, no retries', async () => {
+  it('fails every test of a describe whose beforeAll failed, still runs afterAll, and retries them in a fresh worker', async () => {
     const log: string[] = [];
     const { statuses, attempts } = await runInline(
       () => {
@@ -171,15 +208,16 @@ describe('hooks', () => {
         });
         test('outside', () => void log.push('outside'));
       },
-      { retries: 3 },
+      { retries: 1 },
     );
-    expect(statuses('a')).toEqual(['failed']);
-    expect(statuses('b')).toEqual(['failed']);
+    expect(statuses('a')).toEqual(['failed', 'failed']);
+    expect(statuses('b')).toEqual(['failed', 'failed']);
     expect(attempts('a')[0]?.errors[0]?.message).toBe(
       'A beforeAll hook of describe "db" failed, so this test did not run: cannot connect',
     );
     expect(statuses('outside')).toEqual(['passed']);
-    expect(log).toEqual(['afterAll', 'outside']);
+    // First worker: stops after the describe (retries left). Second: retries, then the rest.
+    expect(log).toEqual(['afterAll', 'afterAll', 'outside']);
   });
 
   it('reports a failing afterAll hook as a run error', async () => {
@@ -216,7 +254,7 @@ describe('hooks', () => {
         test('a', () => undefined);
       });
     });
-    expect(statuses('a')).toEqual(['failed']);
+    expect(statuses('a')).toEqual(['timedOut']);
     expect(attempts('a')[0]?.errors[0]).toMatchObject({ code: 'timeout' });
     expect(attempts('a')[0]?.errors[0]?.message).toContain('The beforeAll hook');
   });
@@ -257,9 +295,9 @@ describe('skip and only', () => {
 });
 
 describe('retries', () => {
-  it('retries a failing test and reports a pass after failures as flaky attempts', async () => {
+  it('retries a failing test in a fresh worker and reports a pass after failures as flaky attempts', async () => {
     let calls = 0;
-    const { statuses, attempts } = await runInline(
+    const { statuses, attempts, workers } = await runInline(
       () => {
         test('flaky', (_, info) => {
           calls++;
@@ -271,6 +309,7 @@ describe('retries', () => {
     expect(calls).toBe(3);
     expect(statuses('flaky')).toEqual(['failed', 'failed', 'passed']);
     expect(attempts('flaky').map((a) => a.attempt)).toEqual([0, 1, 2]);
+    expect(workers).toBe(3);
   });
 
   it('stops after retries + 1 attempts, and test details override the config', async () => {
@@ -295,7 +334,7 @@ describe('retries', () => {
     expect(statuses('one retry')).toEqual(['failed', 'failed']);
   });
 
-  it('reruns beforeEach and gives fresh test fixtures on each attempt, but not beforeAll', async () => {
+  it('reruns beforeAll, beforeEach and fixtures for a retry, which runs in a fresh worker', async () => {
     const log: string[] = [];
     let made = 0;
     const it2 = test.extend<{ item: number }>({
@@ -315,7 +354,66 @@ describe('retries', () => {
       },
       { retries: 1 },
     );
-    expect(log).toEqual(['beforeAll', 'beforeEach', 'item 1', 'beforeEach', 'item 2']);
+    expect(log).toEqual(['beforeAll', 'beforeEach', 'item 1', 'beforeAll', 'beforeEach', 'item 2']);
+  });
+
+  it('stops the file after a failure with retries left, and resumes the rest after the retry', async () => {
+    const order: string[] = [];
+    const { statuses, workers } = await runInline(
+      () => {
+        test('first', (_, info) => {
+          order.push(`first ${info.retry} w${info.workerIndex}`);
+          if (info.retry === 0) throw new Error('once');
+        });
+        test('second', (_, info) => void order.push(`second w${info.workerIndex}`));
+      },
+      { retries: 1 },
+    );
+    expect(order).toEqual(['first 0 w0', 'first 1 w1', 'second w1']);
+    expect(statuses('second')).toEqual(['passed']);
+    expect(workers).toBe(2);
+  });
+
+  it('replaces the worker after a timeout even without retries, and continues with the next test', async () => {
+    const order: string[] = [];
+    const { statuses, workers } = await runInline(() => {
+      test('hangs', { timeoutMs: 20 }, () => new Promise<void>(() => undefined));
+      test('next', (_, info) => void order.push(`next w${info.workerIndex}`));
+    });
+    expect(statuses('hangs')).toEqual(['timedOut']);
+    expect(order).toEqual(['next w1']);
+    expect(workers).toBe(2);
+  });
+
+  it('runs only the selected tests, as the attempt it is told', async () => {
+    const { root, tests } = await collectFile(FILE, () => {
+      test('a', () => undefined);
+      test('b', () => undefined);
+      test.skip('c', () => undefined);
+    });
+    const messages: WorkerMessage[] = [];
+    await runFile(
+      FILE,
+      root,
+      tests,
+      {
+        workerInfo: { workerIndex: 0 },
+        workerPool: new FixturePool('worker', { workerIndex: 0 }),
+        timeoutMs: 1_000,
+        retries: 2,
+        emit: (m) => messages.push(m),
+      },
+      {},
+      [
+        { index: 1, attempt: 2 },
+        { index: 2, attempt: 0 },
+      ],
+    );
+    expect(
+      messages.flatMap((m) =>
+        m.type === 'testEnd' ? [`${m.index}@${m.result.attempt} ${m.result.status}`] : [],
+      ),
+    ).toEqual(['1@2 passed', '2@0 skipped']);
   });
 
   it('rejects invalid retries and timeouts in details with a clear message', async () => {
@@ -367,6 +465,78 @@ describe('timeouts', () => {
     );
     expect(attempts('never starts')[0]?.errors[0]?.message).toMatch(
       /while running a beforeEach hook( \(line \d+\))?\./,
+    );
+  });
+
+  it('gives fixture teardown its own time limit, after afterEach', async () => {
+    const log: string[] = [];
+    const it2 = test.extend<{ stuck: number }>({
+      stuck: async (_, use) => {
+        await use(1);
+        await new Promise<void>(() => undefined);
+      },
+    });
+    const { statuses, attempts } = await runInline(() => {
+      it2.afterEach(async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        log.push('afterEach');
+      });
+      it2('t', { timeoutMs: 25 }, ({ stuck }) => void stuck);
+    });
+    // afterEach (15 ms) and teardown each get 25 ms: afterEach finishes, teardown does not.
+    expect(log).toEqual(['afterEach']);
+    expect(statuses('t')).toEqual(['timedOut']);
+    expect(attempts('t')[0]?.errors[0]?.message).toContain(
+      'Fixture teardown of test "t" did not finish within 25ms',
+    );
+  });
+
+  it('releases a fixture whose setup outlived its test, so its teardown still runs', async () => {
+    const log: string[] = [];
+    let finishSetup!: () => void;
+    const slowSetup = new Promise<void>((r) => (finishSetup = r));
+    const it2 = test.extend<{ slow: string }>({
+      slow: async (_, use) => {
+        await slowSetup;
+        log.push('setup done');
+        await use('late');
+        log.push('teardown');
+      },
+    });
+    const { statuses } = await runInline(() => {
+      it2('t', { timeoutMs: 20 }, ({ slow }) => void slow);
+    });
+    expect(statuses('t')).toEqual(['timedOut']);
+    finishSetup();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(log).toEqual(['setup done', 'teardown']);
+  });
+
+  it('times worker fixture setup on its own, not against the first test', async () => {
+    const it2 = test.extend<object, { slowServer: string; stuckServer: string }>({
+      slowServer: [
+        async (_, use) => {
+          await new Promise((r) => setTimeout(r, 40));
+          await use('up');
+        },
+        { scope: 'worker', timeoutMs: 1_000 },
+      ],
+      stuckServer: [
+        async () => new Promise<void>(() => undefined),
+        { scope: 'worker', timeoutMs: 20 },
+      ],
+    });
+    const { statuses, attempts } = await runInline(
+      () => {
+        it2('slow start', ({ slowServer }) => void slowServer);
+        it2('never starts', ({ stuckServer }) => void stuckServer);
+      },
+      { timeoutMs: 30 },
+    );
+    expect(statuses('slow start')).toEqual(['passed']);
+    expect(statuses('never starts')).toEqual(['timedOut']);
+    expect(attempts('never starts')[0]?.errors[0]?.message).toContain(
+      'Worker fixture "stuckServer" did not finish setting up within 20ms',
     );
   });
 
@@ -446,6 +616,61 @@ describe('fixtures', () => {
     expect(log).not.toContain('stop server');
     expect(await workerPool.teardown()).toEqual([]);
     expect(log[log.length - 1]).toBe('stop server');
+  });
+
+  it('keeps separate worker fixture instances for different values of what they use', async () => {
+    const launches: string[] = [];
+    const browserFixture = async (
+      { browserName }: { browserName: string },
+      use: (v: string) => Promise<void>,
+    ) => {
+      launches.push(browserName);
+      await use(`${browserName} browser`);
+    };
+    const shared = {
+      browser: [browserFixture, { scope: 'worker' }] as const,
+    };
+    const chromium = test.extend<object, { browserName: string; browser: string }>({
+      browserName: ['chromium', { scope: 'worker' }],
+      ...shared,
+    } as never);
+    const firefox = test.extend<object, { browserName: string; browser: string }>({
+      browserName: ['firefox', { scope: 'worker' }],
+      ...shared,
+    } as never);
+    const seen: string[] = [];
+    await runInline(() => {
+      chromium('c1', ({ browser }) => void seen.push(browser));
+      firefox('f1', ({ browser }) => void seen.push(browser));
+      chromium('c2', ({ browser }) => void seen.push(browser));
+    });
+    expect(seen).toEqual(['chromium browser', 'firefox browser', 'chromium browser']);
+    expect(launches).toEqual(['chromium', 'firefox']);
+  });
+
+  it('gives a rest element every test fixture but no worker fixture', async () => {
+    const log: string[] = [];
+    const it2 = test.extend<{ a: number }, { w: number }>({
+      a: async (_, use) => {
+        log.push('a');
+        await use(1);
+      },
+      w: [
+        async (_, use) => {
+          log.push('w');
+          await use(2);
+        },
+        { scope: 'worker' },
+      ],
+    });
+    let keys: string[] = [];
+    await runInline(() => {
+      it2('rest', ({ ...all }) => {
+        keys = Object.keys(all);
+      });
+    });
+    expect(log).toEqual(['a']);
+    expect(keys).toEqual(['a']);
   });
 
   it('runs auto fixtures without being asked, and supports constant values', async () => {
