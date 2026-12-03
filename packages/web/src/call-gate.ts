@@ -1,6 +1,7 @@
 import { PrismError, isPrismError, type CallOptions } from '@prismtest/core';
 
 import { CdpError } from './cdp/connection.js';
+import { maskError } from './mask.js';
 
 /**
  * Converts anything a driver call threw into a `PrismError`: `PrismError`s pass through, a
@@ -77,7 +78,7 @@ export class CallGate {
    * @param fn - The work; receives the call's abort signal.
    * @returns What `fn` returns.
    * @throws `PrismError` `timeout`, `cancelled`, `session-not-found`, or `fn`'s error converted
-   * with {@link toPrismError}.
+   * with {@link toPrismError}; URLs in the message and in `details` are masked (`maskError`).
    */
   run<T>(
     cmd: string,
@@ -130,7 +131,9 @@ export class CallGate {
       return await Promise.race([fn(controller.signal), aborted]);
     })()
       .catch((err: unknown) => {
-        throw toPrismError(controller.signal.aborted ? controller.signal.reason : err, cmd);
+        throw maskError(
+          toPrismError(controller.signal.aborted ? controller.signal.reason : err, cmd),
+        );
       })
       .finally(() => {
         clearTimeout(timer);
