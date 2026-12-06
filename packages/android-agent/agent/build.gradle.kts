@@ -34,9 +34,10 @@ android {
         // narrowest scope (tools:ignore / @SuppressLint) with a comment saying why.
         warningsAsErrors = true
         abortOnError = true
-        // OldTargetApi only, and no baseline file: targetSdk stays at 35 until the device
-        // procedure (P0-21) has run; a targetSdk bump is its own task with device verification
-        // (docs/ROADMAP.md, P0-19b). Remove this line in that task.
+        // OldTargetApi only, and no baseline file: targetSdk stays at 35 until P0-19c (targetSdk
+        // bump plus AGP upgrade, with device verification after P0-21). Remove this line in
+        // P0-19c. Module-wide rather than a //noinspection comment on the targetSdk line: comment
+        // suppression in a .kts build file is not proven for this check, and CI is the only run.
         disable += "OldTargetApi"
     }
 
