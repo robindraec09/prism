@@ -153,7 +153,12 @@ Chrome keeps the layout objects of content it rendered once and skips now (a `<d
 and closed again, an element switched to `content-visibility: hidden`), and `DOMSnapshot`
 reports their old boxes and text. Since P0-06c `tree()` gives content that a closed `<details>`
 or `content-visibility: hidden` (also `hidden="until-found"`) skips no box and no text, whatever
-was rendered before, as `find` does; before, `tree()` called such content visible.
+was rendered before, as `find` does; before, `tree()` called such content visible. The `open`
+attribute alone does not decide: CSS can keep a closed `<details>` showing its content
+(`::details-content { content-visibility: visible }`, a closing transition with
+`allow-discrete`), so `tree()` asks the page about the first laid-out child of each closed
+`<details>`, and `find` asks its children. A closed `<details>` whose content is text only is
+treated as skipped.
 
 **`content-visibility: auto` stays approximate on both paths (no sound fix found).** Whether
 Chrome skips an `auto` element's content right now is not visible to page script without
@@ -164,7 +169,8 @@ now far away. So:
   it is more than half a viewport away from the visible area, Chrome's rule for content never
   rendered;
 - content of an `auto` element that was rendered once and is now far away is skipped for `find`
-  (`checkVisibility`) but keeps its old box and text in `tree()`.
+  (`checkVisibility`) but keeps its old box, text and `scrollable` in `tree()`, as before
+  P0-06c (`scrollable` is measured for it, as the DOM rects did).
 
 Options checked that do not work: the `contentvisibilityautostatechange` event (fires after the
 state changed, and a forced layout such as `DOMSnapshot`'s changes the state first), paint
@@ -194,7 +200,7 @@ Median latency, headless Chrome 153 on a 2-core Linux container (`pnpm --filter
 
 Follow-ups for `find`:
 
-- An incremental closed-root check (P0-06c, not built yet), so that `testId` on large pages no
+- An incremental closed-root check (deferred from P0-06c to P0-06d), so that `testId` on large pages no
   longer pays the whole-DOM `describeNode` (about 80 ms on 8,000 nodes). See "Incremental
   closed-root check: design" for what makes it sound.
 - The walk calls `MutationObserver.observe` once per open shadow root it meets, on every
@@ -213,25 +219,40 @@ Measured on the 8,006-node bench page (headless Chrome 153, 2-core Linux contain
 | Mapping (`buildSnapshot`) | 35–60 ms | Not worth a rewrite |
 
 Both captures run one after the other on the page's main thread, so dropping the DOM rects
-saves their whole cost. `tree()` now captures without them and reads `scrollWidth`,
+saves most of their cost. `tree()` now captures without them and reads `scrollWidth`,
 `clientWidth`, `scrollHeight` and `clientHeight` only for elements with a scrolling
-`overflow`, through `DOM.resolveNode` and one `Runtime.callFunctionOn`, which run while Chrome
-builds the accessibility tree. An integration test checks on several pages (scroll containers
-in open and closed shadow roots, a `textarea`, a list box, the recorded fixture page, the
-8,000-node page; cut at 5,000 nodes and not) that the snapshot is exactly the one the capture
-with DOM rects gave.
+`overflow`: one `DOM.resolveNode` each, then one `Runtime.callFunctionOn`, queued behind the
+accessibility tree. That costs about 75 µs per scroll container (2,000 cost about 150 ms,
+more than the rects), so after a capture that found more than 200, the next capture asks for
+DOM rects again, and goes back to none below 100. The first `tree()` on such a page pays for
+the reads; later ones cost what they did before P0-06c.
 
-Median of 30 (`pnpm --filter @prismtest/web bench`). The `find` and `tap` rows do not change
-by design and show the noise of the machine:
+The read runs in an isolated world (`Page.createIsolatedWorld`), so page script that redefines
+`scrollHeight`, `checkVisibility` or `Array.prototype.map` changes nothing, and each call uses
+an object group of its own. An integration test checks on several pages (scroll containers in
+open and closed shadow roots, a `textarea`, a list box, the recorded fixture page, the
+8,000-node page cut at 5,000 nodes and not, 300 scroll containers, a hostile page, scroll
+containers in `content-visibility: auto` content rendered once and scrolled away) that the
+snapshot is exactly the one built from a capture with DOM rects.
 
-| Call | 406 nodes, before | after | 8,006 nodes, before | after |
-| --- | --- | --- | --- | --- |
-| `tree()` | 46.0 ms | 32.9 ms | 1579 ms | 1301 ms |
-| `find(css)` | 8.2 ms | 6.1 ms | 43.5 ms | 41.0 ms |
-| `find(testId)` | 11.8 ms | 12.2 ms | 106.5 ms | 90.0 ms |
-| `tap(testId locator)` | 17.4 ms | 16.7 ms | 136.0 ms | 111.9 ms |
-| `find(testId)` + `tap(node)` | 17.4 ms | 16.8 ms | 119.4 ms | 108.1 ms |
-| `find(css)` + `tap(node)` | 16.6 ms | 16.6 ms | 31.0 ms | 31.5 ms |
+Median of 30 (`pnpm --filter @prismtest/web bench`, `main` and this branch run back to back;
+the container was about 1.3 times slower than for the P0-06b table). `scrollers` is the
+8,006-node page with every row a scroll container. The `find` and `tap` rows do not change by
+design and show the noise of the machine:
+
+| Call | 406 nodes, before | after | 8,006 nodes, before | after | `scrollers`, before | after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `tree()` | 62.2 ms | 54.5 ms | 1915 ms | 1716 ms | 1880 ms | 2033 ms |
+| `find(css)` | 5.2 ms | 8.5 ms | 58.0 ms | 70.9 ms | 75.7 ms | 66.4 ms |
+| `find(testId)` | 15.3 ms | 15.2 ms | 149.4 ms | 159.9 ms | 171.4 ms | 164.6 ms |
+| `tap(testId locator)` | 33.3 ms | 33.3 ms | 159.3 ms | 197.3 ms | 174.1 ms | 197.1 ms |
+| `find(testId)` + `tap(node)` | 33.3 ms | 33.2 ms | 168.8 ms | 185.7 ms | 201.3 ms | 191.1 ms |
+| `find(css)` + `tap(node)` | 17.1 ms | 16.6 ms | 33.4 ms | 33.8 ms | 49.4 ms | 47.3 ms |
+
+Back-to-back runs on this machine vary by about 10 %. Alternating `tree()` calls of both
+versions in one process (20 each, order swapped every call) gave: 8,006 nodes 1999 ms before,
+1826 ms after; `scrollers` 1979 ms before, 2001 ms after (DOM rects from the second call on;
+the first call took 2324 ms).
 
 The rest of `tree()` on large pages is Chrome's accessibility tree. Role and text locators
 resolve on `tree()` (core's matcher, protocol §3.2), so they cost about as much.
@@ -270,14 +291,34 @@ Gaps against core's matcher (all shown by the script's `gaps` page):
 
 Proposal for core-engineer and the maintainer (nothing changed):
 
-1. Protocol §3.2: allow a web backend a role **fast path** under the same rule as the agents'
-   fast paths. Wording: "A web backend MAY resolve a `role` leaf (with or without `name`)
-   through `Accessibility.queryAXTree` on the scope's subtree, querying every Chromium role that
-   maps to the requested protocol role, and then MUST apply name matching, `filter`, the
-   innermost rule and `nth` with the canonical matcher on a partial snapshot of the candidates
-   and their ancestors. It MUST answer `unsupported` when the locator could match a node
-   without a usable accessibility node (a role with an implicit or parent-derived mapping) or
-   holds a `text` leaf."
+**The decision for the maintainer: hidden nodes.** Every role has an implicit mapping, so any
+role locator can match a node `queryAXTree` never returns (`display: none`, `aria-hidden`,
+`visibility: hidden`), and those count for `total`, `nth` and `searched`. A rule like "answer
+`unsupported` when the locator could match such a node" would therefore always apply. There
+are two real options:
+
+- **A. Change core:** role locators match only nodes with a usable accessibility node (what
+  assistive technology sees), on every platform. Then the browser's answer is complete. This
+  changes `by.role` results today (a `display: none` button no longer matches without
+  `filter.visible`), so it is a protocol change (§3.3) with conformance fixtures, not a driver
+  detail.
+- **B. Keep core's rule, and the driver proves there is no hidden match:** after
+  `queryAXTree`, a DOM walk in the page counts the elements whose implicit or explicit role
+  maps to the requested role and that have no usable accessibility node; only when that
+  count is zero is the browser's answer complete. The walk costs about 4 ms per 8,000
+  elements (the `find` walk), cannot see closed shadow roots (which then need the full
+  `tree()`), and parent-derived roles (`listitem`, `tab`) need the walk to know the parent's
+  role, so they stay on `tree()`.
+
+Either way, also needed:
+
+1. Protocol §3.2 wording: "A web backend MAY resolve a `role` leaf (with or without `name`)
+   through `Accessibility.queryAXTree` on the scope's subtree, querying every Chromium role
+   that maps to the requested protocol role. It MUST drop results inside frames the context
+   does not include (`queryAXTree` descends into same-process iframes), MUST then apply name
+   matching, `filter`, the innermost rule and `nth` with the canonical matcher on a partial
+   snapshot of the candidates and their ancestors, and MUST answer `unsupported` for a locator
+   that holds a `text` leaf, a parent-derived role, or (option B) when hidden candidates exist."
 2. Core: export the canonical matcher so a driver can run it on a partial snapshot (matches,
    ancestors, subtree text) with the same results as `findInSnapshot`, plus a conformance
    fixture that runs both on the same page.
@@ -288,7 +329,8 @@ Proposal for core-engineer and the maintainer (nothing changed):
 
 ## Incremental closed-root check: design
 
-Not built in P0-06c: every `testId` find still reads the whole DOM with `DOM.describeNode`.
+Deferred from P0-06c to P0-06d: every `testId` find still reads the whole DOM with
+`DOM.describeNode`.
 What a sound version needs, found while prototyping in Chrome 153:
 
 - `Page.addScriptToEvaluateOnNewDocument` (with `runImmediately`) runs in every frame of the

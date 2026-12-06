@@ -651,6 +651,11 @@ export interface BuildSnapshotInput {
    * missing here is not scrollable. Ignored when the capture has `scrollRects`.
    */
   readonly scrollSizes?: ReadonlyMap<number, readonly number[]>;
+  /**
+   * Backend node IDs of closed `<details>` whose content is shown anyway, from
+   * {@link closedDetailsProbes}. Without it, a closed `<details>` skips all but its summary.
+   */
+  readonly detailsShown?: ReadonlySet<number>;
 }
 
 /**
@@ -763,6 +768,70 @@ export function scrollCandidates(dom: CdpCaptureSnapshot): number[] {
 }
 
 /**
+ * Closed `<details>` (no `open` attribute) whose content may be shown anyway, with the child to
+ * ask: the first child element after the summary that has a layout object. CSS can style
+ * `::details-content` visible, and a closing transition with `allow-discrete` keeps it visible
+ * for a while; the attribute alone cannot tell. Details with no such child (text only, or never
+ * laid out) are not listed: their content counts as skipped.
+ *
+ * @param dom - A `DOMSnapshot.captureSnapshot` capture.
+ * @returns Backend node IDs of each such `<details>` and of the child to ask.
+ *
+ * @example
+ * ```ts
+ * import { closedDetailsProbes, type CdpCaptureSnapshot } from './tree.js'; // internal module
+ *
+ * declare const dom: CdpCaptureSnapshot;
+ * closedDetailsProbes(dom); // [{ details: 12, child: 15 }]
+ * ```
+ */
+export function closedDetailsProbes(
+  dom: CdpCaptureSnapshot,
+): { readonly details: number; readonly child: number }[] {
+  const doc = dom.documents[0];
+  if (doc === undefined) return [];
+  const nodes = doc.nodes;
+  const str = (index: number | undefined): string =>
+    index === undefined || index < 0 ? '' : (dom.strings[index] ?? '');
+  const laidOut = new Set(doc.layout.nodeIndex);
+  const pseudo = new Set(nodes.pseudoType?.index ?? []);
+  const userAgent = new Set<number>();
+  const shadowKind = nodes.shadowRootType;
+  shadowKind?.index.forEach((nodeIndex, k) => {
+    if (str(shadowKind.value[k]) === 'user-agent') userAgent.add(nodeIndex);
+  });
+  const parentIndex = nodes.parentIndex ?? [];
+  const tagOf = (i: number): string => str(nodes.nodeName?.[i]).toLowerCase();
+  const isOpen = (i: number): boolean => {
+    const flat = nodes.attributes?.[i] ?? [];
+    for (let k = 0; k < flat.length; k += 2) if (str(flat[k]).toLowerCase() === 'open') return true;
+    return false;
+  };
+  const kids = new Map<number, number[]>();
+  for (let i = 0; i < parentIndex.length; i++) {
+    const parent = parentIndex[i] ?? -1;
+    if (parent < 0 || nodes.nodeType?.[i] !== NODE_ELEMENT) continue;
+    if (userAgent.has(i) || pseudo.has(i) || SKIPPED_TAGS.has(tagOf(i))) continue;
+    if (nodes.nodeType?.[parent] !== NODE_ELEMENT || tagOf(parent) !== 'details') continue;
+    const list = kids.get(parent) ?? [];
+    list.push(i);
+    kids.set(parent, list);
+  }
+  const out: { details: number; child: number }[] = [];
+  for (const [details, list] of kids) {
+    if (isOpen(details)) continue;
+    const summary = list.find((c) => tagOf(c) === 'summary');
+    const child = list.find((c) => c !== summary && laidOut.has(c));
+    const detailsId = nodes.backendNodeId?.[details];
+    const childId = child === undefined ? undefined : nodes.backendNodeId?.[child];
+    if (detailsId !== undefined && childId !== undefined) {
+      out.push({ details: detailsId, child: childId });
+    }
+  }
+  return out;
+}
+
+/**
  * Builds the normalised UI tree (protocol.md §2) of one page from a `DOMSnapshot.captureSnapshot`
  * capture (structure, attributes, layout, computed styles) joined with
  * `Accessibility.getFullAXTree` (roles, names, states) by backend node ID.
@@ -850,11 +919,20 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
   const isShadowChild = (i: number): boolean =>
     shadowKind(i) === 'open' || shadowKind(i) === 'closed';
 
+  const firstSummary = (i: number): number | undefined =>
+    (children[i] ?? []).find(
+      (c) =>
+        nodeType[c] === NODE_ELEMENT &&
+        !isUserAgentShadow(c) &&
+        str(nodes.nodeName?.[c]).toLowerCase() === 'summary',
+    );
+
   /**
    * Whether element `i` skips the part of its content that `child` belongs to, whatever was
    * rendered before: `content-visibility: hidden` (also what `hidden="until-found"` sets), or a
    * closed `<details>`, which puts everything but its first `<summary>` in a user-agent slot with
-   * `content-visibility: hidden`. DOMSnapshot keeps the layout objects of such content when it
+   * `content-visibility: hidden` (unless {@link BuildSnapshotInput.detailsShown} says that slot
+   * is shown anyway). DOMSnapshot keeps the layout objects of such content when it
    * was rendered earlier (a `<details>` opened, then closed), so their stale boxes and text are
    * dropped here; the page scripts of `find` treat it the same way (`skipsContent`).
    * `content-visibility: auto` is not decided here (see the README).
@@ -868,13 +946,10 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
       return false;
     }
     if (attributesOf(i).has('open')) return false;
-    const summary = (children[i] ?? []).find(
-      (c) =>
-        nodeType[c] === NODE_ELEMENT &&
-        !isUserAgentShadow(c) &&
-        str(nodes.nodeName?.[c]).toLowerCase() === 'summary',
-    );
-    return child !== summary;
+    // Closed, but its content is shown (::details-content styled visible, a closing
+    // transition): the page says so for the first laid-out child (closedDetailsProbes).
+    if (input.detailsShown?.has(nodes.backendNodeId?.[i] ?? -1) === true) return false;
+    return child !== firstSummary(i);
   };
 
   /** Whether node `i` is inside content that an ancestor skips ({@link skipsContent}). */

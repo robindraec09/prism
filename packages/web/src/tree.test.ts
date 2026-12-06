@@ -7,6 +7,7 @@ import {
   buildSnapshot,
   fingerprintOf,
   mapAxRole,
+  closedDetailsProbes,
   scrollCandidates,
   type BuildSnapshotInput,
   type CdpAxNode,
@@ -361,5 +362,206 @@ describe('scroll sizes instead of DOM rects (P0-06c)', () => {
     // Without sizes nothing scrolls, so the sizes are what decides.
     const none = build({ dom: withoutRects(), includeRaw: true }).snapshot;
     expect(all(none.root).some((n) => n.scrollable && n.role !== 'document')).toBe(false);
+  });
+});
+
+/** An element of a synthetic capture: laid out (a 100x20 box) unless `laid: false`. */
+interface Spec {
+  readonly tag: string;
+  readonly attrs?: Record<string, string>;
+  readonly text?: string;
+  readonly laid?: boolean;
+  readonly cv?: string;
+  readonly children?: readonly Spec[];
+}
+
+/**
+ * A `DOMSnapshot.captureSnapshot` capture built by hand: every element and text node is laid
+ * out unless told otherwise, as Chrome reports content it rendered once (stale layout).
+ */
+function synthetic(body: readonly Spec[]): CdpCaptureSnapshot {
+  const strings: string[] = [];
+  const at = (value: string): number => {
+    const i = strings.indexOf(value);
+    if (i >= 0) return i;
+    strings.push(value);
+    return strings.length - 1;
+  };
+  const parentIndex: number[] = [];
+  const nodeType: number[] = [];
+  const nodeName: number[] = [];
+  const nodeValue: number[] = [];
+  const backendNodeId: number[] = [];
+  const attributes: number[][] = [];
+  const layout = { nodeIndex: [] as number[], styles: [] as number[][], bounds: [] as number[][] };
+  const add = (parent: number, type: number, name: string, value = ''): number => {
+    const i = parentIndex.length;
+    parentIndex.push(parent);
+    nodeType.push(type);
+    nodeName.push(at(name));
+    nodeValue.push(type === 3 ? at(value) : -1);
+    backendNodeId.push(100 + i);
+    attributes.push([]);
+    return i;
+  };
+  const lay = (i: number, cv = 'visible') => {
+    layout.nodeIndex.push(i);
+    layout.styles.push([at('visible'), at('visible'), at('visible'), at(cv)]);
+    layout.bounds.push([0, layout.nodeIndex.length * 20, 100, 20]);
+  };
+  const element = (parent: number, spec: Spec): void => {
+    const i = add(parent, 1, spec.tag.toUpperCase());
+    attributes[i] = Object.entries(spec.attrs ?? {}).flatMap(([k, v]) => [at(k), at(v)]);
+    if (spec.laid !== false) lay(i, spec.cv);
+    if (spec.text !== undefined) {
+      const t = add(i, 3, '#text', spec.text);
+      if (spec.laid !== false) lay(t);
+    }
+    for (const child of spec.children ?? []) element(i, child);
+  };
+  const doc = add(-1, 9, '#document');
+  lay(doc);
+  const html = add(doc, 1, 'HTML');
+  lay(html);
+  const bodyIndex = add(html, 1, 'BODY');
+  lay(bodyIndex);
+  for (const spec of body) element(bodyIndex, spec);
+  return {
+    strings,
+    documents: [
+      {
+        frameId: at('F'),
+        nodes: { parentIndex, nodeType, nodeName, nodeValue, backendNodeId, attributes },
+        layout,
+      },
+    ],
+  };
+}
+
+function syntheticTree(body: readonly Spec[], extra: Partial<BuildSnapshotInput> = {}) {
+  return build({ dom: synthetic(body), ax: [], ...extra });
+}
+
+const p = (id: string, children?: Spec[]): Spec => ({
+  tag: 'p',
+  attrs: { 'data-testid': id },
+  text: id,
+  ...(children === undefined ? {} : { children }),
+});
+
+describe('content skipped by a closed <details> or content-visibility: hidden (P0-06c)', () => {
+  const state = (body: readonly Spec[], extra: Partial<BuildSnapshotInput> = {}) => {
+    const { snapshot } = syntheticTree(body, extra);
+    return Object.fromEntries(
+      all(snapshot.root)
+        .filter((n) => n.testId !== null)
+        .map((n) => [n.testId, n.visible ? n.text : 'skipped']),
+    );
+  };
+
+  it('shows only the first <summary>, wherever it is among the children', () => {
+    const body = [
+      {
+        tag: 'details',
+        children: [
+          p('before'),
+          { ...p('sum'), tag: 'summary' },
+          { ...p('second'), tag: 'summary' },
+        ],
+      },
+    ];
+    expect(state(body)).toEqual({ before: 'skipped', sum: 'sum', second: 'skipped' });
+    expect(state([{ ...body[0], attrs: { open: '' } } as Spec])).toEqual({
+      before: 'before',
+      sum: 'sum',
+      second: 'second',
+    });
+  });
+
+  it('does not count a <summary> nested in another element', () => {
+    const body = [
+      { tag: 'details', children: [{ tag: 'div', children: [{ ...p('deep'), tag: 'summary' }] }] },
+    ];
+    expect(state(body)).toEqual({ deep: 'skipped' });
+  });
+
+  it('skips a nested <details> whole when the outer one is closed', () => {
+    const inner = (open: boolean): Spec => ({
+      tag: 'details',
+      ...(open ? { attrs: { open: '' } } : {}),
+      children: [{ ...p('inner-sum'), tag: 'summary' }, p('inner-body')],
+    });
+    const outer = (open: boolean, innerOpen: boolean): Spec[] => [
+      {
+        tag: 'details',
+        ...(open ? { attrs: { open: '' } } : {}),
+        children: [{ ...p('outer-sum'), tag: 'summary' }, inner(innerOpen)],
+      },
+    ];
+    expect(state(outer(false, true))).toEqual({
+      'outer-sum': 'outer-sum',
+      'inner-sum': 'skipped',
+      'inner-body': 'skipped',
+    });
+    expect(state(outer(true, false))).toEqual({
+      'outer-sum': 'outer-sum',
+      'inner-sum': 'inner-sum',
+      'inner-body': 'skipped',
+    });
+  });
+
+  it('keeps the content of a closed <details> the page reports as shown', () => {
+    const body: Spec[] = [
+      { tag: 'details', children: [{ ...p('sum'), tag: 'summary' }, p('body')] },
+    ];
+    const dom = synthetic(body);
+    const probes = closedDetailsProbes(dom);
+    expect(probes).toHaveLength(1);
+    const shown = new Set(probes.map((probe) => probe.details));
+    expect(state(body, { detailsShown: shown })).toEqual({ sum: 'sum', body: 'body' });
+    // An open <details>, or one whose content was never laid out, needs no question.
+    expect(closedDetailsProbes(synthetic([{ ...body[0], attrs: { open: '' } } as Spec]))).toEqual(
+      [],
+    );
+    const neverLaid: Spec[] = [
+      {
+        tag: 'details',
+        children: [
+          { ...p('s'), tag: 'summary' },
+          { ...p('b'), laid: false },
+        ],
+      },
+    ];
+    expect(closedDetailsProbes(synthetic(neverLaid))).toEqual([]);
+  });
+
+  it('skips the content, own text included, of content-visibility: hidden', () => {
+    const body: Spec[] = [
+      {
+        tag: 'div',
+        cv: 'hidden',
+        attrs: { 'data-testid': 'host' },
+        text: 'own',
+        children: [p('in')],
+      },
+    ];
+    expect(state(body)).toEqual({ host: null, in: 'skipped' });
+  });
+
+  it('gives a tree({ root }) inside skipped content no box', () => {
+    const body: Spec[] = [
+      { tag: 'details', children: [{ ...p('sum'), tag: 'summary' }, p('body', [p('leaf')])] },
+    ];
+    const dom = synthetic(body);
+    const nodes = dom.documents[0]?.nodes;
+    const index = (nodes?.attributes ?? []).findIndex((a) =>
+      a.map((k) => dom.strings[k]).includes('body'),
+    );
+    const { snapshot } = syntheticTree(body, {
+      rootBackendNodeId: nodes?.backendNodeId?.[index] ?? -1,
+    });
+    expect(snapshot.root).toMatchObject({ testId: 'body', visible: false, text: null });
+    expect(snapshot.root.bounds).toEqual({ x: 0, y: 0, width: 0, height: 0 });
+    expect(snapshot.root.children[0]).toMatchObject({ testId: 'leaf', visible: false });
   });
 });

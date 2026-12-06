@@ -54,7 +54,7 @@ import {
   IDLE_SOURCE,
   INSPECT_SOURCE,
   PREPARE_TYPING_SOURCE,
-  SCROLL_SIZES_SOURCE,
+  SNAPSHOT_FACTS_SOURCE,
   VIEWPORT_SOURCE,
 } from './page-scripts.js';
 import {
@@ -75,6 +75,7 @@ import {
   implicitRole,
   isNameFromContent,
   mapAxRole,
+  closedDetailsProbes,
   scrollCandidates,
   type BuiltSnapshot,
   type CdpAxNode,
@@ -146,6 +147,15 @@ function isBelow(built: BuiltSnapshot, entry: NodeEntry, ancestorId: string): bo
   }
   return false;
 }
+
+/**
+ * Scroll containers above which reading their sizes one by one costs more than DOM rects of every
+ * node: the next capture then asks `DOMSnapshot` for DOM rects (P0-06c).
+ */
+const SCROLL_CANDIDATE_LIMIT = 200;
+
+/** Name of the isolated world snapshot facts are read in. */
+const ISOLATED_WORLD = 'prism';
 
 /** Page-side finds tried before a page that keeps changing is answered from a snapshot. */
 const PAGE_FIND_ATTEMPTS = 3;
@@ -492,6 +502,12 @@ export class ChromiumSession implements DriverSession {
   private readonly gate = new CallGate();
   private readonly shutdown: () => Promise<void>;
   private snapshotCounter = 0;
+  private objectGroupCounter = 0;
+  /** The next capture asks for DOM rects (the last one had many scroll containers). */
+  private rectsNext = false;
+  /** Execution context of the isolated world in the current document, once made. */
+  private worldContext: number | undefined;
+  private readonly frameId: string;
   private closing: Promise<void> | undefined;
 
   /** @param init - Connection, target and session details from the launcher. */
@@ -499,6 +515,8 @@ export class ChromiumSession implements DriverSession {
     this.cdp = init.cdp;
     this.sessionId = init.sessionId;
     this.context = `web:${init.targetId}`;
+    // The main frame of a page target has the target's ID.
+    this.frameId = init.targetId;
     this.instanceId = init.instanceId;
     this.info = init.info;
     this.testIdAttribute = init.testIdAttribute;
@@ -516,6 +534,13 @@ export class ChromiumSession implements DriverSession {
     });
     init.cdp.on('Target.detachedFromTarget', (params) => {
       if (params['sessionId'] === this.sessionId) this.gate.fail(crashed('tab was closed'));
+    });
+    // A new document in the main frame has no isolated world yet (snapshotFacts).
+    init.cdp.on('Page.frameNavigated', (params, sessionId) => {
+      const frame = params['frame'] as { id?: string; parentId?: string } | undefined;
+      if (sessionId === this.sessionId && frame?.parentId === undefined) {
+        this.worldContext = undefined;
+      }
     });
   }
 
@@ -1052,31 +1077,40 @@ export class ChromiumSession implements DriverSession {
   ): Promise<BuiltSnapshot> {
     const { settle, idle: given, ...buildOptions } = options;
     const idle = settle === undefined ? given : await this.settle(settle, signal);
-    // No DOM rects: they cost about as much again as the rest of the DOM capture (offset,
-    // scroll and client rects of every node), and only `scrollable` reads them. The sizes of the
-    // few elements that can scroll are read in the page while the browser builds the
-    // accessibility tree, so they add no time (P0-06c).
+    // Normally no DOM rects: they cost about as much again as the rest of the DOM capture
+    // (offset, scroll and client rects of every node), and only `scrollable` reads them. The
+    // sizes of the few elements that can scroll are read in the page instead, queued behind the
+    // accessibility tree (P0-06c). A page with many scroll containers would need one
+    // `DOM.resolveNode` each, so after a capture with more than SCROLL_CANDIDATE_LIMIT of them
+    // the next capture asks for DOM rects again.
+    const withRects = this.rectsNext;
     const capture = this.send<CdpCaptureSnapshot>(
       'DOMSnapshot.captureSnapshot',
-      { computedStyles: [...SNAPSHOT_STYLES] },
+      { computedStyles: [...SNAPSHOT_STYLES], ...(withRects ? { includeDOMRects: true } : {}) },
       signal,
     );
-    const [dom, ax, viewport, scrollSizes] = await Promise.all([
+    const [dom, ax, viewport, facts] = await Promise.all([
       capture,
       this.send<{ nodes: CdpAxNode[] }>('Accessibility.getFullAXTree', {}, signal),
       this.viewport(signal),
-      capture.then((captured) =>
-        // A capture with DOM rects (a recorded fixture) has the sizes already.
-        captured.documents[0]?.layout.scrollRects === undefined
-          ? this.scrollSizes(scrollCandidates(captured), signal)
-          : new Map<number, readonly number[]>(),
-      ),
+      capture.then(async (captured) => {
+        const hasRects = captured.documents[0]?.layout.scrollRects !== undefined;
+        const candidates = scrollCandidates(captured);
+        if (!withRects) this.rectsNext = candidates.length > SCROLL_CANDIDATE_LIMIT;
+        else if (hasRects) this.rectsNext = candidates.length > SCROLL_CANDIDATE_LIMIT / 2;
+        return this.snapshotFacts(
+          hasRects ? [] : candidates,
+          closedDetailsProbes(captured),
+          signal,
+        );
+      }),
     ]);
     const built = buildSnapshot({
       dom,
       ax: ax.nodes,
       viewport,
-      scrollSizes,
+      scrollSizes: facts.scrollSizes,
+      detailsShown: facts.detailsShown,
       snapshotId: this.nextSnapshotId(),
       capturedAt: new Date().toISOString(),
       context: this.context,
@@ -1095,62 +1129,105 @@ export class ChromiumSession implements DriverSession {
   }
 
   /**
-   * `[scrollWidth, clientWidth, scrollHeight, clientHeight]` of elements, by backend node ID, for
-   * a capture without DOM rects ({@link scrollCandidates}). Uses `DOM.resolveNode` and
-   * `Runtime.callFunctionOn`, which do not enable the DOM agent. An element that is gone, or
-   * inside skipped content, is left out (not scrollable).
+   * The execution context of the driver's isolated world in the main frame, where
+   * {@link snapshotFacts} runs, so page script that redefines built-ins (`scrollHeight`,
+   * `Array.prototype.map`) cannot change what the snapshot reports. Kept until a command says
+   * the context is gone (a navigation); `undefined` (the page's main world) when the world
+   * cannot be made.
    */
-  private async scrollSizes(
-    backendNodeIds: readonly number[],
+  private async isolatedWorld(signal: AbortSignal): Promise<number | undefined> {
+    if (this.worldContext !== undefined) return this.worldContext;
+    try {
+      const { executionContextId } = await this.send<{ executionContextId?: number }>(
+        'Page.createIsolatedWorld',
+        { frameId: this.frameId, worldName: ISOLATED_WORLD },
+        signal,
+      );
+      this.worldContext = executionContextId;
+      return executionContextId;
+    } catch (err) {
+      if (signal.aborted || isContextLost(err)) throw err;
+      return undefined;
+    }
+  }
+
+  /**
+   * What a capture without DOM rects needs from the page, read in one call in the isolated world:
+   *
+   * - `[scrollWidth, clientWidth, scrollHeight, clientHeight]` of the scroll candidates
+   *   ({@link scrollCandidates}), by backend node ID; an element that is gone, or inside content
+   *   `content-visibility: hidden` skips, is left out (not scrollable);
+   * - the closed `<details>` whose content is shown anyway (`::details-content` styled visible,
+   *   a closing transition), found by asking the first laid-out child of each
+   *   ({@link closedDetailsProbes}).
+   *
+   * Uses `DOM.resolveNode` and `Runtime.callFunctionOn`, which do not enable the DOM agent. The
+   * objects live in an object group of their own, released when the call ends.
+   */
+  private async snapshotFacts(
+    scroll: readonly number[],
+    details: readonly { readonly details: number; readonly child: number }[],
     signal: AbortSignal,
-  ): Promise<Map<number, readonly number[]>> {
-    const sizes = new Map<number, readonly number[]>();
-    if (backendNodeIds.length === 0) return sizes;
-    const group = 'prism-scroll';
+  ): Promise<{ scrollSizes: Map<number, readonly number[]>; detailsShown: Set<number> }> {
+    const scrollSizes = new Map<number, readonly number[]>();
+    const detailsShown = new Set<number>();
+    const ids = [...scroll, ...details.map((d) => d.child)];
+    if (ids.length === 0) return { scrollSizes, detailsShown };
+    const group = `prism-facts-${++this.objectGroupCounter}`;
+    const executionContextId = await this.isolatedWorld(signal);
     try {
       const resolved = await Promise.all(
-        backendNodeIds.map((backendNodeId) =>
+        ids.map((backendNodeId) =>
           this.send<{ object: { objectId?: string } }>(
             'DOM.resolveNode',
-            { backendNodeId, objectGroup: group },
+            {
+              backendNodeId,
+              objectGroup: group,
+              ...(executionContextId === undefined ? {} : { executionContextId }),
+            },
             signal,
           ).then(
             (r) => r.object.objectId,
             (err: unknown) => {
+              if (isContextLost(err)) this.worldContext = undefined;
               if (signal.aborted || isContextLost(err)) throw err;
               return undefined;
             },
           ),
         ),
       );
-      const present = backendNodeIds.flatMap((id, k) => {
+      const present = ids.flatMap((id, k) => {
         const objectId = resolved[k];
-        return objectId === undefined ? [] : [{ id, objectId }];
+        return objectId === undefined ? [] : [{ id, k, objectId }];
       });
-      if (present.length === 0) return sizes;
-      const doc = await this.send<CallResponse>(
-        'Runtime.evaluate',
-        { expression: 'document', objectGroup: group },
-        signal,
-      );
+      const first = present[0];
+      if (first === undefined) return { scrollSizes, detailsShown };
       const answer = await this.send<CallResponse>(
         'Runtime.callFunctionOn',
         {
-          objectId: doc.result.objectId,
-          functionDeclaration: SCROLL_SIZES_SOURCE,
-          arguments: present.map((p) => ({ objectId: p.objectId })),
+          objectId: first.objectId,
+          functionDeclaration: SNAPSHOT_FACTS_SOURCE,
+          arguments: [
+            { value: present.map((p) => (p.k < scroll.length ? 0 : 1)) },
+            ...present.map((p) => ({ objectId: p.objectId })),
+          ],
           returnByValue: true,
         },
         signal,
       );
       const values = answer.result.value;
       if (answer.exceptionDetails === undefined && Array.isArray(values)) {
-        present.forEach((p, k) => {
-          const value: unknown = values[k];
-          if (Array.isArray(value)) sizes.set(p.id, value as number[]);
+        present.forEach((p, n) => {
+          const value: unknown = values[n];
+          if (p.k < scroll.length) {
+            if (Array.isArray(value)) scrollSizes.set(p.id, value as number[]);
+          } else if (value === true) {
+            const probe = details[p.k - scroll.length];
+            if (probe !== undefined) detailsShown.add(probe.details);
+          }
         });
       }
-      return sizes;
+      return { scrollSizes, detailsShown };
     } finally {
       void this.cdp
         .send('Runtime.releaseObjectGroup', { objectGroup: group }, { sessionId: this.sessionId })

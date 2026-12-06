@@ -1,9 +1,11 @@
 /**
  * Real-browser checks for the faster `tree()` capture (P0-06c): `tree()` captures without DOM
  * rects and reads the scroll sizes of the few elements that can scroll, and must give exactly
- * the snapshot the previous capture (DOM rects of every node) gave. Also checks that content a
- * closed `<details>` or `content-visibility: hidden` skips has no box in `tree()`, even after it
- * was rendered once, as in `find`. Skipped without a browser, like the other integration tests.
+ * the snapshot built from a capture with DOM rects of every node (the capture `tree()` used
+ * before). Also checks that content a closed `<details>` or `content-visibility: hidden` skips
+ * has no box in `tree()`, even after it was rendered once, as in `find`, and that a closed
+ * `<details>` whose content is shown anyway keeps it. Skipped without a browser, like the other
+ * integration tests.
  */
 import { readFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -54,7 +56,44 @@ const SKIPPED = `<!doctype html><title>Skipped</title>
 <div id="cv" style="content-visibility: hidden; contain-intrinsic-size: 200px 40px" data-testid="cv-host">cv text<p data-testid="in-cv">cv body</p></div>
 <div id="uf" hidden="until-found"><p data-testid="in-uf">until found</p></div>`;
 
+/** A scroll container in a content-visibility: auto section far below the viewport. */
+const CV_AUTO = `<!doctype html><title>Auto</title><style>body { margin: 0 }</style>
+<div style="height: 3000px"></div>
+<section id="far" style="content-visibility: auto; contain-intrinsic-size: auto 200px">
+  <div data-testid="far-scroller" style="height: 40px; overflow: auto"><p>1</p><p>2</p><p>3</p></div>
+</section>`;
+
+/** More scroll containers than the driver reads one by one. */
+const MANY = `<!doctype html><title>Many</title>${Array.from(
+  { length: 300 },
+  (_, i) =>
+    `<div data-testid="s-${i}" style="height: 20px; overflow: auto"><p>${i}</p><p>more</p></div>`,
+).join('')}`;
+
+/** A page that breaks the built-ins a main-world script would use to measure. */
+const HOSTILE = `<!doctype html><title>Hostile</title>
+<div data-testid="scroller" style="height: 40px; overflow: auto"><p>1</p><p>2</p><p>3</p></div>
+<script>
+  for (const key of ['scrollWidth', 'scrollHeight', 'clientWidth', 'clientHeight']) {
+    Object.defineProperty(Element.prototype, key, { get() { return 0; } });
+  }
+  Array.prototype.map = function () { return []; };
+  Element.prototype.checkVisibility = function () { return false; };
+</script>`;
+
+/** Closed <details> whose content is shown anyway. */
+const SHOWN = `<!doctype html><title>Shown</title><style>
+  #always::details-content { content-visibility: visible; }
+  #slow::details-content { transition: content-visibility 30s allow-discrete; }
+</style>
+<details id="always"><summary>Always</summary><p data-testid="always-body">always shown</p></details>
+<details id="slow" open><summary>Slow</summary><p data-testid="slow-body">closing slowly</p></details>`;
+
 const PAGES: Record<string, string> = {
+  '/auto': CV_AUTO,
+  '/many': MANY,
+  '/hostile': HOSTILE,
+  '/shown': SHOWN,
   '/scrollers': SCROLLERS,
   '/large': LARGE,
   '/skipped': SKIPPED,
@@ -130,7 +169,7 @@ describe.skipIf(browserPath === undefined)('tree() capture (real browser)', () =
     return built.snapshot;
   }
 
-  it('gives exactly the snapshot of the capture with DOM rects', async () => {
+  it('matches the snapshot built from a capture with DOM rects of every node', async () => {
     for (const page of ['/scrollers', '/fixture', '/large']) {
       await session.navigate?.(`${url}${page}`);
       await send('Runtime.evaluate', { expression: 'scrollTo(0, 40)' });
@@ -188,5 +227,74 @@ describe.skipIf(browserPath === undefined)('tree() capture (real browser)', () =
       expression: `d.open = false; cv.style.contentVisibility = 'hidden'; uf.hidden = 'until-found';`,
     });
     await check(false);
+  }, 60_000);
+
+  /** tree() against the capture with DOM rects, on the page as it is now. */
+  async function expectSameAsRects(label: string): Promise<UiSnapshot> {
+    const now = await session.tree({ maxNodes: 100_000, include: { raw: true } });
+    const before = await previousTree(100_000, now.root.context);
+    expect({ label, snapshot: comparable(now) }).toEqual({ label, snapshot: comparable(before) });
+    return now;
+  }
+
+  it('keeps scrollable for content-visibility: auto content rendered once, as its box', async () => {
+    await session.navigate?.(`${url}/auto`);
+    await send('Runtime.evaluate', { expression: 'far.scrollIntoView()' });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const near = await expectSameAsRects('in view');
+    expect(byTestId(near.root, 'far-scroller')).toMatchObject({ visible: true, scrollable: true });
+    await send('Runtime.evaluate', { expression: 'scrollTo(0, 0)' });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Far away again: Chrome skips the section but DOMSnapshot keeps its old box, and
+    // `scrollable` agrees with that box.
+    const far = await expectSameAsRects('scrolled away');
+    expect(byTestId(far.root, 'far-scroller')).toMatchObject({ visible: true, scrollable: true });
+  }, 60_000);
+
+  it('asks for DOM rects after a capture with many scroll containers, with the same snapshot', async () => {
+    await session.navigate?.(`${url}/many`);
+    const captures: unknown[] = [];
+    const cdp = internals.cdp;
+    const original = cdp.send.bind(cdp);
+    cdp.send = ((method: string, params: Record<string, unknown>, ...rest: unknown[]) => {
+      if (method === 'DOMSnapshot.captureSnapshot') captures.push(params['includeDOMRects']);
+      return (original as (...args: unknown[]) => Promise<unknown>)(method, params, ...rest);
+    }) as typeof cdp.send;
+    try {
+      const first = await expectSameAsRects('first');
+      const second = await expectSameAsRects('second');
+      // Each expectSameAsRects also makes one reference capture (with rects).
+      expect(captures).toEqual([undefined, true, true, true]);
+      expect(byTestId(first.root, 's-299')?.scrollable).toBe(true);
+      expect(byTestId(second.root, 's-299')?.scrollable).toBe(true);
+    } finally {
+      cdp.send = original;
+    }
+  }, 60_000);
+
+  it('measures in an isolated world, so page script that breaks built-ins changes nothing', async () => {
+    await session.navigate?.(`${url}/hostile`);
+    const snapshot = await expectSameAsRects('hostile');
+    expect(byTestId(snapshot.root, 'scroller')?.scrollable).toBe(true);
+  }, 60_000);
+
+  it('keeps the content of a closed <details> that is shown anyway, as find does', async () => {
+    await session.navigate?.(`${url}/shown`);
+    const check = async (id: string) => {
+      const snapshot = await session.tree();
+      const node = byTestId(snapshot.root, id);
+      expect({ id, visible: node?.visible, text: node?.text }).toMatchObject({ id, visible: true });
+      expect(node?.text).not.toBeNull();
+      const found = await session.find?.({ kind: 'testId', value: id });
+      const { id: _a, childCount: _b, ...fromFind } = found?.matches[0]?.node ?? { id: '' };
+      const { id: _c, children: _d, ...fromTree } = node ?? { id: '', children: [] };
+      expect({ id, ...fromFind }).toEqual({ id, ...fromTree });
+    };
+    // ::details-content styled visible: closed, never opened, and shown.
+    await check('always-body');
+    // Closing with a 30 s discrete transition: closed, and still shown.
+    await session.tree();
+    await send('Runtime.evaluate', { expression: 'slow.open = false' });
+    await check('slow-body');
   }, 60_000);
 });

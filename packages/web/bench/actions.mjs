@@ -3,7 +3,9 @@
 // Run after a build: `pnpm --filter @prismtest/web build && pnpm --filter @prismtest/web bench`.
 // Uses PRISM_CHROMIUM_PATH or a system Chrome. Each row is the full driver call as core makes
 // it, including the snapshot a locator target needs. Two pages: a small one (about 400 nodes)
-// and a large one (about 8,000 nodes). `BENCH_PAGES=small` or `large` runs one of them.
+// and a large one (about 8,000 nodes), plus `scrollers`: the large page with every row a scroll
+// container (`overflow: auto`), the worst case for tree()'s per-element scroll sizes (P0-06c).
+// `BENCH_PAGES=small`, `large` or `scrollers` runs one of them (default: all three).
 // testId rows include the closed-shadow-root check every testId find makes (`DOM.describeNode`
 // of the whole DOM): about 5 ms on the small page, about 90 ms on the large one, so a testId
 // find there costs about 120 ms against about 50 ms for css (README, "How `find` stays fast").
@@ -12,7 +14,7 @@ import { createServer } from 'node:http';
 import { chromium } from '../dist/index.js';
 
 const ITERATIONS = Number(process.env.BENCH_ITERATIONS ?? 50);
-const PAGES = (process.env.BENCH_PAGES ?? 'small,large').split(',');
+const PAGES = (process.env.BENCH_PAGES ?? 'small,large,scrollers').split(',');
 
 const header = `<!doctype html><title>bench</title>
 <input data-testid="q" placeholder="Search"><button data-testid="go" onclick="this.dataset.n = (+this.dataset.n || 0) + 1">Go</button>`;
@@ -99,7 +101,17 @@ async function benchPage(session, url, lastRow) {
 }
 
 // Served over HTTP: a data: URL would be repeated in every link's accessibility node.
-const pages = { small: { html: small, lastRow: 199 }, large: { html: large, lastRow: 1999 } };
+// 2,000 rows, each its own scroll container.
+const scrollers = large.replace(
+  '<ul>',
+  '<style>li { height: 18px; overflow: auto; white-space: nowrap }</style><ul>',
+);
+
+const pages = {
+  small: { html: small, lastRow: 199 },
+  large: { html: large, lastRow: 1999 },
+  scrollers: { html: scrollers, lastRow: 1999 },
+};
 const server = createServer((req, res) => {
   const name = (req.url ?? '/').slice(1);
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -111,7 +123,7 @@ try {
   const budget = 50;
   for (const name of PAGES) {
     const page = pages[name];
-    if (page === undefined) throw new Error(`unknown page ${name}; use small or large`);
+    if (page === undefined) throw new Error(`unknown page ${name}; use small, large or scrollers`);
     const base = `http://127.0.0.1:${server.address().port}`;
     const { tapNode, tapLocator, twoStep } = await benchPage(
       session,
