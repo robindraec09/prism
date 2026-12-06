@@ -955,6 +955,72 @@ describe('ChromiumSession.navigate', () => {
     await expect(session.navigate?.('https://shop.test/missing')).resolves.toBeUndefined();
   });
 
+  it('returns only once Chrome has answered Network.disable (P0-27)', async () => {
+    // Until that answer the domain is still on: a page that fetches while it loads would
+    // report request events to the caller after navigate returned.
+    const { session, transport } = setup();
+    transport.handlers['Page.navigate'] = () => {
+      setTimeout(
+        () => transport.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'L5' }, 'S1'),
+        5,
+      );
+      return { frameId: 'F', loaderId: 'L5' };
+    };
+    transport.held.add('Network.disable');
+    let settled = false;
+    const pending = session.navigate?.('https://shop.test/').then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(transport.methods()).toContain('Network.disable');
+    expect(settled).toBe(false);
+    const disable = transport.sent.find((c) => c.method === 'Network.disable');
+    transport.held.delete('Network.disable');
+    if (disable !== undefined) await transport.answer(disable);
+    await pending;
+    expect(settled).toBe(true);
+  });
+
+  it('waits for Network.disable on a download and on a failed navigation too', async () => {
+    for (const result of [
+      { frameId: 'F', loaderId: 'L6', errorText: 'net::ERR_ABORTED', isDownload: true },
+      { frameId: 'F', loaderId: 'L7', errorText: 'net::ERR_CONNECTION_REFUSED' },
+    ]) {
+      const { session, transport } = setup({ handlers: { 'Page.navigate': () => result } });
+      transport.held.add('Network.disable');
+      let settled = false;
+      const pending = session
+        .navigate?.('https://shop.test/')
+        .catch(() => undefined)
+        .then(() => {
+          settled = true;
+        });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(settled).toBe(false);
+      const disable = transport.sent.find((c) => c.method === 'Network.disable');
+      if (disable !== undefined) await transport.answer(disable);
+      await pending;
+      expect(settled).toBe(true);
+    }
+  });
+
+  it('gives up waiting for Network.disable with the caller’s budget', async () => {
+    const { session, transport } = setup({
+      handlers: {
+        'Page.navigate': () => ({
+          frameId: 'F',
+          loaderId: 'L8',
+          errorText: 'net::ERR_ABORTED',
+          isDownload: true,
+        }),
+      },
+    });
+    transport.held.add('Network.disable');
+    await expect(
+      session.navigate?.('https://shop.test/report.csv', { timeoutMs: 20 }),
+    ).rejects.toMatchObject({ code: 'timeout' });
+  });
+
   it('stops a navigation that never answered before turning Network off', async () => {
     for (const how of ['timeout', 'cancel'] as const) {
       const { session, transport } = setup();

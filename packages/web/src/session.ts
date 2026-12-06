@@ -653,13 +653,31 @@ export class ChromiumSession implements DriverSession {
       // response comes before that answer), so pages do not stream request events otherwise.
       // The driver owns the domain: nothing else turns it on or off.
       let networkOn = false;
+      let networkDisabled: Promise<unknown> = Promise.resolve();
       const networkOff = (): void => {
         if (!networkOn) return;
         networkOn = false;
-        void this.cdp
+        networkDisabled = this.cdp
           .send('Network.disable', {}, { sessionId: this.sessionId })
           .catch(() => undefined);
       };
+      // Network.disable is sent as soon as Page.navigate answers, but the domain is only off
+      // once Chrome answers it: until then, requests the new page makes are still reported.
+      // Under load that answer can come after the page's load event, so navigate waits for it
+      // before returning; otherwise a caller sees request events after navigate (P0-27).
+      const untilNetworkOff = (): Promise<void> =>
+        new Promise<void>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          const onAbort = (): void => reject(signal.reason);
+          signal.addEventListener('abort', onAbort, { once: true });
+          void networkDisabled.then(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
       let navigating = false;
       try {
         // Schemes the browser does not load itself are refused before anything is sent:
@@ -692,8 +710,13 @@ export class ChromiumSession implements DriverSession {
           throw err;
         }
         const outcome = navigationOutcome(url, result, documentStatus);
-        if (outcome === 'stays') return; // A download or a 204/205: the page stays in place.
+        if (outcome === 'stays') {
+          // A download or a 204/205: the page stays in place.
+          await untilNetworkOff();
+          return;
+        }
         if (outcome === 'invalid-request' || outcome === 'navigation-failed') {
+          await untilNetworkOff();
           const errorText = result.errorText ?? '';
           throw new PrismError({
             code: outcome,
@@ -705,8 +728,8 @@ export class ChromiumSession implements DriverSession {
           });
         }
         const loaderId = result.loaderId;
-        if (loaderId === undefined) return; // Same-document navigation (fragment or history API).
-        if (!loaded.has(loaderId)) {
+        // Without a loader ID it was a same-document navigation (fragment or history API).
+        if (loaderId !== undefined && !loaded.has(loaderId)) {
           await new Promise<void>((resolve, reject) => {
             onLoad = () => {
               if (loaded.has(loaderId)) resolve();
@@ -714,6 +737,7 @@ export class ChromiumSession implements DriverSession {
             signal.addEventListener('abort', () => reject(signal.reason), { once: true });
           });
         }
+        await untilNetworkOff();
       } finally {
         offLoad();
         offResponse();

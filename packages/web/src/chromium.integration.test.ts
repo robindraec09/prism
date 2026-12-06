@@ -180,9 +180,17 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(
           req.url === '/xframe/inner'
-            ? // Tells the parent that it loaded and when its input gets focus.
-              `<!doctype html><input id="far-inner" style="width:200px;height:40px" onfocus="parent.postMessage('focused', '*')">
-<script>parent.postMessage('loaded', '*');</script>`
+            ? // Tells the parent that it loaded, and after a press on its input whether the input
+              // is now the focused element. Not the input's focus event: Blink fires focus events
+              // only while the page itself has focus, which nothing guarantees a headless page
+              // (the suspected macOS flake, P0-27); the focused element moves either way, and
+              // that is what the driver reads.
+              `<!doctype html><input id="far-inner" style="width:200px;height:40px">
+<script>
+  const input = document.getElementById('far-inner');
+  input.addEventListener('mousedown', () => setTimeout(() => parent.postMessage(document.activeElement === input ? 'focused' : 'pressed, not focused', '*')));
+  parent.postMessage('loaded', '*');
+</script>`
             : `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
 <script>addEventListener('message', (e) => { document.querySelector('[data-testid=frame-state]').textContent = String(e.data); });</script>
 <iframe style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" src="http://localhost:${port}/xframe/inner"></iframe>`,
@@ -201,6 +209,12 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
     // No system proxy: the DNS test must see the browser's own resolver error on every OS.
     session = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
+    // Warm-up, part of setup: the first navigation to the test server starts a renderer
+    // process for its site, and the first tree builds the accessibility tree in it. On a cold
+    // CI runner that once took more than 5 s (Windows, P0-27), which the first test then paid
+    // within its own 5 s budget, and the next test queued behind its still-running calls.
+    await session.navigate?.(url);
+    await session.tree();
   }, 60_000);
 
   afterAll(async () => {
@@ -224,11 +238,12 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   }
 
   /**
-   * Reads a value until it equals `expected` or 5 s pass, pacing with the driver's own idle
-   * wait (no fixed sleeps). Returns the last value read.
+   * Reads a value until it equals `expected` or 2 s pass, pacing with the driver's own idle
+   * wait (no fixed sleeps). Returns the last value read, so a value that never comes fails the
+   * assertion with what was seen instead of running into the test's own 5 s timeout.
    */
   async function eventually<T>(read: () => Promise<T>, expected: T): Promise<T> {
-    const deadline = Date.now() + 5_000;
+    const deadline = Date.now() + 2_000;
     let value = await read();
     while (value !== expected && Date.now() < deadline) {
       await session.waitForIdle?.({ maxWaitMs: 100, quietMs: 50 });
@@ -498,7 +513,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     expect(nothing).toMatchObject({ code: 'element-not-found', details: { focused: null } });
 
     // A cross-origin frame cannot be read from the page; the driver says so. The frame
-    // reports (by postMessage) that it loaded and that its input got focus.
+    // reports (by postMessage) that it loaded and that the press focused its input.
     await session.navigate?.(`${url}xframe`);
     expect(await eventually(() => textOf('frame-state'), 'loaded')).toBe('loaded');
     await session.tap({ point: { x: 100, y: 20 } });
