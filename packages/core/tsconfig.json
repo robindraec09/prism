@@ -2,7 +2,10 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "rootDir": "src",
-    "outDir": "dist"
+    "outDir": "dist",
+    // Workers load core's sources with Node's type stripping (runner.md §5.1), which
+    // cannot handle enums, namespaces or parameter properties: forbid them.
+    "erasableSyntaxOnly": true
   },
   "include": ["src"]
 }

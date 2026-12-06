@@ -15,6 +15,7 @@ import type {
   WorkerConfig,
   WorkerMessage,
 } from './messages.js';
+import { MaskingBuffer, appendTail } from './output.js';
 import { maskSerializedError, serializeError } from './serialize.js';
 import type {
   Reporter,
@@ -30,7 +31,19 @@ import type {
   TestOutput,
 } from './types.js';
 
-/** Default time limit of a test phase, hook or worker fixture step: 30 s. */
+/**
+ * Default time limit of each test phase, hook, worker fixture setup step and
+ * worker teardown: 30 s. `RunConfig.timeoutMs` and per-test `timeoutMs`
+ * override it; `0` means no limit.
+ *
+ * @example
+ * ```ts
+ * import { DEFAULT_TEST_TIMEOUT_MS, runTests } from '@prismtest/core';
+ *
+ * // Twice the default for a slow device farm.
+ * await runTests({ testDir: 'tests', timeoutMs: 2 * DEFAULT_TEST_TIMEOUT_MS });
+ * ```
+ */
 export const DEFAULT_TEST_TIMEOUT_MS = 30_000;
 
 /** How long the host waits for a stopped worker to exit before killing it. */
@@ -39,6 +52,12 @@ const EXIT_GRACE_MS = 5_000;
 const WATCHDOG_GRACE_MS = 5_000;
 /** How much of a worker's raw stderr is kept for crash reports. */
 const STDERR_TAIL = 4_000;
+/** After a worker exited, how long its stdio may stay open (held by a grandchild). */
+const CLOSE_GRACE_MS = 2_000;
+/** After a cancellation, how long workers get to tear down before they are killed. */
+const CANCEL_GRACE_MS = 3_000;
+/** Watchdog bound for a worker that has not sent `ready` yet (slow start-up). */
+const STARTUP_LIMIT_MS = 60_000;
 
 function invalid(message: string, param: string): PrismError {
   return new PrismError({ code: 'invalid-request', message, details: { param } });
@@ -206,12 +225,28 @@ interface Job {
   readonly run: 'all' | readonly JobEntry[];
 }
 
+/** Where output goes: a test attempt and/or a file, or nowhere in particular. */
+interface Sink {
+  readonly entry?: TestEntry;
+  readonly attempt?: number;
+  readonly file?: string;
+}
+
 interface WorkerHandle {
   readonly index: number;
   readonly child: ChildProcess;
   ready: boolean;
   stopping: boolean;
   stopped: boolean;
+  /** `finalize` ran: the worker is gone and accounted for. */
+  finalized: boolean;
+  exit?: { code: number | null; signal: NodeJS.Signals | null };
+  closeTimer?: NodeJS.Timeout;
+  stopTimer?: NodeJS.Timeout;
+  /** Raw stdout/stderr of the process, masked across chunk boundaries. */
+  readonly raw: Record<'stdout' | 'stderr', MaskingBuffer>;
+  /** Captured test output (over IPC), masked across chunks, with where it goes. */
+  readonly ipc: Record<'stdout' | 'stderr', { buffer: MaskingBuffer; sink: Sink }>;
   job?: Job;
   /** Attempts recorded during the current job: a job that records none must not be resumed again. */
   jobAttempts: number;
@@ -294,10 +329,14 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   if (shard !== undefined) files = files.filter((_, i) => i % shard.total === shard.current - 1);
 
   const errors: RunError[] = [];
+  let pendingSignal: NodeJS.Signals | undefined;
   const fileStates = new Map<string, FileState>(
     files.map((file) => [file, { file, relativeFile: relativeTo(testDir, file) }]),
   );
   const workerCount = Math.min(maxWorkers, files.length);
+  // Set by runPool; the signal handlers and config.signal call them.
+  let cancelRun: ((why: string) => void) | undefined;
+  let killAll: (() => void) | undefined;
 
   // Reporter calls run one after another, in event order.
   let reporting = Promise.resolve();
@@ -344,7 +383,44 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
           : `No test files found in ${testDir} matching ${patterns} (ignoring ${ignored}). Check testDir and testMatch.`,
     });
   } else {
-    await runPool();
+    // SIGINT/SIGTERM: the first one cancels the run (workers tear down, reports are
+    // written), a second one kills the workers at once; the signal is then raised
+    // again so the process ends as it would have without us (runner.md §5).
+    let signalled: NodeJS.Signals | undefined;
+    const reraise = (signal: NodeJS.Signals) => {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
+      process.kill(process.pid, signal);
+    };
+    const onSignal = (signal: NodeJS.Signals) => {
+      if (signalled !== undefined) {
+        killAll?.();
+        reraise(signal);
+        return;
+      }
+      signalled = signal;
+      cancelRun?.(`The run was interrupted by ${signal}.`);
+    };
+    const onSigint = () => onSignal('SIGINT');
+    const onSigterm = () => onSignal('SIGTERM');
+    const onAbort = () => {
+      if (config.signal !== undefined) cancelRun?.(abortMessage(config.signal));
+    };
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
+    config.signal?.addEventListener('abort', onAbort);
+    try {
+      await runPool();
+      await reporting;
+    } finally {
+      config.signal?.removeEventListener('abort', onAbort);
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
+    }
+    if (signalled !== undefined) {
+      // Let reporters write their files first; then end as the signal would have.
+      pendingSignal = signalled;
+    }
   }
 
   await reporting;
@@ -371,6 +447,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   };
   report((r) => r.onEnd?.(final));
   await reporting;
+  if (pendingSignal !== undefined) process.kill(process.pid, pendingSignal);
   // A reporter that failed in onEnd still fails the run.
   return errors.length > final.errors.length
     ? { ...final, errors: [...errors], status: 'failed' }
@@ -404,6 +481,9 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     const execArgv = workerExecArgv(process.execArgv, config.execArgv ?? []);
     let nextIndex = 0;
     let startupFailed = false;
+    /** Set once the run is cancelled (signal, AbortSignal): why. */
+    let cancelled: string | undefined;
+    let cancelTimer: NodeJS.Timeout | undefined;
     const live = new Set<WorkerHandle>();
     let finish!: () => void;
     const finished = new Promise<void>((r) => (finish = r));
@@ -414,8 +494,11 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         : setInterval(() => {
             const now = Date.now();
             for (const w of live) {
-              if (w.stopped || w.hungMs !== undefined) continue;
-              if (now - w.lastSeen > watchdogMs) {
+              if (w.stopped || w.finalized || w.hungMs !== undefined) continue;
+              // Loading core and the hook takes a while on a slow machine before the first
+              // heartbeat: a start-up gets its own, larger bound (runner.md §5).
+              const limit = w.ready ? watchdogMs : Math.max(watchdogMs, STARTUP_LIMIT_MS);
+              if (now - w.lastSeen > limit) {
                 w.hungMs = now - w.lastSeen;
                 killTree(w.child);
               }
@@ -437,7 +520,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     };
 
     const dispatch = (w: WorkerHandle) => {
-      const job = queue.shift();
+      const job = cancelled === undefined ? queue.shift() : undefined;
       if (job === undefined) {
         stopWorker(w);
         return;
@@ -449,7 +532,72 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
 
     const maybeSpawn = () => {
       const active = () => [...live].filter((w) => !w.stopping).length;
-      while (!startupFailed && queue.length > 0 && active() < workerCount) spawnWorker();
+      while (
+        cancelled === undefined &&
+        !startupFailed &&
+        queue.length > 0 &&
+        active() < workerCount
+      ) {
+        spawnWorker();
+      }
+    };
+
+    /** Ends the pool once no worker is left. */
+    const doneIfIdle = (lastWorkerIndex: number) => {
+      if (live.size > 0) return;
+      for (const job of queue.splice(0)) {
+        failJob(
+          job,
+          lastWorkerIndex,
+          'no worker process could be started (see the run errors), so this did not run.',
+        );
+      }
+      if (watchdog !== undefined) clearInterval(watchdog);
+      clearTimeout(cancelTimer);
+      finish();
+    };
+
+    const failJob = (job: Job, workerIndex: number, why: string) => {
+      if (job.state.tests === undefined) {
+        addError(
+          { name: 'PrismError', code: 'agent-crashed', message: `This file ${why}` },
+          job.state.file,
+        );
+        return;
+      }
+      for (const e of job.state.tests.values()) {
+        if (!isFinal(e)) notRun(e, workerIndex, `Not run: ${why}`);
+      }
+    };
+
+    /**
+     * Cancels the run (SIGINT/SIGTERM, `config.signal`): nothing new starts, every
+     * worker is disconnected so it tears down its fixtures and kills what it
+     * started, and after CANCEL_GRACE_MS the host kills what is left (runner.md §5).
+     */
+    cancelRun = (why: string) => {
+      if (cancelled !== undefined) return;
+      cancelled = why;
+      const notStarted = queue.splice(0);
+      addError({
+        name: 'PrismError',
+        code: 'cancelled',
+        message: `${why} Running tests were stopped${notStarted.length === 0 ? '' : ` and ${notStarted.length} queued file(s) did not run`}.`,
+      });
+      for (const job of notStarted) failJob(job, -1, 'the run was cancelled.');
+      for (const w of live) {
+        w.stopping = true;
+        try {
+          w.child.disconnect();
+        } catch {
+          // Already gone.
+        }
+      }
+      cancelTimer = setTimeout(() => killAll?.(), CANCEL_GRACE_MS);
+      doneIfIdle(-1);
+    };
+    killAll = () => {
+      for (const w of live) killTree(w.child);
     };
 
     const spawnWorker = () => {
@@ -467,16 +615,22 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         ready: false,
         stopping: false,
         stopped: false,
+        finalized: false,
         jobAttempts: 0,
         stderrTail: '',
         lastSeen: Date.now(),
+        raw: { stdout: new MaskingBuffer(secrets), stderr: new MaskingBuffer(secrets) },
+        ipc: {
+          stdout: { buffer: new MaskingBuffer(secrets), sink: {} },
+          stderr: { buffer: new MaskingBuffer(secrets), sink: {} },
+        },
       };
       live.add(w);
       child.stdout?.setEncoding('utf8');
       child.stderr?.setEncoding('utf8');
       child.stdout?.on('data', (text: string) => rawOutput(w, 'stdout', text));
       child.stderr?.on('data', (text: string) => {
-        w.stderrTail = (w.stderrTail + text).slice(-STDERR_TAIL);
+        w.stderrTail = appendTail(w.stderrTail, text, STDERR_TAIL, secrets);
         rawOutput(w, 'stderr', text);
       });
       child.on('message', (message: WorkerMessage) => {
@@ -484,8 +638,22 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         onMessage(w, message);
       });
       child.on('error', (error) => addError(serializeError(error, secrets)));
-      // 'close' comes after the IPC channel and stdio are drained, so every message is in.
-      child.on('close', (code, signal) => onClose(w, code, signal));
+      // Reap the worker's process group as soon as it exits, then give stdio a bounded
+      // time to close: a grandchild that inherited the worker's stdout would otherwise
+      // keep 'close' from ever firing (runner.md §5).
+      child.on('exit', (code, signal) => {
+        w.exit = { code, signal };
+        reapGroup(child);
+        w.closeTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finalize(w);
+        }, CLOSE_GRACE_MS);
+      });
+      child.on('close', (code, signal) => {
+        w.exit ??= { code, signal };
+        finalize(w);
+      });
       const workerConfig: WorkerConfig = {
         workerIndex: index,
         timeoutMs,
@@ -502,13 +670,30 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       sendTo(w, { type: 'init', config: workerConfig });
     };
 
-    const rawOutput = (w: WorkerHandle, stream: 'stdout' | 'stderr', text: string) => {
+    const deliver = (stream: 'stdout' | 'stderr', sink: Sink, text: string) => {
+      if (text === '') return;
+      const { entry: target } = sink;
+      if (target !== undefined) target[stream].push(text);
       const output: TestOutput = {
         stream,
-        text: secrets.mask(text),
-        ...(w.job === undefined ? {} : { file: w.job.state.file }),
+        text,
+        ...(target === undefined ? {} : { testId: target.info.id, attempt: sink.attempt ?? 0 }),
+        ...(sink.file === undefined ? {} : { file: sink.file }),
       };
       report((r) => r.onOutput?.(output));
+    };
+
+    const rawOutput = (w: WorkerHandle, stream: 'stdout' | 'stderr', text: string) => {
+      const file = w.job?.state.file;
+      deliver(stream, file === undefined ? {} : { file }, w.raw[stream].push(text));
+    };
+
+    /** Emits what a stream held back (end of a test, end of a worker). */
+    const flushIpc = (w: WorkerHandle) => {
+      for (const stream of ['stdout', 'stderr'] as const) {
+        const s = w.ipc[stream];
+        deliver(stream, s.sink, s.buffer.flush());
+      }
     };
 
     const recordAttempt = (entry: TestEntry, attempt: TestAttemptResult) => {
@@ -541,7 +726,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     const resume = (state: FileState, w: WorkerHandle, why: string) => {
       const remaining = [...(state.tests?.values() ?? [])].filter((e) => !isFinal(e));
       if (remaining.length === 0) return;
-      if (w.jobAttempts === 0) {
+      if (w.jobAttempts === 0 || cancelled !== undefined) {
         for (const e of remaining) notRun(e, w.index, `Not run: ${why}`);
         return;
       }
@@ -583,6 +768,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         case 'testBegin': {
           const entry = state?.tests?.get(message.index);
           if (entry === undefined) return;
+          flushIpc(w);
           entry.stdout = [];
           entry.stderr = [];
           entry.running = { attempt: message.attempt, startTime: Date.now(), workerIndex: w.index };
@@ -593,6 +779,8 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         case 'testEnd': {
           const entry = state?.tests?.get(message.index);
           if (entry === undefined) return;
+          // Output held back for split secrets belongs to this attempt.
+          flushIpc(w);
           w.jobAttempts++;
           recordAttempt(entry, {
             ...message.result,
@@ -605,23 +793,27 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         }
         case 'output': {
           const entry = message.index === undefined ? undefined : state?.tests?.get(message.index);
-          const text = secrets.mask(message.text);
-          if (entry !== undefined) entry[message.stream].push(text);
-          const output: TestOutput = {
-            stream: message.stream,
-            text,
-            ...(entry === undefined
-              ? {}
-              : { testId: entry.info.id, attempt: message.attempt ?? 0 }),
+          const sink: Sink = {
+            ...(entry === undefined ? {} : { entry, attempt: message.attempt ?? 0 }),
             ...(state === undefined ? {} : { file: state.file }),
           };
-          report((r) => r.onOutput?.(output));
+          const s = w.ipc[message.stream];
+          if (
+            s.sink.entry !== sink.entry ||
+            s.sink.attempt !== sink.attempt ||
+            s.sink.file !== sink.file
+          ) {
+            deliver(message.stream, s.sink, s.buffer.flush());
+            s.sink = sink;
+          }
+          deliver(message.stream, sink, s.buffer.push(message.text));
           return;
         }
         case 'error':
           addError(message.error, message.file);
           return;
         case 'fileDone':
+          flushIpc(w);
           if (state !== undefined) {
             resume(
               state,
@@ -634,19 +826,29 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
           else dispatch(w);
           maybeSpawn();
           return;
-        case 'stopped': {
+        case 'stopped':
           w.stopped = true;
-          const timer = setTimeout(() => killTree(w.child), EXIT_GRACE_MS);
-          timer.unref();
-          w.child.once('close', () => clearTimeout(timer));
+          w.stopTimer = setTimeout(() => killTree(w.child), EXIT_GRACE_MS);
           return;
-        }
       }
+    };
+
+    /** Runs once per worker, on 'close' or when the bounded wait for it ran out. */
+    const finalize = (w: WorkerHandle) => {
+      if (w.finalized) return;
+      w.finalized = true;
+      clearTimeout(w.closeTimer);
+      clearTimeout(w.stopTimer);
+      const file = w.job?.state.file;
+      for (const stream of ['stdout', 'stderr'] as const) {
+        deliver(stream, file === undefined ? {} : { file }, w.raw[stream].flush());
+      }
+      flushIpc(w);
+      onClose(w, w.exit?.code ?? null, w.exit?.signal ?? null);
     };
 
     const onClose = (w: WorkerHandle, code: number | null, signal: NodeJS.Signals | null) => {
       live.delete(w);
-      reapGroup(w.child);
       if (!w.stopped && !(w.stopping && code === 0)) {
         const how =
           w.hungMs !== undefined
@@ -654,9 +856,11 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
             : signal === null
               ? `exit code ${String(code)}`
               : `signal ${signal}`;
-        const tail = secrets.mask(w.stderrTail.trim());
+        const tail = appendTail(w.stderrTail, '', STDERR_TAIL, secrets).trim();
         const stderr = tail === '' ? '' : ` Its last stderr output:\n${tail}`;
-        if (!w.ready) {
+        if (cancelled !== undefined) {
+          if (w.job !== undefined) interrupted(w, w.job.state, cancelled);
+        } else if (!w.ready) {
           startupFailed = true;
           addError({
             name: 'PrismError',
@@ -674,24 +878,33 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         }
       }
       maybeSpawn();
-      if (live.size === 0) {
-        for (const job of queue.splice(0)) {
-          const why =
-            'no worker process could be started (see the run errors), so this did not run.';
-          if (job.state.tests === undefined) {
-            addError(
-              { name: 'PrismError', code: 'agent-crashed', message: `This file ${why}` },
-              job.state.file,
-            );
-          } else {
-            for (const e of job.state.tests.values()) {
-              if (!isFinal(e)) notRun(e, w.index, `Not run: ${why}`);
-            }
-          }
-        }
-        if (watchdog !== undefined) clearInterval(watchdog);
-        finish();
+      doneIfIdle(w.index);
+    };
+
+    /** A worker stopped by cancellation: its running test failed, the rest did not run. */
+    const interrupted = (w: WorkerHandle, state: FileState, why: string) => {
+      const running = [...(state.tests?.values() ?? [])].find(
+        (e) => e.running?.workerIndex === w.index,
+      );
+      if (running?.running !== undefined) {
+        recordAttempt(running, {
+          attempt: running.running.attempt,
+          status: 'failed',
+          durationMs: Date.now() - running.running.startTime,
+          startTime: running.running.startTime,
+          errors: [
+            {
+              name: 'PrismError',
+              code: 'cancelled',
+              message: `${why} This test was still running.`,
+            },
+          ],
+          workerIndex: w.index,
+          stdout: running.stdout,
+          stderr: running.stderr,
+        });
       }
+      failJob({ state, run: 'all' }, w.index, 'the run was cancelled.');
     };
 
     const crashed = (w: WorkerHandle, state: FileState, how: string, stderr: string) => {
@@ -757,9 +970,18 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       stderr: [],
     });
 
+    if (config.signal?.aborted === true) cancelRun(abortMessage(config.signal));
     maybeSpawn();
+    doneIfIdle(-1);
     await finished;
   }
+}
+
+function abortMessage(signal: AbortSignal): string {
+  const reason: unknown = signal.reason;
+  const text =
+    reason instanceof Error ? reason.message : reason === undefined ? '' : String(reason);
+  return `The run was cancelled through its AbortSignal${text === '' ? '' : ` (${text})`}.`;
 }
 
 function outcomeOf(attempts: readonly TestAttemptResult[]): TestOutcome {

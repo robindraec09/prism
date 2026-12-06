@@ -2,6 +2,7 @@
  * The worker process (runner.md §5): runs the files the host sends, one at a
  * time, and reports over IPC. Loaded by `worker-entry`.
  */
+import { ChildProcess, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 import { formatDuration } from '../format-duration.js';
@@ -18,11 +19,13 @@ import { serializeError } from './serialize.js';
  * fields must stay intact. Free text (errors, output) is masked where it is
  * made (runner.md §7).
  */
-const send = (message: WorkerMessage): void => {
+const send = (message: WorkerMessage, sent?: () => void): void => {
   try {
-    process.send?.(message);
+    if (sent === undefined) process.send?.(message);
+    else process.send?.(message, undefined, undefined, sent);
   } catch {
     // The host is gone; the disconnect handler ends this process.
+    sent?.();
   }
 };
 
@@ -32,8 +35,75 @@ if (process.send === undefined) {
   );
 }
 
-// The host died or closed the channel: do not linger as an orphan.
-process.on('disconnect', () => process.exit(1));
+/**
+ * Child processes that tests started (browsers, emulators, servers), tracked so
+ * they never outlive this worker (runner.md §5). Every `spawn`, `exec`,
+ * `execFile` and `fork` goes through `ChildProcess.prototype.spawn`.
+ */
+const children = new Set<ChildProcess>();
+const proto = ChildProcess.prototype as unknown as { spawn: (...args: unknown[]) => unknown };
+const originalSpawn = proto.spawn;
+proto.spawn = function (this: ChildProcess, ...args: unknown[]): unknown {
+  const result = originalSpawn.apply(this, args);
+  if (this.pid !== undefined) {
+    children.add(this);
+    this.once('exit', () => children.delete(this));
+  }
+  return result;
+};
+
+/**
+ * Kills every child this worker started and, on Windows, its whole tree
+ * (`taskkill /T` must run while the parent still exists, so it cannot be left
+ * to the host). Synchronous, so it also works in an 'exit' handler.
+ */
+function killChildren(): void {
+  for (const child of children) {
+    const pid = child.pid;
+    if (pid === undefined) continue;
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+      continue;
+    }
+    for (const target of [-pid, pid]) {
+      try {
+        // -pid: the child leads its own group (detached); pid: it does not.
+        process.kill(target, 'SIGKILL');
+      } catch {
+        // Not a group leader, or already gone.
+      }
+    }
+  }
+  children.clear();
+}
+process.on('exit', killChildren);
+
+/** How long a worker whose host is gone may spend on teardown before it kills everything. */
+const ORPHAN_TEARDOWN_MS = 2_000;
+
+/**
+ * The host died, was killed, or cancelled the run: tear down the running test's
+ * fixtures and the worker fixtures (bounded), then kill everything this worker
+ * started. On POSIX the worker leads its own process group (the host starts it
+ * detached), so killing the group also reaches grandchildren it does not know.
+ */
+process.on('disconnect', () => {
+  void (async () => {
+    const pools = [current.pool, workerPool].filter((p) => p !== undefined);
+    await withTimeout(async () => {
+      for (const pool of pools) await pool.teardown();
+    }, ORPHAN_TEARDOWN_MS);
+    killChildren();
+    if (process.platform !== 'win32') {
+      try {
+        process.kill(-process.pid, 'SIGKILL');
+      } catch {
+        // Not a group leader: only this process exits below.
+      }
+    }
+    process.exit(1);
+  })();
+});
 
 const secrets = globalSecrets();
 // Secrets registered here (by act(), or by the test) also reach the host, which masks
@@ -55,15 +125,19 @@ for (const stream of ['stdout', 'stderr'] as const) {
         : Buffer.from(chunk as Uint8Array).toString(
             typeof encoding === 'string' ? (encoding as BufferEncoding) : 'utf8',
           );
-    send({
-      type: 'output',
-      stream,
-      text: secrets.mask(text),
-      ...(current.file === undefined ? {} : { file: current.file }),
-      ...(current.index === undefined ? {} : { index: current.index, attempt: current.attempt }),
-    });
     const done = typeof encoding === 'function' ? encoding : callback;
-    if (typeof done === 'function') queueMicrotask(() => (done as () => void)());
+    // The callback runs once the host has the text, so
+    // `process.stderr.write(msg, () => process.exit(1))` does not lose `msg`.
+    send(
+      {
+        type: 'output',
+        stream,
+        text: secrets.mask(text),
+        ...(current.file === undefined ? {} : { file: current.file }),
+        ...(current.index === undefined ? {} : { index: current.index, attempt: current.attempt }),
+      },
+      typeof done === 'function' ? () => (done as () => void)() : undefined,
+    );
     return true;
   }) as typeof target.write;
 }

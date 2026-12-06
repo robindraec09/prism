@@ -452,4 +452,11 @@ export interface RunConfig {
    * turns the watchdog off (also the default when `timeoutMs` is 0).
    */
   readonly workerWatchdogMs?: number;
+  /**
+   * Cancels the run when aborted: nothing new starts, workers tear down their
+   * fixtures and kill what they started, and the promise resolves with a
+   * `cancelled` run error. SIGINT and SIGTERM do the same while a run is in
+   * progress (a second signal kills the workers at once).
+   */
+  readonly signal?: AbortSignal;
 }

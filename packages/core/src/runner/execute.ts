@@ -38,6 +38,8 @@ export interface Current {
   errors?: unknown[];
   /** Title of the last test that ran, to explain an error that arrives after it ended. */
   lastTitle?: string;
+  /** Test fixtures of the running attempt, so a worker whose host died can tear them down. */
+  pool?: FixturePool;
 }
 
 /** Resolved settings of a test: config, then describes outer to inner, then the test. */
@@ -389,6 +391,7 @@ export async function runFile(
     current.index = t.index;
     current.attempt = attempt;
     current.errors = errors;
+    current.pool = pool;
     current.lastTitle = t.title;
     const restore = applyAutoWait(e);
     try {
@@ -483,6 +486,7 @@ export async function runFile(
       current.index = undefined;
       current.attempt = undefined;
       current.errors = undefined;
+      current.pool = undefined;
     }
     if (status === 'passed' && errors.length > 0) status = 'failed';
     return {

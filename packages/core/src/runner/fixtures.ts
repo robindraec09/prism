@@ -117,8 +117,41 @@ function splitTopLevel(text: string): string[] {
   return parts;
 }
 
+/**
+ * Replaces comments with a space, leaving strings alone: a default value such
+ * as `'http://x'` contains `//` but is not a comment.
+ */
 function stripComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+  let out = '';
+  let quote: string | undefined;
+  for (let i = 0; i < source.length; i++) {
+    const c = source.charAt(i);
+    if (quote !== undefined) {
+      out += c;
+      if (c === '\\') {
+        out += source.charAt(i + 1);
+        i++;
+      } else if (c === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      quote = c;
+      out += c;
+    } else if (c === '/' && source.charAt(i + 1) === '*') {
+      const end = source.indexOf('*/', i + 2);
+      i = end < 0 ? source.length : end + 1;
+      out += ' ';
+    } else if (c === '/' && source.charAt(i + 1) === '/') {
+      const end = source.indexOf('\n', i + 2);
+      i = end < 0 ? source.length : end - 1;
+      out += ' ';
+    } else {
+      out += c;
+    }
+  }
+  return out;
 }
 
 /**
@@ -231,38 +264,46 @@ export function workerFixturesFor(
 }
 
 /**
- * Identity of a fixture instance: its function and name, plus the values of
- * the fixtures it uses (runner.md §3). Files that extend `test` with the same
- * shared definitions share a worker fixture, but a `browser` set up with
- * `browserName: 'chromium'` is not reused for `browserName: 'firefox'`.
+ * Identity of a worker fixture instance: its function and name, plus the
+ * values of the fixtures it uses (runner.md §3). Files that extend `test`
+ * with the same shared definitions share a worker fixture, but a `browser`
+ * set up with `browserName: 'chromium'` is not reused for `'firefox'`. The
+ * tree belongs to one worker pool, so the values it holds as keys are freed
+ * with the pool. Test pools live for one attempt and key by definition.
  */
 interface KeyNode {
   readonly key: object;
   readonly children: Map<unknown, KeyNode>;
 }
 
-const roots = new WeakMap<FixtureFn, Map<string, KeyNode>>();
+class KeyTree {
+  private readonly roots = new Map<FixtureFn, Map<string, KeyNode>>();
 
-function keyOf(name: string, fn: FixtureFn, depValues: readonly unknown[]): object {
-  let byName = roots.get(fn);
-  if (byName === undefined) {
-    byName = new Map();
-    roots.set(fn, byName);
-  }
-  let node: KeyNode | undefined = byName.get(name);
-  if (node === undefined) {
-    node = { key: {}, children: new Map() };
-    byName.set(name, node);
-  }
-  for (const value of depValues) {
-    let child: KeyNode | undefined = node.children.get(value);
-    if (child === undefined) {
-      child = { key: {}, children: new Map() };
-      node.children.set(value, child);
+  keyOf(name: string, fn: FixtureFn, depValues: readonly unknown[]): object {
+    let byName = this.roots.get(fn);
+    if (byName === undefined) {
+      byName = new Map();
+      this.roots.set(fn, byName);
     }
-    node = child;
+    let node: KeyNode | undefined = byName.get(name);
+    if (node === undefined) {
+      node = { key: {}, children: new Map() };
+      byName.set(name, node);
+    }
+    for (const value of depValues) {
+      let child: KeyNode | undefined = node.children.get(value);
+      if (child === undefined) {
+        child = { key: {}, children: new Map() };
+        node.children.set(value, child);
+      }
+      node = child;
+    }
+    return node.key;
   }
-  return node.key;
+
+  clear(): void {
+    this.roots.clear();
+  }
 }
 
 /** A set-up fixture and how to tear it down. */
@@ -284,6 +325,8 @@ export class FixturePool {
   private readonly workerPool: FixturePool | undefined;
   /** Set by `teardown()`: a fixture that calls use() after this is released at once. */
   private closed = false;
+  /** Value-based instance keys; only the worker pool needs them. */
+  private readonly keys = new KeyTree();
 
   /**
    * @param scope - Which fixtures this pool owns.
@@ -373,7 +416,7 @@ export class FixturePool {
       if (def.requested.all && def.scope === 'worker' && dep.scope === 'test') continue;
       deps[name] = await this.get(dep, registry, inner);
     }
-    const key = keyOf(def.name, fn, Object.values(deps));
+    const key = this.scope === 'worker' ? this.keys.keyOf(def.name, fn, Object.values(deps)) : def;
     let instance = this.instances.get(key);
     if (instance === undefined) {
       const created = this.setUp(def, fn, guarded(deps, registry, `fixture "${def.name}"`), key);
@@ -460,6 +503,7 @@ export class FixturePool {
     }
     this.order.length = 0;
     this.instances.clear();
+    this.keys.clear();
     return errors;
   }
 }

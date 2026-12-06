@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -68,8 +70,10 @@ export const server = {
   'b-crash.test.ts': `
 import { test } from '${CORE}';
 test('exits the process', () => {
-  console.error('about to exit');
-  process.exit(3);
+  // The write callback runs once the host has the text, so it is not lost to process.exit().
+  return new Promise(() => {
+    process.stderr.write('about to exit\\n', () => process.exit(3));
+  });
 });
 test.skip('stays skipped', () => {});
 test('runs after the crash', () => {});
@@ -291,6 +295,250 @@ describe('runTests with secrets that look like routing data', () => {
     const passes = result.tests.find((t) => t.title === 'passes');
     expect(passes?.attempts[0]?.stdout.join('')).toBe('*** *** ***\n');
   }, 30_000);
+
+  it('masks a secret split across writes, in captured and raw output and the stderr tail', async () => {
+    await writeFiles(dir, {
+      'split/split.test.mjs': `import { writeSync } from 'node:fs';
+import { test } from '${CORE}';
+test('captured', () => {
+  process.stdout.write('pw: split-');
+  process.stdout.write('secret-value\\n');
+});
+test('raw then crash', () => {
+  // fs.writeSync(2) bypasses the captured process.stderr: it reaches the raw pipe.
+  writeSync(2, 'leaked: split-se');
+  writeSync(2, 'cret-value\\n');
+  writeSync(2, 'filler\\n'.repeat(10));
+  process.exit(5);
+});
+`,
+    });
+    const outputs: string[] = [];
+    const result = await runTests({
+      testDir: dir,
+      testMatch: 'split/*.test.mjs',
+      workers: 1,
+      forbidOnly: false,
+      secrets: ['split-secret-value'],
+      reporters: [{ onOutput: (o) => void outputs.push(o.text) }],
+    });
+    const captured = result.tests.find((t) => t.title === 'captured');
+    expect(captured?.attempts[0]?.stdout.join('')).toBe('pw: ***\n');
+    const crashed = result.tests.find((t) => t.title === 'raw then crash');
+    const message = crashed?.attempts[0]?.errors[0]?.message ?? '';
+    expect(message).toContain('exit code 5');
+    expect(message).toContain('leaked: ***');
+    const everything = JSON.stringify([result, outputs]);
+    for (const fragment of ['split-secret', 'secret-value', 'split-se', 'cret-value']) {
+      expect(everything).not.toContain(fragment);
+    }
+  }, 30_000);
+});
+
+/** `true` while `pid` runs (a zombie, which a container's PID 1 may never reap, counts as gone). */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (process.platform !== 'linux') return true;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+    return state !== 'Z' && state !== 'X';
+  } catch {
+    return false;
+  }
+}
+
+async function waitFor(check: () => boolean, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return true;
+}
+
+const readPid = (file: string) => Number(readFileSync(file, 'utf8'));
+
+/** The resolve hook of worker-entry.ts, for a host script that imports core's sources. */
+const HOOKS = `
+export async function resolve(specifier, context, next) {
+  try {
+    return await next(specifier, context);
+  } catch (error) {
+    const parent = context.parentURL ?? '';
+    if (error?.code === 'ERR_MODULE_NOT_FOUND' && /^\\.{1,2}\\//.test(specifier) &&
+        /\\.js$/.test(specifier) && /\\.ts$/.test(parent)) {
+      return next(specifier.replace(/\\.js$/, '.ts'), context);
+    }
+    throw error;
+  }
+}
+`;
+
+describe('runTests process cleanup', () => {
+  let dir = '';
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'prism-run-cleanup-'));
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /**
+   * A test file whose test starts a long-lived grandchild (pid written to `pidFile`)
+   * and then does `then`; a worker fixture writes `teardownFile` in its teardown.
+   */
+  const heldFile = (pidFile: string, teardownFile: string, stdio: string, then: string) => `
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { test } from '${CORE}';
+const it = test.extend({
+  marker: [async (_, use) => { await use(1); writeFileSync(${JSON.stringify(teardownFile)}, 'torn down'); }, { scope: 'worker' }],
+});
+it('holds', async ({ marker }) => {
+  void marker;
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ${JSON.stringify(stdio)} });
+  writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+  ${then}
+});
+`;
+
+  it('does not wait for a grandchild that holds the stdout pipe, and kills it, after a crash or a pass', async () => {
+    for (const [name, then] of [
+      ['crash', 'process.exit(3);'],
+      ['pass', ''],
+    ] as const) {
+      const pidFile = join(dir, `${name}.pid`);
+      await writeFiles(dir, {
+        [`stdio-${name}/held.test.mjs`]: heldFile(
+          pidFile,
+          join(dir, `${name}.td`),
+          'inherit',
+          then,
+        ),
+      });
+      const started = Date.now();
+      const result = await runTests({
+        testDir: dir,
+        testMatch: `stdio-${name}/*.test.mjs`,
+        workers: 1,
+      });
+      expect(Date.now() - started).toBeLessThan(15_000);
+      expect(result.tests[0]?.outcome).toBe(name === 'crash' ? 'failed' : 'passed');
+      expect(await waitFor(() => !isAlive(readPid(pidFile)), 10_000)).toBe(true);
+    }
+  }, 60_000);
+
+  it.skipIf(process.platform === 'win32')(
+    'stops waiting for stdio a bounded time after exit when an escaped process keeps it open',
+    async () => {
+      const pidFile = join(dir, 'escaped.pid');
+      // An intermediate process starts a new session (detached) that inherits the worker's
+      // stdout, then exits: neither the worker nor its process group can reach it.
+      const escape = `const { spawn } = require('node:child_process');
+const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit', detached: true });
+require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));
+g.unref();`;
+      await writeFiles(dir, {
+        'escaped/escaped.test.mjs': `import { spawnSync } from 'node:child_process';
+import { test } from '${CORE}';
+test('escapes', () => {
+  spawnSync(process.execPath, ['-e', ${JSON.stringify(escape)}], { stdio: 'inherit' });
+});
+`,
+      });
+      try {
+        const started = Date.now();
+        const result = await runTests({
+          testDir: dir,
+          testMatch: 'escaped/*.test.mjs',
+          workers: 1,
+        });
+        expect(result.tests[0]?.outcome).toBe('passed');
+        expect(Date.now() - started).toBeLessThan(15_000);
+        // Still running: only the bounded wait let the run finish.
+        expect(isAlive(readPid(pidFile))).toBe(true);
+      } finally {
+        try {
+          process.kill(readPid(pidFile), 'SIGKILL');
+        } catch {
+          // Already gone.
+        }
+      }
+    },
+    30_000,
+  );
+
+  it('cancels through an AbortSignal: teardown runs, the grandchild dies, the result says why', async () => {
+    const pidFile = join(dir, 'abort.pid');
+    const teardownFile = join(dir, 'abort.td');
+    await writeFiles(dir, {
+      'abort/held.test.mjs': heldFile(
+        pidFile,
+        teardownFile,
+        'ignore',
+        'await new Promise(() => {});',
+      ),
+    });
+    const controller = new AbortController();
+    const running = runTests({
+      testDir: dir,
+      testMatch: 'abort/*.test.mjs',
+      workers: 1,
+      signal: controller.signal,
+    });
+    expect(await waitFor(() => existsSync(pidFile), 30_000)).toBe(true);
+    controller.abort(new Error('user pressed stop'));
+    const result = await running;
+    expect(result.status).toBe('failed');
+    expect(result.errors[0]?.error).toMatchObject({ code: 'cancelled' });
+    expect(result.errors[0]?.error.message).toContain(
+      'The run was cancelled through its AbortSignal (user pressed stop).',
+    );
+    expect(result.tests[0]?.attempts[0]?.errors[0]).toMatchObject({ code: 'cancelled' });
+    expect(existsSync(teardownFile)).toBe(true);
+    expect(await waitFor(() => !isAlive(readPid(pidFile)), 10_000)).toBe(true);
+  }, 60_000);
+
+  it.each([['SIGKILL'], ['SIGTERM']] as const)(
+    'cleans up when the host process gets %s: worker teardown runs and grandchildren die',
+    async (signal) => {
+      const pidFile = join(dir, `host-${signal}.pid`);
+      const teardownFile = join(dir, `host-${signal}.td`);
+      const hostScript = join(dir, `host-${signal}.mjs`);
+      await writeFiles(dir, {
+        [`host-${signal}/held.test.mjs`]: heldFile(
+          pidFile,
+          teardownFile,
+          'ignore',
+          'await new Promise(() => {});',
+        ),
+        [`host-${signal}.mjs`]: `import { register } from 'node:module';
+register('data:text/javascript,' + encodeURIComponent(${JSON.stringify(HOOKS)}));
+const { runTests } = await import(${JSON.stringify(CORE)});
+await runTests({ testDir: ${JSON.stringify(dir)}, testMatch: 'host-${signal}/*.test.mjs', workers: 1 });
+`,
+      });
+      const host = spawn(process.execPath, [...workerExecArgv([], []), hostScript], {
+        stdio: 'ignore',
+      });
+      const exited = new Promise<void>((r) => host.once('exit', () => r()));
+      try {
+        expect(await waitFor(() => existsSync(pidFile), 30_000)).toBe(true);
+        host.kill(signal);
+        await exited;
+        expect(await waitFor(() => !isAlive(readPid(pidFile)), 15_000)).toBe(true);
+        expect(await waitFor(() => existsSync(teardownFile), 5_000)).toBe(true);
+      } finally {
+        host.kill('SIGKILL');
+      }
+    },
+    60_000,
+  );
 });
 
 describe('runTests options', () => {
@@ -362,7 +610,10 @@ test('needs setup', () => {});
       testDir: dir,
       testMatch: 'hang/*.test.mjs',
       workers: 3,
-      workerWatchdogMs: 1_500,
+      // Start-up has its own bound (a slow Windows runner may need seconds to load core
+      // before the first heartbeat), and the blocking code below never yields at all, so
+      // nothing but a real block can outlast 4 s: no race between start-up and the bound.
+      workerWatchdogMs: 4_000,
     });
     const message = (title: string) =>
       result.tests.find((t) => t.title === title)?.attempts[0]?.errors[0]?.message ?? '';

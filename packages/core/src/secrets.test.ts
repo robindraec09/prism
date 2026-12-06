@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { by } from './locator/by.js';
 import { act } from './wait/act.js';
+import { fakeSession, n, screen } from './wait/fake-session.test-helper.js';
 import {
   MIN_SECRET_LENGTH,
   SecretRegistry,
   clearSecretsForTest,
+  globalSecrets,
   maskSecrets,
   registerSecret,
 } from './secrets.js';
@@ -72,6 +75,16 @@ describe('maskSecrets', () => {
   });
 });
 
+describe('the process-wide registry', () => {
+  it('lives on globalThis, so every copy of core in a process shares it', () => {
+    registerSecret('shared-secret');
+    const key = Symbol.for('prismtest.secrets');
+    const shared = (globalThis as Record<symbol, unknown>)[key] as SecretRegistry;
+    expect(shared).toBe(globalSecrets());
+    expect(shared.mask('shared-secret')).toBe('***');
+  });
+});
+
 describe('act registers typed secrets', () => {
   const session = {
     capabilities: new Set<string>(),
@@ -81,6 +94,15 @@ describe('act registers typed secrets', () => {
   it('registers the text of a type action with secret: true', async () => {
     await act(session, undefined, { kind: 'type', text: 'pin-8642', secret: true });
     expect(maskSecrets('typed pin-8642')).toBe('typed ***');
+  });
+
+  it('registers text typed into a password field even without secret: true', async () => {
+    const fake = fakeSession({
+      roots: [screen(n('pw', { role: 'textbox', name: 'Password', password: true }))],
+    });
+    await act(fake.session, by.label('Password'), { kind: 'type', text: 'field-pw-77' });
+    expect(fake.actions[0]?.options).toMatchObject({ secret: true });
+    expect(maskSecrets('logged in with field-pw-77')).toBe('logged in with ***');
   });
 
   it('does not register text typed without secret', async () => {

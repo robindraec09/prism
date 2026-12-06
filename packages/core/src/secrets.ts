@@ -54,13 +54,28 @@ export class SecretRegistry {
     return walk(value, this.ordered, new WeakSet()) as T;
   }
 
+  /** Length of the longest secret, 0 when there is none (for maskers of split output). */
+  get maxLength(): number {
+    return this.ordered[0]?.length ?? 0;
+  }
+
   clear(): void {
     this.secrets.clear();
     this.ordered = [];
   }
 }
 
-const global = new SecretRegistry();
+const GLOBAL_KEY = Symbol.for('prismtest.secrets');
+
+type GlobalWithSecrets = typeof globalThis & { [GLOBAL_KEY]?: SecretRegistry };
+
+/**
+ * One registry per process, kept on `globalThis` like the test collector, so
+ * every copy of `@prismtest/core` loaded in a worker (ESM and CommonJS, or a
+ * duplicated install) registers and masks the same secrets.
+ */
+const global: SecretRegistry = ((globalThis as GlobalWithSecrets)[GLOBAL_KEY] ??=
+  new SecretRegistry());
 
 /** The process-wide registry behind {@link registerSecret}. Internal. */
 export function globalSecrets(): SecretRegistry {

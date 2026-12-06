@@ -21,6 +21,12 @@ describe('requestedFixtures', () => {
     [({ 'quoted-name': q }: { 'quoted-name': 1 }) => void q, ['quoted-name']],
     [({ a /* comment, b */ }: { a: 1 }) => void a, ['a']],
     [({ a = ',}' }: { a?: string }) => void a, ['a']],
+    // `//` inside a string is not a comment.
+    [
+      ({ baseUrl = 'http://x', db }: { baseUrl?: string; db: 1 }) => void [baseUrl, db],
+      ['baseUrl', 'db'],
+    ],
+    [({ a = '/* not a comment */', b }: { a?: string; b: 1 }) => void [a, b], ['a', 'b']],
     [() => undefined, []],
     [(_: unknown) => undefined, []],
     [(fixtures: Record<string, unknown>) => void fixtures, []],
@@ -144,6 +150,42 @@ describe('FixturePool', () => {
     const pool = testPool();
     await pool.prepare(registry, { all: false, names: ['a'] }, 'x');
     expect((second as Error).message).toContain('called use() twice');
+    await pool.teardown();
+  });
+
+  it('forgets worker fixture identities on teardown, so a new setup starts fresh', async () => {
+    let setups = 0;
+    const registry = defineFixtures(new Map(), {
+      server: [
+        async (_: unknown, use: (v: number) => Promise<void>) => {
+          setups++;
+          await use(setups);
+        },
+        { scope: 'worker' },
+      ],
+    });
+    const pool = new FixturePool('worker', { workerIndex: 0 });
+    const requested = { all: false, names: ['server'] };
+    expect((await pool.prepare(registry, requested, 'a'))['server']).toBe(1);
+    expect((await pool.prepare(registry, requested, 'b'))['server']).toBe(1);
+    await pool.teardown();
+    expect((await pool.prepare(registry, requested, 'c'))['server']).toBe(2);
+    await pool.teardown();
+  });
+
+  it('keys test fixtures by definition, one instance per attempt pool', async () => {
+    let setups = 0;
+    const fn = async (_: unknown, use: (v: number) => Promise<void>) => {
+      setups++;
+      await use(setups);
+    };
+    const one = defineFixtures(new Map(), { item: fn });
+    const two = defineFixtures(new Map(), { item: fn });
+    const pool = testPool();
+    const requested = { all: false, names: ['item'] };
+    expect((await pool.prepare(one, requested, 'a'))['item']).toBe(1);
+    expect((await pool.prepare(one, requested, 'b'))['item']).toBe(1);
+    expect((await pool.prepare(two, requested, 'c'))['item']).toBe(2);
     await pool.teardown();
   });
 
