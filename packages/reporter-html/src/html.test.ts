@@ -122,7 +122,7 @@ const failedRun = result({
   stats: { total: 4, passed: 1, failed: 1, flaky: 1, skipped: 1 },
   shard: { current: 1, total: 3 },
   tests: [
-    testCase({ attempts: [attempt({ stdout: ['hello <world>\n'] })] }),
+    testCase({}),
     testCase({
       id: 'cart.test.ts#1',
       title: 'pays',
@@ -238,13 +238,119 @@ describe('toHtml', () => {
     expect(html).not.toContain('/repo/tests/cart.test.ts:7');
   });
 
-  it('shows a clean passing test on one line, with its escaped output when it has some', () => {
+  it('shows a clean passing test on one line, without an attempt list', () => {
     const passed = entryFor(html, '<span class="title"><span class="muted">cart › </span>adds');
     expect(passed).toContain('<details class="test" data-outcome="passed">');
     expect(passed).toContain('<span class="badge passed">Passed</span>');
     expect(passed).toContain(
-      '<details class="output stdout"><summary>stdout <span class="muted">1 line</span></summary><pre class="out">hello &lt;world&gt;\n</pre></details>',
+      '<p class="facts"><code>cart.test.ts:7:3</code> · timeout 30.0s · worker 0</p>',
     );
+    expect(passed).not.toContain('<ol class="attempts">');
+    expect(passed).not.toContain('class="output');
+  });
+
+  it('lists the attempt of a passing test that has output, escaped and not highlighted', () => {
+    const out = toHtml(
+      result({
+        tests: [
+          testCase({
+            attempts: [attempt({ stdout: ['hello <world>\nExpected: a log line\n'] })],
+          }),
+        ],
+      }),
+    );
+    const passed = entryFor(out, 'adds</span>');
+    expect(passed).toContain('<ol class="attempts"><li class="attempt passed">');
+    expect(passed).toContain(
+      '<details class="output stdout"><summary>stdout <span class="muted">2 lines</span></summary><pre class="out">hello &lt;world&gt;\nExpected: a log line\n</pre></details>',
+    );
+    expect(passed).not.toContain('class="exp"');
+  });
+
+  it('highlights the whole of a multi-line expected and received value', () => {
+    const out = toHtml(
+      result({
+        tests: [
+          testCase({
+            outcome: 'failed',
+            attempts: [
+              attempt({
+                status: 'failed',
+                errors: [
+                  {
+                    ...assertion,
+                    negated: true,
+                    expected: "{\n  a: 1,\n  b: '<b>'\n}",
+                    actual: '[\n  1,\n  2\n]',
+                  },
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+    expect(out).toContain(
+      '\n\n<span class="exp">Expected: not {\n  a: 1,\n  b: &#39;&lt;b&gt;&#39;\n}</span>\n<span class="rec">Received: [\n  1,\n  2\n]</span>\n\n    at t (file:///repo/tests/cart.test.ts:9:5)</pre>',
+    );
+  });
+
+  it('highlights a received value without an expected one, and errors without either not at all', () => {
+    const out = toHtml(
+      result({
+        tests: [
+          testCase({
+            outcome: 'failed',
+            attempts: [
+              attempt({
+                status: 'failed',
+                errors: [
+                  { ...assertion, expected: undefined, actual: 'x\ny', stack: undefined },
+                  { name: 'Error', message: 'Expected: nothing\nReceived: nothing' },
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
+    );
+    expect(out).toContain('5.0s.\n\n<span class="rec">Received: x\ny</span></pre>');
+    expect(out).toContain('<pre class="error">Error: Expected: nothing\nReceived: nothing</pre>');
+    expect(out.match(/class="(exp|rec)"/g)).toHaveLength(1);
+  });
+
+  it('keeps highlighting across the cut of a very long expected value', () => {
+    const long = `${'e'.repeat(TEXT_LIMIT)}<end>`;
+    const out = toHtml(
+      result({
+        tests: [
+          testCase({
+            outcome: 'failed',
+            attempts: [attempt({ status: 'failed', errors: [{ ...assertion, expected: long }] })],
+          }),
+        ],
+      }),
+    );
+    expect(out).toContain('<span class="exp">Expected: eee');
+    expect(out).toContain('characters left out]');
+    expect(out).toContain(
+      'ee&lt;end&gt;</span>\n<span class="rec">Received: &#39;Pending&#39;</span>',
+    );
+  });
+
+  it('shows a "no tests match" message with CSS alone when an outcome has no tests', () => {
+    expect(html).toContain('<p id="no-match" class="empty">No tests match the filter.</p>');
+    expect(html).toContain('#no-match{display:none}#no-match.show{display:block}');
+    const onlyPassed = toHtml(
+      result({
+        stats: { total: 1, passed: 1, failed: 0, flaky: 0, skipped: 0 },
+        tests: [testCase({})],
+      }),
+    );
+    expect(onlyPassed).toContain(
+      'body:has(#f-failed:checked):not(:has(.test[data-outcome="failed"])) #no-match{display:block}',
+    );
+    expect(scriptOf(onlyPassed)).toContain("empty.classList.toggle('show', shown === 0)");
   });
 
   it('opens failed tests and shows every attempt with Expected and Received', () => {
@@ -375,6 +481,41 @@ describe('toHtml escaping', () => {
     expect(html).toContain('<span class="exp">Expected: &lt;/script&gt;');
   });
 
+  it('prints numbers that a stored result replaced with markup as "?"', () => {
+    const bad = '<b onmouseover=alert(1)>7</b>' as unknown as number;
+    const out = toHtml(
+      result({
+        workers: bad,
+        shard: { current: bad, total: bad },
+        stats: { total: bad, passed: bad, failed: bad, flaky: bad, skipped: bad },
+        tests: [
+          testCase({ retries: bad, attempts: [attempt({ workerIndex: bad })] }),
+          testCase({
+            id: 'cart.test.ts#1',
+            title: 'twice',
+            titlePath: ['twice'],
+            outcome: 'flaky',
+            retries: bad,
+            attempts: [
+              attempt({ attempt: bad, status: 'failed', workerIndex: bad }),
+              attempt({ attempt: 1, workerIndex: bad }),
+            ],
+          }),
+        ],
+      }),
+    );
+    for (const tag of startTags(out)) {
+      expect(ALLOWED_TAGS.has(/^<([a-zA-Z0-9]+)/.exec(tag)?.[1]?.toLowerCase() ?? '')).toBe(true);
+    }
+    expect(out).not.toContain('onmouseover');
+    expect(out).toContain('? workers · shard ? of ?');
+    expect(out).toContain('<dd>?</dd>');
+    expect(out).toContain('All <span>?</span></label>');
+    expect(out).toContain('retries ? · timeout 30.0s · worker ?');
+    expect(out).toContain('<h4>Attempt ? · <span class="st">failed</span> · 1.5s · worker ?</h4>');
+    expect(out).toContain('<span class="muted">(? flaky)</span>');
+  });
+
   it('puts no run data into the script', () => {
     expect(scriptOf(html)).toBe(scriptOf(toHtml(result({}))));
   });
@@ -417,6 +558,15 @@ describe('toHtml secrets', () => {
     );
     expect(html).toContain('login as ***');
     expect(html).toContain('token=***');
+    expect(html).not.toContain(secret);
+  });
+
+  it('masks secrets in the title option', () => {
+    const secret = 'html-title-Zx81-secret';
+    registerSecret(secret);
+    const html = toHtml(result({}), { title: `Run for ${secret}` });
+    expect(html).toContain('<h1>Run for ***</h1>');
+    expect(html).toContain('<title>Failed · Run for ***</title>');
     expect(html).not.toContain(secret);
   });
 });

@@ -4,5 +4,5 @@
  *
  * @packageDocumentation
  */
-export { htmlReporter, toHtml } from './html.js';
+export { TEXT_LIMIT, escapeHtml, htmlReporter, toHtml } from './html.js';
 export type { HtmlReporterOptions } from './html.js';

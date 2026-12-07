@@ -10,6 +10,7 @@ import {
   type Reporter,
   type RunError,
   type RunResult,
+  type SerializedError,
   type TestAttemptResult,
   type TestCaseResult,
   type TestOutcome,
@@ -116,7 +117,9 @@ export function toHtml(
 ): string {
   const run = maskSecrets(result);
   const title =
-    typeof options.title === 'string' && options.title !== '' ? options.title : DEFAULT_TITLE;
+    typeof options.title === 'string' && options.title !== ''
+      ? maskSecrets(options.title)
+      : DEFAULT_TITLE;
   const status = run.status === 'passed' ? 'passed' : 'failed';
   const statusText = status === 'passed' ? 'Passed' : 'Failed';
 
@@ -151,7 +154,7 @@ export function toHtml(
     '<section aria-labelledby="tests-h">',
     '<h2 id="tests-h">Tests</h2>',
     filters(run),
-    '<p id="no-match" class="empty" hidden>No tests match the filter.</p>',
+    '<p id="no-match" class="empty">No tests match the filter.</p>',
   ];
   if (run.tests.length === 0) parts.push('<p class="empty">This run has no tests.</p>');
   for (const [file, tests] of files) {
@@ -167,16 +170,17 @@ export function toHtml(
 }
 
 function flakyNote(run: RunResult): string {
-  return run.stats.flaky > 0 ? ` <span class="muted">(${run.stats.flaky} flaky)</span>` : '';
+  return run.stats.flaky !== 0 ? ` <span class="muted">(${num(run.stats.flaky)} flaky)</span>` : '';
 }
 
 function meta(run: RunResult): string {
   const items = [
     `Started ${esc(utc(run.startTime))}`,
     `took ${esc(duration(run.durationMs))}`,
-    `${run.workers} ${plural(run.workers, 'worker')}`,
+    `${num(run.workers)} ${plural(run.workers, 'worker')}`,
   ];
-  if (run.shard !== undefined) items.push(`shard ${run.shard.current} of ${run.shard.total}`);
+  if (run.shard !== undefined)
+    items.push(`shard ${num(run.shard.current)} of ${num(run.shard.total)}`);
   return items.join(' · ');
 }
 
@@ -184,7 +188,7 @@ const OUTCOMES: readonly TestOutcome[] = ['passed', 'flaky', 'failed', 'skipped'
 
 function summary(run: RunResult): string {
   const cell = (key: string, label: string, n: number): string =>
-    `<div class="count ${key}"><dt>${label}</dt><dd>${n}</dd></div>`;
+    `<div class="count ${key}"><dt>${label}</dt><dd>${num(n)}</dd></div>`;
   return [
     '<section aria-labelledby="summary-h">',
     '<h2 id="summary-h" class="sr-only">Summary</h2>',
@@ -205,7 +209,7 @@ function runErrors(errors: readonly RunError[]): string {
     '<p class="muted">Errors outside any test: a file that failed to load, a failing afterAll hook, a crashed worker, a failing reporter.</p>',
     ...errors.map(
       (e) =>
-        `<article class="run-error"><h3>${esc(e.relativeFile ?? 'Run')}</h3>${textBlock(formatTestError(e.error), 'error')}</article>`,
+        `<article class="run-error"><h3>${esc(e.relativeFile ?? 'Run')}</h3>${errorBlock(e.error)}</article>`,
     ),
     '</section>',
   ].join('\n');
@@ -214,7 +218,7 @@ function runErrors(errors: readonly RunError[]): string {
 function filters(run: RunResult): string {
   const radio = (value: string, text: string, n: number, checked = false): string =>
     `<input type="radio" name="filter" id="f-${value}" value="${value}"${checked ? ' checked' : ''}>` +
-    `<label for="f-${value}" class="${value}">${text} <span>${n}</span></label>`;
+    `<label for="f-${value}" class="${value}">${text} <span>${num(n)}</span></label>`;
   return [
     '<div class="filters" role="search" aria-label="Filter tests">',
     '<fieldset><legend class="sr-only">Show tests by outcome</legend>',
@@ -236,7 +240,7 @@ function testEntry(test: TestCaseResult, testDir: string): string {
     `<span class="badge ${esc(test.outcome)}">${esc(label(test.outcome))}</span>`,
     `<span class="title">${name}</span>`,
     `<span class="dur">${esc(duration(test.durationMs))}</span>`,
-    attempts.length > 1 ? `<span class="tries">${attempts.length} attempts</span>` : '',
+    attempts.length > 1 ? `<span class="tries">${num(attempts.length)} attempts</span>` : '',
   ].join('');
 
   const facts: string[] = [];
@@ -246,7 +250,7 @@ function testEntry(test: TestCaseResult, testDir: string): string {
       `<code>${esc(`${displayPath(loc.file, testDir)}:${loc.line}:${loc.column}`)}</code>`,
     );
   } else facts.push(`<code>${esc(test.relativeFile)}</code>`);
-  if (test.retries > 0) facts.push(`retries ${test.retries}`);
+  if (test.retries !== 0) facts.push(`retries ${num(test.retries)}`);
   facts.push(`timeout ${test.timeoutMs === 0 ? 'none' : esc(duration(test.timeoutMs))}`);
 
   const only = attempts.length === 1 ? attempts[0] : undefined;
@@ -261,7 +265,7 @@ function testEntry(test: TestCaseResult, testDir: string): string {
     body = '<p class="empty">The runner recorded no attempt for this test; see the run errors.</p>';
   } else if (plain) {
     // A clean single attempt: one line instead of an attempt list keeps large runs small.
-    facts.push(`worker ${only.workerIndex}`);
+    facts.push(`worker ${num(only.workerIndex)}`);
     body = '';
   } else {
     body = `<ol class="attempts">${attempts.map(attemptEntry).join('')}</ol>`;
@@ -272,12 +276,12 @@ function testEntry(test: TestCaseResult, testDir: string): string {
 
 function attemptEntry(attempt: TestAttemptResult): string {
   const parts = [
-    `<li class="attempt ${esc(attempt.status)}"><h4>Attempt ${attempt.attempt + 1} · <span class="st">${esc(statusLabel(attempt.status))}</span> · ${esc(duration(attempt.durationMs))} · worker ${attempt.workerIndex}</h4>`,
+    `<li class="attempt ${esc(attempt.status)}"><h4>Attempt ${num(attempt.attempt + 1)} · <span class="st">${esc(statusLabel(attempt.status))}</span> · ${esc(duration(attempt.durationMs))} · worker ${num(attempt.workerIndex)}</h4>`,
   ];
   if (attempt.status === 'timedOut' && attempt.errors.length === 0) {
     parts.push('<p>The attempt timed out.</p>');
   }
-  for (const error of attempt.errors) parts.push(textBlock(formatTestError(error), 'error'));
+  for (const error of attempt.errors) parts.push(errorBlock(error));
   parts.push(output('stdout', attempt.stdout), output('stderr', attempt.stderr));
   parts.push('</li>');
   return parts.join('');
@@ -287,27 +291,72 @@ function output(stream: 'stdout' | 'stderr', chunks: readonly string[]): string 
   if (chunks.length === 0) return '';
   const text = chunks.join('');
   const lines = text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
-  return `<details class="output ${stream}"><summary>${stream} <span class="muted">${lines} ${plural(lines, 'line')}</span></summary>${textBlock(text, 'out')}</details>`;
+  return `<details class="output ${stream}"><summary>${stream} <span class="muted">${lines} ${plural(lines, 'line')}</span></summary>${textBlock([{ text }], 'out')}</details>`;
 }
 
-/** A `<pre>` with escaped text, highlighted `Expected:`/`Received:` lines and the {@link TEXT_LIMIT} cut. */
-function textBlock(text: string, cls: string): string {
-  if (text.length <= TEXT_LIMIT) return `<pre class="${cls}">${highlight(text)}</pre>`;
+/** A run of text in a {@link textBlock}; `cls` marks an expected or received value. */
+interface Segment {
+  readonly text: string;
+  readonly cls?: 'exp' | 'rec';
+}
+
+/**
+ * An error as `formatTestError` writes it, with the whole `Expected:` and
+ * `Received:` values highlighted, however many lines they span. The parts are
+ * checked against `formatTestError`'s own output, so the text is exactly the
+ * same as in the console and JUnit reports; if the layout ever differs, the
+ * error is shown without highlighting rather than wrongly highlighted.
+ */
+function errorBlock(error: SerializedError): string {
+  const full = formatTestError(error);
+  if (error.expected === undefined && error.actual === undefined) {
+    return textBlock([{ text: full }], 'error');
+  }
+  const head = formatTestError({ name: error.name, message: error.message });
+  const withoutStack = formatTestError({ ...error, stack: undefined });
+  const segments: Segment[] = [{ text: `${head}\n` }];
+  if (error.expected !== undefined) {
+    const neg = error.negated === true ? 'not ' : '';
+    segments.push({ text: '\n' }, { text: `Expected: ${neg}${error.expected}`, cls: 'exp' });
+  }
+  if (error.actual !== undefined) {
+    segments.push({ text: '\n' }, { text: `Received: ${error.actual}`, cls: 'rec' });
+  }
+  if (segments.map((x) => x.text).join('') !== withoutStack || !full.startsWith(withoutStack)) {
+    return textBlock([{ text: full }], 'error');
+  }
+  segments.push({ text: full.slice(withoutStack.length) });
+  return textBlock(segments, 'error');
+}
+
+/** A `<pre>` with escaped, optionally highlighted text and the {@link TEXT_LIMIT} cut. */
+function textBlock(segments: readonly Segment[], cls: string): string {
+  const length = segments.reduce((n, x) => n + x.text.length, 0);
+  if (length <= TEXT_LIMIT) return `<pre class="${cls}">${render(segments)}</pre>`;
   const half = TEXT_LIMIT / 2;
-  const omitted = text.length - TEXT_LIMIT;
-  return `<pre class="${cls}">${highlight(text.slice(0, half))}<span class="omitted">\n[${omitted.toLocaleString('en-US')} characters left out]\n</span>${highlight(text.slice(-half))}</pre>`;
+  const omitted = length - TEXT_LIMIT;
+  return `<pre class="${cls}">${render(slice(segments, 0, half))}<span class="omitted">\n[${omitted.toLocaleString('en-US')} characters left out]\n</span>${render(slice(segments, length - half, length))}</pre>`;
 }
 
-function highlight(text: string): string {
-  return text
-    .split('\n')
-    .map((line) => {
-      const safe = esc(line);
-      if (line.startsWith('Expected: ')) return `<span class="exp">${safe}</span>`;
-      if (line.startsWith('Received: ')) return `<span class="rec">${safe}</span>`;
-      return safe;
-    })
-    .join('\n');
+function render(segments: readonly Segment[]): string {
+  return segments
+    .map((x) =>
+      x.cls === undefined ? esc(x.text) : `<span class="${x.cls}">${esc(x.text)}</span>`,
+    )
+    .join('');
+}
+
+/** Characters `start` to `end` of the joined segments, each keeping its class. */
+function slice(segments: readonly Segment[], start: number, end: number): Segment[] {
+  const out: Segment[] = [];
+  let at = 0;
+  for (const x of segments) {
+    const from = Math.max(start - at, 0);
+    const to = Math.min(end - at, x.text.length);
+    if (from < to) out.push({ ...x, text: x.text.slice(from, to) });
+    at += x.text.length;
+  }
+  return out;
 }
 
 function displayPath(file: string, testDir: string): string {
@@ -336,6 +385,11 @@ function utc(ms: number): string {
   return Number.isNaN(date.getTime())
     ? 'at an unknown time'
     : `${date.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+/** A number from the run as text; anything else (a stored result can hold anything) is `?`. */
+function num(n: number): string {
+  return Number.isFinite(n) ? String(n) : '?';
 }
 
 function esc(value: string): string {
@@ -426,7 +480,7 @@ const SCRIPT = `(() => {
       }
       file.el.hidden = !any;
     }
-    if (empty) empty.hidden = shown > 0;
+    if (empty) empty.classList.toggle('show', shown === 0);
   };
   const fromHash = () => {
     const wanted = location.hash.slice(1);
@@ -456,7 +510,8 @@ const CSP = `default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-$
 const filterRules = OUTCOMES.map(
   (o) =>
     `body:has(#f-${o}:checked) .test:not([data-outcome="${o}"]),` +
-    `body:has(#f-${o}:checked) .file:not(:has(.test[data-outcome="${o}"])){display:none}`,
+    `body:has(#f-${o}:checked) .file:not(:has(.test[data-outcome="${o}"])){display:none}\n` +
+    `body:has(#f-${o}:checked):not(:has(.test[data-outcome="${o}"])) #no-match{display:block}`,
 ).join('\n');
 
 const CSS = `
@@ -491,6 +546,7 @@ pre{margin:.5rem 0;padding:.75rem;background:var(--panel);border:1px solid var(-
 .filters input:focus-visible+label,#search:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 #search{flex:1 1 14rem;padding:.35rem .6rem;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}
 .empty{color:var(--muted)}
+#no-match{display:none}#no-match.show{display:block}
 .test{border:1px solid var(--border);border-radius:6px;margin:.35rem 0}
 .test>summary{display:flex;flex-wrap:wrap;gap:.5rem;align-items:baseline;padding:.45rem .75rem;cursor:pointer;list-style-position:inside}
 .test>summary .title{flex:1 1 16rem;overflow-wrap:anywhere}
