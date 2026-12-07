@@ -9,6 +9,8 @@
 // testId rows include the closed-shadow-root check every testId find makes (`DOM.describeNode`
 // of the whole DOM): about 5 ms on the small page, about 90 ms on the large one, so a testId
 // find there costs about 120 ms against about 50 ms for css (README, "How `find` stays fast").
+// The `frame` rows tap a point and an <iframe> node over a cross-origin (out-of-process) frame,
+// which adds the input-readiness probe (P0-27a); they run with the small page.
 import { createServer } from 'node:http';
 
 import { chromium } from '../dist/index.js';
@@ -77,6 +79,7 @@ async function benchPage(session, url, lastRow) {
   const tapNode = await measure('tap(node) with all checks', () =>
     session.tap({ node: ref }, { checks }),
   );
+  await measure('tap(point)', () => session.tap({ point: { x: 5, y: 5 } }));
   const tapLocator = await measure('tap(testId locator) with all checks', () =>
     session.tap({ locator: { kind: 'testId', value: 'go' } }, { checks }),
   );
@@ -107,6 +110,23 @@ const scrollers = large.replace(
   '<style>li { height: 18px; overflow: auto; white-space: nowrap }</style><ul>',
 );
 
+// A cross-origin frame: localhost is another site than 127.0.0.1, so the frame is out of process.
+const framed = (port) =>
+  `<!doctype html><title>bench</title><iframe data-testid="f" style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" src="http://localhost:${port}/inner"></iframe>`;
+
+async function benchFrame(session, base) {
+  await session.navigate(`${base}/framed`);
+  console.log(`\nframe: a cross-origin frame, ${ITERATIONS} iterations per row`);
+  await measure('tap(point) over a cross-origin frame', () =>
+    session.tap({ point: { x: 100, y: 20 } }),
+  );
+  const found = await session.find({ kind: 'testId', value: 'f' });
+  const ref = { snapshotId: found.snapshotId, nodeId: found.matches[0].node.id };
+  await measure('tap(node) of the <iframe> with all checks', () =>
+    session.tap({ node: ref }, { checks }),
+  );
+}
+
 const pages = {
   small: { html: small, lastRow: 199 },
   large: { html: large, lastRow: 1999 },
@@ -115,7 +135,9 @@ const pages = {
 const server = createServer((req, res) => {
   const name = (req.url ?? '/').slice(1);
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-  res.end((pages[name] ?? pages.small).html);
+  if (name === 'inner') res.end('<!doctype html><input style="width:200px;height:40px">');
+  else if (name === 'framed') res.end(framed(server.address().port));
+  else res.end((pages[name] ?? pages.small).html);
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const session = await chromium.launch({ headless: true });
@@ -136,6 +158,7 @@ try {
       `\n${name}: tap(node) median ${tapNode.toFixed(1)} ms; find+tap ${twoStep.toFixed(1)} ms; tap(locator) ${tapLocator.toFixed(1)} ms; budget ${budget} ms`,
     );
     if (name === 'small' && tapNode >= budget) process.exitCode = 1;
+    if (name === 'small') await benchFrame(session, base);
   }
 } finally {
   await session.close();

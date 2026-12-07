@@ -421,6 +421,69 @@ export const IDLE_SOURCE = String.raw`function (quietMs, maxWaitMs) {
 }`;
 
 /**
+ * Defines `remoteFrameOf(el)`: `el` when it is a frame owner (`iframe`, `frame`, `object` or
+ * `embed` with a browsing context) whose document page script cannot read, else `null`. Such
+ * a frame may be out of process (P0-27a): the browser routes input to it only once it is taking
+ * input, and until then a press over it reaches this document, on the frame owner.
+ */
+const REMOTE_FRAME_SOURCE = String.raw`
+  const remoteFrameOf = (el) => {
+    try {
+      return el && el.contentWindow && el.contentDocument === null ? el : null;
+    } catch (e) {
+      return null;
+    }
+  };
+`;
+
+/**
+ * Input readiness of the frame under a point (protocol.md §9.1, P0-27a), first half. Run in the
+ * isolated world as `(${INPUT_PROBE_ARM_SOURCE})(x, y)`. Answers `false` when no cross-origin
+ * frame is under the point (nothing to wait for). Otherwise it arms a one-shot capturing
+ * `mousemove` listener on this window and answers `true`; the driver then moves the mouse to
+ * the point and reads {@link INPUT_PROBE_READ_EXPRESSION}. A trusted move that reaches this
+ * document went to the frame owner, not into the frame: the frame does not take input yet.
+ */
+export const INPUT_PROBE_ARM_SOURCE = String.raw`function (x, y) {
+  ${REMOTE_FRAME_SOURCE}
+  const old = globalThis.__prismInputProbe;
+  if (old) removeEventListener('mousemove', old.listener, true);
+  globalThis.__prismInputProbe = undefined;
+  let hit = document.elementFromPoint(x, y);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  if (!remoteFrameOf(hit)) return false;
+  const probe = { landed: false, listener: (e) => { if (e.isTrusted) probe.landed = true; } };
+  globalThis.__prismInputProbe = probe;
+  addEventListener('mousemove', probe.listener, true);
+  return true;
+}`;
+
+/**
+ * Second half of the input-readiness probe: whether the move reached this document (the frame
+ * under the point does not take input yet). Removes the listener either way.
+ */
+export const INPUT_PROBE_READ_EXPRESSION = String.raw`(() => {
+  const probe = globalThis.__prismInputProbe;
+  globalThis.__prismInputProbe = undefined;
+  if (!probe) return false;
+  removeEventListener('mousemove', probe.listener, true);
+  return probe.landed;
+})()`;
+
+/**
+ * Resolves after two animation frames, or after 50 ms when rAF does not run (a hidden page).
+ * Used between input-readiness probes.
+ */
+export const NEXT_FRAMES_EXPRESSION = String.raw`new Promise((resolve) => {
+  const timer = setTimeout(resolve, 50);
+  requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
+})`;
+
+/**
  * Defines `textFieldOf(el)`: what protocol.md §7.4 calls a text field on the web. Returns
  * `null` for anything else (a checkbox, a button, a text node), else `{ readOnly }`, where
  * read-only means the `readonly` attribute or `aria-readonly="true"`. Text fields are `input`s
@@ -493,12 +556,15 @@ export const FOCUSED_ELEMENT_EXPRESSION = String.raw`(() => {
  * precedence order. The original element's tag, test ID and text come back for the staleness
  * fingerprint (§7.2), computed with the same rules as the snapshot (flat-tree text, as
  * {@link FIND_TEXT_SOURCE}).
+ * `remoteFrame` says that the element at the click point is a cross-origin frame owner, whose
+ * input readiness the driver then waits for (see {@link INPUT_PROBE_ARM_SOURCE}).
  */
 export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   ${NORMALISE_TEXT_SOURCE}
   ${FLAT_TREE_SOURCE}
   ${RENDERED_TEXT_SOURCE}
   ${TEXT_FIELD_SOURCE}
+  ${REMOTE_FRAME_SOURCE}
   const target = this;
   if (!target.isConnected || !original.isConnected) return { connected: false };
   const textField = opts.typing ? textFieldOf(target) : undefined;
@@ -592,6 +658,7 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   return {
     connected: true,
     rect, point, visible, zeroSize, offScreen, disabled, obscured, obscuredBy, stable,
+    remoteFrame: remoteFrameOf(hit) !== null,
     ...(opts.typing ? { textField } : {}),
     fingerprint: {
       nativeType: tag,
