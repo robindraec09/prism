@@ -221,7 +221,9 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     // CI runner that took more than 5 s (Windows, P0-27), which the first test then paid within
     // its own 5 s budget. Logged, so CI shows what a cold start costs.
     const warmUp = performance.now();
-    await session.navigate!(url);
+    if (session.navigate === undefined)
+      throw new Error('the Chromium driver must implement navigate');
+    await session.navigate(url);
     await session.tree();
     console.info(
       `[chromium.integration] warm-up (first navigate + tree) took ${Math.round(performance.now() - warmUp)} ms`,
