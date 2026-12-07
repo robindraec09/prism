@@ -1,13 +1,33 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Needed to open the loopback server socket (127.0.0.1 only, see protocol.md section 11). -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- No activities: the agent runs only under `am instrument`. -->
+    <!--
+      No activities: the agent runs only under `am instrument`.
+      - Backup: the agent stores no data, so every backup path excludes everything.
+        allowBackup="false" turns backup off on Android 10 and 11 (minSdk 29), and
+        fullBackupContent (res/xml/backup_rules.xml) excludes every domain there too. From
+        Android 12 allowBackup="false" no longer stops device-to-device transfer, so
+        dataExtractionRules (res/xml/data_extraction_rules.xml) excludes every domain from both
+        cloud backup and device transfer. Lint DataExtractionRules wants both files while
+        minSdk is below 31.
+      - tools:targetApi="31" applies to this whole <application> element (tools:targetApi cannot
+        be scoped to one attribute). It is there for dataExtractionRules, which exists from API
+        31 and is ignored by older releases; it does not hide anything else today, since every
+        other attribute here exists on API 29.
+      - Icon: no launcher entry and nothing for a user to open, so no icon. The ignore is scoped to
+        this element and to MissingApplicationIcon only.
+    -->
     <application
         android:allowBackup="false"
-        android:label="Prism agent" />
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:label="Prism agent"
+        tools:ignore="MissingApplicationIcon"
+        tools:targetApi="31" />
 
     <!--
       The agent's entry point (protocol.md section 4.3): a plain android.app.Instrumentation in

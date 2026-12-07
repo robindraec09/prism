@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -24,19 +26,32 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     lint {
         // Plain-text report (build/reports/lint-results-<variant>.txt) so CI can print every
         // warning to its log; the HTML/XML reports are only in the uploaded artifact.
         textReport = true
+        // Any new Lint warning fails the build (P0-19b). Fix it, or suppress that one issue at the
+        // narrowest scope (tools:ignore / @SuppressLint) with a comment saying why.
+        warningsAsErrors = true
+        abortOnError = true
+        // OldTargetApi only, and no baseline file: targetSdk stays at 35 until P0-19c (targetSdk
+        // bump plus AGP upgrade, with device verification after P0-21). Remove this line in
+        // P0-19c. Module-wide rather than a //noinspection comment on the targetSdk line: comment
+        // suppression in a .kts build file is not proven for this check, and CI is the only run.
+        disable += "OldTargetApi"
     }
 
     testOptions {
         // JVM unit tests must not touch android.* stubs; the protocol layer is pure Kotlin.
         unitTests.isReturnDefaultValues = false
+    }
+}
+
+kotlin {
+    // Replaces the deprecated android { kotlinOptions { } } DSL (KGP 2.0+), whose use of
+    // deprecated Gradle API is scheduled to fail in Gradle 9.
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

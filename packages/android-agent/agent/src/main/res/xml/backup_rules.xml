@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Backup rules for Android 10 and 11 (API 29-30), referenced by android:fullBackupContent. From
+  Android 12 the system reads data_extraction_rules.xml instead. The agent keeps no data worth
+  restoring (its session token and port live in memory for one `am instrument` run), so every
+  storage domain is excluded. android:allowBackup="false" already turns backup off on these
+  releases; this file states the same intent and satisfies Lint DataExtractionRules for minSdk 29.
+-->
+<full-backup-content>
+    <exclude domain="root" path="." />
+    <exclude domain="device_root" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>

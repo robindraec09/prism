@@ -20,6 +20,32 @@ import java.util.TimeZone
 import java.util.concurrent.TimeoutException
 
 /**
+ * Accessibility event types that count as "the UI changed" for the stability clock
+ * ([DeviceBackend.lastContentChangeMs], protocol.md 9.1). Each event carries exactly one
+ * `TYPE_*` bit, so a mask test is a set-membership test.
+ *
+ * Not counted, on purpose:
+ * - `TYPE_VIEW_TEXT_CHANGED`: a visible text change also raises `TYPE_WINDOW_CONTENT_CHANGED`
+ *   (content-change type TEXT) for the same node, so it is already counted; counting it twice
+ *   adds nothing, and on its own it would keep a screen with a self-updating field "unstable".
+ * - `TYPE_VIEW_SELECTED`: raised by focus/selection moves (lists, spinners, tabs) that do not
+ *   change the tree's structure; a selection that does change it also raises a content change.
+ * Revisit only with device evidence (P0-21) that a find raced one of these without a content
+ * change; adding them makes waits longer, never shorter.
+ */
+private const val STABILITY_EVENT_MASK: Int =
+    AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+        AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+        AccessibilityEvent.TYPE_VIEW_SCROLLED
+
+/**
+ * True when an accessibility event of [type] (`AccessibilityEvent.getEventType()`) moves the
+ * stability clock; see [STABILITY_EVENT_MASK]. Pure Kotlin, so JVM unit tests can pin the set.
+ */
+internal fun isStabilityEvent(type: Int): Boolean = (type and STABILITY_EVENT_MASK) != 0
+
+/**
  * [DeviceBackend] on `UiAutomation`, following protocol.md 9.1: trees come from
  * `UiAutomation.getWindows()` / `AccessibilityNodeInfo` directly (never
  * `UiDevice.dumpWindowHierarchy`, which waits for idle), and taps are injected with
@@ -41,17 +67,14 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
             AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
         ua.serviceInfo = info
         ua.setOnAccessibilityEventListener { e ->
-            when (e.eventType) {
-                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-                AccessibilityEvent.TYPE_WINDOWS_CHANGED,
-                AccessibilityEvent.TYPE_VIEW_SCROLLED,
+            // Only the event types in STABILITY_EVENT_MASK move the stability clock; every other
+            // type is ignored on purpose. A mask test instead of a `when` over the @EventType
+            // IntDef: the set is deliberately partial, which Lint's SwitchIntDef check would flag.
+            if (isStabilityEvent(e.eventType)) {
                 // getEventTime() is on the uptimeMillis() clock, like the traversal start time, so
                 // an event raised during a traversal but delivered after it still counts.
-                -> {
-                    val t = e.eventTime
-                    if (t > lastChangeMs) lastChangeMs = t
-                }
+                val t = e.eventTime
+                if (t > lastChangeMs) lastChangeMs = t
             }
         }
     }
