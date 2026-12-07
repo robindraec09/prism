@@ -26,6 +26,12 @@ export interface ExecContext {
   /** Config defaults. */
   readonly timeoutMs: number;
   readonly retries: number;
+  /**
+   * Only tests whose describe and test titles, joined with spaces, match it
+   * run and are reported; the others are left out as if they were not in the
+   * file (runner.md §5.2).
+   */
+  readonly grep?: RegExp;
   readonly emit: (message: WorkerMessage) => void;
 }
 
@@ -188,11 +194,16 @@ async function setUpWorkerFixtures(
 export async function runFile(
   file: string,
   root: SuiteNode,
-  tests: readonly TestNode[],
+  allTests: readonly TestNode[],
   ctx: ExecContext,
   current: Current,
   run: 'all' | readonly JobEntry[] = 'all',
 ): Promise<{ retire: boolean }> {
+  const grep = ctx.grep;
+  // Tests that grep leaves out are neither run nor reported. A describe whose tests are
+  // all left out runs no hooks, because runSuite only sees selected tests.
+  const tests =
+    grep === undefined ? allTests : allTests.filter((t) => grep.test(titlePath(t).join(' ')));
   const focused = hasFocus(root);
   const runnable = new Set(tests.filter((t) => isRunnable(t, focused)));
   const selected = new Map<TestNode, number>();

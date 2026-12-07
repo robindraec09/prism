@@ -159,6 +159,13 @@ Child processes rather than `worker_threads`: a crashing test, `process.exit()` 
 
 **TypeScript test files** load with Node's type stripping: on Node versions where it is not on by default (22.12 to 22.17), the runner adds `--experimental-strip-types` to the workers (see "Worker flags" above). The worker also registers a small resolve hook with `module.register()`: when a relative `./x.js` import from a `.ts` file does not exist, it tries `./x.ts`, as `tsc`'s NodeNext style expects. Type stripping cannot handle `enum`, `namespace` or parameter properties in test files, and does not read `tsconfig` `paths`. The same rule binds core itself, whose sources the workers load directly in the repository's own tests: `packages/core/tsconfig.json` sets `erasableSyntaxOnly` (TypeScript 5.8+), so `tsc` rejects any construct type stripping cannot erase; a full loader is P0-08's concern. `execArgv` passes extra Node flags to the workers. **Migration note:** `module.register()` runs hooks on a separate thread; the synchronous, in-thread `module.registerHooks()` exists from Node 22.15 and 23.5. Once the `engines` floor reaches 22.15, the hook should move to it (same logic), which drops the hooks thread.
 
+### 5.2 Filters (P0-08)
+
+`fileFilters` and `grep` select what runs; `prism test [filters...] --grep <regex>` maps to them (cli.md §4).
+
+- **`fileFilters`** keeps the collected files whose absolute path, with `/` separators, contains one of the strings (a `\` in a filter is read as `/`). It applies after `testMatch`/`testIgnore` and before sharding, so shards split the filtered files. No file left is a run error naming the filters.
+- **`grep`** (a `RegExp`, or a string compiled with `new RegExp`; `g` and `y` are dropped) is checked by the host and sent to the workers in their start-up settings. After collecting a file, a worker keeps only the tests whose describe titles and title, joined with spaces, match; the others are not run, not sent in `fileCollected` and not reported, and a describe without a kept test runs no hooks. `only` is still decided per file over all its tests. No test kept in the whole run is a run error, so a mistyped pattern cannot pass CI with zero tests.
+
 ## 6. Reporter API
 
 ```ts
@@ -172,7 +179,7 @@ interface Reporter {
 }
 ```
 
-Reporters are objects passed in `config.reporters`, called on the host in order, and awaited. `onTestEnd` is called once per attempt; skipped tests get only `onTestEnd` (status `skipped`), no `onTestBegin`. `onEnd` gets the whole result tree (each test with all its attempts, outcome, output; run errors; stats), which is all a file reporter such as JUnit needs. An exception in a reporter is caught, added to `result.errors` and makes the run fail; the other reporters still run. Loading reporters by module name from a config file is P0-08.
+Reporters are objects passed in `config.reporters`, called on the host in order, and awaited. `onTestEnd` is called once per attempt; skipped tests get only `onTestEnd` (status `skipped`), no `onTestBegin`. `onEnd` gets the whole result tree (each test with all its attempts, outcome, output; run errors; stats), which is all a file reporter such as JUnit needs. An exception in a reporter is caught, added to `result.errors` and makes the run fail; the other reporters still run. The CLI loads reporters by name from the config file or `--reporter`, and has a console `list` reporter (cli.md §5).
 
 Errors cross the process boundary as `SerializedError`: `name`, `message`, `stack`, and for `PrismError`s `code`, `retryable` and `details`. For assertion errors (`PrismAssertionError` with code `assertion-failed`, or Node's `AssertionError`), `matcher`, `negated`, and `expected`/`actual` rendered with `util.inspect` (depth 4, one line). `formatTestError()` turns one into text with `Expected:` and `Received:` lines.
 
@@ -205,4 +212,4 @@ This PR is the first slice. Proposed sub-tasks:
 | **P0-07a** (this PR) | `test`/`describe`/hooks/fixtures/retries/timeouts, worker processes, file sharding, reporter API, JUnit reporter, secret masking, auto-wait mapping | Vitest tests for each behaviour, including a real multi-worker run that produces JUnit XML with expected/actual and no secret text |
 | **P0-07b** | `@prismtest/reporter-html`: one static, self-contained HTML file (inline CSS/JS, no external assets) with a summary, filters by outcome, per-test attempts, errors with `Expected:`/`Received:`, output; masked like JUnit | Unit tests on the generated HTML (escaping, expected/actual, flaky attempts, no secret text); an end-to-end run through `runTests` |
 
-Later follow-ups, not P0-07: one `expect` for values and locators (auto-wait.md §5); a console (list) reporter and loading reporters by name (P0-08 with the CLI and config file); moving the resolve hook to `module.registerHooks()` (§5.1); global `only`; test-level sharding; fixture overrides that use the parent's value; `testInfo.attach()` for screenshots and traces (CORE-9, RUN-3 trace viewer); per-test reporting of skipped or shortened waits (principle 5).
+Later follow-ups, not P0-07: one `expect` for values and locators (auto-wait.md §5); moving the resolve hook to `module.registerHooks()` (§5.1); global `only`; test-level sharding; fixture overrides that use the parent's value; `testInfo.attach()` for screenshots and traces (CORE-9, RUN-3 trace viewer); per-test reporting of skipped or shortened waits (principle 5).

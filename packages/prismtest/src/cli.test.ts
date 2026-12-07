@@ -1,0 +1,371 @@
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import type { RunConfig, RunResult } from '@prismtest/core';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { EXIT_USAGE, main, toFileFilters, type CliIO } from './cli.js';
+import type { DoctorEnv } from './doctor.js';
+import { packageInfo } from './package-info.js';
+
+async function writeFiles(dir: string, files: Record<string, string>): Promise<void> {
+  for (const [name, content] of Object.entries(files)) {
+    await mkdir(join(dir, name, '..'), { recursive: true });
+    await writeFile(join(dir, name), content);
+  }
+}
+
+const passed: RunResult = {
+  status: 'passed',
+  tests: [],
+  errors: [],
+  stats: { total: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 },
+  startTime: 0,
+  durationMs: 1,
+  testDir: '/',
+  files: [],
+  workers: 1,
+};
+
+describe('main (in process)', () => {
+  let dir = '';
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'prism-cli-'));
+    await writeFiles(dir, {
+      'project/prism.config.mjs': `export default {
+  testDir: 'tests',
+  workers: 4,
+  retries: 1,
+  grep: /@slow/,
+  secrets: [undefined, 'tok3n-xyz'],
+  reporters: [['./silent-reporter.mjs', { label: 'from config' }]],
+};
+`,
+      'project/silent-reporter.mjs':
+        'export default (options) => ({ label: options?.label ?? "none" });\n',
+      'project/tests/unit/a.test.mjs': '',
+      'broken/prism.config.mjs': 'export default { wrokers: 2 };\n',
+    });
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function io(cwd: string, over: Partial<CliIO> = {}) {
+    const out = { stdout: '', stderr: '', configs: [] as RunConfig[] };
+    const value: CliIO = {
+      cwd,
+      env: {},
+      stdout: (t) => void (out.stdout += t),
+      stderr: (t) => void (out.stderr += t),
+      runTests: (config) => {
+        out.configs.push(config);
+        return Promise.resolve(passed);
+      },
+      ...over,
+    };
+    return { io: value, out };
+  }
+
+  it('merges the config file and the command line, the command line winning', async () => {
+    const { io: cli, out } = io(join(dir, 'project'));
+    const code = await main(
+      [
+        'test',
+        'tests/unit',
+        'cart',
+        '--workers',
+        '2',
+        '--grep',
+        '@fast',
+        '--shard',
+        '1/2',
+        '--forbid-only',
+      ],
+      cli,
+    );
+    expect(code).toBe(0);
+    const [config] = out.configs;
+    const { reporters, ...rest } = config ?? {};
+    expect(rest).toEqual({
+      testDir: join(dir, 'project', 'tests'),
+      workers: 2,
+      retries: 1,
+      grep: '@fast',
+      shard: { current: 1, total: 2 },
+      forbidOnly: true,
+      secrets: ['tok3n-xyz'],
+      fileFilters: [`${join(dir, 'project', 'tests', 'unit')}${sep}`, 'cart'],
+    });
+    expect(reporters).toEqual([{ label: 'from config' }]);
+  });
+
+  it('replaces the config reporters with --reporter, keeping options for the same name', async () => {
+    const { io: cli, out } = io(join(dir, 'project'));
+    await main(['test', '--reporter', './silent-reporter.mjs,list'], cli);
+    const reporters = out.configs[0]?.reporters ?? [];
+    expect(reporters[0]).toEqual({ label: 'from config' });
+    expect(typeof reporters[1]?.onTestEnd).toBe('function');
+  });
+
+  it('exits 1 when the run fails', async () => {
+    const { io: cli } = io(join(dir, 'project'), {
+      runTests: () => Promise.resolve({ ...passed, status: 'failed' }),
+    });
+    expect(await main(['test'], cli)).toBe(1);
+  });
+
+  it('prints usage and config errors without a stack trace and exits 2', async () => {
+    const { io: cli, out } = io(join(dir, 'broken'));
+    expect(await main(['test'], cli)).toBe(EXIT_USAGE);
+    expect(out.stderr).toBe(
+      `prism: Unknown option "wrokers" in prism.config.mjs. Did you mean "workers"? Known options: ${out.stderr.split('Known options: ')[1] ?? ''}`,
+    );
+    expect(out.stderr).not.toContain('    at ');
+    expect(out.configs).toEqual([]);
+  });
+
+  it('adds the stack trace with --debug or PRISM_DEBUG=1', async () => {
+    const debug = io(join(dir, 'broken'));
+    await main(['test', '--debug'], debug.io);
+    expect(debug.out.stderr).toMatch(/\n {4}at /);
+    const env = io(join(dir, 'broken'), { env: { PRISM_DEBUG: '1' } });
+    await main(['test'], env.io);
+    expect(env.out.stderr).toMatch(/\n {4}at /);
+  });
+
+  it('reports invalid runTests options as usage errors and unexpected errors with a hint', async () => {
+    const { PrismError } = await import('@prismtest/core');
+    const invalid = io(join(dir, 'project'), {
+      runTests: () =>
+        Promise.reject(
+          new PrismError({ code: 'invalid-request', message: 'Cannot read the test directory' }),
+        ),
+    });
+    expect(await main(['test'], invalid.io)).toBe(EXIT_USAGE);
+    expect(invalid.out.stderr).toBe('prism: Cannot read the test directory\n');
+
+    const crash = io(join(dir, 'project'), {
+      runTests: () => Promise.reject(new TypeError('x is undefined')),
+    });
+    expect(await main(['test'], crash.io)).toBe(1);
+    expect(crash.out.stderr).toBe(
+      'prism: unexpected error: x is undefined\nRun again with --debug to see the stack trace, and report it if it looks like a bug in Prism.\n',
+    );
+  });
+
+  it('prints help and the version', async () => {
+    const help = io(dir);
+    expect(await main([], help.io)).toBe(0);
+    expect(help.out.stdout).toMatch(/^Usage: prism <command> \[options\]/);
+    const testHelp = io(dir);
+    await main(['test', '--help'], testHelp.io);
+    expect(testHelp.out.stdout).toContain('--shard <i>/<n>');
+    const version = io(dir);
+    await main(['--version'], version.io);
+    expect(version.out.stdout).toBe(`${packageInfo().version}\n`);
+  });
+
+  it('runs doctor on the injected machine and exits by required groups', async () => {
+    const machine = (nodeVersion: string): Promise<DoctorEnv> =>
+      Promise.resolve({
+        platform: 'linux',
+        env: {},
+        nodeVersion,
+        nodeRange: '>=22.12.0',
+        run: () => Promise.resolve({ code: null, stdout: '', stderr: '', error: 'not found' }),
+        isDirectory: () => false,
+        isExecutable: () => false,
+        findChromium: () => ({ path: '/usr/bin/chromium', source: 'system' }),
+        adbPath: () => 'adb',
+        parseDevices: () => [],
+      });
+    const fine = io(dir, { doctorEnv: () => machine('22.12.0') });
+    expect(await main(['doctor'], fine.io)).toBe(0);
+    expect(fine.out.stdout).toMatch(
+      /^prism doctor: prismtest \S+, Node\.js 22\.12\.0 on linux\n\nNode\.js\n {2}ok/,
+    );
+    const strict = io(dir, { doctorEnv: () => machine('22.12.0') });
+    expect(await main(['doctor', '--require', 'android'], strict.io)).toBe(1);
+    const old = io(dir, { doctorEnv: () => machine('20.0.0') });
+    expect(await main(['doctor'], old.io)).toBe(1);
+  });
+});
+
+describe('toFileFilters', () => {
+  it('makes existing paths absolute (directories with a trailing separator) and keeps the rest', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prism-filters-'));
+    try {
+      await writeFiles(dir, { 'tests/unit/a.test.mjs': '' });
+      expect(toFileFilters(['tests/unit', 'tests/unit/a.test.mjs', 'cart'], dir)).toEqual([
+        `${join(dir, 'tests', 'unit')}${sep}`,
+        join(dir, 'tests', 'unit', 'a.test.mjs'),
+        'cart',
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// End to end: the real `prism` binary (its source, src/bin.ts, which dist/bin.js is built from)
+// on a tiny project, with real worker processes. A small resolve hook maps the workspace
+// packages to their sources, as an installed prismtest would map them to dist/.
+const BIN = fileURLToPath(new URL('./bin.ts', import.meta.url));
+const SOURCES: Record<string, string> = {
+  prismtest: new URL('./index.ts', import.meta.url).href,
+  '@prismtest/core': new URL('../../core/src/index.ts', import.meta.url).href,
+  '@prismtest/reporter-junit': new URL('../../reporter-junit/src/index.ts', import.meta.url).href,
+};
+const HOOKS = `
+const MAP = ${JSON.stringify(SOURCES)};
+export async function resolve(specifier, context, next) {
+  if (Object.hasOwn(MAP, specifier)) return { url: MAP[specifier], shortCircuit: true };
+  try {
+    return await next(specifier, context);
+  } catch (error) {
+    const parent = context.parentURL ?? '';
+    if (error?.code === 'ERR_MODULE_NOT_FOUND' && /^\\.{1,2}\\//.test(specifier) && /\\.js$/.test(specifier) && /\\.ts$/.test(parent)) {
+      return next(specifier.replace(/\\.js$/, '.ts'), context);
+    }
+    throw error;
+  }
+}
+`;
+
+describe('prism binary end to end', () => {
+  let dir = '';
+  let register = '';
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'prism-e2e-'));
+    register = join(dir, 'hooks', 'register.mjs');
+    await writeFiles(dir, {
+      'hooks/register.mjs': `import { register } from 'node:module';\nregister(${JSON.stringify(`data:text/javascript,${encodeURIComponent(HOOKS)}`)});\n`,
+      'project/prism.config.ts': `import { defineConfig } from 'prismtest';
+
+const workers: number = 2;
+export default defineConfig({
+  testDir: 'tests',
+  workers,
+  reporters: ['list', ['junit', { outputFile: 'out/junit.xml' }]],
+});
+`,
+      'project/tests/math.test.ts': `import { test } from 'prismtest';
+
+test.describe('math @smoke', () => {
+  test('adds', () => {
+    if (1 + 1 !== 2) throw new Error('math is broken');
+  });
+});
+
+test('divides', () => {
+  console.log('dividing by zero');
+  throw new Error('expected 1 / 0 to throw');
+});
+`,
+      'project/tests/other.test.mjs': `import { test } from 'prismtest';
+test('other passes', () => {});
+`,
+      'project/bad.config.mjs': 'export default { testDir: "tests", retry: 1 };\n',
+    });
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  function prism(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    // Node 22.12 to 22.17 need the flag for the .ts binary and config; later versions strip by default.
+    const strip = (process.features as { typescript?: unknown }).typescript
+      ? []
+      : ['--experimental-strip-types'];
+    // --import takes a URL: a bare Windows path (C:\…) would read as a URL scheme.
+    const hooks = pathToFileURL(register).href;
+    const child = spawn(process.execPath, [...strip, '--import', hooks, BIN, ...args], {
+      cwd: join(dir, 'project'),
+      env: {
+        ...process.env,
+        NO_COLOR: '1',
+        FORCE_COLOR: undefined,
+        CI: undefined,
+        PRISM_DEBUG: undefined,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (t: string) => (stdout += t));
+    child.stderr.setEncoding('utf8').on('data', (t: string) => (stderr += t));
+    return new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stdout, stderr }));
+    });
+  }
+
+  it('runs the project with its prism.config.ts, prints the list report, writes JUnit and exits 1 on a failure', async () => {
+    const { code, stdout } = await prism(['test']);
+    expect(stdout).toContain('Running 2 test files with 2 workers');
+    expect(stdout).toContain('  ✓ math.test.ts › math @smoke › adds');
+    expect(stdout).toContain('  ✘ math.test.ts › divides');
+    expect(stdout).toContain('  ✓ other.test.mjs › other passes');
+    expect(stdout).toContain('Error: expected 1 / 0 to throw');
+    expect(stdout).toContain('--- stdout ---\n    dividing by zero');
+    expect(stdout).toMatch(/ {2}1 failed, 2 passed \(/);
+    expect(code).toBe(1);
+    const junit = readFileSync(join(dir, 'project', 'out', 'junit.xml'), 'utf8');
+    expect(junit).toContain('tests="3"');
+  }, 60_000);
+
+  it('runs only what --grep and file filters select, and exits 0', async () => {
+    const grep = await prism(['test', '--grep', '@smoke', '--workers', '1']);
+    expect(grep.stdout).toContain('✓ math.test.ts › math @smoke › adds');
+    expect(grep.stdout).not.toContain('divides');
+    expect(grep.stdout).toMatch(/ {2}1 passed \(/);
+    expect(grep.code).toBe(0);
+
+    const filtered = await prism(['test', 'other']);
+    expect(filtered.stdout).toContain('Running 1 test file with 1 worker');
+    expect(filtered.stdout).toMatch(/ {2}1 passed \(/);
+    expect(filtered.code).toBe(0);
+  }, 60_000);
+
+  it('uses only the reporters given with --reporter', async () => {
+    await rm(join(dir, 'project', 'out'), { recursive: true, force: true });
+    const { code, stdout } = await prism(['test', '--reporter', 'junit', '--retries', '1']);
+    expect(stdout).not.toContain('Running');
+    expect(existsSync(join(dir, 'project', 'out', 'junit.xml'))).toBe(true);
+    expect(readFileSync(join(dir, 'project', 'out', 'junit.xml'), 'utf8')).toContain('<rerunError');
+    expect(code).toBe(1);
+  }, 60_000);
+
+  it('exits 2 with a one-line message for usage and config errors', async () => {
+    const workers = await prism(['test', '--workers', '0']);
+    expect(workers.code).toBe(2);
+    expect(workers.stderr).toBe(
+      'prism: --workers must be a whole number >= 1, but got "0". For example: --workers 2.\n',
+    );
+
+    const config = await prism(['test', '--config', 'bad.config.mjs']);
+    expect(config.code).toBe(2);
+    expect(config.stderr).toMatch(
+      /^prism: Unknown option "retry" in bad\.config\.mjs\. Did you mean "retries"\?/,
+    );
+    expect(config.stderr).not.toContain('    at ');
+
+    const reporter = await prism(['test', '--reporter', 'prism-reporter-does-not-exist']);
+    expect(reporter.code).toBe(2);
+    expect(reporter.stderr).toBe(
+      'prism: The reporter "prism-reporter-does-not-exist" needs the package prism-reporter-does-not-exist, which is not installed. Install it with: npm install --save-dev prism-reporter-does-not-exist (or pnpm add -D, yarn add -D).\n',
+    );
+  }, 60_000);
+
+  it('prints the version', async () => {
+    const { code, stdout } = await prism(['--version']);
+    expect(code).toBe(0);
+    expect(stdout).toBe(`${packageInfo().version}\n`);
+  }, 30_000);
+});
