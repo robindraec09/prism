@@ -415,6 +415,14 @@ export interface RunConfig {
   readonly testMatch?: string | readonly string[];
   /** Globs relative to `testDir` to leave out. Default: `**\/node_modules/**`. */
   readonly testIgnore?: string | readonly string[];
+  /**
+   * Run only the files whose path relative to `testDir` (with `/`) contains
+   * one of these strings, after `testMatch` and `testIgnore`. A plain
+   * substring match, case-sensitive, no globs: the positional arguments of
+   * `prism test cart login`. Empty strings are ignored; an empty list means
+   * no filter.
+   */
+  readonly fileFilter?: readonly string[];
   /** Worker processes. Default: half the CPUs, at least 1; never more than the files. */
   readonly workers?: number;
   /** Retries of a failed test. Default: 0. */

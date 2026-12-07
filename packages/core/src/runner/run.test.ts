@@ -665,6 +665,33 @@ test('needs setup', () => {});
     );
   });
 
+  it('runs only the files whose relative path contains a fileFilter entry', async () => {
+    const result = await runTests({
+      testDir: dir,
+      testIgnore: ignoreExtras,
+      // Empty strings are ignored.
+      fileFilter: ['c.test', 'no-such-file', ''],
+      workers: 1,
+    });
+    expect(result.files.map((f) => basename(f))).toEqual(['c.test.mjs']);
+    expect(result.tests.map((t) => t.title)).toEqual(['c']);
+    const nested = await runTests({
+      testDir: dir,
+      testMatch: 'crash/*.test.mjs',
+      // A Windows path separator in a filter matches `/`.
+      fileFilter: ['crash\\before'],
+      workers: 1,
+    });
+    expect(nested.files.map((f) => basename(f))).toEqual(['before-all.test.mjs']);
+  }, 30_000);
+
+  it('names the file filter when it leaves no files', async () => {
+    const result = await runTests({ testDir: dir, testMatch: '**/*.test.mjs', fileFilter: ['zzz'] });
+    expect(result.status).toBe('failed');
+    expect(result.errors[0]?.error.message).toContain('whose path contains "zzz"');
+    expect(result.errors[0]?.error.message).toContain('Check the file filter');
+  });
+
   it.each([
     [{ workers: 0 }, 'runTests() option "workers" must be a whole number >= 1, but got 0.'],
     [{ retries: 1.5 }, 'runTests() option "retries" must be a whole number >= 0, but got 1.5.'],

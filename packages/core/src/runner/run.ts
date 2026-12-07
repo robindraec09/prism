@@ -324,6 +324,15 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     ...(config.testMatch === undefined ? {} : { testMatch: config.testMatch }),
     ...(config.testIgnore === undefined ? {} : { testIgnore: config.testIgnore }),
   });
+  const filters = (config.fileFilter ?? [])
+    .map((f) => f.replaceAll('\\', '/'))
+    .filter((f) => f !== '');
+  if (filters.length > 0) {
+    files = files.filter((file) => {
+      const rel = relativeTo(testDir, file);
+      return filters.some((f) => rel.includes(f));
+    });
+  }
   const found = files.length;
   // findTestFiles sorts by the `/` relative path, so shards are the same on every OS.
   if (shard !== undefined) files = files.filter((_, i) => i % shard.total === shard.current - 1);
@@ -380,7 +389,9 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       message:
         found > 0 && shard !== undefined
           ? `Shard ${shard.current}/${shard.total} has no test files: only ${found} file(s) were found for ${shard.total} shards. Use fewer shards.`
-          : `No test files found in ${testDir} matching ${patterns} (ignoring ${ignored}). Check testDir and testMatch.`,
+          : filters.length > 0
+            ? `No test files found in ${testDir} matching ${patterns} (ignoring ${ignored}) whose path contains ${filters.map((f) => JSON.stringify(f)).join(' or ')}. Check the file filter (the arguments of prism test), testDir and testMatch.`
+            : `No test files found in ${testDir} matching ${patterns} (ignoring ${ignored}). Check testDir and testMatch.`,
     });
   } else {
     // SIGINT/SIGTERM: the first one cancels the run (workers tear down, reports are

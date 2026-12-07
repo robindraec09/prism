@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    // Typecheck against the workspace packages' sources, so `pnpm typecheck` works before
+    // `pnpm build`. tsconfig.build.json drops this (and narrows rootDir) and uses the built
+    // packages instead.
+    "rootDir": "..",
+    "paths": {
+      "@prismtest/android": ["../android/src/index.ts"],
+      "@prismtest/core": ["../core/src/index.ts"],
+      "@prismtest/reporter-junit": ["../reporter-junit/src/index.ts"],
+      "@prismtest/web": ["../web/src/index.ts"]
+    }
+  },
+  "include": ["src"]
+}
