@@ -595,13 +595,17 @@ test.describe('checkout', () => {
 });
 test('refunds @smoke', () => {});
 `,
+      'grep-only/focus.test.mjs': `import { test } from '${CORE}';
+test.only('focused, untagged', () => {});
+test('kept @smoke', () => {});
+`,
     });
   });
   afterAll(async () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  const ignoreExtras = ['broken/**', 'hang/**', 'crash/**', 'grep/**'];
+  const ignoreExtras = ['broken/**', 'hang/**', 'crash/**', 'grep/**', 'grep-only/**'];
 
   it('runs one shard of the files, and applies only per file', async () => {
     const result = await runTests({
@@ -705,6 +709,38 @@ test('refunds @smoke', () => {});
     expect(strings.tests.map((t) => t.title)).toEqual(['pays']);
     // Its describe's beforeAll throws, so the one matching test fails through it.
     expect(strings.status).toBe('failed');
+  }, 30_000);
+
+  it('focuses only among the tests grep kept, so a filtered-out test.only cannot skip them', async () => {
+    const result = await runTests({
+      testDir: dir,
+      testMatch: 'grep-only/*.test.mjs',
+      grep: '@smoke',
+      forbidOnly: false,
+    });
+    expect(result.tests.map((t) => `${t.title} ${t.outcome}`)).toEqual(['kept @smoke passed']);
+    // forbidOnly still sees the test.only that grep left out.
+    const forbidden = await runTests({
+      testDir: dir,
+      testMatch: 'grep-only/*.test.mjs',
+      grep: '@smoke',
+      forbidOnly: true,
+    });
+    expect(forbidden.status).toBe('failed');
+  }, 30_000);
+
+  it('does not fail a shard whose files hold no grep match', async () => {
+    // grep/tags.test.mjs has @smoke tests; the shard of the other file has none.
+    const result = await runTests({
+      testDir: dir,
+      testMatch: ['grep/*.test.mjs', 'a.test.mjs'],
+      grep: '@smoke',
+      shard: { current: 1, total: 2 },
+    });
+    expect(result.files.map((f) => f.slice(dir.length + 1))).toEqual(['a.test.mjs']);
+    expect(result.tests).toEqual([]);
+    expect(result.errors).toEqual([]);
+    expect(result.status).toBe('passed');
   }, 30_000);
 
   it('fails the run when grep matches no test', async () => {

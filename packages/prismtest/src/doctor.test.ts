@@ -1,3 +1,4 @@
+import { androidSdkRoot } from '@prismtest/android';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -44,6 +45,7 @@ function fakeEnv(over: {
     isDirectory: (path) => (over.dirs ?? []).includes(path),
     isExecutable: (path) => (over.executables ?? []).includes(path),
     findChromium: () => over.chromium ?? {},
+    androidSdk: () => androidSdkRoot(over.env ?? {}),
     adbPath: () => over.adbPath ?? 'adb',
     parseDevices: (output) =>
       output
@@ -158,6 +160,7 @@ describe('checkJava', () => {
       detail: 'java not found on PATH and JAVA_HOME is not set',
       fix: expect.stringContaining('JDK 17'),
     });
+    expect((await checkJava(fakeEnv({}), true)).status).toBe('fail');
     const old = fakeEnv({ commands: { 'java -version': ok('', 'java version "1.8.0_292"') } });
     expect(await checkJava(old)).toMatchObject({
       status: 'warn',
@@ -177,6 +180,13 @@ describe('checkAndroidSdk', () => {
     });
     const root = fakeEnv({ env: { ANDROID_SDK_ROOT: '/sdk2' }, dirs: ['/sdk2'] });
     expect(checkAndroidSdk(root).detail).toBe('ANDROID_SDK_ROOT=/sdk2');
+    // An empty ANDROID_HOME counts as unset, exactly as resolveAdbPath treats it.
+    const empty = fakeEnv({
+      env: { ANDROID_HOME: '', ANDROID_SDK_ROOT: '/sdk2' },
+      dirs: ['/sdk2'],
+    });
+    expect(checkAndroidSdk(empty).detail).toBe('ANDROID_SDK_ROOT=/sdk2');
+    expect(checkAndroidSdk(fakeEnv({ env: { ANDROID_HOME: '' } })).status).toBe('warn');
   });
 
   it('warns when unset and fails when it points nowhere', () => {
@@ -281,6 +291,23 @@ describe('checkXcode', () => {
 });
 
 describe('runChecks and formatDoctorReport', () => {
+  it('fails a required ios group outside macOS instead of skipping it', async () => {
+    for (const platform of ['linux', 'win32'] as const) {
+      const env = fakeEnv({ platform, chromium: { path: '/c', source: 'system' } });
+      const optional = await runChecks(env);
+      expect(optional.some((r) => r.group === 'ios')).toBe(false);
+      const required = await runChecks(env, { require: ['ios'] });
+      expect(required.find((r) => r.group === 'ios')).toMatchObject({
+        status: 'fail',
+        detail: `iOS testing needs macOS, but this machine runs ${platform}`,
+      });
+      const report = formatDoctorReport(required, { require: ['ios'], platform });
+      expect(report.exitCode).toBe(1);
+      expect(report.text).toContain('iOS (required)\n  fail  macOS');
+      expect(report.text).not.toContain('not checked on');
+    }
+  });
+
   const healthyLinux = () =>
     fakeEnv({
       nodeVersion: '22.20.0',
@@ -342,6 +369,9 @@ describe('runChecks and formatDoctorReport', () => {
     expect(required.exitCode).toBe(1);
     expect(required.text).toContain('Android (required)\n');
     expect(required.text).toContain('Required checks failed: adb.');
+
+    const strictAndroid = await runChecks(fakeEnv({}), { require: ['android'] });
+    expect(strictAndroid.find((r) => r.name === 'Java')?.status).toBe('fail');
 
     const oldNode = await runChecks(fakeEnv({ nodeVersion: '20.0.0' }));
     expect(formatDoctorReport(oldNode, { require: [], platform: 'linux' }).exitCode).toBe(1);

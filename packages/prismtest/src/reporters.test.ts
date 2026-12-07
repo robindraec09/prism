@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { Reporter, RunResult, TestAttemptResult, TestCaseResult } from '@prismtest/core';
@@ -31,6 +31,18 @@ describe('chooseReporters', () => {
     expect(chooseReporters(['junit', 'html'], config)).toEqual([
       ['junit', { outputFile: 'out.xml' }],
       'html',
+    ]);
+  });
+
+  it('makes command-line paths absolute from cwd, unless the config lists the same entry', () => {
+    const config = [['./r.mjs', { from: 'config' }], './plain.mjs'] as const;
+    expect(
+      chooseReporters(['./r.mjs', './plain.mjs', './other.mjs', 'list'], config, '/work'),
+    ).toEqual([
+      ['./r.mjs', { from: 'config' }],
+      './plain.mjs',
+      resolve('/work', 'other.mjs'),
+      'list',
     ]);
   });
 });
@@ -66,6 +78,22 @@ describe('loadReporters', () => {
       'node_modules/@prismtest/reporter-junit/fake.js':
         'export const junitReporter = (options) => ({ name: "project junit", options });\n',
       'app/.keep': '',
+      // A bare, unscoped name that is not prism-reporter-* is never imported, even if installed.
+      'node_modules/json/package.json': JSON.stringify({ name: 'json', main: 'index.js' }),
+      'node_modules/json/index.js': 'throw new Error("an unrelated package was imported");\n',
+      // require-only exports: found through createRequire.
+      'node_modules/prism-reporter-cjs/package.json': JSON.stringify({
+        name: 'prism-reporter-cjs',
+        exports: { '.': { require: './index.cjs' } },
+      }),
+      'node_modules/prism-reporter-cjs/index.cjs':
+        'module.exports = (options) => ({ name: "cjs", options });\n',
+      // An exports pattern offered only under import: a documented limit.
+      'node_modules/prism-reporter-pattern/package.json': JSON.stringify({
+        name: 'prism-reporter-pattern',
+        exports: { './*': { import: './lib/*.js' } },
+      }),
+      'node_modules/prism-reporter-pattern/lib/slack.js': 'export default {};\n',
     };
     for (const [name, content] of Object.entries(files)) {
       await mkdir(join(dir, name, '..'), { recursive: true });
@@ -110,6 +138,28 @@ describe('loadReporters', () => {
     expect(resolveFromProject('not-installed-anywhere-xyz', join(dir, 'app'))).toBeUndefined();
   });
 
+  it('rejects bare names that are neither built in, scoped nor prism-reporter-*', async () => {
+    expect(await usageMessage(() => loadReporters(['json'], { rootDir: dir }))).toBe(
+      'Unknown reporter "json". Built-in reporters: list, junit, html. A custom reporter is a path (./reporters/slack.mjs), a scoped package (@acme/prism-reporter) or a package named prism-reporter-*.',
+    );
+    expect(await usageMessage(() => loadReporters(['jnuit'], { rootDir: dir }))).toMatch(
+      /^Unknown reporter "jnuit"\. Did you mean "junit"\?/,
+    );
+    expect(await usageMessage(() => loadReporters(['constructor'], { rootDir: dir }))).toMatch(
+      /^Unknown reporter "constructor"\./,
+    );
+  });
+
+  it('loads require-only packages through Node resolution and explains what it cannot find', async () => {
+    const [cjs] = await loadReporters([['prism-reporter-cjs', { a: 1 }]], { rootDir: dir });
+    expect(cjs).toMatchObject({ name: 'cjs', options: { a: 1 } });
+    expect(
+      await usageMessage(() => loadReporters(['prism-reporter-pattern/slack'], { rootDir: dir })),
+    ).toMatch(
+      /^The reporter "prism-reporter-pattern\/slack" \(prism-reporter-pattern\/slack\) failed to load: found .*prism-reporter-pattern, but no entry for "\.\/slack" in its package\.json/,
+    );
+  });
+
   it('maps junit to @prismtest/reporter-junit and calls junitReporter(options)', async () => {
     // The project's copy wins over prismtest's own dependency.
     const [reporter] = await loadReporters([['junit', { outputFile: 'a.xml' }]], { rootDir: dir });
@@ -152,7 +202,7 @@ describe('loadReporters', () => {
     expect(
       await usageMessage(() => loadReporters(['./reporters/nope.mjs'], { rootDir: dir })),
     ).toBe(
-      `The reporter "./reporters/nope.mjs" is a path, but ${join(dir, 'reporters/nope.mjs')} does not exist. Paths are resolved from ${dir}.`,
+      `The reporter "./reporters/nope.mjs" is a path, but ${join(dir, 'reporters/nope.mjs')} does not exist. Paths in the config are resolved from its directory (${dir}); paths given with --reporter from the current directory.`,
     );
     expect(
       await usageMessage(() => loadReporters(['./reporters/none.mjs'], { rootDir: dir })),

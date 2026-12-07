@@ -227,7 +227,7 @@ const CHECKS: Readonly<Record<keyof PrismConfig, Check>> = {
 
 function checkReporterSpec(spec: unknown, name: string, where: string): void {
   const hint =
-    "Use a name ('list', 'junit', 'html', a package or a path), [name, options] or a reporter object.";
+    "Use a name ('list', 'junit', 'html', a path, a scoped package or prism-reporter-*), [name, options] or a reporter object.";
   if (typeof spec === 'string') {
     if (spec === '') bad(where, name, 'a reporter', spec, hint);
     return;
@@ -273,7 +273,8 @@ export function validateConfig(value: unknown, where: string): PrismConfig {
   }
   const known = Object.keys(CHECKS);
   for (const [key, v] of Object.entries(value)) {
-    const check = CHECKS[key as keyof PrismConfig] as Check | undefined;
+    // Own keys only: "constructor" or "toString" must not find Object.prototype's functions.
+    const check = Object.hasOwn(CHECKS, key) ? CHECKS[key as keyof PrismConfig] : undefined;
     if (check === undefined) {
       throw new UsageError(
         `Unknown option "${key}" in ${where}.${didYouMean(key, known)} Known options: ${known.join(', ')}.`,

@@ -164,11 +164,34 @@ export function maskSecrets(text: string, secrets: readonly string[]): string {
   return out;
 }
 
+/**
+ * The Android SDK directory from the environment: `ANDROID_HOME`, else `ANDROID_SDK_ROOT`. An
+ * empty variable counts as unset. Shared by {@link resolveAdbPath} and `prism doctor`, so both
+ * always agree on which SDK is used.
+ *
+ * @example
+ * ```ts
+ * androidSdkRoot({ ANDROID_HOME: '', ANDROID_SDK_ROOT: '/sdk' });
+ * // { variable: 'ANDROID_SDK_ROOT', path: '/sdk' }
+ * ```
+ */
+export function androidSdkRoot(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { variable: 'ANDROID_HOME' | 'ANDROID_SDK_ROOT'; path: string } | undefined {
+  for (const variable of ['ANDROID_HOME', 'ANDROID_SDK_ROOT'] as const) {
+    const path = env[variable];
+    if (path !== undefined && path !== '') return { variable, path };
+  }
+  return undefined;
+}
+
 /** Resolves the adb binary: `$ANDROID_HOME/platform-tools/adb` (or `ANDROID_SDK_ROOT`), else `adb` on PATH. */
-export function resolveAdbPath(env: NodeJS.ProcessEnv = process.env): string {
-  const sdk = env['ANDROID_HOME'] ?? env['ANDROID_SDK_ROOT'];
+export function resolveAdbPath(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const sdk = androidSdkRoot(env);
   const exe = process.platform === 'win32' ? 'adb.exe' : 'adb';
-  return sdk ? join(sdk, 'platform-tools', exe) : exe;
+  return sdk === undefined ? exe : join(sdk.path, 'platform-tools', exe);
 }
 
 export interface AdbOptions {

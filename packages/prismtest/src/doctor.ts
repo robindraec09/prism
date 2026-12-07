@@ -68,6 +68,12 @@ export interface DoctorEnv {
   isExecutable(path: string): boolean;
   /** `findChromium` of `@prismtest/web`. */
   findChromium(): { readonly path?: string; readonly source?: string };
+  /**
+   * `androidSdkRoot` of `@prismtest/android`: the SDK from `ANDROID_HOME`, else
+   * `ANDROID_SDK_ROOT` (empty counts as unset). The same helper picks the adb
+   * that {@link DoctorEnv.adbPath} returns, so the two checks always agree.
+   */
+  androidSdk(): { readonly variable: string; readonly path: string } | undefined;
   /** `resolveAdbPath` of `@prismtest/android`. */
   adbPath(): string;
   /** `parseDevices` of `@prismtest/android`. */
@@ -151,7 +157,8 @@ export async function systemDoctorEnv(): Promise<DoctorEnv> {
       }
     },
     findChromium: () => web.findChromium(),
-    adbPath: () => android.resolveAdbPath(),
+    androidSdk: () => android.androidSdkRoot(process.env),
+    adbPath: () => android.resolveAdbPath(process.env),
     parseDevices: (output) => android.parseDevices(output),
   };
 }
@@ -240,14 +247,15 @@ function javaMajor(version: string): number {
 /**
  * Java for the Android SDK tools (`sdkmanager`, `avdmanager`), which need 17
  * or newer: `$JAVA_HOME/bin/java` when `JAVA_HOME` is set, else `java` on
- * `PATH`.
+ * `PATH`. Missing Java is a warning, or a failure when the android group is
+ * required (`--require android`).
  *
  * @example
  * ```ts
  * await checkJava(env); // { status: 'ok', detail: 'Java 17.0.2 (JAVA_HOME=/opt/jdk-17)', … }
  * ```
  */
-export async function checkJava(env: DoctorEnv): Promise<CheckResult> {
+export async function checkJava(env: DoctorEnv, required = false): Promise<CheckResult> {
   const base = { group: 'android', name: 'Java' } as const;
   const home = env.env['JAVA_HOME'];
   const path = pathFor(env.platform);
@@ -269,7 +277,7 @@ export async function checkJava(env: DoctorEnv): Promise<CheckResult> {
   if (result.error !== undefined || version === undefined) {
     return {
       ...base,
-      status: 'warn',
+      status: required ? 'fail' : 'warn',
       detail:
         result.error === 'not found'
           ? 'java not found on PATH and JAVA_HOME is not set'
@@ -298,9 +306,8 @@ export async function checkJava(env: DoctorEnv): Promise<CheckResult> {
  */
 export function checkAndroidSdk(env: DoctorEnv): CheckResult {
   const base = { group: 'android', name: 'Android SDK' } as const;
-  const name = env.env['ANDROID_HOME'] ? 'ANDROID_HOME' : 'ANDROID_SDK_ROOT';
-  const sdk = env.env[name];
-  if (sdk === undefined || sdk === '') {
+  const found = env.androidSdk();
+  if (found === undefined) {
     return {
       ...base,
       status: 'warn',
@@ -308,6 +315,7 @@ export function checkAndroidSdk(env: DoctorEnv): CheckResult {
       fix: 'Install the Android SDK (with Android Studio or the command-line tools) and set ANDROID_HOME to its directory. Without it Prism uses adb from PATH and cannot manage emulators.',
     };
   }
+  const { variable: name, path: sdk } = found;
   if (!env.isDirectory(sdk)) {
     return {
       ...base,
@@ -442,21 +450,43 @@ export async function checkXcode(env: DoctorEnv): Promise<CheckResult> {
 }
 
 /**
- * Runs every check for this platform. iOS checks run on macOS only.
+ * Runs every check for this platform. iOS checks run on macOS only; when the
+ * ios group is required elsewhere, it gets one `fail` ("iOS testing needs
+ * macOS"), so `prism doctor --require ios` cannot pass on Linux or Windows.
+ * A required android group turns missing Java into a failure.
  *
  * @example
  * ```ts
- * const results = await runChecks(await systemDoctorEnv());
+ * const results = await runChecks(await systemDoctorEnv(), { require: ['android'] });
  * results.filter((r) => r.status !== 'ok');
  * ```
  */
-export async function runChecks(env: DoctorEnv): Promise<CheckResult[]> {
+export async function runChecks(
+  env: DoctorEnv,
+  options: { readonly require?: readonly DoctorGroup[] } = {},
+): Promise<CheckResult[]> {
+  const required = new Set(options.require ?? []);
   const android = (async () => {
-    const [java, adb] = await Promise.all([checkJava(env), checkAdb(env)]);
+    const [java, adb] = await Promise.all([checkJava(env, required.has('android')), checkAdb(env)]);
     const devices = await checkDevices(env, adb.status === 'ok');
     return [java, checkAndroidSdk(env), adb, devices];
   })();
-  const ios = env.platform === 'darwin' ? checkXcode(env).then((r) => [r]) : Promise.resolve([]);
+  const ios: Promise<CheckResult[]> =
+    env.platform === 'darwin'
+      ? checkXcode(env).then((r) => [r])
+      : Promise.resolve(
+          required.has('ios')
+            ? [
+                {
+                  group: 'ios',
+                  name: 'macOS',
+                  status: 'fail',
+                  detail: `iOS testing needs macOS, but this machine runs ${env.platform}`,
+                  fix: 'Run iOS tests on a Mac (or a macOS CI runner), or drop --require ios here.',
+                },
+              ]
+            : [],
+        );
   return [checkNode(env), checkChromium(env), ...(await android), ...(await ios)];
 }
 

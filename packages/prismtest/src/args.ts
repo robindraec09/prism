@@ -287,8 +287,9 @@ Options:
   --retries <n>          Retries of a failed test (default: 0)
   --timeout <ms>         Time limit of each test phase, 0 for none (default: 30000)
   --shard <i>/<n>        Run shard i of n, for example --shard 1/4
-  --reporter <name>      list, junit, html, a package or a path; repeatable or
-                         comma-separated (default: list). Options come from the config.
+  --reporter <name>      list, junit, html, a path (from this directory), a scoped
+                         package or prism-reporter-*; repeatable or comma-separated
+                         (default: list). Options come from the config.
   --forbid-only          Fail if test.only or describe.only is used (default: on when CI is set)
   -g, --grep <regex>     Run only tests whose describe and test titles match
   --debug                Show stack traces of errors
@@ -303,6 +304,12 @@ export const DOCTOR_HELP = `Usage: prism doctor [--require <group>]
 Checks Node.js, a Chrome/Chromium browser, Java, the Android SDK, adb and
 connected devices, and Xcode on macOS. Runs local commands only: no network
 calls, no telemetry.
+
+What it prints: versions, the paths of the browser it found by searching
+standard locations, of adb, of the Android SDK (ANDROID_HOME or
+ANDROID_SDK_ROOT), of JAVA_HOME and of the selected Xcode, and the serials and
+models of connected devices. No other environment variable values; the value
+of PRISM_CHROMIUM_PATH is never printed.
 
 Options:
   --require <group>      Also fail (exit 1) when a check of this group fails:

@@ -135,7 +135,7 @@ async function test(args: TestArgs, io: CliIO): Promise<number> {
     cwd: io.cwd,
     ...(args.config === undefined ? {} : { explicit: args.config }),
   });
-  const reporters = await loadReporters(chooseReporters(args.reporters, config.reporters), {
+  const reporters = await loadReporters(chooseReporters(args.reporters, config.reporters, io.cwd), {
     rootDir,
     list: { write: io.stdout, writeError: io.stderr },
   });
@@ -160,7 +160,7 @@ async function doctor(require: readonly DoctorGroup[], io: CliIO): Promise<numbe
   io.stdout(
     `prism doctor: ${info.name} ${info.version}, Node.js ${env.nodeVersion} on ${env.platform}\n\n`,
   );
-  const results = await runChecks(env);
+  const results = await runChecks(env, { require });
   const { text, exitCode } = formatDoctorReport(results, { require, platform: env.platform });
   io.stdout(text);
   return exitCode;

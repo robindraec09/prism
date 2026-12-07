@@ -1,11 +1,12 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { Reporter } from '@prismtest/core';
 
 import type { ReporterSpec } from './config.js';
-import { UsageError } from './errors.js';
+import { UsageError, didYouMean } from './errors.js';
 import { listReporter } from './list-reporter.js';
 
 /**
@@ -19,6 +20,9 @@ export const KNOWN_REPORTERS: Readonly<
   html: { module: '@prismtest/reporter-html', export: 'htmlReporter' },
 };
 
+/** Names that need no path or package: `list` and the {@link KNOWN_REPORTERS}. */
+export const BUILT_IN_REPORTER_NAMES: readonly string[] = ['list', ...Object.keys(KNOWN_REPORTERS)];
+
 /** How reporter modules are imported; replaced in tests. */
 export type ReporterImporter = (url: string) => Promise<unknown>;
 
@@ -26,7 +30,11 @@ const nativeImport: ReporterImporter = (url) => import(/* @vite-ignore */ url);
 
 /** Options of {@link loadReporters}. */
 export interface LoadReportersOptions {
-  /** Where relative module paths and project packages are resolved from: the config file's directory. */
+  /**
+   * Where relative paths of the config and project packages are resolved
+   * from: the config file's directory. Command-line paths are made absolute
+   * from the working directory first, by {@link chooseReporters}.
+   */
   readonly rootDir: string;
   /** Options for the built-in `list` reporter (where it writes). */
   readonly list?: Parameters<typeof listReporter>[0];
@@ -34,24 +42,30 @@ export interface LoadReportersOptions {
 }
 
 /**
- * Picks the reporter list for a run: the `--reporter` names when given (each
- * keeps the options the config gives the same name), else the config's list,
- * else `['list']`.
+ * Picks the reporter list for a run: the `--reporter` names when given, else
+ * the config's list, else `['list']`. A command-line name that the config
+ * also lists takes the config's entry (and its options, and its paths, which
+ * resolve from the config file's directory). Any other command-line path is
+ * made absolute from `cwd`, like `--config` and file filters.
  *
  * @example
  * ```ts
- * chooseReporters(['junit'], ['list', ['junit', { outputFile: 'out.xml' }]]);
- * // [['junit', { outputFile: 'out.xml' }]]
+ * chooseReporters(['junit', './r.mjs'], ['list', ['junit', { outputFile: 'out.xml' }]], '/repo');
+ * // [['junit', { outputFile: 'out.xml' }], '/repo/r.mjs']
  * ```
  */
 export function chooseReporters(
   cli: readonly string[] | undefined,
   config: readonly ReporterSpec[] | undefined,
+  cwd: string = process.cwd(),
 ): ReporterSpec[] {
   if (cli === undefined) return [...(config ?? ['list'])];
   return cli.map((name) => {
-    const configured = (config ?? []).find((spec) => isNamed(spec) && spec[0] === name);
-    return configured ?? name;
+    const configured = (config ?? []).find(
+      (spec) => spec === name || (isNamed(spec) && spec[0] === name),
+    );
+    if (configured !== undefined) return configured;
+    return isPath(name) && !name.startsWith('file:') ? resolve(cwd, name) : name;
   });
 }
 
@@ -94,7 +108,14 @@ async function loadOne(
   if (name === 'list') {
     return listReporter({ ...options.list, ...(reporterOptions as object | undefined) });
   }
-  const known = KNOWN_REPORTERS[name];
+  const known = Object.hasOwn(KNOWN_REPORTERS, name) ? KNOWN_REPORTERS[name] : undefined;
+  if (known === undefined && !isPath(name) && !isReporterPackage(name)) {
+    // A bare word is not imported as an npm package: `dot` or `json` could load an unrelated
+    // package that happens to be installed, and the error would suggest installing it.
+    throw new UsageError(
+      `Unknown reporter "${name}".${didYouMean(name, BUILT_IN_REPORTER_NAMES)} Built-in reporters: ${BUILT_IN_REPORTER_NAMES.join(', ')}. A custom reporter is a path (./reporters/slack.mjs), a scoped package (@acme/prism-reporter) or a package named prism-reporter-*.`,
+    );
+  }
   const specifier = known?.module ?? name;
   const what = known === undefined ? `The reporter "${name}"` : `The "${name}" reporter`;
   const module = await importReporter(specifier, what, options);
@@ -119,6 +140,11 @@ async function loadOne(
   return reporter as Reporter;
 }
 
+/** Bare names imported as packages: scoped (`@acme/x`) or `prism-reporter-*`. */
+function isReporterPackage(name: string): boolean {
+  return /^@[^/]+\/[^/]+/.test(name) || name.startsWith('prism-reporter-');
+}
+
 function isPath(specifier: string): boolean {
   return specifier.startsWith('.') || isAbsolute(specifier) || specifier.startsWith('file:');
 }
@@ -135,7 +161,7 @@ async function importReporter(
       : resolve(options.rootDir, specifier);
     if (!existsSync(file)) {
       throw new UsageError(
-        `${what} is a path, but ${file} does not exist. Paths are resolved from ${options.rootDir}.`,
+        `${what} is a path, but ${file} does not exist. Paths in the config are resolved from its directory (${options.rootDir}); paths given with --reporter from the current directory.`,
       );
     }
     try {
@@ -145,7 +171,12 @@ async function importReporter(
     }
   }
   // The project's node_modules first (the user installed it), then prismtest's own dependencies.
-  const fromProject = resolveFromProject(specifier, options.rootDir);
+  let fromProject: string | undefined;
+  try {
+    fromProject = resolveFromProject(specifier, options.rootDir);
+  } catch (error) {
+    throw loadError(what, specifier, error);
+  }
   try {
     return await load(fromProject ?? specifier);
   } catch (error) {
@@ -180,9 +211,24 @@ function packageName(specifier: string): string {
 
 /**
  * Finds a package in `node_modules` directories from `rootDir` upwards and
- * returns the file URL of its ESM entry (`exports` with the `import`, `node`
- * or `default` condition, else `main`, else `index.js`). Undefined when no
- * such package directory exists, so the caller falls back to a plain import.
+ * returns the file URL of its entry. Undefined when no such package directory
+ * exists, so the caller falls back to prismtest's own dependencies.
+ *
+ * Resolution, in order:
+ * 1. The package's `exports` for `.` or the exact subpath (`./sub`), with the
+ *    `import`, `node` or `default` condition (nested conditions and arrays
+ *    included), else `main`, else `index.js`. This finds ESM-only packages
+ *    that Node's `require` resolution would reject.
+ * 2. Otherwise Node's CommonJS resolution from `rootDir` (`createRequire`),
+ *    which adds `exports` patterns (`./*`), `require`-only packages and
+ *    extension guessing for subpaths without `exports`.
+ *
+ * Limits: an `exports` pattern or subpath offered only under `import` is not
+ * found (step 1 matches exact keys only, step 2 does not use `import`), and
+ * neither step reads `imports` or custom conditions. Such a package can still
+ * be used through a path to its file.
+ *
+ * @throws Error when the package exists but neither step finds its entry.
  */
 export function resolveFromProject(specifier: string, rootDir: string): string | undefined {
   const name = packageName(specifier);
@@ -192,7 +238,14 @@ export function resolveFromProject(specifier: string, rootDir: string): string |
     const manifest = join(pkgDir, 'package.json');
     if (existsSync(manifest)) {
       const target = entryOf(manifest, subpath);
-      return target === undefined ? undefined : pathToFileURL(join(pkgDir, target)).href;
+      if (target !== undefined) return pathToFileURL(join(pkgDir, target)).href;
+      try {
+        return pathToFileURL(createRequire(join(rootDir, 'noop.js')).resolve(specifier)).href;
+      } catch {
+        throw new Error(
+          `found ${pkgDir}, but no entry for "${subpath}" in its package.json (exports with an import, node, default or require condition, or main). Use a path to the reporter file instead.`,
+        );
+      }
     }
     if (dirname(dir) === dir) return undefined;
   }
@@ -237,7 +290,11 @@ function entryOf(manifest: string, subpath: string): string | undefined {
         : { '.': exports };
     return pick(map[subpath]);
   }
-  if (subpath !== '.') return subpath;
+  if (subpath !== '.') {
+    // An exact file only; extension guessing is left to the createRequire step.
+    const file = join(dirname(manifest), subpath);
+    return existsSync(file) && statSync(file).isFile() ? subpath : undefined;
+  }
   if (typeof pkg.main === 'string') return pkg.main;
   const index = join(dirname(manifest), 'index.js');
   return existsSync(index) && statSync(index).isFile() ? 'index.js' : undefined;

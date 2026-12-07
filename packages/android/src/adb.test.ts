@@ -8,6 +8,7 @@ import {
   parseFailedLine,
   parseForwardPort,
   parseReadyLine,
+  androidSdkRoot,
   resolveAdbPath,
 } from './adb.js';
 
@@ -158,5 +159,15 @@ describe('Adb', () => {
       /[\\/]sdk[\\/]platform-tools[\\/]adb(\.exe)?$/,
     );
     expect(resolveAdbPath({})).toMatch(/^adb(\.exe)?$/);
+    // An empty ANDROID_HOME is unset: ANDROID_SDK_ROOT is used, as prism doctor reports.
+    expect(resolveAdbPath({ ANDROID_HOME: '', ANDROID_SDK_ROOT: '/sdk2' })).toMatch(
+      /sdk2.platform-tools.adb/,
+    );
+    expect(resolveAdbPath({ ANDROID_HOME: '' })).toMatch(/^adb(\.exe)?$/);
+    expect(androidSdkRoot({ ANDROID_HOME: '', ANDROID_SDK_ROOT: '/sdk' })).toEqual({
+      variable: 'ANDROID_SDK_ROOT',
+      path: '/sdk',
+    });
+    expect(androidSdkRoot({})).toBeUndefined();
   });
 });

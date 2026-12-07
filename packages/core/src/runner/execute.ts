@@ -204,7 +204,13 @@ export async function runFile(
   // all left out runs no hooks, because runSuite only sees selected tests.
   const tests =
     grep === undefined ? allTests : allTests.filter((t) => grep.test(titlePath(t).join(' ')));
-  const focused = hasFocus(root);
+  const fileHasOnly = hasFocus(root);
+  // With grep, `only` focuses among the tests grep kept: a focused test that grep left out
+  // must not skip the kept ones (the run would pass having run nothing).
+  const focused =
+    grep === undefined
+      ? fileHasOnly
+      : tests.some((t) => [t.mode, ...chainOf(t.parent).map((s) => s.mode)].includes('only'));
   const runnable = new Set(tests.filter((t) => isRunnable(t, focused)));
   const selected = new Map<TestNode, number>();
   const byIndex = new Map(tests.map((t) => [t.index, t]));
@@ -241,7 +247,7 @@ export async function runFile(
     type: 'fileCollected',
     file,
     tests: collected,
-    hasOnly: focused,
+    hasOnly: fileHasOnly,
     onlyAt: onlyLocations(root),
   });
 

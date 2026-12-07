@@ -473,7 +473,14 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   }
 
   await reporting;
-  if (grep !== undefined && pendingSignal === undefined && errors.length === 0) {
+  // Not per shard: one shard of a filtered run may hold no match while others do, so with
+  // shard set an empty result is fine (runner.md §5.2).
+  if (
+    grep !== undefined &&
+    shard === undefined &&
+    pendingSignal === undefined &&
+    errors.length === 0
+  ) {
     const collected = [...fileStates.values()].reduce((n, s) => n + (s.tests?.size ?? 0), 0);
     if (collected === 0) {
       addError({

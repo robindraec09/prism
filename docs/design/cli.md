@@ -39,7 +39,7 @@ prism --help | --version
 | `--retries <n>` | `retries` | Retries of a failed test. |
 | `--timeout <ms>` | `timeoutMs` | Time limit of each test phase. |
 | `--shard <i>/<n>` | `shard` | Run shard `i` of `n` (1-based). |
-| `--reporter <name>` | `reporters` | Repeatable, or comma-separated (`--reporter list,junit`). Replaces the config's list; a name that the config also lists keeps the config's options. |
+| `--reporter <name>` | `reporters` | Repeatable, or comma-separated (`--reporter list,junit`). Replaces the config's list; a name that the config also lists keeps the config's options. Paths resolve from the current directory (§5). |
 | `--forbid-only` | `forbidOnly` | Fail the run if any `test.only` / `describe.only` is used. |
 | `-g, --grep <regex>` | `grep` | Run only tests whose describe and test titles match (§4). |
 | `--debug` | | Print stack traces of CLI errors. |
@@ -79,7 +79,7 @@ export default defineConfig({
 Two `RunConfig` options are added to `runTests` so the CLI does not filter behind its back:
 
 - **`fileFilters: string[]`**: a file is kept when its absolute path, with `/` separators, contains one of the strings. `prism test cart` and `prism test tests/cart.test.ts` both work; a `\` in a filter is read as `/`. Applied after `testMatch`/`testIgnore` and before sharding. No file left is a run error that names the filters and how many files were found.
-- **`grep: RegExp | string`**: a test runs when its describe titles and its title, joined with spaces, match. A string is compiled with `new RegExp`; the `g` and `y` flags are dropped (they make `test()` stateful). Tests that do not match are left out of the run and of every report, as if they were not in the file; a describe with no matching test runs no hooks. The host sends the pattern to the workers, which filter after collecting a file. No matching test in the whole run is a run error (`No tests match grep /x/ in 3 file(s) …`), so a typo cannot make CI green.
+- **`grep: RegExp | string`**: a test runs when its describe titles and its title, joined with spaces, match. A string is compiled with `new RegExp`; the `g` and `y` flags are dropped (they make `test()` stateful). Tests that do not match are left out of the run and of every report, as if they were not in the file; a describe with no matching test runs no hooks. The host sends the pattern to the workers, which filter after collecting a file. No matching test in the whole run is a run error (`No tests match grep /x/ in 3 file(s) …`), so a typo cannot make CI green; with `--shard` the check is skipped, because a shard may hold no match while the others do. `only` focuses among the tests grep kept.
 
 ## 5. Reporters by name
 
@@ -90,9 +90,22 @@ Two `RunConfig` options are added to `runTests` so the CLI does not filter behin
 | `list` | built into `prismtest` | `listReporter` |
 | `junit` | `@prismtest/reporter-junit` | `junitReporter` |
 | `html` | `@prismtest/reporter-html` (P0-07b) | `htmlReporter` |
-| anything else | the name is a module: a relative path from the config file's directory, or a package | default export |
+| a path (`./x.mjs`, `../x.js`, absolute, `file:` URL) | that module | default export |
+| a scoped package (`@acme/prism-reporter`) or `prism-reporter-*` | that package | default export |
+| any other bare word (`dot`, `json`) | none: an error, `Unknown reporter "dot". Built-in reporters: list, junit, html. …`, with a "did you mean" | |
 
-A custom reporter module's default export is a `Reporter` object or a function `(options) => Reporter`. Packages are resolved from the project first (walking up `node_modules` from the config directory, reading `exports`/`main`), then from `prismtest`'s own dependencies. A missing package is a usage error: `The "html" reporter needs the package @prismtest/reporter-html, which is not installed. Install it with: npm install --save-dev @prismtest/reporter-html`. When P0-07b lands, `@prismtest/reporter-html` becomes a dependency of `prismtest` and the `html` row needs no other change.
+A custom reporter module's default export is a `Reporter` object or a function `(options) => Reporter`.
+
+**Why bare words are not packages.** Importing any unknown name as an npm package would let `--reporter dot` run whatever package called `dot` happens to be installed (hoisted dependencies included), and the missing-package error would tell users to install an unrelated package. So only scoped names and the `prism-reporter-*` convention are imported as packages.
+
+**Relative paths.** A path given with `--reporter` resolves from the current directory, like `--config` and file filters. A path inside the config file resolves from the config file's directory. When a `--reporter` value equals an entry in the config (a string, or the name of a `[name, options]` pair), the config's entry is used, options and resolution included.
+
+**Package resolution.** Packages are looked up from the project first, walking up `node_modules` from the config directory:
+
+1. the package's `exports` for `.` or the exact subpath, with the `import`, `node` or `default` condition (nested conditions and arrays included), else `main`, else `index.js` (this finds ESM-only packages, which Node's `require` resolution rejects);
+2. otherwise Node's CommonJS resolution from the config directory (`createRequire`), which adds `exports` patterns (`./*`), `require`-only packages and extension guessing for subpaths without `exports`.
+
+Limits: an `exports` pattern or subpath offered only under `import` is not found, and neither step reads `imports` or custom conditions; the error names the package directory and suggests a path to the reporter file instead. A package that is not in the project is imported from `prismtest`'s own dependencies (that is how `junit` works without installing anything). A missing package is a usage error: `The "html" reporter needs the package @prismtest/reporter-html, which is not installed. Install it with: npm install --save-dev @prismtest/reporter-html`. When P0-07b lands, `@prismtest/reporter-html` becomes a dependency of `prismtest` and the `html` row needs no other change.
 
 **`list` reporter.** One line per attempt (`✓`, `✘`, `-` for skipped; `(retry #1)` after a retry; duration), run errors as they happen, then every failed and flaky test with `formatTestError` output and its captured stdout/stderr, then a summary (`3 passed, 1 flaky, 1 failed, 2 skipped (4.1s)`). Output a test writes is shown with its failure, not live; output written outside any test is passed through as it arrives. Colours only when stdout is a TTY and `NO_COLOR` is unset, or when `FORCE_COLOR` is set.
 
@@ -104,17 +117,17 @@ Checks run locally: they read files and environment variables and run local tool
 | --- | --- | --- | --- | --- |
 | node | Node.js version against `prismtest`'s `engines` | satisfies `>=22.12.0` | | older |
 | web | Chrome/Chromium (`findChromium`, nothing downloaded) | found (path) | | none found, or `PRISM_CHROMIUM_PATH` is not an executable |
-| android | Java | `java -version` ≥ 17 (from `JAVA_HOME` if set) | not found, or older than 17 (SDK tools need 17) | `JAVA_HOME` set but has no `bin/java` |
-| android | Android SDK | `ANDROID_HOME`/`ANDROID_SDK_ROOT` is a directory | not set | set to a missing directory |
+| android | Java | `java -version` ≥ 17 (from `JAVA_HOME` if set) | not found, or older than 17 (SDK tools need 17) | `JAVA_HOME` set but has no `bin/java`; not found while `--require android` |
+| android | Android SDK | `ANDROID_HOME`, else `ANDROID_SDK_ROOT` (empty counts as unset; `androidSdkRoot`, the same helper `resolveAdbPath` uses) is a directory | not set | set to a missing directory |
 | android | adb | `adb version` runs | | adb cannot run |
 | android | Devices | at least one in state `device` | none; or `unauthorized`/`offline` ones (with the fix) | |
 | ios (macOS only) | Xcode | `xcodebuild -version` runs | | Xcode missing, or only the Command Line Tools are selected |
 
 Each line shows the status, the check, what was found and, unless ok, a `fix:` hint. Elsewhere than macOS the iOS group is not run and a note says so.
 
-**Exit code.** Only the `node` group is required by default. `--require <group>` (repeatable, or comma-separated: `web`, `android`, `ios`) makes a group required, for CI images that must support it. The command exits 1 when a required check fails, else 0; failures in optional groups are listed in the summary with the flag that would make them fatal.
+**Exit code.** Only the `node` group is required by default. `--require <group>` (repeatable, or comma-separated: `web`, `android`, `ios`) makes a group required, for CI images that must support it. The command exits 1 when a required check fails, else 0; failures in optional groups are listed in the summary with the flag that would make them fatal. A required group also tightens its checks: `--require android` makes missing Java a failure, and `--require ios` on Linux or Windows adds an iOS `fail` ("iOS testing needs macOS") instead of skipping the group.
 
-**Privacy.** Environment variable values are never printed, except the `ANDROID_HOME`/`ANDROID_SDK_ROOT` and `JAVA_HOME` paths. A browser found by searching standard locations is printed; one given by `PRISM_CHROMIUM_PATH` is not.
+**Privacy.** The report shows versions; the paths of a browser found by searching standard locations, of adb, of the Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT`), of `JAVA_HOME` and of the selected Xcode; and the serials and models of connected devices. No other environment variable values are printed; the value of `PRISM_CHROMIUM_PATH` never is.
 
 ## 7. Testing
 

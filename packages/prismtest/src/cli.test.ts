@@ -112,6 +112,27 @@ describe('main (in process)', () => {
     expect(typeof reporters[1]?.onTestEnd).toBe('function');
   });
 
+  it('resolves --reporter paths from the working directory, config paths from the config', async () => {
+    const { io: cli, out } = io(dir);
+    await main(
+      [
+        'test',
+        '--config',
+        'project/prism.config.mjs',
+        '--reporter',
+        './project/silent-reporter.mjs',
+      ],
+      cli,
+    );
+    // Not the config's entry ('./silent-reporter.mjs', from project/), so no config options.
+    expect(out.configs[0]?.reporters).toEqual([{ label: 'none' }]);
+    expect(out.configs[0]?.testDir).toBe(join(dir, 'project', 'tests'));
+
+    const fromConfig = io(dir);
+    await main(['test', '--config', 'project/prism.config.mjs'], fromConfig.io);
+    expect(fromConfig.out.configs[0]?.reporters).toEqual([{ label: 'from config' }]);
+  });
+
   it('exits 1 when the run fails', async () => {
     const { io: cli } = io(join(dir, 'project'), {
       runTests: () => Promise.resolve({ ...passed, status: 'failed' }),
@@ -181,6 +202,7 @@ describe('main (in process)', () => {
         isDirectory: () => false,
         isExecutable: () => false,
         findChromium: () => ({ path: '/usr/bin/chromium', source: 'system' }),
+        androidSdk: () => undefined,
         adbPath: () => 'adb',
         parseDevices: () => [],
       });
@@ -191,6 +213,9 @@ describe('main (in process)', () => {
     );
     const strict = io(dir, { doctorEnv: () => machine('22.12.0') });
     expect(await main(['doctor', '--require', 'android'], strict.io)).toBe(1);
+    const ios = io(dir, { doctorEnv: () => machine('22.12.0') });
+    expect(await main(['doctor', '--require', 'ios'], ios.io)).toBe(1);
+    expect(ios.out.stdout).toContain('iOS testing needs macOS, but this machine runs linux');
     const old = io(dir, { doctorEnv: () => machine('20.0.0') });
     expect(await main(['doctor'], old.io)).toBe(1);
   });
@@ -221,21 +246,58 @@ const SOURCES: Record<string, string> = {
   '@prismtest/core': new URL('../../core/src/index.ts', import.meta.url).href,
   '@prismtest/reporter-junit': new URL('../../reporter-junit/src/index.ts', import.meta.url).href,
 };
-const HOOKS = `
+const RETRY_AS_TS = `(error, specifier, parent) =>
+  error?.code === 'ERR_MODULE_NOT_FOUND' && /^\\.{1,2}\\//.test(specifier) &&
+  /\\.js$/.test(specifier) && /\\.ts$/.test(parent ?? '')`;
+/** For Node without module.registerHooks (before 22.15): async hooks on the loader thread. */
+const ASYNC_HOOKS = `
 const MAP = ${JSON.stringify(SOURCES)};
+const retryAsTs = ${RETRY_AS_TS};
 export async function resolve(specifier, context, next) {
   if (Object.hasOwn(MAP, specifier)) return { url: MAP[specifier], shortCircuit: true };
   try {
     return await next(specifier, context);
   } catch (error) {
-    const parent = context.parentURL ?? '';
-    if (error?.code === 'ERR_MODULE_NOT_FOUND' && /^\\.{1,2}\\//.test(specifier) && /\\.js$/.test(specifier) && /\\.ts$/.test(parent)) {
-      return next(specifier.replace(/\\.js$/, '.ts'), context);
-    }
+    if (retryAsTs(error, specifier, context.parentURL)) return next(specifier.replace(/\\.js$/, '.ts'), context);
     throw error;
   }
 }
 `;
+/**
+ * The hook module given to --import. It uses the synchronous module.registerHooks where Node
+ * has it: newer versions deprecate module.register (DEP0205) and would warn on stderr.
+ */
+const REGISTER = `import * as nodeModule from 'node:module';
+const MAP = ${JSON.stringify(SOURCES)};
+const retryAsTs = ${RETRY_AS_TS};
+if (typeof nodeModule.registerHooks === 'function') {
+  nodeModule.registerHooks({
+    resolve(specifier, context, next) {
+      if (Object.hasOwn(MAP, specifier)) return { url: MAP[specifier], shortCircuit: true };
+      try {
+        return next(specifier, context);
+      } catch (error) {
+        if (retryAsTs(error, specifier, context.parentURL)) return next(specifier.replace(/\\.js$/, '.ts'), context);
+        throw error;
+      }
+    },
+  });
+} else {
+  nodeModule.register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(ASYNC_HOOKS)}`)});
+}
+`;
+
+/**
+ * Node's own warnings (ExperimentalWarning for type stripping on 22.12 to 22.17, deprecations)
+ * go to stderr next to Prism's messages. Assertions on stderr ignore them, so the tests pass with
+ * warnings on (PRISM_E2E_NODE_WARNINGS=1) and off (the default: --disable-warning).
+ */
+function withoutNodeWarnings(stderr: string): string {
+  return stderr
+    .split(/(?<=\n)/)
+    .filter((line) => !line.startsWith('(node:') && !line.startsWith('(Use `node --trace-'))
+    .join('');
+}
 
 describe('prism binary end to end', () => {
   let dir = '';
@@ -245,7 +307,7 @@ describe('prism binary end to end', () => {
     dir = await mkdtemp(join(tmpdir(), 'prism-e2e-'));
     register = join(dir, 'hooks', 'register.mjs');
     await writeFiles(dir, {
-      'hooks/register.mjs': `import { register } from 'node:module';\nregister(${JSON.stringify(`data:text/javascript,${encodeURIComponent(HOOKS)}`)});\n`,
+      'hooks/register.mjs': REGISTER,
       'project/prism.config.ts': `import { defineConfig } from 'prismtest';
 
 const workers: number = 2;
@@ -278,14 +340,20 @@ test('other passes', () => {});
     await rm(dir, { recursive: true, force: true });
   });
 
-  function prism(args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  function prism(
+    args: string[],
+  ): Promise<{ code: number | null; stdout: string; stderr: string; rawStderr: string }> {
     // Node 22.12 to 22.17 need the flag for the .ts binary and config; later versions strip by default.
     const strip = (process.features as { typescript?: unknown }).typescript
       ? []
       : ['--experimental-strip-types'];
     // --import takes a URL: a bare Windows path (C:\…) would read as a URL scheme.
     const hooks = pathToFileURL(register).href;
-    const child = spawn(process.execPath, [...strip, '--import', hooks, BIN, ...args], {
+    const quiet =
+      process.env['PRISM_E2E_NODE_WARNINGS'] === '1'
+        ? []
+        : ['--disable-warning=ExperimentalWarning', '--disable-warning=DEP0205'];
+    const child = spawn(process.execPath, [...strip, ...quiet, '--import', hooks, BIN, ...args], {
       cwd: join(dir, 'project'),
       env: {
         ...process.env,
@@ -302,7 +370,9 @@ test('other passes', () => {});
     child.stderr.setEncoding('utf8').on('data', (t: string) => (stderr += t));
     return new Promise((resolve, reject) => {
       child.on('error', reject);
-      child.on('close', (code) => resolve({ code, stdout, stderr }));
+      child.on('close', (code) =>
+        resolve({ code, stdout, stderr: withoutNodeWarnings(stderr), rawStderr: stderr }),
+      );
     });
   }
 
@@ -348,6 +418,10 @@ test('other passes', () => {});
     expect(workers.stderr).toBe(
       'prism: --workers must be a whole number >= 1, but got "0". For example: --workers 2.\n',
     );
+    // Prism itself adds no Node warnings: with the expected ones disabled, stderr is only Prism's.
+    if (process.env['PRISM_E2E_NODE_WARNINGS'] !== '1') {
+      expect(workers.rawStderr).toBe(workers.stderr);
+    }
 
     const config = await prism(['test', '--config', 'bad.config.mjs']);
     expect(config.code).toBe(2);

@@ -444,7 +444,9 @@ export interface RunConfig {
    * Run only tests whose describe titles and test title, joined with spaces,
    * match this regular expression (a string is compiled with `new RegExp`).
    * Other tests are left out of the run and the reports. Tags in titles work:
-   * `grep: /@smoke/`. No matching test is a run error.
+   * `grep: /@smoke/`. No matching test in the run is a run error (not checked
+   * when `shard` is set: a shard may hold no match). `only` focuses among the
+   * tests grep kept.
    */
   readonly grep?: RegExp | string;
   /** Run only this shard of the files. */

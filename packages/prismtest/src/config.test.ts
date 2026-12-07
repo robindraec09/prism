@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -66,6 +66,11 @@ describe('validateConfig', () => {
     expect(usageMessage(() => validateConfig({ retry: 2 }, 'prism.config.ts'))).toMatch(
       /^Unknown option "retry" in prism\.config\.ts\. Did you mean "retries"\? Known options: testDir, testMatch, /,
     );
+    for (const key of ['constructor', 'toString', '__proto__x', 'hasOwnProperty']) {
+      expect(usageMessage(() => validateConfig({ [key]: 1 }, 'x.mjs'))).toMatch(
+        new RegExp(`^Unknown option "${key}" in x\\.mjs\\.`),
+      );
+    }
     expect(usageMessage(() => validateConfig({ banana: 1 }, 'x.mjs'))).toMatch(
       /^Unknown option "banana" in x\.mjs\. Known options: /,
     );
@@ -117,10 +122,11 @@ describe('toRunConfig', () => {
     expect(
       toRunConfig(
         { testDir: 'tests', secrets: [undefined, '', 'tok3n'], reporters: ['list'], retries: 1 },
-        join('/repo', 'app'),
+        resolve('/repo', 'app'),
       ),
-    ).toEqual({ testDir: join('/repo', 'app', 'tests'), secrets: ['tok3n'], retries: 1 });
-    expect(toRunConfig({}, '/repo')).toEqual({ testDir: join('/repo') });
+    ).toEqual({ testDir: resolve('/repo', 'app', 'tests'), secrets: ['tok3n'], retries: 1 });
+    // resolve(), as the code uses: on Windows '/repo' becomes 'C:\repo'.
+    expect(toRunConfig({}, '/repo')).toEqual({ testDir: resolve('/repo') });
   });
 });
 
