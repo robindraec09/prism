@@ -76,7 +76,11 @@ const FLAT_TREE_SOURCE = String.raw`
     // A closed <details> puts all but its summary in a user-agent slot that
     // content-visibility: hidden skips.
     if (tagOf(n) === 'details' && !n.open) {
-      const summary = flatChildren(n).find((c) => tagOf(c) === 'summary');
+      const kids = flatChildren(n);
+      const summary = kids.find((c) => tagOf(c) === 'summary');
+      // Shown anyway (::details-content styled visible, a closing transition) when a child
+      // other than the summary is shown; tree() asks the same of the first laid-out one.
+      if (kids.some((c) => c !== summary && shown(c))) return false;
       return child !== summary;
     }
     const cv = getComputedStyle(n).contentVisibility;
@@ -662,6 +666,36 @@ export const PREPARE_TYPING_SOURCE = String.raw`function (mode) {
   selection.removeAllRanges();
   selection.addRange(range);
   return { status: 'ok', selected: mode === 'replace' && (el.textContent || '').length > 0, what };
+}`;
+
+/**
+ * Facts `tree()` reads in the page for a capture without DOM rects (P0-06c). Called with
+ * `Runtime.callFunctionOn` in the driver's isolated world (so page script that redefines
+ * built-ins changes nothing), with arguments `(kinds, ...elements)`; the elements come from
+ * `DOM.resolveNode`, which reaches closed shadow trees too. One answer per element:
+ *
+ * - kind `0`, a scroll candidate: `[scrollWidth, clientWidth, scrollHeight, clientHeight]`, or
+ *   `null` inside content that `content-visibility: hidden` skips, which has no box in the
+ *   snapshot. Content `content-visibility: auto` skips is measured, like the DOM rects of the
+ *   capture did, so `scrollable` agrees with the box the snapshot reports for it;
+ * - kind `1`, the first laid-out child of a closed `<details>`: whether it is shown
+ *   (`checkVisibility({ contentVisibilityAuto: true })`), which is true when the details
+ *   content is not skipped after all (`::details-content` styled visible, a closing transition).
+ */
+export const SNAPSHOT_FACTS_SOURCE = String.raw`function (kinds, ...els) {
+  const out = [];
+  for (let i = 0; i < els.length; i++) {
+    const el = els[i];
+    const canCheck = typeof el.checkVisibility === 'function';
+    if (kinds[i] === 1) {
+      out.push(canCheck ? el.checkVisibility({ contentVisibilityAuto: true }) : false);
+    } else if (canCheck && !el.checkVisibility()) {
+      out.push(null);
+    } else {
+      out.push([el.scrollWidth, el.clientWidth, el.scrollHeight, el.clientHeight]);
+    }
+  }
+  return out;
 }`;
 
 /** Viewport facts for snapshots and session info. */

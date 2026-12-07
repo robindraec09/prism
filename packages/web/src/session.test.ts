@@ -5,11 +5,21 @@ import { describe, expect, it } from 'vitest';
 
 import { CdpConnection } from './cdp/connection.js';
 import { BROWSER_QUERY_SOURCE } from './find.js';
-import { FIND_DONE_SOURCE, FIND_SOURCE, FOCUSED_ELEMENT_EXPRESSION } from './page-scripts.js';
+import {
+  FIND_DONE_SOURCE,
+  FIND_SOURCE,
+  FOCUSED_ELEMENT_EXPRESSION,
+  SNAPSHOT_FACTS_SOURCE,
+} from './page-scripts.js';
 import { ChromiumSession, keyForChar, navigationOutcome } from './session.js';
 import { FakeCdpError, FakeTransport, type Handler } from './test-utils/fake-cdp.js';
 import { FakePage } from './test-utils/fake-page.js';
-import type { CdpAxNode, CdpCaptureSnapshot } from './tree.js';
+import {
+  closedDetailsProbes,
+  scrollCandidates,
+  type CdpAxNode,
+  type CdpCaptureSnapshot,
+} from './tree.js';
 
 const fixture = JSON.parse(
   readFileSync(new URL('./fixtures/fixture-page.cdp.json', import.meta.url), 'utf8'),
@@ -192,6 +202,164 @@ describe('ChromiumSession.tree', () => {
     const { ref } = pick((n) => n.testId === 'save');
     const sub = await session.tree({ root: ref });
     expect(sub.root.testId).toBe('save');
+  });
+
+  /** The fixture without DOM rects, and a page-side answer that reads sizes from the rects. */
+  function withoutRects() {
+    const doc = fixture.dom.documents[0];
+    if (doc === undefined) throw new Error('no document');
+    const { scrollRects, clientRects, ...layout } = doc.layout;
+    const bare: CdpCaptureSnapshot = { ...fixture.dom, documents: [{ ...doc, layout }] };
+    const layoutOf = (backendNodeId: number) =>
+      doc.layout.nodeIndex.indexOf((doc.nodes.backendNodeId ?? []).indexOf(backendNodeId));
+    const facts: Handler = (params) => {
+      if (params['functionDeclaration'] !== SNAPSHOT_FACTS_SOURCE) return { result: {} };
+      const [kinds, ...els] = params['arguments'] as [
+        { value: number[] },
+        ...{ objectId: string }[],
+      ];
+      return {
+        result: {
+          value: els.map(({ objectId }, i) => {
+            if (kinds.value[i] === 1) return false;
+            const l = layoutOf(Number(objectId.slice(3)));
+            const [, , sw, sh] = scrollRects?.[l] ?? [];
+            const [, , cw, ch] = clientRects?.[l] ?? [];
+            return [sw, cw, sh, ch];
+          }),
+        },
+      };
+    };
+    return { bare, facts };
+  }
+
+  const comparable = (snapshot: { snapshotId: string; capturedAt: string }) => {
+    const { snapshotId: _a, capturedAt: _b, ...fields } = snapshot;
+    return fields;
+  };
+
+  it('captures without DOM rects and reads the sizes of the scroll candidates in an isolated world', async () => {
+    const { bare, facts } = withoutRects();
+    const reference = await setup().session.tree({ include: { raw: true } });
+    const { session, transport } = setup({
+      handlers: {
+        'DOMSnapshot.captureSnapshot': () => bare,
+        'Page.createIsolatedWorld': () => ({ executionContextId: 77 }),
+        'Runtime.callFunctionOn': facts,
+      },
+    });
+    const snapshot = await session.tree({ include: { raw: true } });
+    const capture = transport.sent.find((c) => c.method === 'DOMSnapshot.captureSnapshot');
+    expect(capture?.params['includeDOMRects']).toBeUndefined();
+    const world = transport.sent.find((c) => c.method === 'Page.createIsolatedWorld');
+    expect(world?.params).toMatchObject({ frameId: 'TARGET1' });
+    const resolves = transport.sent.filter((c) => c.method === 'DOM.resolveNode');
+    expect(resolves.map((c) => c.params['backendNodeId'])).toEqual([
+      ...scrollCandidates(bare),
+      ...closedDetailsProbes(bare).map((p) => p.child),
+    ]);
+    expect(resolves.every((c) => c.params['executionContextId'] === 77)).toBe(true);
+    // Called on the first element: no extra round trip for the document.
+    const call = transport.sent.find(
+      (c) => c.params['functionDeclaration'] === SNAPSHOT_FACTS_SOURCE,
+    );
+    expect(call?.params['objectId']).toBe(`el-${String(scrollCandidates(bare)[0])}`);
+    expect(transport.methods()).not.toContain('DOM.enable');
+    expect(comparable(snapshot)).toEqual(comparable(reference));
+  });
+
+  it('makes the isolated world once per document', async () => {
+    const { bare, facts } = withoutRects();
+    let context = 1;
+    const { session, transport } = setup({
+      handlers: {
+        'DOMSnapshot.captureSnapshot': () => bare,
+        'Page.createIsolatedWorld': () => ({ executionContextId: context++ }),
+        'Runtime.callFunctionOn': facts,
+      },
+    });
+    await session.tree();
+    await session.tree();
+    const worlds = () => transport.methods().filter((m) => m === 'Page.createIsolatedWorld');
+    expect(worlds()).toHaveLength(1);
+    // A subframe's navigation keeps it; the main frame's does not.
+    transport.emit('Page.frameNavigated', { frame: { id: 'SUB', parentId: 'TARGET1' } }, 'S1');
+    await session.tree();
+    expect(worlds()).toHaveLength(1);
+    transport.emit('Page.frameNavigated', { frame: { id: 'TARGET1' } }, 'S1');
+    await session.tree();
+    expect(worlds()).toHaveLength(2);
+    const last = transport.sent.filter((c) => c.method === 'DOM.resolveNode').at(-1);
+    expect(last?.params['executionContextId']).toBe(2);
+  });
+
+  it('keeps going when one element cannot be resolved or the page script fails', async () => {
+    const { bare, facts } = withoutRects();
+    const scroller = scrollCandidates(bare)[0];
+    const reference = await setup().session.tree();
+    const scrollerNode = (s: UiNode): UiNode[] => [
+      ...(s.scrollable && s.role !== 'document' ? [s] : []),
+      ...s.children.flatMap(scrollerNode),
+    ];
+    expect(scrollerNode(reference.root).length).toBeGreaterThan(0);
+
+    const gone = setup({
+      handlers: {
+        'DOMSnapshot.captureSnapshot': () => bare,
+        'Runtime.callFunctionOn': facts,
+        'DOM.resolveNode': (params) => {
+          if (params['backendNodeId'] === scroller) {
+            throw new FakeCdpError(-32000, 'No node with given id found');
+          }
+          return { object: { objectId: `el-${String(params['backendNodeId'])}` } };
+        },
+      },
+    });
+    const without = await gone.session.tree();
+    expect(scrollerNode(without.root)).toHaveLength(scrollerNode(reference.root).length - 1);
+
+    const failing = setup({
+      handlers: {
+        'DOMSnapshot.captureSnapshot': () => bare,
+        'Runtime.callFunctionOn': () => ({
+          result: {},
+          exceptionDetails: { text: 'Uncaught', exception: { description: 'boom' } },
+        }),
+      },
+    });
+    const none = await failing.session.tree();
+    expect(scrollerNode(none.root)).toEqual([]);
+    for (const t of [gone.transport, failing.transport]) {
+      expect(t.methods()).toContain('Runtime.releaseObjectGroup');
+    }
+  });
+
+  it('starts over when the page navigates while the sizes are read, with a fresh object group', async () => {
+    const { bare, facts } = withoutRects();
+    let lost = 1;
+    const { session, transport } = setup({
+      handlers: {
+        'DOMSnapshot.captureSnapshot': () => bare,
+        'Runtime.callFunctionOn': facts,
+        'DOM.resolveNode': (params) => {
+          if (lost > 0) {
+            lost--;
+            throw new FakeCdpError(-32000, 'Cannot find context with specified id');
+          }
+          return { object: { objectId: `el-${String(params['backendNodeId'])}` } };
+        },
+      },
+    });
+    const reference = await setup().session.tree();
+    const snapshot = await session.tree();
+    expect(comparable(snapshot)).toMatchObject({ nodeCount: reference.nodeCount });
+    expect(transport.methods().filter((m) => m === 'DOMSnapshot.captureSnapshot').length).toBe(2);
+    const groups = transport.sent
+      .filter((c) => c.method === 'Runtime.releaseObjectGroup')
+      .map((c) => String(c.params['objectGroup']))
+      .filter((g) => g.startsWith('prism-facts-'));
+    expect(groups).toHaveLength(2);
+    expect(new Set(groups).size).toBe(2);
   });
 });
 
