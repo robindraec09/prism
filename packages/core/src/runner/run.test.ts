@@ -402,6 +402,8 @@ const it = test.extend({
 it('holds', async ({ marker }) => {
   void marker;
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ${JSON.stringify(stdio)} });
+  // The worker's own pid first, so it is there once the grandchild's is.
+  writeFileSync(${JSON.stringify(`${pidFile}.worker`)}, String(process.pid));
   writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
   ${then}
 });
@@ -504,8 +506,20 @@ test('escapes', () => {
     expect(await waitFor(() => !isAlive(readPid(pidFile)), 10_000)).toBe(true);
   }, 60_000);
 
+  /**
+   * What a host that dies without running any code guarantees differs by platform
+   * (runner.md §5, "The host dies or is killed"):
+   * - POSIX: the worker survives the host, sees its IPC channel close, runs fixture
+   *   teardown, then kills its process group.
+   * - Windows: `child.kill()` is TerminateProcess for every signal, and libuv puts each
+   *   non-detached child in a job object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so the
+   *   OS kills the worker and everything it started together with the host. Nothing
+   *   survives (asserted below), but no teardown code can run either.
+   */
+  const teardownAfterHostDeath = process.platform !== 'win32';
+
   it.each([['SIGKILL'], ['SIGTERM']] as const)(
-    'cleans up when the host process gets %s: worker teardown runs and grandchildren die',
+    'cleans up when the host process gets %s: workers and grandchildren die, teardown runs where the OS allows',
     async (signal) => {
       const pidFile = join(dir, `host-${signal}.pid`);
       const teardownFile = join(dir, `host-${signal}.td`);
@@ -532,7 +546,10 @@ await runTests({ testDir: ${JSON.stringify(dir)}, testMatch: 'host-${signal}/*.t
         host.kill(signal);
         await exited;
         expect(await waitFor(() => !isAlive(readPid(pidFile)), 15_000)).toBe(true);
-        expect(await waitFor(() => existsSync(teardownFile), 5_000)).toBe(true);
+        expect(await waitFor(() => !isAlive(readPid(`${pidFile}.worker`)), 15_000)).toBe(true);
+        if (teardownAfterHostDeath) {
+          expect(existsSync(teardownFile)).toBe(true);
+        }
       } finally {
         host.kill('SIGKILL');
       }

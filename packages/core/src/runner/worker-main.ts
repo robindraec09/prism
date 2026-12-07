@@ -87,6 +87,15 @@ const ORPHAN_TEARDOWN_MS = 2_000;
  * started. On POSIX the worker leads its own process group (the host starts it
  * detached), so killing the group also reaches grandchildren it does not know.
  */
+/**
+ * Ctrl+C in a Windows console reaches every process attached to it, workers
+ * included, and Node's default would end a worker before the host can cancel
+ * gracefully. The host owns cancellation (it disconnects workers, which then
+ * tear down below), so a worker ignores SIGINT. On POSIX workers lead their own
+ * process group and do not get the terminal's SIGINT anyway.
+ */
+process.on('SIGINT', () => undefined);
+
 process.on('disconnect', () => {
   void (async () => {
     const pools = [current.pool, workerPool].filter((p) => p !== undefined);

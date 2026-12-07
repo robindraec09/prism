@@ -606,7 +606,10 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         execArgv,
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         serialization: 'advanced',
-        // Its own process group on POSIX, so killTree reaches what tests started.
+        // POSIX: its own process group, so killTree reaches what tests started.
+        // Windows: not detached, so libuv keeps it in a kill-on-close job object and the OS
+        // kills it (and what it started) if the host dies; detached Windows children would
+        // also open a console window for every console program a test starts.
         detached: process.platform !== 'win32',
       });
       const w: WorkerHandle = {
