@@ -630,6 +630,26 @@ export class ChromiumSession implements DriverSession {
       await this.pressKeyDefinition(definition, signal);
     });
 
+  /**
+   * Opens `url` and waits for the new document's `load` event (protocol.md §6.3).
+   *
+   * The `Network` domain is on only during the navigation, and `navigate` settles (resolves
+   * or rejects) only once Chrome has answered `Network.disable`, so no request event of the
+   * page reaches the caller afterwards. That wait counts against the call's budget: if the
+   * budget runs out while waiting for that answer, the call rejects with `timeout` even
+   * though the page may already have loaded.
+   *
+   * @param url - An absolute http, https, file, data or about URL.
+   * @param options - The call's `timeoutMs` (default 30 s) and `signal`.
+   * @returns Once the page loaded, or at once for a download, a 204/205 response or a
+   *   same-document navigation.
+   * @throws `PrismError` `invalid-request`, `navigation-failed`, `timeout` or `cancelled`.
+   *
+   * @example
+   * ```ts
+   * await session.navigate('http://localhost:3000/cart', { timeoutMs: 10_000 });
+   * ```
+   */
   readonly navigate = (url: string, options?: CallOptions): Promise<void> =>
     this.gate.run('navigate', options, TIMEOUTS.navigate, async (signal) => {
       // Every URL that leaves this method, in a message or in details, is masked (§11 rule 9).
@@ -699,6 +719,14 @@ export class ChromiumSession implements DriverSession {
           navigating = false;
           networkOff();
         } catch (err) {
+          if (err instanceof CdpError && err.code !== -1) {
+            // Page.navigate answered, with an error (code -1 means the connection closed
+            // instead): nothing is loading, so the domain is turned off and its answer
+            // awaited as on the other paths.
+            navigating = false;
+            networkOff();
+            await untilNetworkOff();
+          }
           if (err instanceof CdpError && /invalid URL/i.test(err.detail)) {
             throw new PrismError({
               code: 'invalid-request',

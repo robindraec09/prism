@@ -16,7 +16,7 @@ import {
   type PrismError,
   type UiNode,
 } from '@prismtest/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CdpConnection } from './cdp/connection.js';
 import { chromium } from './driver.js';
@@ -180,19 +180,26 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(
           req.url === '/xframe/inner'
-            ? // Tells the parent that it loaded, and after a press on its input whether the input
-              // is now the focused element. Not the input's focus event: Blink fires focus events
-              // only while the page itself has focus, which nothing guarantees a headless page
-              // (the suspected macOS flake, P0-27); the focused element moves either way, and
-              // that is what the driver reads.
+            ? // An out-of-process frame (localhost is another site than 127.0.0.1). It says
+              // 'ready' two animation frames after load, once it has drawn: its script running
+              // does not mean the browser routes input to it yet, and a press before that lands
+              // in the parent (P0-27). After a press on its input it says whether the input is
+              // now the focused element, rather than relying on the focus event, which Blink
+              // fires only while the page itself has focus.
               `<!doctype html><input id="far-inner" style="width:200px;height:40px">
 <script>
   const input = document.getElementById('far-inner');
   input.addEventListener('mousedown', () => setTimeout(() => parent.postMessage(document.activeElement === input ? 'focused' : 'pressed, not focused', '*')));
-  parent.postMessage('loaded', '*');
+  addEventListener('load', () => requestAnimationFrame(() => requestAnimationFrame(() => parent.postMessage('ready', '*'))));
 </script>`
-            : `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
-<script>addEventListener('message', (e) => { document.querySelector('[data-testid=frame-state]').textContent = String(e.data); });</script>
+            : // The parent shows the frame's last message, or 'parent-pressed' when a press
+              // meant for the frame reached the parent instead.
+              `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
+<script>
+  const state = (text) => { document.querySelector('[data-testid=frame-state]').textContent = text; };
+  addEventListener('message', (e) => state(String(e.data)));
+  document.addEventListener('mousedown', () => state('parent-pressed'));
+</script>
 <iframe style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" src="http://localhost:${port}/xframe/inner"></iframe>`,
         );
         return;
@@ -211,11 +218,29 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     session = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
     // Warm-up, part of setup: the first navigation to the test server starts a renderer
     // process for its site, and the first tree builds the accessibility tree in it. On a cold
-    // CI runner that once took more than 5 s (Windows, P0-27), which the first test then paid
-    // within its own 5 s budget, and the next test queued behind its still-running calls.
-    await session.navigate?.(url);
+    // CI runner that took more than 5 s (Windows, P0-27), which the first test then paid within
+    // its own 5 s budget. Logged, so CI shows what a cold start costs.
+    const warmUp = performance.now();
+    await session.navigate!(url);
     await session.tree();
+    console.info(
+      `[chromium.integration] warm-up (first navigate + tree) took ${Math.round(performance.now() - warmUp)} ms`,
+    );
   }, 60_000);
+
+  // Calls on the shared session take the running test's signal, through `call()`. The driver's
+  // call budgets (10 s, 30 s for navigate) are longer than a test's 5 s, and Vitest does not
+  // stop a test body that timed out, so its calls would keep the session busy and the next
+  // test's calls would queue behind them and time out too (P0-27). Aborting them when the test
+  // ends keeps one slow call to one failed test.
+  let testCalls = new AbortController();
+  beforeEach(() => {
+    testCalls = new AbortController();
+  });
+  afterEach(() => {
+    testCalls.abort();
+  });
+  const call = (): { signal: AbortSignal } => ({ signal: testCalls.signal });
 
   afterAll(async () => {
     await session?.close();
@@ -224,11 +249,11 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   });
 
   async function fresh(): Promise<void> {
-    await session.navigate?.(url);
+    await session.navigate?.(url, call());
   }
 
   async function ref(testId: string): Promise<{ ref: NodeRef; node: UiNode }> {
-    const found = await session.find?.({ kind: 'testId', value: testId });
+    const found = await session.find?.({ kind: 'testId', value: testId }, call());
     const node = found?.matches[0]?.node;
     if (found === undefined || node === undefined) throw new Error(`no node with testId ${testId}`);
     return {
@@ -238,15 +263,15 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   }
 
   /**
-   * Reads a value until it equals `expected` or 2 s pass, pacing with the driver's own idle
-   * wait (no fixed sleeps). Returns the last value read, so a value that never comes fails the
-   * assertion with what was seen instead of running into the test's own 5 s timeout.
+   * Reads a value until it equals `expected` or `deadline` (a `Date.now()` time) passes, pacing
+   * with the driver's own idle wait (no fixed sleeps). Returns the last value read. Callers pass
+   * a deadline before the test's own timeout, so a value that never comes fails the assertion
+   * with what was seen rather than as a bare timeout.
    */
-  async function eventually<T>(read: () => Promise<T>, expected: T): Promise<T> {
-    const deadline = Date.now() + 2_000;
+  async function eventually<T>(read: () => Promise<T>, expected: T, deadline: number): Promise<T> {
     let value = await read();
     while (value !== expected && Date.now() < deadline) {
-      await session.waitForIdle?.({ maxWaitMs: 100, quietMs: 50 });
+      await session.waitForIdle?.({ maxWaitMs: 100, quietMs: 50, ...call() });
       value = await read();
     }
     return value;
@@ -279,7 +304,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
 
   it('navigates and captures a normalised tree', async () => {
     await fresh();
-    const snapshot = await session.tree();
+    const snapshot = await session.tree(call());
     expect(snapshot.root).toMatchObject({ role: 'document', name: 'Prism test page' });
     expect(snapshot.root.context).toMatch(/^web:[0-9A-F]+$/);
     const all = (n: UiNode): UiNode[] => [n, ...n.children.flatMap(all)];
@@ -305,7 +330,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
 
   it('finds with css, xpath and testId', async () => {
     await fresh();
-    const css = await session.find?.({ kind: 'css', selector: 'button' });
+    const css = await session.find?.({ kind: 'css', selector: 'button' }, call());
     expect(css?.total).toBe(6);
     expect(css?.matches.map((m) => m.node.testId)).toEqual([
       'pay',
@@ -317,7 +342,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     ]);
     const xpath = await session.find?.(
       { kind: 'xpath', expr: '//li[contains(., "Order")]' },
-      { ancestors: true },
+      { ancestors: true, ...call() },
     );
     expect(xpath?.matches[0]?.node.testId).toBe('row');
     expect(xpath?.matches[0]?.ancestors?.map((a) => a.nativeType)).toEqual([
@@ -326,16 +351,15 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
       'body',
       'ul',
     ]);
-    const filtered = await session.find?.({
-      kind: 'css',
-      selector: 'button',
-      filter: { enabled: false },
-    });
+    const filtered = await session.find?.(
+      { kind: 'css', selector: 'button', filter: { enabled: false } },
+      call(),
+    );
     expect(filtered?.matches.map((m) => m.node.testId)).toEqual(['off']);
-    await expect(session.find?.({ kind: 'css', selector: '##' })).rejects.toMatchObject({
+    await expect(session.find?.({ kind: 'css', selector: '##' }, call())).rejects.toMatchObject({
       code: 'invalid-request',
     });
-    await expect(session.find?.({ kind: 'role', role: 'button' })).rejects.toMatchObject({
+    await expect(session.find?.({ kind: 'role', role: 'button' }, call())).rejects.toMatchObject({
       code: 'unsupported',
     });
   });
@@ -503,22 +527,34 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   }, 60_000);
 
   it('follows focus into same-origin frames and refuses cross-origin ones honestly', async () => {
-    await session.navigate?.(`${url}frames`);
-    await session.tap({ locator: { kind: 'testId', value: 'focus-inner' } });
-    await session.type?.(undefined, 'in frame');
+    // Waits below end before the test's 5 s timeout, so a failure names the step.
+    const end = Date.now() + 4_500;
+    await session.navigate?.(`${url}frames`, call());
+    await session.tap({ locator: { kind: 'testId', value: 'focus-inner' } }, call());
+    await session.type?.(undefined, 'in frame', call());
     expect(await textOf('mirror')).toBe('in frame');
     // Focus in the frame's document, but on its body: nothing focused.
-    await session.tap({ locator: { kind: 'testId', value: 'focus-frame' } });
-    const nothing = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    await session.tap({ locator: { kind: 'testId', value: 'focus-frame' } }, call());
+    const nothing = await session.type?.(undefined, 'x', call()).catch((e: unknown) => e);
     expect(nothing).toMatchObject({ code: 'element-not-found', details: { focused: null } });
 
     // A cross-origin frame cannot be read from the page; the driver says so. The frame
-    // reports (by postMessage) that it loaded and that the press focused its input.
-    await session.navigate?.(`${url}xframe`);
-    expect(await eventually(() => textOf('frame-state'), 'loaded')).toBe('loaded');
-    await session.tap({ point: { x: 100, y: 20 } });
-    expect(await eventually(() => textOf('frame-state'), 'focused')).toBe('focused');
-    const cross = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    // reports (by postMessage) that it has drawn and that the press focused its input.
+    await session.navigate?.(`${url}xframe`, call());
+    expect(await eventually(() => textOf('frame-state'), 'ready', end - 1_000)).toBe('ready');
+    // A point tap has no target to wait for, and having drawn does not guarantee that the
+    // browser already routes input to the frame: a press it sends to the parent is tapped
+    // again (the parent has no handler but the one that reports it).
+    let state: string | null = 'parent-pressed';
+    for (let attempt = 0; attempt < 5 && state === 'parent-pressed'; attempt++) {
+      await session.tap({ point: { x: 100, y: 20 } }, call());
+      state = await textOf('frame-state');
+      if (state !== 'parent-pressed') {
+        state = await eventually(() => textOf('frame-state'), 'focused', end);
+      }
+    }
+    expect(state).toBe('focused');
+    const cross = await session.type?.(undefined, 'x', call()).catch((e: unknown) => e);
     expect(cross).toMatchObject({
       code: 'unsupported',
       retryable: false,
@@ -715,6 +751,13 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     ].map((name) => cdp.on(name, () => networkEvents++));
     try {
       // The page fetches every 20 ms; with the domain on, each fetch is several events.
+      await session.waitForIdle?.({ maxWaitMs: 300, quietMs: 300 });
+      expect(networkEvents).toBe(0);
+      // Also after a navigation that Chrome refuses (invalid URL): the domain was on while
+      // Page.navigate ran, and the page kept polling.
+      const invalid = await session.navigate?.('http://exa mple:abc/').catch((e: unknown) => e);
+      expect(invalid).toMatchObject({ code: 'invalid-request' });
+      networkEvents = 0;
       await session.waitForIdle?.({ maxWaitMs: 300, quietMs: 300 });
       expect(networkEvents).toBe(0);
     } finally {

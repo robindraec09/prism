@@ -955,52 +955,62 @@ describe('ChromiumSession.navigate', () => {
     await expect(session.navigate?.('https://shop.test/missing')).resolves.toBeUndefined();
   });
 
-  it('returns only once Chrome has answered Network.disable (P0-27)', async () => {
-    // Until that answer the domain is still on: a page that fetches while it loads would
-    // report request events to the caller after navigate returned.
+  /**
+   * Holds `Network.disable`, starts `navigate`, waits (on event-loop turns, no sleeps) until the
+   * command was sent, and reports whether navigate settled before and after its answer.
+   */
+  async function settlesOnlyAfterDisable(
+    navigateResult: (transport: FakeTransport) => Handler,
+  ): Promise<{ before: boolean; after: boolean }> {
     const { session, transport } = setup();
-    transport.handlers['Page.navigate'] = () => {
-      setTimeout(
-        () => transport.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'L5' }, 'S1'),
-        5,
-      );
-      return { frameId: 'F', loaderId: 'L5' };
-    };
+    transport.handlers['Page.navigate'] = navigateResult(transport);
     transport.held.add('Network.disable');
     let settled = false;
-    const pending = session.navigate?.('https://shop.test/').then(() => {
-      settled = true;
-    });
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(transport.methods()).toContain('Network.disable');
-    expect(settled).toBe(false);
+    const pending = session
+      .navigate?.('https://shop.test/')
+      .catch(() => undefined)
+      .then(() => {
+        settled = true;
+      });
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 100 && !transport.methods().includes('Network.disable'); i++) await turn();
+    // Everything else navigate waits for has happened; give it a few more turns to settle.
+    for (let i = 0; i < 10; i++) await turn();
+    const before = settled;
     const disable = transport.sent.find((c) => c.method === 'Network.disable');
-    transport.held.delete('Network.disable');
     if (disable !== undefined) await transport.answer(disable);
     await pending;
-    expect(settled).toBe(true);
-  });
+    return { before, after: settled };
+  }
 
-  it('waits for Network.disable on a download and on a failed navigation too', async () => {
-    for (const result of [
-      { frameId: 'F', loaderId: 'L6', errorText: 'net::ERR_ABORTED', isDownload: true },
-      { frameId: 'F', loaderId: 'L7', errorText: 'net::ERR_CONNECTION_REFUSED' },
-    ]) {
-      const { session, transport } = setup({ handlers: { 'Page.navigate': () => result } });
-      transport.held.add('Network.disable');
-      let settled = false;
-      const pending = session
-        .navigate?.('https://shop.test/')
-        .catch(() => undefined)
-        .then(() => {
-          settled = true;
-        });
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(settled).toBe(false);
-      const disable = transport.sent.find((c) => c.method === 'Network.disable');
-      if (disable !== undefined) await transport.answer(disable);
-      await pending;
-      expect(settled).toBe(true);
+  it('settles only once Chrome has answered Network.disable, on every path (P0-27)', async () => {
+    // Until that answer the domain is still on: a page that fetches while it loads would
+    // report request events to the caller after navigate returned.
+    const paths: Record<string, (transport: FakeTransport) => Handler> = {
+      // The load event comes before the answer, so only the disable is left to wait for.
+      loads: (transport) => () => {
+        transport.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'L5' }, 'S1');
+        return { frameId: 'F', loaderId: 'L5' };
+      },
+      download: () => () => ({
+        frameId: 'F',
+        loaderId: 'L6',
+        errorText: 'net::ERR_ABORTED',
+        isDownload: true,
+      }),
+      failed: () => () => ({
+        frameId: 'F',
+        loaderId: 'L7',
+        errorText: 'net::ERR_CONNECTION_REFUSED',
+      }),
+      'same document': () => () => ({ frameId: 'F' }),
+      'invalid URL (CDP error)': () => () => {
+        throw new FakeCdpError(-32000, 'Cannot navigate to invalid URL');
+      },
+    };
+    for (const [path, handler] of Object.entries(paths)) {
+      const result = await settlesOnlyAfterDisable(handler);
+      expect({ path, ...result }).toEqual({ path, before: false, after: true });
     }
   });
 
