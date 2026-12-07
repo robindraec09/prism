@@ -194,6 +194,20 @@ describe('waitUntilGone', () => {
     expect(gone).toBe(false);
   });
 
+  it('keeps its bound when the wall clock jumps backwards (monotonic clock by default)', async () => {
+    const realDateNow = Date.now;
+    let jump = 0;
+    // Every read of the wall clock is an hour earlier than the last.
+    Date.now = () => realDateNow() - (jump += 3_600_000);
+    const started = performance.now();
+    try {
+      expect(await waitUntilGone(() => true, { timeoutMs: 100 })).toBe(false);
+    } finally {
+      Date.now = realDateNow;
+    }
+    expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
   it('works with the real clock', async () => {
     let probes = 0;
     expect(await waitUntilGone(() => ++probes < 3, { timeoutMs: 1_000 })).toBe(true);
@@ -208,12 +222,21 @@ describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
     await new Promise((resolve) => leader.once('spawn', resolve));
     const pgid = leader.pid ?? -1;
     const exited = new Promise((resolve) => leader.once('exit', resolve));
-    expect(posixGroupAlive(pgid)).toBe(true);
-    process.kill(-pgid, 'SIGKILL');
-    await exited;
-    // The orphaned sleep may stay a zombie (PID 1 in a container may not reap it); it does not
-    // count as alive.
-    expect(await waitUntilGone(() => posixGroupAlive(pgid), { timeoutMs: 3_000 })).toBe(true);
+    try {
+      expect(posixGroupAlive(pgid)).toBe(true);
+      process.kill(-pgid, 'SIGKILL');
+      await exited;
+      // The orphaned sleep may stay a zombie (PID 1 in a container may not reap it); it does
+      // not count as alive.
+      expect(await waitUntilGone(() => posixGroupAlive(pgid), { timeoutMs: 3_000 })).toBe(true);
+    } finally {
+      // If an assertion failed before the kill, do not leave the group running.
+      try {
+        process.kill(-pgid, 'SIGKILL');
+      } catch {
+        // ESRCH: already gone.
+      }
+    }
   });
 
   describe('kill() of a launched process tree', () => {

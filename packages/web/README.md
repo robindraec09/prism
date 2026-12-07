@@ -59,10 +59,20 @@ reap orphans, exited renderers stay zombies). On Windows there are no process gr
 `taskkill /T /F` ends the tree, and `close()` waits for the browser process itself to exit,
 which is as far as Node can see the tree. The wait is bounded (3 s, internal). If the bound
 expires, or `taskkill` fails, `close()` still resolves, so it never hangs, and emits a Node
-process warning with code `PRISM_BROWSER_SHUTDOWN` naming what was left (PIDs on Linux).
+process warning with code `PRISM_BROWSER_SHUTDOWN` (exported as `SHUTDOWN_WARNING_CODE`)
+naming what was left (PIDs on Linux).
 Warnings print to stderr by default and can be observed with `process.on('warning')`.
 The process-exit hook that kills browsers a test run forgot to close cannot wait (only
 synchronous work runs at exit), so it only sends the kill.
+
+**Limit: Chrome's crash handler.** `chrome_crashpad_handler` runs in a process group of its own,
+so `close()` neither kills nor waits for it; it exits by itself within about 2 s of the
+browser. No launch flag stopped it on Chrome for Testing 153 (Linux): it starts with
+`--disable-breakpad` (already among Prism's flags) and also with `--disable-crash-reporter`
+added, so that flag is not added.
+On Linux its database is outside the profile (`~/.config/<channel>/Crash Reports`). On macOS and
+Windows Chrome keeps it in `<profile>/Crashpad`, so a late write can race the profile's removal
+and leave that folder behind; such a profile is removed again by the process-exit hook.
 
 **The driver owns the CDP `Network` domain** of its page session. It turns the domain on and
 off around each `navigate` and assumes nothing else does: code that enables `Network` on the

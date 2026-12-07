@@ -113,8 +113,6 @@ const TEST_TIMEOUT_MS = 5_000;
  * as a bare test timeout.
  */
 const TEST_DEADLINE_MS = TEST_TIMEOUT_MS - 500;
-/** Budget of one call on the shared session when the test sets no deadline. */
-const STEP_TIMEOUT_MS = TEST_DEADLINE_MS;
 
 /** Flags for every session these tests launch. */
 const LAUNCH_ARGS = ['--no-proxy-server'];
@@ -246,31 +244,36 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   }, 60_000);
 
   // Every call on the shared session goes through `call()`: the running test's signal and a
-  // step budget. The driver's own call budgets (10 s, 30 s for navigate) are longer than a
-  // test's 5 s, and Vitest does not stop a test body that timed out, so its calls would keep
-  // the session busy and the next test's calls would queue behind them and time out too
-  // (P0-27). Aborting them when the test ends keeps one slow call to one failed test, and the
-  // step budget makes a hung call fail as a `timeout` naming that call, before the test's own
-  // timeout.
+  // budget of the time left until the test's deadline. The driver's own call budgets (10 s,
+  // 30 s for navigate) are longer than a test's 5 s, and Vitest does not stop a test body that
+  // timed out, so its calls would keep the session busy and the next test's calls would queue
+  // behind them and time out too (P0-27). Aborting them when the test ends keeps one slow call
+  // to one failed test, and the deadline makes a hung call fail as a `timeout` naming that
+  // call, before the test's own timeout.
   //
   // Aborting frees the session's call queue, not Chrome: a CDP command already sent keeps
   // running in the browser, and script already running in the page runs to completion. The
   // next test's calls are no longer queued behind it, but they share the browser with it.
   let testCalls = new AbortController();
+  /** When the running test's calls must have ended (a `Date.now()` time). */
+  let testDeadline = Date.now() + TEST_DEADLINE_MS;
   beforeEach(() => {
     testCalls = new AbortController();
+    testDeadline = Date.now() + TEST_DEADLINE_MS;
   });
   afterEach(() => {
     testCalls.abort();
   });
   /**
-   * Options for one call on the shared session: the test's signal, and a budget that ends at
-   * `deadline` (a `Date.now()` time) when given, else {@link STEP_TIMEOUT_MS}. A deadline that
-   * has passed leaves 1 ms, so the call fails at once with `timeout` rather than running on.
+   * Options for one call on the shared session: the test's signal, and a budget of the time left
+   * until `deadline` (a `Date.now()` time), by default the test's own deadline. Each step gets
+   * what is left, not a fresh budget, so the steps of a test together end before its timeout. A
+   * deadline that has passed leaves 1 ms, so the call fails at once with `timeout` rather than
+   * running on.
    */
-  const call = (deadline?: number): { signal: AbortSignal; timeoutMs: number } => ({
+  const call = (deadline = testDeadline): { signal: AbortSignal; timeoutMs: number } => ({
     signal: testCalls.signal,
-    timeoutMs: deadline === undefined ? STEP_TIMEOUT_MS : Math.max(1, deadline - Date.now()),
+    timeoutMs: Math.max(1, deadline - Date.now()),
   });
 
   afterAll(async () => {
@@ -573,7 +576,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
       // Every call and wait below ends by `end`, before the test's timeout, so a hang fails at
       // the step that hung (a `timeout` error, or the last value seen) rather than as a bare
       // test timeout.
-      const end = Date.now() + TEST_DEADLINE_MS;
+      const end = testDeadline;
       await session.navigate?.(`${url}frames`, call(end));
       await session.tap({ locator: { kind: 'testId', value: 'focus-inner' } }, call(end));
       await session.type?.(undefined, 'in frame', call(end));

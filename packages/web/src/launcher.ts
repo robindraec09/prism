@@ -1,5 +1,13 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -290,6 +298,15 @@ export interface KillOutcome {
    * itself after `taskkill /T /F` succeeded, which is as far as Node can see the tree. `false`
    * when something was still alive at the bound, or when `taskkill` failed and the tree could
    * not be killed as a whole.
+   *
+   * Not covered: Chrome's `chrome_crashpad_handler` runs in a process group of its own, so
+   * neither the group kill nor this check reaches it. It exits by itself within about 2 s of
+   * the browser. No flag we found stops it from starting: with `--disable-crash-reporter` and
+   * `--disable-breakpad`, Chrome for Testing 153 on Linux still started two handlers. On Linux
+   * its database is outside the profile (`~/.config/<channel>/Crash Reports`); on macOS and
+   * Windows Chrome keeps it in `<userDataDir>/Crashpad` (not checked on those systems), where a
+   * late write can race the profile's removal. A profile that survives removal is retried by
+   * the exit hook.
    */
   readonly cleared: boolean;
   /** Set when `cleared` is `false`: what was still alive (PIDs on Linux) and for how long. */
@@ -316,9 +333,15 @@ export interface WaitUntilGoneOptions {
   readonly intervalMs?: number;
   /** Longest pause between probes. Default 50 ms. */
   readonly maxIntervalMs?: number;
+  /**
+   * Clock in ms. Default `performance.now`, which is monotonic: a wall-clock jump backwards
+   * (NTP, a user changing the time) cannot stretch the wait.
+   */
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
 }
+
+const monotonicNow = (): number => performance.now();
 
 const realSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
@@ -346,7 +369,7 @@ export async function waitUntilGone(
   isAlive: () => boolean,
   options: WaitUntilGoneOptions,
 ): Promise<boolean> {
-  const now = options.now ?? Date.now;
+  const now = options.now ?? monotonicNow;
   const sleep = options.sleep ?? realSleep;
   const maxIntervalMs = options.maxIntervalMs ?? 50;
   const deadline = now() + options.timeoutMs;
@@ -428,9 +451,15 @@ export function posixGroupAlive(pgid: number): boolean {
     // EPERM: a member exists that we may not signal; it is alive.
     return (err as NodeJS.ErrnoException).code !== 'ESRCH';
   }
-  if (process.platform !== 'linux') return true;
+  // The group exists. Elsewhere (macOS: launchd reaps orphans at once) that is the answer.
+  const groupExists = true;
+  if (process.platform !== 'linux') return groupExists;
   const live = linuxLiveGroupMembers(pgid);
-  return live === undefined || live.length > 0;
+  // `/proc` unreadable (hidepid, an unusual mount): we cannot tell zombies from live members,
+  // so fall back to what kill(-pgid, 0) said. If only zombies are left, the wait runs to its
+  // bound and kill() reports a warning; it never hangs.
+  if (live === undefined) return groupExists;
+  return live.length > 0;
 }
 
 /**
@@ -569,7 +598,10 @@ export async function launchBrowserProcess(
     await rm(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(
       () => undefined,
     );
-    liveProfiles.delete(userDataDir);
+    // A process outside the group (Chrome's crashpad handler, see KillOutcome.cleared) can
+    // still write into the profile and recreate a folder after rm; keep such a profile for the
+    // exit hook to try again.
+    if (!existsSync(userDataDir)) liveProfiles.delete(userDataDir);
   };
 
   const spawned = await new Promise<Error | undefined>((resolve) => {
@@ -616,7 +648,7 @@ export async function launchBrowserProcess(
         // and the zygote may still be running when the call returns, so wait for the group to
         // empty. `!hasExited()` also keeps the wait going until Node has reaped the browser,
         // so `exited` has resolved by the time this returns.
-        const started = Date.now();
+        const started = monotonicNow();
         const cleared = await waitUntilGone(treeAlive, { timeoutMs: killWaitMs });
         const leftover = cleared ? '' : leftoverDescription(pid);
         await removeProfile();
@@ -626,7 +658,7 @@ export async function launchBrowserProcess(
           ...(cleared
             ? []
             : [
-                `browser processes were still alive ${Date.now() - started} ms after the kill${leftover === '' ? '' : ` (${leftover})`}`,
+                `browser processes were still alive ${Math.round(monotonicNow() - started)} ms after the kill${leftover === '' ? '' : ` (${leftover})`}`,
               ]),
         ];
         return {

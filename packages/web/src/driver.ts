@@ -75,11 +75,12 @@ function instanceId(): string {
 
 /**
  * Code of the Node process warning emitted when `close()` could not confirm that the
- * browser's processes are gone.
+ * browser's processes are gone (`close()` still resolves; it never hangs on this). The value,
+ * `'PRISM_BROWSER_SHUTDOWN'`, is stable.
  *
  * @example
  * ```ts
- * import { SHUTDOWN_WARNING_CODE } from './driver.js'; // internal module
+ * import { SHUTDOWN_WARNING_CODE } from '@prismtest/web';
  *
  * process.on('warning', (w) => {
  *   if ((w as NodeJS.ErrnoException).code === SHUTDOWN_WARNING_CODE) console.log(w.message);
