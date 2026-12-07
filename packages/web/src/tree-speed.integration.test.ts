@@ -237,14 +237,42 @@ describe.skipIf(browserPath === undefined)('tree() capture (real browser)', () =
     return now;
   }
 
+  /**
+   * Waits, frame by frame and for at most 10 s, until Chrome skips (or renders) the content of
+   * the `content-visibility: auto` section, instead of guessing how long that takes.
+   */
+  async function skipState(skipped: boolean): Promise<void> {
+    const { result, exceptionDetails } = await send<{
+      result: { value?: unknown };
+      exceptionDetails?: unknown;
+    }>('Runtime.evaluate', {
+      expression: `new Promise((resolve) => {
+        const start = performance.now();
+        const check = () => {
+          const shown = far.firstElementChild.checkVisibility({ contentVisibilityAuto: true });
+          if (shown !== ${String(skipped)}) resolve(true);
+          else if (performance.now() - start > 10000) resolve(false);
+          else requestAnimationFrame(check);
+        };
+        requestAnimationFrame(check);
+      })`,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    expect({ skipped, reached: exceptionDetails === undefined && result.value === true }).toEqual({
+      skipped,
+      reached: true,
+    });
+  }
+
   it('keeps scrollable for content-visibility: auto content rendered once, as its box', async () => {
     await session.navigate?.(`${url}/auto`);
     await send('Runtime.evaluate', { expression: 'far.scrollIntoView()' });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await skipState(false);
     const near = await expectSameAsRects('in view');
     expect(byTestId(near.root, 'far-scroller')).toMatchObject({ visible: true, scrollable: true });
     await send('Runtime.evaluate', { expression: 'scrollTo(0, 0)' });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await skipState(true);
     // Far away again: Chrome skips the section but DOMSnapshot keeps its old box, and
     // `scrollable` agrees with that box.
     const far = await expectSameAsRects('scrolled away');

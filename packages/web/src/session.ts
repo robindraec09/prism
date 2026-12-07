@@ -1214,7 +1214,10 @@ export class ChromiumSession implements DriverSession {
           returnByValue: true,
         },
         signal,
-      );
+      ).catch((err: unknown) => {
+        if (isContextLost(err)) this.worldContext = undefined;
+        throw err;
+      });
       const values = answer.result.value;
       if (answer.exceptionDetails === undefined && Array.isArray(values)) {
         present.forEach((p, n) => {

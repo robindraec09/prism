@@ -227,6 +227,10 @@ more than the rects), so after a capture that found more than 200, the next capt
 DOM rects again, and goes back to none below 100. The first `tree()` on such a page pays for
 the reads; later ones cost what they did before P0-06c.
 
+The sizes are read after `DOMSnapshot` answers, not atomically with it: a page that changes a
+scroll container in between reports its newer sizes, as the accessibility tree, a separate
+command too, already reports a slightly later page than `DOMSnapshot`.
+
 The read runs in an isolated world (`Page.createIsolatedWorld`), so page script that redefines
 `scrollHeight`, `checkVisibility` or `Array.prototype.map` changes nothing, and each call uses
 an object group of its own. An integration test checks on several pages (scroll containers in
