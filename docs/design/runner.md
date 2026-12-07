@@ -1,0 +1,208 @@
+# Design note: test runner v0 in `@prismtest/core`
+
+| | |
+| --- | --- |
+| Task | P0-07 (first slice, proposed as P0-07a; see §9) |
+| Requirements | RUN-1, RUN-3 |
+| Status | Draft, for review |
+| Code | `packages/core/src/runner/*.ts`, `packages/core/src/secrets.ts`, `packages/reporter-junit` |
+
+## 1. Public API
+
+```ts
+// tests/cart.test.ts
+import { test } from '@prismtest/core'; // `prismtest` re-exports it once that package exists
+
+const it = test.extend<{ cart: string[] }, { server: { url: string } }>({
+  server: [
+    async (_, use) => {
+      const server = { url: 'http://localhost:4000' }; // started once per worker
+      await use(server);
+      // stopped when the worker finishes
+    },
+    { scope: 'worker' },
+  ],
+  cart: async ({ server }, use) => {
+    const cart: string[] = [server.url];
+    await use(cart); // set up for each test that asks for it
+    cart.length = 0; // teardown
+  },
+});
+
+it.describe('cart', () => {
+  it.beforeEach(async ({ cart }) => cart.push('setup'));
+
+  it('adds an item', async ({ cart }, testInfo) => {
+    cart.push('TSHIRT-M');
+    testInfo.retry; // 0 on the first attempt
+  });
+
+  it('is slow', { timeoutMs: 60_000, retries: 2 }, async ({ cart }) => {
+    /* ... */
+  });
+
+  it.skip('not yet', async () => {});
+});
+```
+
+```ts
+// run.ts: programmatic entry point. `prism test` (P0-08) will wrap it.
+import { runTests } from '@prismtest/core';
+import { junitReporter } from '@prismtest/reporter-junit';
+
+const result = await runTests({
+  testDir: 'tests',
+  workers: 4,
+  retries: 1,
+  timeoutMs: 30_000,
+  actionTimeoutMs: 15_000,
+  reporters: [junitReporter({ outputFile: 'test-results/junit.xml' })],
+  secrets: [process.env.API_TOKEN ?? ''],
+});
+process.exitCode = result.status === 'passed' ? 0 : 1;
+```
+
+| Export | Purpose |
+| --- | --- |
+| `test(title, fn)`, `test(title, details, fn)` | Declares a test. `fn(fixtures, testInfo)`. `details`: `timeoutMs`, `retries`, `actionTimeoutMs`, `expectTimeoutMs` |
+| `test.only`, `test.skip` | Focus or skip one test |
+| `test.describe(title, [details,] fn)`, `.only`, `.skip` | Groups tests; `details` are inherited by everything inside |
+| `test.beforeEach`, `test.afterEach` | Per-test hooks; get test and worker fixtures and `testInfo` |
+| `test.beforeAll`, `test.afterAll` | Per-describe hooks; get worker fixtures and `workerInfo` |
+| `test.extend<T, W>(fixtures)` | New `test` with more fixtures (§3) |
+| `runTests(config)` | Finds files, runs them in worker processes, calls reporters, resolves with a `RunResult` |
+| `Reporter` and the result types | Reporter API (§6) |
+| `formatTestError(error)` | Text rendering of a `SerializedError` shared by reporters (message, `Expected:`/`Received:`, stack) |
+| `registerSecret(text)`, `maskSecrets(value)` | Process-wide secret masking (§7) |
+| `findTestFiles(config)` | The file collection `runTests` uses, for tools that only list |
+
+The hooks are methods of `test` (Playwright style) rather than global functions: a hook declared on an extended `test` is typed with its fixtures, and there is no clash with Vitest's or Jest's globals in the same repo.
+
+**Not in the PRD sketch, so explained here:** the PRD shows `test('…', async ({ api, app }) => …)`. `api` and `app` are fixtures that `@prismtest/api` and P0-18 (`launch()`) will add with `test.extend`; the runner itself ships no built-in fixtures yet. Prism's `expect` for plain values (`expect(1).toBe(1)`) is a follow-up (§9).
+
+## 2. Test tree and collection
+
+A worker imports a test file while a *collector* is installed on `globalThis` (`Symbol.for('prismtest.runner.collector')`), so `test()` calls from any copy of `@prismtest/core` (ESM and CommonJS, or a duplicated install) land in the same tree. `test()` outside collection (a file imported directly, or `test()` inside a running test) throws `invalid-request` explaining how to run the file. `test.extend()` needs no collector, so shared fixture modules can create their `test` at import time.
+
+Each test records its call site (file, line, column) from the stack, for reporters.
+
+**`only` is per file** (the Jest and Vitest rule, not Playwright's global rule): if a file has `test.only` or `describe.only`, only the focused tests of that file run and the rest of that file is reported as skipped; other files run in full. Global focus would need every file collected before any runs. `forbidOnly: true` turns any `only` into a run error, so the run fails. It defaults to `true` when the `CI` environment variable is set (and is not `0` or `false`), so a forgotten `.only` cannot make CI green by skipping tests; pass `forbidOnly: false` to allow it.
+
+## 3. Fixtures
+
+`test.extend<T, W>(definitions)` adds test-scoped fixtures `T` and worker-scoped fixtures `W`:
+
+```ts
+name: async (fixtures, use, testInfo) => { setup; await use(value); teardown }            // test scope
+name: [async (fixtures, use, workerInfo) => { … }, { scope: 'worker', auto?, timeoutMs? }]  // worker scope
+name: 'a plain value'                                                                       // constant
+```
+
+- **Which fixtures are set up.** The names destructured in the first parameter of the test body, of the `beforeEach`/`afterEach` hooks around it and of each fixture function (Playwright's rule), plus fixtures marked `auto: true`. A rest element (`{ a, ...rest }`) asks for every *test* fixture; worker fixtures (a browser, a server) are only set up when asked for by name, so a rest element never starts them by accident. A first parameter that is not destructured (`(fx) => fx.app`) asks for none, and reading an unprepared fixture from it throws an error that says to destructure it. Names are parsed from `fn.toString()`; a transpiler that rewrites destructuring would hide them, but tsc (target ES2023), Node's type stripping, esbuild and swc keep it.
+- **Scopes.** Test fixtures are set up per attempt, lazily, in dependency order, and torn down in reverse order after `afterEach`. Worker fixtures are set up on first use and kept for the life of the worker process (across files), torn down when the worker stops, in reverse order. A worker fixture's setup runs in its own step before the attempt or hook that needs it, limited by its own `timeoutMs` (default: the config's `timeoutMs`), so a slow browser start does not eat the first test's time. A setup that fails is not cached: the next user tries again. A worker fixture or a `beforeAll`/`afterAll` hook that asks for a test fixture fails with `invalid-request`. Cycles fail with the chain (`a -> b -> a`).
+- **Identity.** A fixture instance belongs to its function and name **and the values of the fixtures it uses**. Files that extend `test` with the same shared definitions (or import one extended `test`) share worker fixtures, but a `browser` fixture that uses `browserName: 'chromium'` is a different instance from the same `browser` with `browserName: 'firefox'`. Two different functions under one name get separate instances. These value-based identities live in the worker's fixture pool and are dropped with it, so the values they hold are never kept alive longer than the worker fixtures themselves; test fixtures live for one attempt and are simply keyed by their definition.
+- **Overrides.** A later `extend` that redefines a name replaces it. v0 does not let the override use the parent's value (Playwright's `async ({ page }, use)` inside a `page` override); that is a follow-up.
+- **Contract.** A fixture must call `use` exactly once. Returning without calling it fails the test with "fixture X returned without calling use()". An error thrown after `use` (in teardown) fails a test that had passed; for worker fixtures it is a run error. A fixture whose setup outlives its test (the test timed out first) is released as soon as it calls `use`, so its teardown code still runs and frees what it made.
+
+## 4. Execution, timeouts and retries
+
+Inside one worker, tests of a file run one at a time in declaration order. For each describe: `beforeAll` hooks, then its tests and nested describes in order, then `afterAll` hooks. A describe whose tests are all skipped runs no hooks.
+
+**One attempt** has a worker-fixture step and three phases. Each phase has the test's `timeoutMs` (default 30 s; `0` means no limit):
+
+0. Worker fixtures the attempt needs, each limited by its own `timeoutMs` (§3).
+1. `beforeEach` hooks (outer to inner), the test fixtures each needs, then the body.
+2. `afterEach` hooks (inner to outer, run even when phase 1 failed).
+3. Test-fixture teardown.
+
+On a timeout the attempt fails with status `timedOut`, `testInfo.signal` is aborted (pass it to `act`/`expect`, which then stop with `cancelled`), and phases 2 and 3 still run. JavaScript cannot stop the abandoned body, so the worker is then replaced (below) and the body dies with its process instead of bleeding into later tests.
+
+**Retries run in a fresh worker (Playwright's model).** `retries` comes from the config (default 0), overridden by `describe` and then `test` details. A worker runs each test once, as the attempt the host asks for. After an attempt that timed out, or failed with retries left, the worker stops running that file (its `afterAll` hooks still run), reports `fileDone` with `retire: true`, tears down worker fixtures and exits. The host queues the rest of the file ahead of other files: the failed test as its next attempt, then the tests that did not run yet, and a new worker picks it up. So every retry starts with fresh module state, fresh worker fixtures and `beforeAll` hooks run again; a test that needs to know it is a retry reads `testInfo.retry`. A test that fails with no retries left does not replace the worker. Outcomes: `passed` (first attempt passed), `flaky` (failed, then a retry passed), `failed` (every attempt failed), `skipped`. A flaky test does not fail the run, but every reporter shows it.
+
+**Hook failures.** A failing (or timed-out) `beforeAll` fails every test of its describe with that error and the describe's `afterAll` hooks still run; the tests are then retried like any failed test, `beforeAll` included. A failing `afterAll` is a run error.
+
+**Errors outside a test.** An unhandled rejection or uncaught exception while a test runs fails that test. One that arrives when no test runs is a run error that names the last test that ran ("after test X ended (it may have left work running)"). A file that fails to import, or does not finish importing within `timeoutMs` (a top-level `await` that never settles), is a run error for that file; after an import timeout the worker is replaced.
+
+**Auto-wait defaults.** Each worker is its own process, so `setAutoWaitDefaults` (process-global) is safe to use there: at start-up the worker applies `config.actionTimeoutMs` and `expectTimeoutMs`, and around each attempt it applies the test's `actionTimeoutMs`/`expectTimeoutMs` details and restores the previous values afterwards. Tests in one worker never overlap, so nothing leaks between them. Only the copy of `@prismtest/core` the worker loads is changed (a duplicated install would not see it).
+
+## 5. Workers, distribution and sharding
+
+`runTests` collects files (§5.1), applies the shard, then starts `min(workers, files)` child processes with `child_process.fork` and IPC (`serialization: 'advanced'`). Default `workers`: half of `os.availableParallelism()`, at least 1. `workers: 1` is the serial mode: the same code path, one process.
+
+Child processes rather than `worker_threads`: a crashing test, `process.exit()` or a native driver addon cannot take the runner down; `setAutoWaitDefaults` and other process-wide state are naturally isolated; and stdout/stderr can be attributed per test.
+
+**Worker flags.** Workers start with the host's own `process.execArgv` (so `--import`, `--require`, `--conditions`, loaders and memory limits carry over) minus inspector flags (`--inspect*`, `--debug*`: every worker would fight for the port) and flags that only describe how the host was started (`-e`/`--eval`, `-p`/`--print`, `-i`, `-c`, `--input-type`, `--test*`, `--watch*`, `--run`: with them a worker would run the host's script, a REPL or a watcher instead of its entry point), then `config.execArgv`. On Node versions that do not strip TypeScript types by default (22.12 to 22.17, 23.0 to 23.5), `--experimental-strip-types` is added unless the host already set `--experimental-strip-types`, `--no-experimental-strip-types` or `--experimental-transform-types`; `process.features.typescript` alone cannot tell these cases apart. The runner does not hide `ExperimentalWarning`s: on those Node versions the type-stripping warning appears in the workers' stderr output.
+
+**Distribution is per file and dynamic**: an idle worker gets the next job in the queue (files sorted by path; resumed files go first), so a slow file does not hold back a fixed batch. The worker first sends the file's test list, then one `testBegin`/`testEnd` pair per test, captured output and errors, then `fileDone`. When the queue is empty the host sends `stop`, the worker tears down worker fixtures and exits. Replacements are started whenever there is work and fewer than `workers` processes are running.
+
+**A worker that dies** (crash, `process.exit()`, out of memory, killed by the watchdog) fails the running test with "the worker process exited unexpectedly (exit code …)" plus the end of its stderr. The rest of the file is resumed in a replacement worker exactly like a retry: the crashed test as its next attempt if it has retries left, then the tests that did not run yet; skipped tests stay skipped. If the dead worker recorded no attempt at all for its job (it died in a `beforeAll` hook, a worker fixture or while loading), the remaining tests are failed as "not run" instead, so a file that kills every worker cannot loop forever. A worker that dies before it is ready (bad `execArgv`) is not replaced; the files left are failed with a run error.
+
+**A worker that stops answering.** Every worker sends a heartbeat over IPC (every `workerWatchdogMs / 4`, at most 1 s). A worker that sends nothing for `workerWatchdogMs` (default twice `timeoutMs` plus 5 s; `0`, or `timeoutMs: 0`, turns it off) has a blocked event loop, for example a synchronous endless loop in a test, a hook, a worker fixture, the top level of a test file or worker teardown. The host kills it and handles it like a crash, with a message that says so. Everything that can hang *asynchronously* has its own time limit inside the worker, so the heartbeat only has to catch blocked loops. A worker that has not sent `ready` yet is still loading Node, the resolve hook and core (seconds on a slow CI machine, before any heartbeat can be sent), so until then the bound is `max(workerWatchdogMs, 60 s)`; this keeps a short `workerWatchdogMs` from killing workers that are merely starting.
+
+**Process cleanup.** Nothing a test starts (a browser, `adb`, an emulator, a server) may outlive its worker, and no worker may outlive the run:
+
+- **Process groups (POSIX).** Workers are started `detached`, so each leads its own process group and everything a test starts joins it unless it asks for its own session. The watchdog and the exit grace kill the whole group, and as soon as a worker exits the host kills what is left in its group.
+- **Tracked children (all platforms).** The worker wraps `ChildProcess.prototype.spawn` (the path of `spawn`, `exec`, `execFile` and `fork`) to know every process it started directly, and kills them in its `exit` handler. On Windows it uses `taskkill /T /F` on each of them, so their trees go too; this must happen in the worker, because `taskkill /T` on a parent that has already exited finds nothing. The host itself uses `taskkill /T /F` on a live worker's tree (watchdog, exit grace).
+- **stdio held open.** The host waits for a worker's `close` event, which only comes when its stdout and stderr are closed, and a process that inherited them (`stdio: 'inherit'`) keeps them open. So on the worker's `exit` event the host first kills its process group, then waits at most 2 s for `close`; after that it destroys the stdout/stderr pipes and treats the worker as closed. A process that escaped every cleanup (its own session) therefore cannot hang the run.
+- **The host dies or is killed.** What is guaranteed depends on the platform:
+  - *POSIX:* the worker outlives the host, its IPC channel closes and its `disconnect` handler runs: it tears down the running test's fixtures and the worker fixtures (at most 2 s), kills its tracked children and its own process group (itself included).
+  - *Windows:* a host that dies without running code (Task Manager, `TerminateProcess`, and `child.kill()` with *any* signal, which is `TerminateProcess` on Windows) takes the workers with it. libuv puts every non-detached child in a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; when the host's handle closes, the OS kills the worker and everything in its job at once. Nothing a test started survives, but fixture teardown cannot run. Workers are deliberately not started `detached` on Windows: they would then survive the host (and could tear down), but they would lose this OS-level guarantee and every console program a test starts would open its own console window. Graceful paths still tear down on Windows: Ctrl+C in the console, `config.signal`, and a host that exits normally. Workers ignore SIGINT themselves (a Windows console sends Ctrl+C to every attached process), so the host's cancellation, not Node's default handler, decides how they stop.
+- **SIGINT, SIGTERM and `config.signal`.** While a run is in progress, `runTests` listens for SIGINT and SIGTERM. The first one, or aborting `config.signal`, cancels the run: nothing new starts, every worker is disconnected (so it tears down and cleans up as above), the host kills what is still alive after 3 s, the running tests fail with code `cancelled`, the rest are reported as not run, and the result carries a `cancelled` run error. Reporters still get `onEnd`, so the JUnit file is written. After a signal, `runTests` then raises the same signal again with its handlers removed, so the process ends the way it would have without the runner. A second SIGINT/SIGTERM kills the workers at once and raises the signal immediately.
+
+**Sharding** (`shard: { current, total }`, 1-based) is per file: after sorting, file `i` belongs to shard `i % total + 1`. It is file-level, so shards are only as balanced as the files.
+
+**Host/worker messages** are internal to one package version and travel over Node's IPC channel; they are not part of the host/agent protocol (protocol.md), so they carry no version.
+
+### 5.1 Collection
+
+`testDir` (default `process.cwd()`) is walked by hand and pruned before reading: `node_modules`, dot-directories (`.git`, …) and directories that `testIgnore` covers (`skip/**` matches `skip/`) are never entered, and subdirectories that cannot be read (`EACCES`, `EPERM`) are skipped. Relative paths (with `/`) are matched against `testMatch` (default `**/*.{test,spec}.{ts,mts,cts,js,mjs,cjs}`) and must not match `testIgnore`. Files are sorted by that `/`-separated relative path, so the order, and with it shard assignment, is the same on Windows, macOS and Linux. Globs support `**`, `*`, `?` and `{a,b}`; Node's own `fs.glob` and `path.matchesGlob` are still experimental on Node 22.12. No files is a run error naming the directory and patterns.
+
+**TypeScript test files** load with Node's type stripping: on Node versions where it is not on by default (22.12 to 22.17), the runner adds `--experimental-strip-types` to the workers (see "Worker flags" above). The worker also registers a small resolve hook with `module.register()`: when a relative `./x.js` import from a `.ts` file does not exist, it tries `./x.ts`, as `tsc`'s NodeNext style expects. Type stripping cannot handle `enum`, `namespace` or parameter properties in test files, and does not read `tsconfig` `paths`. The same rule binds core itself, whose sources the workers load directly in the repository's own tests: `packages/core/tsconfig.json` sets `erasableSyntaxOnly` (TypeScript 5.8+), so `tsc` rejects any construct type stripping cannot erase; a full loader is P0-08's concern. `execArgv` passes extra Node flags to the workers. **Migration note:** `module.register()` runs hooks on a separate thread; the synchronous, in-thread `module.registerHooks()` exists from Node 22.15 and 23.5. Once the `engines` floor reaches 22.15, the hook should move to it (same logic), which drops the hooks thread.
+
+## 6. Reporter API
+
+```ts
+interface Reporter {
+  onBegin?(info: RunBeginInfo): void | Promise<void>;
+  onTestBegin?(test: TestCaseInfo, attempt: number): void | Promise<void>;
+  onTestEnd?(test: TestCaseInfo, attempt: TestAttemptResult): void | Promise<void>;
+  onOutput?(output: TestOutput): void | Promise<void>;
+  onError?(error: RunError): void | Promise<void>;
+  onEnd?(result: RunResult): void | Promise<void>;
+}
+```
+
+Reporters are objects passed in `config.reporters`, called on the host in order, and awaited. `onTestEnd` is called once per attempt; skipped tests get only `onTestEnd` (status `skipped`), no `onTestBegin`. `onEnd` gets the whole result tree (each test with all its attempts, outcome, output; run errors; stats), which is all a file reporter such as JUnit needs. An exception in a reporter is caught, added to `result.errors` and makes the run fail; the other reporters still run. Loading reporters by module name from a config file is P0-08.
+
+Errors cross the process boundary as `SerializedError`: `name`, `message`, `stack`, and for `PrismError`s `code`, `retryable` and `details`. For assertion errors (`PrismAssertionError` with code `assertion-failed`, or Node's `AssertionError`), `matcher`, `negated`, and `expected`/`actual` rendered with `util.inspect` (depth 4, one line). `formatTestError()` turns one into text with `Expected:` and `Received:` lines.
+
+### 6.1 JUnit reporter (`@prismtest/reporter-junit`)
+
+`junitReporter({ outputFile = 'test-results/junit.xml', suiteName = 'Prism' })` writes one file in `onEnd`: one `<testsuite>` per file, one `<testcase>` per test (`name` is the title path joined with ` › `, `classname` the file, `file` and `line` from the call site, `time` in seconds). Assertion failures are `<failure>`, other errors `<error>` (Surefire's convention), skipped tests `<skipped/>`. Retries follow Surefire's rerun format, which Jenkins, GitLab and most CI parsers read: a test that failed every attempt has its **first** run in `<failure>`/`<error>` (and counted from that run) and later runs in `<rerunFailure>`/`<rerunError>`; the failed runs of a flaky test are `<flakyFailure>`/`<flakyError>`. A failed test without any recorded attempt still gets an `<error>`, so counts and elements always agree. The `hostname` attribute is opt-in (`hostname: true` or a name), so shared reports do not reveal machine names. Captured output goes into `<system-out>`/`<system-err>`. Run errors become a `<testcase>` named `[run error]` with an `<error>`. Text is XML-escaped, characters XML 1.0 forbids are dropped and ANSI CSI sequences (parameters 0x20-0x3F, final byte 0x40-0x7E) are stripped.
+
+**Package placement.** Reporters live in `packages/reporter-*` as CLAUDE.md lays out. The reporter types and `formatTestError` stay in core, because every reporter (and plugins, RUN-6) needs them.
+
+## 7. Secrets
+
+`registerSecret(text)` adds `text` to a process-wide set, kept on `globalThis` under `Symbol.for('prismtest.secrets')` (like the collector, so every copy of core in a process shares it); `maskSecrets(value)` replaces every occurrence of each registered secret by `***` inside the strings of a value (arrays and plain objects walked; keys untouched). `act()` registers the text of every `type` action with `secret: true` and of every `type` into a password field.
+
+- **Only free text is masked**: error messages, stacks, details, `expected`/`actual`, and captured output. Message types, file paths, test indexes, stream names, error names and codes are routing data and vocabulary; masking them broke routing (a secret `testEnd`, or a secret that is part of the test directory's path). Test titles are authored text and are not masked either.
+- **Minimum length.** Secrets shorter than 4 characters (`MIN_SECRET_LENGTH`) are ignored, because masking `e` or `End` would garble every report; `PRISM_DEBUG=1` prints a note (without the secret) when one is ignored. Auto-wait still masks short typed text in its own errors (auto-wait.md §2.3).
+- **Scope.** On the host, secrets belong to one run: `config.secrets` plus what workers register while it runs (a worker sends each new secret to the host over IPC, so the host also masks raw stdout/stderr and crash reports). Worker processes live for one run, so their process-wide registry is per run too. A host process that calls `runTests` twice does not carry secrets over.
+- **Split output.** A secret can arrive in two writes (`'hunt'`, then `'er2'`). Output streams (captured output per test, and each worker's raw stdout and stderr) are masked as streams: each chunk is masked together with the text held back before it, and the last `longest secret - 1` characters are held back, so no prefix of a secret that the next chunk could complete is ever emitted. What is held back is released when a test begins or ends and when the worker closes. The raw stderr tail kept for crash messages (4,000 characters) is masked before it is trimmed, and after a trim its first, partial line is dropped, so a cut cannot leave a fragment of a secret.
+- **Timing.** Masking applies from the moment a secret is registered. Output a test printed *before* the `act()` call that registered a secret is not masked; pass secrets you know up front (tokens, passwords from the environment) in `config.secrets`.
+
+## 8. Error messages
+
+Configuration errors are `invalid-request` and say what was wrong and how to fix it, for example: `runTests() option "workers" must be a whole number >= 1, but got 0. Use workers: 1 to run files one after another.`, `No test files found in /repo/tests matching **/*.{test,spec}.{ts,…} (ignoring **/node_modules/**). Check testDir and testMatch.`, `Fixture "db" is a test fixture, but worker fixture "server" asks for it. Worker fixtures can only use other worker fixtures; make "db" a worker fixture or "server" a test fixture.`
+
+## 9. Split and follow-ups
+
+This PR is the first slice. Proposed sub-tasks:
+
+| ID | Scope | Acceptance |
+| --- | --- | --- |
+| **P0-07a** (this PR) | `test`/`describe`/hooks/fixtures/retries/timeouts, worker processes, file sharding, reporter API, JUnit reporter, secret masking, auto-wait mapping | Vitest tests for each behaviour, including a real multi-worker run that produces JUnit XML with expected/actual and no secret text |
+| **P0-07b** | `@prismtest/reporter-html`: one static, self-contained HTML file (inline CSS/JS, no external assets) with a summary, filters by outcome, per-test attempts, errors with `Expected:`/`Received:`, output; masked like JUnit | Unit tests on the generated HTML (escaping, expected/actual, flaky attempts, no secret text); an end-to-end run through `runTests` |
+
+Later follow-ups, not P0-07: one `expect` for values and locators (auto-wait.md §5); a console (list) reporter and loading reporters by name (P0-08 with the CLI and config file); moving the resolve hook to `module.registerHooks()` (§5.1); global `only`; test-level sharding; fixture overrides that use the parent's value; `testInfo.attach()` for screenshots and traces (CORE-9, RUN-3 trace viewer); per-test reporting of skipped or shortened waits (principle 5).

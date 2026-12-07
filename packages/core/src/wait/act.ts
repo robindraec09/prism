@@ -7,6 +7,7 @@ import type { NodeMatch } from '../driver/tree.js';
 import { formatDuration } from '../format-duration.js';
 import { findElements, type FindElementsResult } from '../locator/find.js';
 import { describeLocator } from '../locator/match.js';
+import { registerSecret } from '../secrets.js';
 import { checkTimeout, getAutoWaitDefaults } from './config.js';
 import { describeNode, nearestInSession, type NearestCandidate } from './nearest.js';
 import { redactError } from './redact.js';
@@ -602,6 +603,8 @@ export async function act<A extends AutoWaitAction>(
   let timeouts = 0;
   let secretText: string | undefined =
     action.kind === 'type' && action.secret === true ? typed : undefined;
+  // Reports must never show it (runner.md §7).
+  if (secretText !== undefined) registerSecret(secretText);
 
   const onError = (error: unknown, match?: NodeMatch): Attempt<ActionResult, Failure> => {
     // An abort shows up as whatever the driver rejected with; poll() turns it into `cancelled`.
@@ -665,7 +668,10 @@ export async function act<A extends AutoWaitAction>(
       return { ok: false, failure: { kind: 'no-match', found } };
     }
     if (found.total > 1) throw ambiguous(what, locator, found);
-    if (match.node.password && typed !== undefined) secretText = typed;
+    if (match.node.password && typed !== undefined && secretText === undefined) {
+      secretText = typed;
+      registerSecret(typed);
+    }
     const target: NodeTarget = { node: { snapshotId: found.snapshotId, nodeId: match.node.id } };
     const stableMs = settledCounts && found.idle?.settled === true ? 0 : 50;
     try {

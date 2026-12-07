@@ -5,16 +5,20 @@
  * So far this package holds the platform-neutral driver contract (P0-03) that
  * the web, Android, iOS and cloud drivers implement, the locator engine
  * (`by.*`, platform overrides, matching on the normalised tree; P0-04),
- * auto-wait for actions (`act`) and retrying assertions (`expect`; P0-05), and
- * the `formatDuration` and `maskUrl` helpers used in logs, errors and reports. See
- * `docs/design/driver-interface.md`, `docs/design/locator-engine.md` and
- * `docs/design/auto-wait.md`.
+ * auto-wait for actions (`act`) and retrying assertions (`expect`; P0-05), the
+ * test runner (`test`, `runTests`, the reporter API; P0-07), and the
+ * `formatDuration`, `maskUrl` and secret-masking helpers used in logs, errors and
+ * reports. See `docs/design/driver-interface.md`, `docs/design/locator-engine.md`,
+ * `docs/design/auto-wait.md` and `docs/design/runner.md`.
  *
  * @packageDocumentation
  */
 
 export { formatDuration } from './format-duration.js';
 export { SECRET_URL_PARAM_NAMES, SECRET_URL_PARAM_WORDS, maskUrl } from './mask-url.js';
+export { MIN_SECRET_LENGTH, maskSecrets, registerSecret } from './secrets.js';
+
+export * from './runner/index.js';
 
 export type { OpenString } from './driver/open-string.js';
 
