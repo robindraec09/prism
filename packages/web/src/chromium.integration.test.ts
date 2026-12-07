@@ -18,10 +18,10 @@ import {
 } from '@prismtest/core';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import type { CdpConnection } from './cdp/connection.js';
-import { chromium } from './driver.js';
+import { CdpConnection } from './cdp/connection.js';
+import { chromium, SHUTDOWN_WARNING_CODE } from './driver.js';
 import { imageSize } from './image.js';
-import { findChromium } from './launcher.js';
+import { findChromium, launchBrowserProcess } from './launcher.js';
 import type { ChromiumSession } from './session.js';
 
 const browserPath = findChromium().path;
@@ -101,6 +101,20 @@ const DOM_EVENTS = [
   'DOM.documentUpdated',
   'DOM.setChildNodes',
 ];
+
+/**
+ * Vitest's per-test timeout (its default; tests that launch their own browser set a longer
+ * one). Tests on the shared session run under it.
+ */
+const TEST_TIMEOUT_MS = 5_000;
+/**
+ * Calls and waits in a test end this long after it starts, before {@link TEST_TIMEOUT_MS}, so a
+ * hang fails at the step that hung, with a `timeout` error or the last value seen, instead of
+ * as a bare test timeout.
+ */
+const TEST_DEADLINE_MS = TEST_TIMEOUT_MS - 500;
+/** Budget of one call on the shared session when the test sets no deadline. */
+const STEP_TIMEOUT_MS = TEST_DEADLINE_MS;
 
 /** Flags for every session these tests launch. */
 const LAUNCH_ARGS = ['--no-proxy-server'];
@@ -223,6 +237,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     const warmUp = performance.now();
     if (session.navigate === undefined)
       throw new Error('the Chromium driver must implement navigate');
+    // Not through `call()`: setup has its own 60 s budget, which a cold start needs.
     await session.navigate(url);
     await session.tree();
     console.info(
@@ -230,11 +245,17 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     );
   }, 60_000);
 
-  // Calls on the shared session take the running test's signal, through `call()`. The driver's
-  // call budgets (10 s, 30 s for navigate) are longer than a test's 5 s, and Vitest does not
-  // stop a test body that timed out, so its calls would keep the session busy and the next
-  // test's calls would queue behind them and time out too (P0-27). Aborting them when the test
-  // ends keeps one slow call to one failed test.
+  // Every call on the shared session goes through `call()`: the running test's signal and a
+  // step budget. The driver's own call budgets (10 s, 30 s for navigate) are longer than a
+  // test's 5 s, and Vitest does not stop a test body that timed out, so its calls would keep
+  // the session busy and the next test's calls would queue behind them and time out too
+  // (P0-27). Aborting them when the test ends keeps one slow call to one failed test, and the
+  // step budget makes a hung call fail as a `timeout` naming that call, before the test's own
+  // timeout.
+  //
+  // Aborting frees the session's call queue, not Chrome: a CDP command already sent keeps
+  // running in the browser, and script already running in the page runs to completion. The
+  // next test's calls are no longer queued behind it, but they share the browser with it.
   let testCalls = new AbortController();
   beforeEach(() => {
     testCalls = new AbortController();
@@ -242,7 +263,15 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   afterEach(() => {
     testCalls.abort();
   });
-  const call = (): { signal: AbortSignal } => ({ signal: testCalls.signal });
+  /**
+   * Options for one call on the shared session: the test's signal, and a budget that ends at
+   * `deadline` (a `Date.now()` time) when given, else {@link STEP_TIMEOUT_MS}. A deadline that
+   * has passed leaves 1 ms, so the call fails at once with `timeout` rather than running on.
+   */
+  const call = (deadline?: number): { signal: AbortSignal; timeoutMs: number } => ({
+    signal: testCalls.signal,
+    timeoutMs: deadline === undefined ? STEP_TIMEOUT_MS : Math.max(1, deadline - Date.now()),
+  });
 
   afterAll(async () => {
     await session?.close();
@@ -254,8 +283,8 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     await session.navigate?.(url, call());
   }
 
-  async function ref(testId: string): Promise<{ ref: NodeRef; node: UiNode }> {
-    const found = await session.find?.({ kind: 'testId', value: testId }, call());
+  async function ref(testId: string, deadline?: number): Promise<{ ref: NodeRef; node: UiNode }> {
+    const found = await session.find?.({ kind: 'testId', value: testId }, call(deadline));
     const node = found?.matches[0]?.node;
     if (found === undefined || node === undefined) throw new Error(`no node with testId ${testId}`);
     return {
@@ -268,19 +297,20 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
    * Reads a value until it equals `expected` or `deadline` (a `Date.now()` time) passes, pacing
    * with the driver's own idle wait (no fixed sleeps). Returns the last value read. Callers pass
    * a deadline before the test's own timeout, so a value that never comes fails the assertion
-   * with what was seen rather than as a bare timeout.
+   * with what was seen rather than as a bare timeout. The idle wait is capped by `deadline` too;
+   * `read` should cap its own calls (for example `textOf(id, deadline)`).
    */
   async function eventually<T>(read: () => Promise<T>, expected: T, deadline: number): Promise<T> {
     let value = await read();
     while (value !== expected && Date.now() < deadline) {
-      await session.waitForIdle?.({ maxWaitMs: 100, quietMs: 50, ...call() });
+      await session.waitForIdle?.({ maxWaitMs: 100, quietMs: 50, ...call(deadline) });
       value = await read();
     }
     return value;
   }
 
-  async function textOf(testId: string): Promise<string | null> {
-    return (await ref(testId)).node.text;
+  async function textOf(testId: string, deadline?: number): Promise<string | null> {
+    return (await ref(testId, deadline)).node.text;
   }
 
   const allChecks = {
@@ -369,40 +399,43 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   it('types and clicks with Input.dispatch*, and the page reacts', async () => {
     await fresh();
     const name = await ref('name');
-    const typed = await session.type?.({ node: name.ref }, 'Ada', { checks: allChecks });
+    const typed = await session.type?.({ node: name.ref }, 'Ada', { ...call(), checks: allChecks });
     expect(typed?.method).toBe('keys');
-    await session.type?.(undefined, ' Lovelace');
+    await session.type?.(undefined, ' Lovelace', call());
     expect((await ref('name')).node.value).toBe('Ada Lovelace');
 
     const pay = await ref('pay');
-    const tapped = await session.tap({ node: pay.ref }, { checks: allChecks });
+    const tapped = await session.tap({ node: pay.ref }, { ...call(), checks: allChecks });
     const { x, y, width, height } = pay.node.bounds;
     expect(tapped.at.x).toBeCloseTo(x + width / 2, 0);
     expect(tapped.at.y).toBeCloseTo(y + height / 2, 0);
     expect(await textOf('out')).toBe('Paid by Ada Lovelace');
 
     const again = await ref('name');
-    await session.type?.({ node: again.ref }, 'Grace', { mode: 'replace' });
+    await session.type?.({ node: again.ref }, 'Grace', { ...call(), mode: 'replace' });
     expect((await ref('name')).node.value).toBe('Grace');
   });
 
   it('never reports a password value', async () => {
     await fresh();
-    const found = await session.find?.({ kind: 'css', selector: '#secret' });
+    const found = await session.find?.({ kind: 'css', selector: '#secret' }, call());
     const secretRef = {
       snapshotId: found?.snapshotId ?? '',
       nodeId: found?.matches[0]?.node.id ?? '',
     };
-    await session.type?.({ node: secretRef }, 'hunter2', { secret: true });
-    const snapshot = await session.tree({ include: { raw: true } });
+    await session.type?.({ node: secretRef }, 'hunter2', { ...call(), secret: true });
+    const snapshot = await session.tree({ ...call(), include: { raw: true } });
     expect(JSON.stringify(snapshot)).not.toContain('hunter2');
   });
 
   it('clicks a locator target in one call and returns the match', async () => {
     await fresh();
-    const result = await session.tap({
-      locator: { kind: 'css', selector: 'button[data-testid=pay] .icon' },
-    });
+    const result = await session.tap(
+      {
+        locator: { kind: 'css', selector: 'button[data-testid=pay] .icon' },
+      },
+      call(),
+    );
     expect(result.match?.node.nativeType).toBe('span');
     expect(result.actedOn).toMatchObject({ role: 'button', nativeType: 'button' });
     expect(await textOf('out')).toBe('Paid by');
@@ -412,20 +445,20 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     await fresh();
     const off = await ref('off');
     const disabled = await session
-      .tap({ node: off.ref }, { checks: allChecks })
+      .tap({ node: off.ref }, { ...call(), checks: allChecks })
       .catch((e: unknown) => e);
     expect(disabled).toMatchObject({ code: 'not-interactable', reason: 'disabled' });
 
     const far = await ref('far');
     const offScreen = await session
-      .tap({ node: far.ref }, { checks: allChecks })
+      .tap({ node: far.ref }, { ...call(), checks: allChecks })
       .catch((e: unknown) => e);
     expect(offScreen).toMatchObject({ code: 'not-interactable', reason: 'off-screen' });
 
-    await session.tap({ locator: { kind: 'testId', value: 'cover' } });
+    await session.tap({ locator: { kind: 'testId', value: 'cover' } }, call());
     const pay = await ref('pay');
     const covered = await session
-      .tap({ node: pay.ref }, { checks: allChecks })
+      .tap({ node: pay.ref }, { ...call(), checks: allChecks })
       .catch((e: unknown) => e);
     expect(covered).toMatchObject({ code: 'not-interactable', reason: 'obscured' });
     expect((covered as Error).message).toContain('div#overlay');
@@ -435,22 +468,24 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   it('detects stale nodes after the page changes (§7.2)', async () => {
     await fresh();
     const row = await ref('row');
-    await session.tap({ locator: { kind: 'testId', value: 'rename' } });
-    const changed = await session.tap({ node: row.ref }).catch((e: unknown) => e);
+    await session.tap({ locator: { kind: 'testId', value: 'rename' } }, call());
+    const changed = await session.tap({ node: row.ref }, call()).catch((e: unknown) => e);
     expect(changed).toMatchObject({
       code: 'stale-node',
       details: { expected: { text: 'Order 1' }, actual: { text: 'Order 2' } },
     });
     const renamed = await ref('row');
-    await session.tap({ locator: { kind: 'testId', value: 'remove' } });
-    const gone = await session.tap({ node: renamed.ref }).catch((e: unknown) => e);
+    await session.tap({ locator: { kind: 'testId', value: 'remove' } }, call());
+    const gone = await session.tap({ node: renamed.ref }, call()).catch((e: unknown) => e);
     expect(isPrismError(gone, 'stale-node')).toBe(true);
   });
 
   it('refuses to type into a checkbox (final) and a read-only field (retryable)', async () => {
     await fresh();
     const agree = await ref('agree');
-    const checkbox = await session.type?.({ node: agree.ref }, 'x').catch((e: unknown) => e);
+    const checkbox = await session
+      .type?.({ node: agree.ref }, 'x', call())
+      .catch((e: unknown) => e);
     expect(checkbox).toMatchObject({
       code: 'not-interactable',
       reason: 'not-editable',
@@ -462,7 +497,9 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     // Refused before the click: the checkbox was not toggled.
     expect((await ref('agree')).node.checked).toBe(false);
     const locked = await ref('locked');
-    const readonly = await session.type?.({ node: locked.ref }, 'x').catch((e: unknown) => e);
+    const readonly = await session
+      .type?.({ node: locked.ref }, 'x', call())
+      .catch((e: unknown) => e);
     expect(readonly).toMatchObject({
       code: 'not-interactable',
       reason: 'disabled',
@@ -473,7 +510,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     expect((await ref('locked')).node.value).toBe('fixed');
     // A disabled field is `disabled` without readOnly.
     const off = await ref('name-off');
-    const disabled = await session.type?.({ node: off.ref }, 'x').catch((e: unknown) => e);
+    const disabled = await session.type?.({ node: off.ref }, 'x', call()).catch((e: unknown) => e);
     expect(disabled).toMatchObject({
       code: 'not-interactable',
       reason: 'disabled',
@@ -482,26 +519,28 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     expect((disabled as PrismError).details).not.toHaveProperty('readOnly');
     // An aria-readonly contenteditable is read-only too.
     const note = await ref('note-ro');
-    const ariaReadOnly = await session.type?.({ node: note.ref }, 'x').catch((e: unknown) => e);
+    const ariaReadOnly = await session
+      .type?.({ node: note.ref }, 'x', call())
+      .catch((e: unknown) => e);
     expect(ariaReadOnly).toMatchObject({ reason: 'disabled', details: { readOnly: true } });
     // An unknown type behaves as a text field in browsers, and so here.
     const odd = await ref('odd');
-    await session.type?.({ node: odd.ref }, 'ok');
+    await session.type?.({ node: odd.ref }, 'ok', call());
     expect((await ref('odd')).node.value).toBe('ok');
   });
 
   it('types without a target into the focused field only (§7.4)', async () => {
     await fresh();
     // Nothing focused yet: retryable element-not-found with details.focused null.
-    const nothing = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    const nothing = await session.type?.(undefined, 'x', call()).catch((e: unknown) => e);
     expect(nothing).toMatchObject({
       code: 'element-not-found',
       retryable: true,
       details: { focused: null },
     });
     // A focused checkbox is not a text field: final not-editable naming it.
-    await session.tap({ locator: { kind: 'testId', value: 'agree' } });
-    const checkbox = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    await session.tap({ locator: { kind: 'testId', value: 'agree' } }, call());
+    const checkbox = await session.type?.(undefined, 'x', call()).catch((e: unknown) => e);
     expect(checkbox).toMatchObject({
       code: 'not-interactable',
       reason: 'not-editable',
@@ -528,45 +567,53 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     }
   }, 60_000);
 
-  it('follows focus into same-origin frames and refuses cross-origin ones honestly', async () => {
-    // Waits below end before the test's 5 s timeout, so a failure names the step.
-    const end = Date.now() + 4_500;
-    await session.navigate?.(`${url}frames`, call());
-    await session.tap({ locator: { kind: 'testId', value: 'focus-inner' } }, call());
-    await session.type?.(undefined, 'in frame', call());
-    expect(await textOf('mirror')).toBe('in frame');
-    // Focus in the frame's document, but on its body: nothing focused.
-    await session.tap({ locator: { kind: 'testId', value: 'focus-frame' } }, call());
-    const nothing = await session.type?.(undefined, 'x', call()).catch((e: unknown) => e);
-    expect(nothing).toMatchObject({ code: 'element-not-found', details: { focused: null } });
+  it(
+    'follows focus into same-origin frames and refuses cross-origin ones honestly',
+    async () => {
+      // Every call and wait below ends by `end`, before the test's timeout, so a hang fails at
+      // the step that hung (a `timeout` error, or the last value seen) rather than as a bare
+      // test timeout.
+      const end = Date.now() + TEST_DEADLINE_MS;
+      await session.navigate?.(`${url}frames`, call(end));
+      await session.tap({ locator: { kind: 'testId', value: 'focus-inner' } }, call(end));
+      await session.type?.(undefined, 'in frame', call(end));
+      expect(await textOf('mirror', end)).toBe('in frame');
+      // Focus in the frame's document, but on its body: nothing focused.
+      await session.tap({ locator: { kind: 'testId', value: 'focus-frame' } }, call(end));
+      const nothing = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
+      expect(nothing).toMatchObject({ code: 'element-not-found', details: { focused: null } });
 
-    // A cross-origin frame cannot be read from the page; the driver says so. The frame
-    // reports (by postMessage) that it has drawn and that the press focused its input.
-    await session.navigate?.(`${url}xframe`, call());
-    expect(await eventually(() => textOf('frame-state'), 'ready', end - 1_000)).toBe('ready');
-    // A point tap has no target to wait for, and having drawn does not guarantee that the
-    // browser already routes input to the frame: a press it sends to the parent is tapped
-    // again (the parent has no handler but the one that reports it).
-    let state: string | null = 'parent-pressed';
-    for (let attempt = 0; attempt < 5 && state === 'parent-pressed'; attempt++) {
-      await session.tap({ point: { x: 100, y: 20 } }, call());
-      state = await textOf('frame-state');
-      if (state !== 'parent-pressed') {
-        state = await eventually(() => textOf('frame-state'), 'focused', end);
+      // A cross-origin frame cannot be read from the page; the driver says so. The frame
+      // reports (by postMessage) that it has drawn and that the press focused its input.
+      await session.navigate?.(`${url}xframe`, call(end));
+      expect(await eventually(() => textOf('frame-state', end), 'ready', end - 1_000)).toBe(
+        'ready',
+      );
+      // A point tap has no target to wait for, and having drawn does not guarantee that the
+      // browser already routes input to the frame: a press it sends to the parent is tapped
+      // again (the parent has no handler but the one that reports it).
+      let state: string | null = 'parent-pressed';
+      for (let attempt = 0; attempt < 5 && state === 'parent-pressed'; attempt++) {
+        await session.tap({ point: { x: 100, y: 20 } }, call(end));
+        state = await textOf('frame-state', end);
+        if (state !== 'parent-pressed') {
+          state = await eventually(() => textOf('frame-state', end), 'focused', end);
+        }
       }
-    }
-    expect(state).toBe('focused');
-    const cross = await session.type?.(undefined, 'x', call()).catch((e: unknown) => e);
-    expect(cross).toMatchObject({
-      code: 'unsupported',
-      retryable: false,
-      details: { feature: 'cross-origin-frame' },
-    });
-  });
+      expect(state).toBe('focused');
+      const cross = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
+      expect(cross).toMatchObject({
+        code: 'unsupported',
+        retryable: false,
+        details: { feature: 'cross-origin-frame' },
+      });
+    },
+    TEST_TIMEOUT_MS,
+  );
 
   it('answers unsupported when focus is inside a closed shadow root', async () => {
-    await session.navigate?.(`${url}closed-shadow`);
-    const err = await session.type?.(undefined, 'x').catch((e: unknown) => e);
+    await session.navigate?.(`${url}closed-shadow`, call());
+    const err = await session.type?.(undefined, 'x', call()).catch((e: unknown) => e);
     expect(err).toMatchObject({
       code: 'unsupported',
       retryable: false,
@@ -575,57 +622,72 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   });
 
   it('keeps a field in the first legend of a disabled fieldset enabled', async () => {
-    await session.navigate?.(`${url}fieldset`);
+    await session.navigate?.(`${url}fieldset`, call());
     const legend = await ref('in-legend');
-    await session.type?.({ node: legend.ref }, 'ok', { checks: allChecks });
+    await session.type?.({ node: legend.ref }, 'ok', { ...call(), checks: allChecks });
     expect((await ref('in-legend')).node.value).toBe('ok');
     const body = await ref('in-body');
-    const err = await session.type?.({ node: body.ref }, 'x').catch((e: unknown) => e);
+    const err = await session.type?.({ node: body.ref }, 'x', call()).catch((e: unknown) => e);
     expect(err).toMatchObject({ code: 'not-interactable', reason: 'disabled', retryable: true });
     // Tapping applies the same rule.
-    await session.tap({ node: (await ref('in-legend')).ref }, { checks: allChecks });
+    await session.tap({ node: (await ref('in-legend')).ref }, { ...call(), checks: allChecks });
   });
 
   it('applies filter and nth to css and xpath finds (§3.2)', async () => {
     await fresh();
     const visible = { visible: true } as const;
     // Elements with a test ID, in document order: the overlay is hidden, "far" is off-screen.
-    const xpathLast = await session.find?.({
-      kind: 'xpath',
-      expr: '//*[@data-testid]',
-      filter: visible,
-      nth: -1,
-    });
+    const xpathLast = await session.find?.(
+      {
+        kind: 'xpath',
+        expr: '//*[@data-testid]',
+        filter: visible,
+        nth: -1,
+      },
+      call(),
+    );
     expect(xpathLast?.matches.map((m) => m.node.testId)).toEqual(['far']);
-    const xpathOnScreen = await session.find?.({
-      kind: 'xpath',
-      expr: '//*[@data-testid]',
-      filter: { visible: true, onScreen: true },
-      nth: -1,
-    });
+    const xpathOnScreen = await session.find?.(
+      {
+        kind: 'xpath',
+        expr: '//*[@data-testid]',
+        filter: { visible: true, onScreen: true },
+        nth: -1,
+      },
+      call(),
+    );
     expect(xpathOnScreen?.matches.map((m) => m.node.testId)).toEqual(['remove']);
-    const xpathEnabled = await session.find?.({
-      kind: 'xpath',
-      expr: '//button',
-      filter: { enabled: true },
-      nth: 1,
-    });
+    const xpathEnabled = await session.find?.(
+      {
+        kind: 'xpath',
+        expr: '//button',
+        filter: { enabled: true },
+        nth: 1,
+      },
+      call(),
+    );
     expect(xpathEnabled?.matches.map((m) => m.node.testId)).toEqual(['cover']);
-    const cssOnScreen = await session.find?.({
-      kind: 'css',
-      selector: 'button',
-      filter: { onScreen: true },
-      nth: -1,
-    });
+    const cssOnScreen = await session.find?.(
+      {
+        kind: 'css',
+        selector: 'button',
+        filter: { onScreen: true },
+        nth: -1,
+      },
+      call(),
+    );
     expect(cssOnScreen?.matches.map((m) => m.node.testId)).toEqual(['remove']);
-    const cssDisabled = await session.find?.({
-      kind: 'css',
-      selector: 'button, input',
-      filter: { enabled: false },
-      nth: 0,
-    });
+    const cssDisabled = await session.find?.(
+      {
+        kind: 'css',
+        selector: 'button, input',
+        filter: { enabled: false },
+        nth: 0,
+      },
+      call(),
+    );
     expect(cssDisabled?.matches.map((m) => m.node.testId)).toEqual(['off']);
-    const none = await session.find?.({ kind: 'css', selector: 'button', nth: 99 });
+    const none = await session.find?.({ kind: 'css', selector: 'button', nth: 99 }, call());
     expect(none?.matches).toEqual([]);
   });
 
@@ -635,7 +697,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     const below = async (
       scopeTestId: string,
       locator: Parameters<NonNullable<DriverSession['find']>>[0],
-    ) => session.find?.(locator, { scope: (await ref(scopeTestId)).ref });
+    ) => session.find?.(locator, { ...call(), scope: (await ref(scopeTestId)).ref });
     const css = await below('list', { kind: 'css', selector: 'li' });
     expect(css?.matches.map((m) => m.node.testId)).toEqual(['row']);
     expect((await below('list', { kind: 'xpath', expr: './/li' }))?.total).toBe(1);
@@ -646,21 +708,23 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   });
 
   it('answers tree() and waitForIdle() for the new page when the page redirects itself', async () => {
-    await session.navigate?.(`${url}redirect`);
-    const snapshot = await session.tree({ settle: { maxWaitMs: 3_000, quietMs: 600 } });
+    await session.navigate?.(`${url}redirect`, call());
+    const snapshot = await session.tree({ ...call(), settle: { maxWaitMs: 3_000, quietMs: 600 } });
     expect(snapshot.root.name).toBe('Landed');
-    await session.navigate?.(`${url}redirect`);
-    await expect(session.waitForIdle?.({ maxWaitMs: 3_000, quietMs: 600 })).resolves.toMatchObject({
+    await session.navigate?.(`${url}redirect`, call());
+    await expect(
+      session.waitForIdle?.({ ...call(), maxWaitMs: 3_000, quietMs: 600 }),
+    ).resolves.toMatchObject({
       settled: true,
     });
-    expect((await session.tree()).root.name).toBe('Landed');
+    expect((await session.tree(call())).root.name).toBe('Landed');
   });
 
   it('reports a redirect during an action’s checks as retryable stale-node', async () => {
-    await session.navigate?.(`${url}redirect`);
+    await session.navigate?.(`${url}redirect`, call());
     const leave = await ref('leave');
     const err = await session
-      .tap({ node: leave.ref }, { checks: { stableMs: 1_000 } })
+      .tap({ node: leave.ref }, { ...call(), checks: { stableMs: 1_000 } })
       .catch((e: unknown) => e);
     expect(err).toMatchObject({ code: 'stale-node', retryable: true });
   });
@@ -672,7 +736,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     const freePort = (probe.address() as AddressInfo).port;
     await new Promise((resolve) => probe.close(resolve));
     const refused = await session
-      .navigate?.(`http://127.0.0.1:${freePort}/`)
+      .navigate?.(`http://127.0.0.1:${freePort}/`, call())
       .catch((e: unknown) => e);
     expect(refused).toMatchObject({
       code: 'navigation-failed',
@@ -684,7 +748,9 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     });
     expect((refused as Error).message).toContain('server is running');
     // DNS failure (.invalid never resolves).
-    const dns = await session.navigate?.('http://prism-test.invalid/').catch((e: unknown) => e);
+    const dns = await session
+      .navigate?.('http://prism-test.invalid/', call())
+      .catch((e: unknown) => e);
     expect(dns).toMatchObject({
       code: 'navigation-failed',
       retryable: false,
@@ -692,7 +758,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     });
     // Secrets in the URL never reach the message or details (§11 rule 9).
     const secret = await session
-      .navigate?.(`http://ada:s3cret@127.0.0.1:${freePort}/login?next=/cart&token=abc123`)
+      .navigate?.(`http://ada:s3cret@127.0.0.1:${freePort}/login?next=/cart&token=abc123`, call())
       .catch((e: unknown) => e);
     expect(secret).toMatchObject({
       code: 'navigation-failed',
@@ -701,10 +767,12 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     expect(JSON.stringify((secret as PrismError).details)).not.toMatch(/s3cret|abc123/);
     expect((secret as Error).message).not.toMatch(/s3cret|abc123/);
 
-    const invalid = await session.navigate?.('http://exa mple:abc/').catch((e: unknown) => e);
+    const invalid = await session
+      .navigate?.('http://exa mple:abc/', call())
+      .catch((e: unknown) => e);
     expect(invalid).toMatchObject({ code: 'invalid-request', retryable: false });
     const unsafe = await session
-      .navigate?.('http://ada:pw@127.0.0.1:1/?key=k1')
+      .navigate?.('http://ada:pw@127.0.0.1:1/?key=k1', call())
       .catch((e: unknown) => e);
     expect(unsafe).toMatchObject({
       code: 'invalid-request',
@@ -713,37 +781,42 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     expect((unsafe as Error).message).not.toMatch(/pw@|k1/);
     // Schemes the browser hands to the system are not network failures.
     for (const other of ['foo://bar', 'mailto:ada@example.com', 'javascript:void(0)']) {
-      const scheme = await session.navigate?.(other).catch((e: unknown) => e);
+      const scheme = await session.navigate?.(other, call()).catch((e: unknown) => e);
       expect(scheme).toMatchObject({ code: 'invalid-request' });
     }
     // javascript: URLs are refused before they reach the page, so they never run.
     await fresh();
     const script = await session
-      .navigate?.("javascript:document.title='PWNED'")
+      .navigate?.("javascript:document.title='PWNED'", call())
       .catch((e: unknown) => e);
     expect(script).toMatchObject({ code: 'invalid-request', details: { scheme: 'javascript' } });
-    expect((await session.tree()).root.name).toBe('Prism test page');
+    expect((await session.tree(call())).root.name).toBe('Prism test page');
   });
 
   it('recovers at once after a navigation that timed out while the server hung', async () => {
     const started = Date.now();
-    const err = await session.navigate?.(`${url}hang`, { timeoutMs: 300 }).catch((e: unknown) => e);
+    const err = await session
+      .navigate?.(`${url}hang`, { ...call(), timeoutMs: 300 })
+      .catch((e: unknown) => e);
     expect(err).toMatchObject({ code: 'timeout', retryable: false });
-    await session.navigate?.(url, { timeoutMs: 5_000 });
-    const snapshot = await session.tree({ timeoutMs: 5_000 });
+    await session.navigate?.(url, call());
+    const snapshot = await session.tree(call());
     expect(snapshot.root.name).toBe('Prism test page');
     expect(Date.now() - started).toBeLessThan(5_000);
     // A cancelled navigation too.
     const controller = new AbortController();
-    const cancelled = session.navigate?.(`${url}hang`, { signal: controller.signal });
+    const cancelled = session.navigate?.(`${url}hang`, {
+      ...call(),
+      signal: AbortSignal.any([controller.signal, call().signal]),
+    });
     setTimeout(() => controller.abort(), 100);
     await expect(cancelled).rejects.toMatchObject({ code: 'cancelled' });
-    await session.navigate?.(url, { timeoutMs: 5_000 });
-    expect((await session.tree({ timeoutMs: 5_000 })).root.name).toBe('Prism test page');
+    await session.navigate?.(url, call());
+    expect((await session.tree(call())).root.name).toBe('Prism test page');
   });
 
   it('leaves the Network domain off after navigate', async () => {
-    await session.navigate?.(`${url}polling`);
+    await session.navigate?.(`${url}polling`, call());
     const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
     let networkEvents = 0;
     const offs = [
@@ -753,14 +826,16 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     ].map((name) => cdp.on(name, () => networkEvents++));
     try {
       // The page fetches every 20 ms; with the domain on, each fetch is several events.
-      await session.waitForIdle?.({ maxWaitMs: 300, quietMs: 300 });
+      await session.waitForIdle?.({ ...call(), maxWaitMs: 300, quietMs: 300 });
       expect(networkEvents).toBe(0);
       // Also after a navigation that Chrome refuses (invalid URL): the domain was on while
       // Page.navigate ran, and the page kept polling.
-      const invalid = await session.navigate?.('http://exa mple:abc/').catch((e: unknown) => e);
+      const invalid = await session
+        .navigate?.('http://exa mple:abc/', call())
+        .catch((e: unknown) => e);
       expect(invalid).toMatchObject({ code: 'invalid-request' });
       networkEvents = 0;
-      await session.waitForIdle?.({ maxWaitMs: 300, quietMs: 300 });
+      await session.waitForIdle?.({ ...call(), maxWaitMs: 300, quietMs: 300 });
       expect(networkEvents).toBe(0);
     } finally {
       for (const off of offs) off();
@@ -768,31 +843,31 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   });
 
   it('treats HTTP error statuses, downloads and 204/205 responses as successful navigations', async () => {
-    await session.navigate?.(`${url}missing`);
-    expect((await session.find?.({ kind: 'testId', value: 'missing' }))?.total).toBe(1);
+    await session.navigate?.(`${url}missing`, call());
+    expect((await session.find?.({ kind: 'testId', value: 'missing' }, call()))?.total).toBe(1);
     // A 500 without a body shows the browser's own page; the navigation still succeeded.
-    await expect(session.navigate?.(`${url}broken`)).resolves.toBeUndefined();
+    await expect(session.navigate?.(`${url}broken`, call())).resolves.toBeUndefined();
 
     await fresh();
     for (const path of ['download', 'no-content', 'reset-content']) {
-      await expect(session.navigate?.(`${url}${path}`)).resolves.toBeUndefined();
+      await expect(session.navigate?.(`${url}${path}`, call())).resolves.toBeUndefined();
       // The page stayed in place.
-      expect((await session.find?.({ kind: 'testId', value: 'pay' }))?.total).toBe(1);
+      expect((await session.find?.({ kind: 'testId', value: 'pay' }, call()))?.total).toBe(1);
     }
   });
 
   it('does not leave the DOM agent streaming events after find and tap', async () => {
-    await session.navigate?.(`${url}busy`);
+    await session.navigate?.(`${url}busy`, call());
     const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
     let domEvents = 0;
     const offs = DOM_EVENTS.map((name) => cdp.on(name, () => domEvents++));
     try {
-      await session.find?.({ kind: 'css', selector: 'button' });
-      await session.find?.({ kind: 'xpath', expr: '//button' });
-      await session.tap({ locator: { kind: 'css', selector: 'button' } });
+      await session.find?.({ kind: 'css', selector: 'button' }, call());
+      await session.find?.({ kind: 'xpath', expr: '//button' }, call());
+      await session.tap({ locator: { kind: 'css', selector: 'button' } }, call());
       domEvents = 0;
       // The page changes an attribute every few ms; with the DOM agent on, each one is an event.
-      await session.waitForIdle?.({ maxWaitMs: 300, quietMs: 300 });
+      await session.waitForIdle?.({ ...call(), maxWaitMs: 300, quietMs: 300 });
       expect(domEvents).toBe(0);
     } finally {
       for (const off of offs) off();
@@ -804,19 +879,20 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     const pay = await ref('pay');
     const result = await session.tap(
       { node: pay.ref },
-      { settle: { maxWaitMs: 500, quietMs: 30 } },
+      { ...call(), settle: { maxWaitMs: 500, quietMs: 30 } },
     );
     expect(result.idle?.settled).toBe(true);
-    const idle = await session.waitForIdle?.({ maxWaitMs: 500, quietMs: 20 });
+    const idle = await session.waitForIdle?.({ ...call(), maxWaitMs: 500, quietMs: 20 });
     expect(idle?.settled).toBe(true);
   });
 
   it('takes PNG and JPEG screenshots of the viewport or a region', async () => {
     await fresh();
-    const png = await session.screenshot();
+    const png = await session.screenshot(call());
     expect(png).toMatchObject({ format: 'png', width: 1280, height: 720, scale: 1, rotation: 0 });
     expect(imageSize(png.data)).toEqual({ width: 1280, height: 720 });
     const jpeg = await session.screenshot({
+      ...call(),
       format: 'jpeg',
       quality: 50,
       region: { x: 0, y: 0, width: 200, height: 100 },
@@ -832,7 +908,11 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
 
   it('serialises concurrent calls on one session', async () => {
     await fresh();
-    const results = await Promise.all([session.tree(), session.screenshot(), session.tree()]);
+    const results = await Promise.all([
+      session.tree(call()),
+      session.screenshot(call()),
+      session.tree(call()),
+    ]);
     expect(results.map((r) => ('snapshotId' in r ? 'tree' : 'shot'))).toEqual([
       'tree',
       'shot',
@@ -864,16 +944,64 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
   }, 60_000);
 
   it('closes cleanly: no browser process and no profile left, later calls fail', async () => {
-    const short = (await chromium.launch({ headless: true })) as ChromiumSession;
+    const short = (await chromium.launch({ headless: true, args: LAUNCH_ARGS })) as ChromiumSession;
     const proc = short.browserProcess;
-    expect(proc?.pid).toBeGreaterThan(0);
+    const pid = proc?.pid ?? -1;
+    expect(pid).toBeGreaterThan(0);
     expect(existsSync(proc?.userDataDir ?? '')).toBe(true);
-    await short.close();
-    await short.close();
-    expect(existsSync(proc?.userDataDir ?? '')).toBe(false);
-    expect(() => process.kill(proc?.pid ?? -1, 0)).toThrow();
-    if (process.platform !== 'win32') expect(liveProcessesInGroup(proc?.pid ?? -1)).toEqual([]);
+    // A page of a real site, so the group has a renderer besides the browser, GPU and utility
+    // processes: these are what SIGKILL leaves exiting after the browser itself (P0-27b).
+    await short.navigate?.(url);
+    if (process.platform !== 'win32') {
+      expect(liveProcessesInGroup(pid).length).toBeGreaterThan(1);
+    }
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error): void => {
+      if ((warning as NodeJS.ErrnoException).code === SHUTDOWN_WARNING_CODE) warnings.push(warning);
+    };
+    process.on('warning', onWarning);
+    try {
+      await short.close();
+      // Checked right after close() resolves, with no wait: close() itself waits until the
+      // group is empty.
+      if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
+      expect(() => process.kill(pid, 0)).toThrow();
+      expect(existsSync(proc?.userDataDir ?? '')).toBe(false);
+      await short.close();
+    } finally {
+      process.off('warning', onWarning);
+    }
+    expect(warnings).toEqual([]);
     await expect(short.tree()).rejects.toMatchObject({ code: 'session-not-found' });
+  }, 60_000);
+
+  it('kill() without Browser.close waits until no process of the browser is left', async () => {
+    // The launcher's SIGKILL path on its own: nothing asks the browser to quit first.
+    if (browserPath === undefined) throw new Error('unreachable: the suite needs a browser');
+    const browser = await launchBrowserProcess({
+      executablePath: browserPath,
+      headless: true,
+      noSandbox: process.platform === 'linux' && process.getuid?.() === 0,
+      args: LAUNCH_ARGS,
+    });
+    const pid = browser.pid ?? -1;
+    const cdp = new CdpConnection(browser.transport);
+    try {
+      // Wait until the browser answers, so its child processes have started.
+      await cdp.send('Browser.getVersion', {}, { signal: AbortSignal.timeout(TEST_DEADLINE_MS) });
+    } finally {
+      cdp.close();
+    }
+    if (process.platform !== 'win32') {
+      expect(liveProcessesInGroup(pid).length).toBeGreaterThan(1);
+    }
+    const outcome = await browser.kill(0);
+    expect(outcome).toEqual({ cleared: true });
+    if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(existsSync(browser.userDataDir)).toBe(false);
+    // Idempotent: the same outcome again.
+    expect(await browser.kill(0)).toEqual({ cleared: true });
   }, 60_000);
 
   it.skipIf(!canRunHeaded)(

@@ -15,6 +15,7 @@ import {
   findChromium,
   launchBrowserProcess,
   type BrowserProcess,
+  type KillOutcome,
 } from './launcher.js';
 import { maskUrlsIn } from './mask.js';
 import { VIEWPORT_SOURCE } from './page-scripts.js';
@@ -70,6 +71,33 @@ function instanceId(): string {
   // 8 lower-case base32 characters, like agent instance IDs (protocol.md §5.3).
   const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
   return [...randomBytes(8)].map((byte) => alphabet[byte % 32]).join('');
+}
+
+/**
+ * Code of the Node process warning emitted when `close()` could not confirm that the
+ * browser's processes are gone.
+ *
+ * @example
+ * ```ts
+ * import { SHUTDOWN_WARNING_CODE } from './driver.js'; // internal module
+ *
+ * process.on('warning', (w) => {
+ *   if ((w as NodeJS.ErrnoException).code === SHUTDOWN_WARNING_CODE) console.log(w.message);
+ * });
+ * ```
+ */
+export const SHUTDOWN_WARNING_CODE = 'PRISM_BROWSER_SHUTDOWN';
+
+/**
+ * `close()` resolves even when the browser's process tree did not clear within the launcher's
+ * bound (`DriverSession.close()` has no result to carry it), so say so as a Node process
+ * warning: printed to stderr by default, and observable with `process.on('warning')`.
+ */
+function reportKill(outcome: KillOutcome): void {
+  if (outcome.cleared) return;
+  process.emitWarning(outcome.warning ?? 'The browser did not shut down cleanly.', {
+    code: SHUTDOWN_WARNING_CODE,
+  });
 }
 
 function hostOs(): string {
@@ -255,14 +283,14 @@ async function launchChromium(
             .send('Browser.close', {}, { signal: AbortSignal.timeout(2_000) })
             .catch(() => undefined);
           cdp.close();
-          await browser.kill(2_000);
+          reportKill(await browser.kill(2_000));
         })();
         return shutdown;
       },
     });
   } catch (err) {
     cdp.close();
-    await browser.kill(0);
+    reportKill(await browser.kill(0));
     if (isPrismError(err)) throw err;
     const reason = signal.aborted ? (signal.reason as Error).message : (err as Error).message;
     const cancelled = callerAborted();

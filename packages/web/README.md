@@ -40,7 +40,7 @@ Linux as root (containers) `--no-sandbox` is added automatically.
 | `navigate` | Refuses schemes a page does not load (see below) before sending anything, then `Page.navigate` and a wait for that navigation's `load`. The `Network` domain is on only until `Page.navigate` answers, to see the main document's status (a 204/205 is told apart from a real abort that way). If the call times out or is cancelled before `Page.navigate` answers, the driver sends `Page.stopLoading` first, so the session is usable at once |
 | `screenshot` | `Page.captureScreenshot` (PNG or JPEG, optional DIP region) |
 | `waitForIdle`, `settle` | DOM quiet for `quietMs` (MutationObserver), up to `maxWaitMs` |
-| `close` | `Browser.close`, then kills the process group and removes the profile |
+| `close` | `Browser.close`, then kills the process tree, waits (bounded) until it is gone and removes the profile (see below) |
 
 If the page navigates while a call runs (a redirect, a reload), `tree`, `find`,
 `waitForIdle` and `screenshot` run again on the new document within the call's budget; an
@@ -49,6 +49,20 @@ core's auto-wait re-resolves.
 
 A call that times out or is cancelled stops waiting, but script already running inside the
 page (a settle wait, a stability sample, an input event being handled) runs to completion.
+
+**What `close()` waits for (P0-27b).** The browser runs as the leader of its own process group
+(POSIX). `close()` sends `Browser.close`, gives the browser 2 s to exit, then sends SIGKILL to
+the whole group. SIGKILL only starts the teardown, so `close()` then polls (5 ms, doubling up
+to 50 ms) until no live member of the group is left: `kill(-pgid, 0)` answering ESRCH, and on
+Linux a check of `/proc` so that zombies count as gone (in a container whose PID 1 does not
+reap orphans, exited renderers stay zombies). On Windows there are no process groups:
+`taskkill /T /F` ends the tree, and `close()` waits for the browser process itself to exit,
+which is as far as Node can see the tree. The wait is bounded (3 s, internal). If the bound
+expires, or `taskkill` fails, `close()` still resolves, so it never hangs, and emits a Node
+process warning with code `PRISM_BROWSER_SHUTDOWN` naming what was left (PIDs on Linux).
+Warnings print to stderr by default and can be observed with `process.on('warning')`.
+The process-exit hook that kills browsers a test run forgot to close cannot wait (only
+synchronous work runs at exit), so it only sends the kill.
 
 **The driver owns the CDP `Network` domain** of its page session. It turns the domain on and
 off around each `navigate` and assumes nothing else does: code that enables `Network` on the

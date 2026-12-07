@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { accessSync, constants, rmSync, statSync } from 'node:fs';
+import { accessSync, constants, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -266,9 +266,171 @@ export interface BrowserProcess {
   stderrTail(): string;
   /**
    * Waits up to `graceMs` for the process to exit on its own (after `Browser.close`), then
-   * kills it and its process group, and removes the temporary profile. Idempotent.
+   * kills it and its process group, waits (bounded) until no process of the group is alive,
+   * and removes the temporary profile. Never hangs: when the bound expires it resolves anyway,
+   * with `cleared: false` and a warning. Idempotent: later calls return the first outcome.
    */
-  kill(graceMs?: number): Promise<void>;
+  kill(graceMs?: number): Promise<KillOutcome>;
+}
+
+/**
+ * What {@link BrowserProcess.kill} saw after killing the browser.
+ *
+ * @example
+ * ```ts
+ * import type { KillOutcome } from './launcher.js'; // internal module
+ *
+ * const report = (o: KillOutcome) => (o.cleared ? 'all gone' : o.warning);
+ * ```
+ */
+export interface KillOutcome {
+  /**
+   * `true` when the browser's process tree was seen gone within the wait bound. On POSIX that
+   * is the whole process group (zombies do not count); on Windows it is the browser process
+   * itself after `taskkill /T /F` succeeded, which is as far as Node can see the tree. `false`
+   * when something was still alive at the bound, or when `taskkill` failed and the tree could
+   * not be killed as a whole.
+   */
+  readonly cleared: boolean;
+  /** Set when `cleared` is `false`: what was still alive (PIDs on Linux) and for how long. */
+  readonly warning?: string;
+}
+
+/** How long `kill()` waits, after the kill, for the process group to empty. */
+export const DEFAULT_KILL_WAIT_MS = 3_000;
+
+/**
+ * Options for {@link waitUntilGone}. `now` and `sleep` default to the real clock; tests pass a
+ * fake clock so the bound is exercised without waiting.
+ *
+ * @example
+ * ```ts
+ * import type { WaitUntilGoneOptions } from './launcher.js'; // internal module
+ *
+ * const opts: WaitUntilGoneOptions = { timeoutMs: 3_000 };
+ * ```
+ */
+export interface WaitUntilGoneOptions {
+  readonly timeoutMs: number;
+  /** First pause between probes; it doubles up to `maxIntervalMs`. Default 5 ms. */
+  readonly intervalMs?: number;
+  /** Longest pause between probes. Default 50 ms. */
+  readonly maxIntervalMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+const realSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+
+/**
+ * Polls `isAlive` until it returns `false` or `timeoutMs` has passed. A probe that throws
+ * counts as alive (the wait stays bounded either way). This is a bounded poll for processes
+ * the OS is tearing down, not a fixed sleep: it returns as soon as the probe says they are
+ * gone.
+ *
+ * @param isAlive - Whether anything is still alive.
+ * @param options - Bound and pacing.
+ * @returns `true` when the probe said "gone" within the bound, else `false`.
+ *
+ * @example
+ * ```ts
+ * import { posixGroupAlive, waitUntilGone } from './launcher.js'; // internal module
+ *
+ * const gone = await waitUntilGone(() => posixGroupAlive(pgid), { timeoutMs: 3_000 });
+ * ```
+ */
+export async function waitUntilGone(
+  isAlive: () => boolean,
+  options: WaitUntilGoneOptions,
+): Promise<boolean> {
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? realSleep;
+  const maxIntervalMs = options.maxIntervalMs ?? 50;
+  const deadline = now() + options.timeoutMs;
+  let interval = options.intervalMs ?? 5;
+  const probe = (): boolean => {
+    try {
+      return isAlive();
+    } catch {
+      return true;
+    }
+  };
+  while (probe()) {
+    const left = deadline - now();
+    if (left <= 0) return false;
+    await sleep(Math.min(interval, left));
+    interval = Math.min(interval * 2, maxIntervalMs);
+  }
+  return true;
+}
+
+/**
+ * Live (not zombie) members of a process group, read from `/proc` (Linux only). Exited
+ * children of a dead browser are reparented to PID 1, and in containers whose PID 1 does not
+ * reap orphans they stay zombies for good, which `kill(-pgid, 0)` still counts.
+ *
+ * @param pgid - Process group ID.
+ * @returns PIDs, or `undefined` when `/proc` cannot be read.
+ *
+ * @example
+ * ```ts
+ * import { linuxLiveGroupMembers } from './launcher.js'; // internal module
+ *
+ * linuxLiveGroupMembers(1234); // [1240, 1251]
+ * ```
+ */
+export function linuxLiveGroupMembers(pgid: number): number[] | undefined {
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    return undefined;
+  }
+  const live: number[] = [];
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+    } catch {
+      continue; // Exited while we looked.
+    }
+    // "pid (comm) state ppid pgrp …"; comm may contain spaces and parentheses.
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const [state, , group] = fields;
+    if (group === String(pgid) && state !== 'Z' && state !== 'X') live.push(Number(entry));
+  }
+  return live;
+}
+
+/**
+ * Whether any process of a POSIX process group is still running. `kill(-pgid, 0)` answers
+ * ESRCH once the group is empty; on Linux a group that still exists is checked in `/proc`, so
+ * zombies alone count as gone.
+ *
+ * @param pgid - Process group ID (the browser's PID: it leads its own group).
+ * @returns `false` once no live member is left.
+ *
+ * @example
+ * ```ts
+ * import { posixGroupAlive } from './launcher.js'; // internal module
+ *
+ * if (posixGroupAlive(browser.pid)) console.log('still tearing down');
+ * ```
+ */
+export function posixGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+  } catch (err) {
+    // EPERM: a member exists that we may not signal; it is alive.
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+  if (process.platform !== 'linux') return true;
+  const live = linuxLiveGroupMembers(pgid);
+  return live === undefined || live.length > 0;
 }
 
 /**
@@ -288,6 +450,8 @@ export interface BrowserProcessOptions {
   readonly windowSize?: { readonly width: number; readonly height: number };
   readonly args?: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
+  /** How long `kill()` waits for the process tree to clear. Default {@link DEFAULT_KILL_WAIT_MS}. */
+  readonly killWaitMs?: number;
 }
 
 const live = new Set<ChildProcess>();
@@ -295,8 +459,12 @@ const live = new Set<ChildProcess>();
 const liveProfiles = new Set<string>();
 let exitHookInstalled = false;
 
-function killTree(child: ChildProcess): void {
-  if (child.pid === undefined) return;
+/**
+ * Kills the browser and everything it started. Returns why the tree may survive (Windows,
+ * `taskkill` failed), or `undefined`.
+ */
+function killTree(child: ChildProcess): string | undefined {
+  if (child.pid === undefined) return undefined;
   const running = child.exitCode === null && child.signalCode === null;
   if (process.platform === 'win32') {
     // No process groups: taskkill /T ends the browser and every child it started.
@@ -305,9 +473,12 @@ function killTree(child: ChildProcess): void {
         windowsHide: true,
         stdio: 'ignore',
       });
-      if (result.status !== 0) child.kill();
+      if (result.status !== 0) {
+        child.kill();
+        return `taskkill /T /F exited with ${String(result.status ?? result.error?.message)}, so only the browser process itself was killed`;
+      }
     }
-    return;
+    return undefined;
   }
   try {
     // The browser leads its own process group (spawned detached), so this also reaches
@@ -317,6 +488,14 @@ function killTree(child: ChildProcess): void {
     // ESRCH: the whole group is gone already.
     if (running) child.kill('SIGKILL');
   }
+  return undefined;
+}
+
+/** PIDs still alive in the browser's group, for the warning (Linux only; else empty). */
+function leftoverDescription(pid: number | undefined): string {
+  if (pid === undefined || process.platform !== 'linux') return '';
+  const live = linuxLiveGroupMembers(pid);
+  return live === undefined || live.length === 0 ? '' : `PIDs ${live.join(', ')}`;
 }
 
 function installExitHook(): void {
@@ -403,7 +582,19 @@ export async function launchBrowserProcess(
   }
 
   const transport = new PipeTransport(child.stdio[3] as Writable, child.stdio[4] as Readable);
-  let killing: Promise<void> | undefined;
+  const killWaitMs = options.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
+  const pid = child.pid;
+  const hasExited = (): boolean => child.exitCode !== null || child.signalCode !== null;
+  // What "the tree is still alive" means: on POSIX any live member of the browser's process
+  // group (it leads one, spawned detached); on Windows the browser process itself, since Node
+  // cannot list the children that taskkill /T ended.
+  const treeAlive = (): boolean =>
+    pid === undefined
+      ? false
+      : process.platform === 'win32'
+        ? !hasExited()
+        : posixGroupAlive(pid) || !hasExited();
+  let killing: Promise<KillOutcome> | undefined;
   return {
     pid: child.pid,
     executablePath: options.executablePath,
@@ -420,9 +611,28 @@ export async function launchBrowserProcess(
         await Promise.race([exited, grace]);
         clearTimeout(timer);
         transport.close();
-        killTree(child);
-        await exited;
+        const partial = killTree(child);
+        // SIGKILL (and TerminateProcess) only start the teardown: renderers, the GPU process
+        // and the zygote may still be running when the call returns, so wait for the group to
+        // empty. `!hasExited()` also keeps the wait going until Node has reaped the browser,
+        // so `exited` has resolved by the time this returns.
+        const started = Date.now();
+        const cleared = await waitUntilGone(treeAlive, { timeoutMs: killWaitMs });
+        const leftover = cleared ? '' : leftoverDescription(pid);
         await removeProfile();
+        if (cleared && partial === undefined) return { cleared: true };
+        const reasons = [
+          ...(partial === undefined ? [] : [partial]),
+          ...(cleared
+            ? []
+            : [
+                `browser processes were still alive ${Date.now() - started} ms after the kill${leftover === '' ? '' : ` (${leftover})`}`,
+              ]),
+        ];
+        return {
+          cleared: false,
+          warning: `Browser ${String(pid)} did not shut down cleanly: ${reasons.join('; ')}.`,
+        };
       })();
       return killing;
     },
