@@ -1,10 +1,11 @@
-import type { DriverSession } from '../driver/driver.js';
+import type { Driver, DriverSession } from '../driver/driver.js';
 import { PrismError, isPrismError } from '../driver/errors.js';
 import { createApp, type App } from './app.js';
 import {
   checkLaunchOptions,
   getLaunchDefaults,
   mergeLaunchOptions,
+  registerLaunchSecrets,
   type DriverSpecificOptions,
   type LaunchOptions,
 } from './options.js';
@@ -18,9 +19,16 @@ import { registeredDrivers, resolveDriver } from './registry.js';
  *
  * Options are merged over the launch defaults, which in a test worker are the
  * `use` section of `prism.config.ts`: a key given here wins over the config's.
- * When the call names a platform with another driver than the config's, the
- * config's `use` is ignored. Keys core does not know (`executablePath`,
- * `viewport`, …) go to the driver unchanged.
+ * When the call names a platform whose driver differs from the driver of the
+ * config's platform, the config's `use` is ignored (names that resolve to the
+ * same driver, such as `web` and `chromium`, share it). A `use` without a
+ * platform applies to every launch, driver-specific keys included, so keep
+ * driver keys (`executablePath`, `viewport`, …) out of a `use` that serves
+ * several platforms. Keys core does not know go to the driver unchanged.
+ *
+ * The user name and password of `baseUrl`, and `app.env` values under
+ * secret-looking names (`API_TOKEN`, …), are registered as secrets, so
+ * reports mask them.
  *
  * In tests, prefer the `app` fixture, which launches from the config and
  * closes the app after the test. Call `launch()` for a second app in one test,
@@ -50,11 +58,9 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
   options: LaunchOptions & TDriverOptions = {} as LaunchOptions & TDriverOptions,
 ): Promise<App> {
   checkLaunchOptions(options, 'launch() options');
-  const merged = mergeLaunchOptions(
-    getLaunchDefaults(),
-    options as LaunchOptions & DriverSpecificOptions,
-  );
-  const { platform, baseUrl, ...driverOptions } = merged;
+  const call = options as LaunchOptions & DriverSpecificOptions;
+  const defaults = getLaunchDefaults();
+  const platform = call.platform ?? defaults.platform;
   if (platform === undefined) {
     throw new PrismError({
       code: 'invalid-request',
@@ -64,6 +70,13 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
     });
   }
   const driver = await resolveDriver(platform);
+  const keepDefaults =
+    call.platform === undefined ||
+    defaults.platform === undefined ||
+    (await resolvesTo(defaults.platform, driver));
+  const merged = mergeLaunchOptions(defaults, call, keepDefaults);
+  registerLaunchSecrets(merged);
+  const { platform: _platform, baseUrl, ...driverOptions } = merged;
   // The registry keeps drivers as Driver<never>: their own option types are not known here.
   const start = driver.launch as unknown as (o: object) => Promise<DriverSession>;
   let session: DriverSession;
@@ -75,12 +88,26 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
       code: error.code,
       message: `Could not launch platform "${platform}" (${driver.name}): ${error.message}`,
       retryable: error.retryable,
+      ...(error.reason === undefined ? {} : { reason: error.reason }),
       ...(error.details === undefined ? {} : { details: error.details }),
       cause: error,
     });
   }
   return createApp(session, {
     ...(baseUrl === undefined ? {} : { baseUrl }),
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    ...(call.signal === undefined ? {} : { signal: call.signal }),
   });
+}
+
+/**
+ * Whether `name` resolves to `driver`: `web` and `chromium` do, and so does a
+ * name a plugin registered with the same driver object. A name whose driver
+ * cannot be loaded does not.
+ */
+async function resolvesTo(name: string, driver: Driver<never>): Promise<boolean> {
+  try {
+    return (await resolveDriver(name)) === driver;
+  } catch {
+    return false;
+  }
 }

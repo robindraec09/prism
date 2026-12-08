@@ -550,9 +550,53 @@ export default defineConfig({
   use: { platform: 'web', headless: true, baseUrl: 'http://127.0.0.1:${port}/' },
 });
 `,
+        // Checks, in the worker and before it exits (whose hook would clean up anyway), that the
+        // browser of every earlier test in the file has exited and its temporary profile is gone.
+        // A Chromium session exposes both as session.browserProcess.
+        'project/tests/browsers.ts': `import { existsSync } from 'node:fs';
+import type { App } from 'prismtest';
+
+interface Started {
+  readonly title: string;
+  readonly pid: number | undefined;
+  readonly userDataDir: string;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === 'EPERM';
+  }
+}
+
+export function browsers() {
+  const started: Started[] = [];
+  return {
+    remember(title: string, app: App): void {
+      const p = (app.session as { browserProcess?: { pid: number | undefined; userDataDir: string } })
+        .browserProcess;
+      if (p === undefined) throw new Error('the session does not expose browserProcess');
+      started.push({ title, pid: p.pid, userDataDir: p.userDataDir });
+    },
+    expectClosed(count: number): void {
+      if (started.length !== count) throw new Error('expected ' + count + ' browsers, saw ' + started.length);
+      for (const b of started) {
+        if (b.pid !== undefined && alive(b.pid)) throw new Error('the browser of "' + b.title + '" still runs (pid ' + b.pid + ')');
+        if (existsSync(b.userDataDir)) throw new Error('the profile of "' + b.title + '" is still there: ' + b.userDataDir);
+      }
+    },
+  };
+}
+`,
         'project/tests/shop.test.ts': `import { by, expect, launch, test } from 'prismtest';
+import { browsers } from './browsers.ts';
+
+const started = browsers();
 
 test('pays with the app fixture', async ({ app }) => {
+  started.remember('pays', app);
   if (app.platform !== 'web') throw new Error('expected a web app, got ' + app.platform);
   await app.navigate('/shop');
   await app.fill(by.testId('name'), 'Ada');
@@ -564,6 +608,7 @@ test('pays with the app fixture', async ({ app }) => {
 
 test('launch() takes the config defaults, and call options win', async () => {
   const second = await launch({ viewport: { width: 400, height: 300 } });
+  started.remember('launch()', second);
   try {
     await second.navigate('/');
     await expect(second.find(by.role('button', { name: 'Pay' }))).toBeVisible();
@@ -572,12 +617,24 @@ test('launch() takes the config defaults, and call options win', async () => {
     await second.close();
   }
 });
+
+test('closed the browsers of the passed tests', () => {
+  started.expectClosed(2);
+});
 `,
         'project/tests/fail.test.ts': `import { by, expect, test } from 'prismtest';
+import { browsers } from './browsers.ts';
+
+const started = browsers();
 
 test('reports a missing element', async ({ app }) => {
+  started.remember('fails', app);
   await app.navigate('/');
   await expect(app.find(by.text('Refund'))).toBeVisible({ timeoutMs: 300 });
+});
+
+test('closed the browser of the failed test', () => {
+  started.expectClosed(1);
 });
 `,
       });
@@ -596,7 +653,10 @@ test('reports a missing element', async ({ app }) => {
       );
       expect(stdout).toContain('✘ fail.test.ts › reports a missing element');
       expect(stdout).toContain('toBeVisible');
-      expect(stdout).toMatch(/ {2}1 failed, 2 passed \(/);
+      // The app fixture closed each browser after a passing and a failing test (launch.md §7).
+      expect(stdout).toContain('✓ shop.test.ts › closed the browsers of the passed tests');
+      expect(stdout).toContain('✓ fail.test.ts › closed the browser of the failed test');
+      expect(stdout).toMatch(/ {2}1 failed, 4 passed \(/);
       expect(code).toBe(1);
     }, 120_000);
   },

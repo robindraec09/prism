@@ -877,6 +877,17 @@ describe('built-in app fixture (launch.md §4)', () => {
     expect(fake.launched).toHaveLength(0);
   });
 
+  it('explains reading app from a parameter object: it is set up only when named', async () => {
+    const fake = fakePlatform();
+    const { attempts } = await runInline(() => {
+      test('reads app', (fixtures) => void (fixtures as { app?: unknown }).app);
+    });
+    expect(attempts('reads app')[0]?.errors[0]?.message).toBe(
+      'Fixture "app" was not set up for test "reads app": it is a built-in fixture that Prism sets up only when a function names it in the destructuring of its first parameter, never through a rest element or by reading it from a parameter object. Write it as async ({ app }) => … (with a rest element too, if you need one: async ({ app, ...rest }) => …).',
+    );
+    expect(fake.launched).toHaveLength(0);
+  });
+
   it('fails the test with the launch error when no platform is configured', async () => {
     const { statuses, attempts } = await runInline(() => {
       test('needs app', ({ app }) => void app);

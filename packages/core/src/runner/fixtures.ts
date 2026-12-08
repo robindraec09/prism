@@ -524,6 +524,13 @@ function guarded(
   return new Proxy(values, {
     get(target, key, receiver) {
       if (typeof key === 'string' && !(key in target) && registry.has(key)) {
+        if (registry.get(key)?.byNameOnly === true) {
+          throw new PrismError({
+            code: 'invalid-request',
+            message: `Fixture "${key}" was not set up for ${user}: it is a built-in fixture that Prism sets up only when a function names it in the destructuring of its first parameter, never through a rest element or by reading it from a parameter object. Write it as async ({ ${key} }) => … (with a rest element too, if you need one: async ({ ${key}, ...rest }) => …).`,
+            details: { fixture: key },
+          });
+        }
         throw new PrismError({
           code: 'invalid-request',
           message: `Fixture "${key}" was not set up for ${user}: Prism sets up only the fixtures a function destructures in its first parameter (a rest element adds every test fixture, but no worker fixture). Write it as async ({ ${key} }) => … instead of reading it from a parameter object.`,

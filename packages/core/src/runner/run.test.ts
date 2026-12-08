@@ -296,6 +296,25 @@ describe('runTests with secrets that look like routing data', () => {
     expect(passes?.attempts[0]?.stdout.join('')).toBe('*** *** ***\n');
   }, 30_000);
 
+  it('masks the credentials of use.baseUrl and secret-named use.app.env values', async () => {
+    await writeFiles(dir, {
+      'use/leak.test.mjs': `import { test } from '${CORE}';\ntest('leaks', () => { console.log('base-pw-1234 tok-5678 http://10.0.2.2'); throw new Error('saw base-pw-1234'); });\n`,
+    });
+    const result = await runTests({
+      testDir: dir,
+      testMatch: 'use/*.test.mjs',
+      workers: 1,
+      forbidOnly: false,
+      use: {
+        baseUrl: 'https://admin:base-pw-1234@shop.test/',
+        app: { id: 'x', env: { API_TOKEN: 'tok-5678', API_URL: 'http://10.0.2.2' } },
+      },
+    });
+    const attempt = result.tests[0]?.attempts[0];
+    expect(attempt?.stdout.join('')).toBe('*** *** http://10.0.2.2\n');
+    expect(attempt?.errors[0]?.message).toBe('saw ***');
+  }, 30_000);
+
   it('masks a secret split across writes, in captured and raw output and the stderr tail', async () => {
     await writeFiles(dir, {
       'split/split.test.mjs': `import { writeSync } from 'node:fs';

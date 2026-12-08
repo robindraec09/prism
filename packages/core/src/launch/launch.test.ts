@@ -8,8 +8,10 @@ import {
   expect,
   getLaunchDefaults,
   launch,
+  maskSecrets,
   registerDriver,
   registeredDrivers,
+  replaceBuiltinDriver,
   resolveDriver,
   setLaunchDefaults,
   type Driver,
@@ -26,7 +28,8 @@ import {
   track,
   type Fake,
 } from '../wait/fake-session.test-helper.js';
-import { mergeLaunchOptions } from './options.js';
+import { globalSecrets } from '../secrets.js';
+import { launchSecrets, mergeLaunchOptions } from './options.js';
 import { resetDriverRegistry } from './registry.js';
 
 const pay = by.role('button', { name: 'Pay' });
@@ -91,6 +94,25 @@ describe('driver registry', () => {
     registerDriver('fake', second);
     undoFirst();
     vexpect(await resolveDriver('fake')).toBe(second);
+  });
+
+  it('replaceBuiltinDriver replaces only names that still hold the built-in entry', async () => {
+    const plugin = fakeDriver(undefined, '@acme/plugin');
+    registerDriver('web', plugin); // a plugin imported before prismtest
+    const bundled = fakeDriver(undefined, '@prismtest/web');
+    vexpect(replaceBuiltinDriver('web', bundled)).toBe(false);
+    vexpect(replaceBuiltinDriver('chromium', bundled)).toBe(true);
+    vexpect(replaceBuiltinDriver('fake', bundled)).toBe(false);
+    vexpect(await resolveDriver('web')).toBe(plugin);
+    vexpect(await resolveDriver('chromium')).toBe(bundled);
+    vexpect(registeredDrivers()).not.toContain('fake');
+    // A replaced built-in is still core's default: a second copy of prismtest may update it.
+    const again = fakeDriver();
+    vexpect(replaceBuiltinDriver('chromium', again)).toBe(true);
+    vexpect(await resolveDriver('chromium')).toBe(again);
+    vexpect(() => replaceBuiltinDriver('android', {} as never)).toThrow(
+      'replaceBuiltinDriver("android") needs a Driver',
+    );
   });
 
   it('rejects bad names and sources with what to pass instead', () => {
@@ -197,7 +219,24 @@ describe('launch options', () => {
       ],
       [
         { baseUrl: '/x' },
-        `use.baseUrl must be an absolute URL, but got "/x". For example: baseUrl: 'http://localhost:3000'.`,
+        `use.baseUrl must be an absolute http:, https: or file: URL, but got "/x". For example: baseUrl: 'http://localhost:3000'.`,
+      ],
+      [
+        // Parses as a URL with the scheme "localhost:", so URL.canParse alone accepts it.
+        { baseUrl: 'localhost:3000' },
+        `use.baseUrl must be an absolute http:, https: or file: URL, but got "localhost:3000" (scheme "localhost:"). If it is a host, add the scheme: 'http://localhost:3000'. For example: baseUrl: 'http://localhost:3000'.`,
+      ],
+      [
+        { baseUrl: 'mailto:x' },
+        `use.baseUrl must be an absolute http:, https: or file: URL, but got "mailto:x" (scheme "mailto:").`,
+      ],
+      [
+        { baseUrl: 'ws://ada:s3cret-pw@shop.test/' },
+        `use.baseUrl must be an absolute http:, https: or file: URL, but got "ws://***@shop.test/" (scheme "ws:"). For example: baseUrl: 'http://localhost:3000'.`,
+      ],
+      [
+        { baseUrl: 'ada:s3cret-pw@shop.test' },
+        `use.baseUrl must be an absolute http:, https: or file: URL, but got "***@shop.test" (scheme "ada:"). If it is a host, add the scheme: 'http://***@shop.test'.`,
       ],
       [
         { app: { id: 1 } },
@@ -218,6 +257,13 @@ describe('launch options', () => {
     ];
     for (const [value, message] of bad) {
       vexpect(() => checkLaunchOptions(value, 'use', true)).toThrow(message);
+    }
+    for (const baseUrl of [
+      'http://localhost:3000',
+      'https://a:b@shop.test/x/',
+      'file:///tmp/site/',
+    ]) {
+      vexpect(() => checkLaunchOptions({ baseUrl }, 'use', true)).not.toThrow();
     }
   });
 
@@ -256,22 +302,74 @@ describe('launch options', () => {
         { headless: false, viewport: undefined },
       ),
     ).toEqual({ platform: 'web', headless: false, viewport: { width: 1, height: 1 } });
-    // `web` and `chromium` are the same driver: the defaults still apply.
     vexpect(
-      mergeLaunchOptions({ platform: 'web', headless: true }, { platform: 'chromium' }),
-    ).toEqual({
-      platform: 'chromium',
-      headless: true,
-    });
+      mergeLaunchOptions({ platform: 'web', headless: true }, { platform: 'x' }, false),
+    ).toEqual({ platform: 'x' });
   });
 
-  it('drops the defaults when the call names a platform with another driver', () => {
+  it('keeps the defaults for a platform name that resolves to the same driver', async () => {
+    const chromium = fakeDriver();
+    // A plugin registers its own copy under `web` only: `chromium` resolves to the same object.
+    registerDriver('web', chromium);
+    registerDriver('chromium', {
+      packageName: '@acme/web',
+      exportName: 'chromium',
+      importModule: async () => ({ chromium }),
+    });
+    setLaunchDefaults({ platform: 'web', headless: true, viewport: { width: 1, height: 1 } });
+    await launch({ platform: 'chromium' });
+    vexpect(chromium.calls).toEqual([{ headless: true, viewport: { width: 1, height: 1 } }]);
+  });
+
+  it('drops the defaults when the call names a platform with another driver', async () => {
+    const web = fakeDriver();
+    const android = fakeDriver(() => fakeSession(), '@acme/android');
+    registerDriver('web', web);
+    registerDriver('android', android);
+    setLaunchDefaults({ platform: 'web', executablePath: '/usr/bin/chrome' });
+    await launch({ platform: 'android', device: 'emulator-5554' });
+    vexpect(android.calls).toEqual([{ device: 'emulator-5554' }]);
+    // A defaults platform whose driver cannot be loaded counts as another driver.
+    setLaunchDefaults({ platform: 'nope', executablePath: '/usr/bin/chrome' });
+    await launch({ platform: 'android' });
+    vexpect(android.calls[1]).toEqual({});
+  });
+
+  it('applies defaults without a platform to every launch, driver keys included', async () => {
+    const android = fakeDriver(() => fakeSession(), '@acme/android');
+    registerDriver('android', android);
+    setLaunchDefaults({ headless: true, viewport: { width: 1, height: 1 } });
+    await launch({ platform: 'android' });
+    vexpect(android.calls).toEqual([{ headless: true, viewport: { width: 1, height: 1 } }]);
+  });
+
+  it('finds the secrets in launch options: baseUrl credentials and secret-named app.env values', () => {
     vexpect(
-      mergeLaunchOptions(
-        { platform: 'web', executablePath: '/usr/bin/chrome' },
-        { platform: 'android', device: 'emulator-5554' },
-      ),
-    ).toEqual({ platform: 'android', device: 'emulator-5554' });
+      launchSecrets({
+        baseUrl: 'https://ada%40shop:s3cret%21pw@shop.test/',
+        app: {
+          id: 'com.example.shop',
+          env: {
+            API_TOKEN: 'tok-123456',
+            DB_PASSWORD: 'hunter22',
+            API_URL: 'http://10.0.2.2',
+            DEBUG: 'true',
+          },
+        },
+      }),
+    ).toEqual(['ada%40shop', 'ada@shop', 's3cret%21pw', 's3cret!pw', 'tok-123456', 'hunter22']);
+    vexpect(launchSecrets({ baseUrl: 'http://localhost:3000' })).toEqual([]);
+  });
+
+  it('registers launch secrets from the defaults and from launch() options', async () => {
+    try {
+      registerDriver('fake', fakeDriver());
+      setLaunchDefaults({ platform: 'fake', baseUrl: 'https://admin:defaults-pw@shop.test/' });
+      await launch({ app: { id: 'x', env: { SESSION_KEY: 'call-session-key' } } });
+      vexpect(maskSecrets('defaults-pw call-session-key admin')).toBe('*** *** ***');
+    } finally {
+      globalSecrets().clear();
+    }
   });
 
   it('setLaunchDefaults checks like the config and returns the previous defaults', () => {
@@ -344,6 +442,25 @@ describe('launch()', () => {
     vexpect(error.code).toBe('app-not-running');
     vexpect(error.details).toEqual({ executablePath: '/x' });
     vexpect(error.cause).toBe(cause);
+  });
+
+  it('keeps the reason of a driver error', async () => {
+    registerDriver('fake', {
+      name: '@acme/fake',
+      platforms: ['web'],
+      launch: async () => {
+        throw new PrismError({
+          code: 'not-interactable',
+          reason: 'keyboard-unavailable',
+          message: 'No keyboard.',
+          retryable: true,
+        });
+      },
+    });
+    const error = await rejection(launch({ platform: 'fake' }));
+    vexpect(error.reason).toBe('keyboard-unavailable');
+    vexpect(error.retryable).toBe(true);
+    vexpect(error.details).toEqual({});
   });
 
   it('passes errors that are not PrismErrors through unchanged', async () => {
@@ -509,6 +626,25 @@ describe('App', () => {
     vexpect(relative.code).toBe('invalid-request');
     vexpect(relative.message).toMatch(
       /^navigate\("\/login\?token=\*\*\*"\) got a relative URL, but no baseUrl is set\./,
+    );
+    // createApp() takes any string; a base that cannot resolve a relative URL is explained, masked.
+    for (const [baseUrl, shown] of [
+      ['localhost:3000', 'localhost:3000'],
+      ['ada:s3cret-pw@shop.test', '***@shop.test'],
+    ]) {
+      const bad = await rejection(createApp(session, { baseUrl }).navigate('/cart?token=abcdefgh'));
+      vexpect(bad.code).toBe('invalid-request');
+      vexpect(bad.message).toBe(
+        `navigate("/cart?token=***") could not resolve the URL against baseUrl "${shown}", which is not an absolute URL. Set baseUrl to an absolute http:, https: or file: URL, for example baseUrl: 'http://localhost:3000', or pass an absolute URL to navigate().`,
+      );
+      vexpect(bad.details).toEqual({ param: 'baseUrl' });
+    }
+    // launch() rejects such a baseUrl before starting anything.
+    registerDriver('fake', fakeDriver());
+    vexpect(
+      (await rejection(launch({ platform: 'fake', baseUrl: 'localhost:3000' }))).message,
+    ).toMatch(
+      /^launch\(\) options\.baseUrl must be an absolute http:, https: or file: URL, but got "localhost:3000"/,
     );
     const native = await rejection(createApp(fakeSession().session).navigate('https://x.test'));
     vexpect(native.code).toBe('unsupported');

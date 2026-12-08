@@ -120,7 +120,10 @@ describe('validateConfig', () => {
     ],
     [{ use: 'web' }, `Invalid prism.config.ts: use must be an object, but got "web".`],
     [{ use: { platform: 1 } }, 'use.platform must be a non-empty string, but got 1.'],
-    [{ use: { baseUrl: '/app' } }, 'use.baseUrl must be an absolute URL, but got "/app".'],
+    [
+      { use: { baseUrl: '/app' } },
+      'use.baseUrl must be an absolute http:, https: or file: URL, but got "/app".',
+    ],
     [{ use: { signal: 1 } }, 'use.signal cannot be set in the config.'],
     [{ use: { launchHook: () => 1 } }, 'use.launchHook must be plain data'],
   ] as const)('rejects %j', (config, message) => {

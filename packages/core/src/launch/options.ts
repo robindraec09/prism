@@ -1,7 +1,11 @@
 import type { DriverLaunchOptions } from '../driver/driver.js';
 import { PrismError } from '../driver/errors.js';
+import { isSecretParamName, maskUrl } from '../mask-url.js';
+import { globalSecrets } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
-import { sameDriver } from './registry.js';
+
+/** URL schemes `baseUrl` may use: the ones a browser page can be opened from. */
+const BASE_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'file:']);
 
 /**
  * Options of a driver that core does not know, for example `executablePath`
@@ -39,8 +43,10 @@ export interface LaunchOptions extends DriverLaunchOptions {
    */
   readonly platform?: string;
   /**
-   * Web: base for relative URLs in `app.navigate('/login')`. An absolute URL.
-   * It does not open a page by itself.
+   * Web: base for relative URLs in `app.navigate('/login')`. An absolute
+   * `http:`, `https:` or `file:` URL. It does not open a page by itself. A
+   * user name and password in it are registered as secrets, so reports mask
+   * them.
    */
   readonly baseUrl?: string;
   /**
@@ -93,7 +99,7 @@ function expectString(value: unknown, param: string, example: string): void {
   }
 }
 
-/** Plain data only: what can be sent to a worker and written to a report. */
+/** Plain data only: what can be sent to the worker processes. */
 function checkPlainData(value: unknown, param: string): void {
   if (
     value === null ||
@@ -154,6 +160,36 @@ function checkApp(value: unknown, param: string): void {
 }
 
 /**
+ * `maskUrl`, plus a user name and password written without a scheme
+ * (`ada:s3cret@localhost:3000`), which `maskUrl` does not see as userinfo.
+ * For messages about a `baseUrl`. Internal.
+ */
+export function maskBaseUrl(value: string): string {
+  const masked = maskUrl(value);
+  if (masked.includes('//')) return masked;
+  const at = masked.lastIndexOf('@');
+  return at < 0 ? masked : `***${masked.slice(at)}`;
+}
+
+/**
+ * An absolute http:, https: or file: URL. `localhost:3000` parses as a URL
+ * with the scheme `localhost:`, so parsing alone is not enough.
+ */
+function checkBaseUrl(value: string, param: string): void {
+  const protocol = URL.canParse(value) ? new URL(value).protocol : undefined;
+  if (protocol !== undefined && BASE_URL_PROTOCOLS.has(protocol)) return;
+  const masked = maskBaseUrl(value);
+  // A host without a scheme: `localhost:3000`, `shop.test/app`, `user:pw@host`.
+  const hostLike =
+    !value.includes('//') && (/^[\w.-]+(:\d+)?(\/|$)/.test(value) || value.includes('@'));
+  const hint = hostLike ? ` If it is a host, add the scheme: 'http://${masked}'.` : '';
+  throw invalid(
+    param,
+    `${param} must be an absolute http:, https: or file: URL, but got ${JSON.stringify(masked)}${protocol === undefined ? '' : ` (scheme "${protocol}")`}.${hint} For example: baseUrl: 'http://localhost:3000'.`,
+  );
+}
+
+/**
  * Checks launch options (from a `launch()` call, or the config's `use` when
  * `inConfig` is true) and throws a `PrismError` `invalid-request` that names
  * the option, what it got and an example. Driver-specific options are not
@@ -189,12 +225,7 @@ export function checkLaunchOptions(value: unknown, name: string, inConfig = fals
         break;
       case 'baseUrl':
         expectString(v, param, "baseUrl: 'http://localhost:3000'");
-        if (!URL.canParse(v as string)) {
-          throw invalid(
-            param,
-            `${param} must be an absolute URL, but got ${describe(v)}. For example: baseUrl: 'http://localhost:3000'.`,
-          );
-        }
+        checkBaseUrl(v as string, param);
         break;
       case 'device':
         expectString(v, param, "device: 'emulator-5554'");
@@ -269,28 +300,63 @@ export function getLaunchDefaults(): LaunchConfig {
  */
 export function setLaunchDefaults(config: LaunchConfig): LaunchConfig {
   checkLaunchOptions(config, 'launch defaults', true);
+  registerLaunchSecrets(config);
   const previous = defaults;
   defaults = { ...config };
   return previous;
 }
 
 /**
+ * The secrets in launch options, for the secret registry: the user name and
+ * password of `baseUrl`, and the values of `app.env` whose name looks secret
+ * by the rule `maskUrl` applies to query parameters (`API_TOKEN`,
+ * `DB_PASSWORD`, `SESSION_KEY`, …). Other `app.env` values are not secrets
+ * (they would mask ordinary words such as `true` in every report); register
+ * those with `registerSecret` or the config's `secrets`. Internal.
+ */
+export function launchSecrets(options: LaunchConfig): string[] {
+  const out: string[] = [];
+  const { baseUrl, app } = options;
+  if (typeof baseUrl === 'string' && URL.canParse(baseUrl)) {
+    const { username, password } = new URL(baseUrl);
+    for (const part of [username, password]) {
+      if (part === '') continue;
+      out.push(part);
+      try {
+        const decoded = decodeURIComponent(part);
+        if (decoded !== part) out.push(decoded);
+      } catch {
+        // Not valid percent-encoding: the raw part is what appears in text.
+      }
+    }
+  }
+  const env = (app as { env?: unknown } | undefined)?.env;
+  if (isPlainObject(env)) {
+    for (const [name, value] of Object.entries(env)) {
+      if (typeof value === 'string' && isSecretParamName(name)) out.push(value);
+    }
+  }
+  return out;
+}
+
+/** Adds {@link launchSecrets} to this process's secret registry. Internal. */
+export function registerLaunchSecrets(options: LaunchConfig): void {
+  const registry = globalSecrets();
+  for (const secret of launchSecrets(options)) registry.add(secret);
+}
+
+/**
  * Call options over defaults, key by key (shallow: an `app` in the call
- * replaces the config's whole `app`). When the call names a platform with a
- * different driver than the defaults' platform, the defaults are not used at
- * all: their driver-specific options would not fit.
+ * replaces the config's whole `app`), ignoring `undefined` in the call. With
+ * `keepDefaults` false (the call names a platform whose driver differs from
+ * the defaults' platform), the defaults are not used at all: their
+ * driver-specific options would not fit. `launch()` decides that.
  */
 export function mergeLaunchOptions(
   base: LaunchConfig,
   call: LaunchOptions & DriverSpecificOptions,
+  keepDefaults = true,
 ): LaunchOptions & DriverSpecificOptions {
   const own = Object.fromEntries(Object.entries(call).filter(([, v]) => v !== undefined));
-  if (
-    call.platform !== undefined &&
-    base.platform !== undefined &&
-    !sameDriver(call.platform, base.platform)
-  ) {
-    return own;
-  }
-  return { ...base, ...own };
+  return keepDefaults ? { ...base, ...own } : own;
 }

@@ -59,15 +59,20 @@ interface Entry {
 
 const NAME = /^[a-z][a-z0-9-]*$/;
 
+/** Core's own entries, which {@link replaceBuiltinDriver} may replace. */
+const builtinEntries = new WeakSet<Entry>();
+
 /** Built-in names. `web` is Chromium until Firefox (WEB-2) adds a choice of browser. */
 function builtins(): Map<string, Entry> {
   const web: DriverPackage = { packageName: '@prismtest/web', exportName: 'chromium' };
   const android: DriverPackage = { packageName: '@prismtest/android', exportName: 'android' };
-  return new Map([
+  const entries: [string, Entry][] = [
     ['web', { source: web }],
     ['chromium', { source: web }],
     ['android', { source: android }],
-  ]);
+  ];
+  for (const [, entry] of entries) builtinEntries.add(entry);
+  return new Map(entries);
 }
 
 let registry = builtins();
@@ -136,6 +141,10 @@ export function registerDriver(name: string, source: DriverSource): () => void {
       details: { param: 'source' },
     });
   }
+  return register(name, source);
+}
+
+function register(name: string, source: DriverSource): () => void {
   const previous = registry.get(name);
   const entry: Entry = { source };
   registry.set(name, entry);
@@ -229,11 +238,46 @@ async function load(name: string, source: DriverPackage): Promise<Driver<never>>
   return driver;
 }
 
-/** Whether two names are registered with the same driver (`web` and `chromium` are). */
-export function sameDriver(a: string, b: string): boolean {
-  if (a === b) return true;
-  const x = registry.get(a)?.source;
-  return x !== undefined && x === registry.get(b)?.source;
+/**
+ * Internal, for `prismtest`: replaces the registration of `name` only while
+ * it still holds core's built-in entry. `prismtest` uses it to point the
+ * built-in names at imports from its own dependencies without overwriting a
+ * driver a plugin registered first (a test file that imports its plugin
+ * before `prismtest`). Plugins call {@link registerDriver} instead.
+ *
+ * @param name - A built-in name: `web`, `chromium` or `android`.
+ * @param source - The driver, or the package to import it from.
+ * @returns `true` when it replaced the built-in entry; `false` when the name
+ *   was registered by someone else (or removed), which is left as it is.
+ *
+ * @internal
+ *
+ * @example
+ * ```ts
+ * import { replaceBuiltinDriver } from '@prismtest/core';
+ *
+ * replaceBuiltinDriver('web', {
+ *   packageName: '@prismtest/web',
+ *   exportName: 'chromium',
+ *   importModule: () => import('@prismtest/web'),
+ * }); // true, unless a plugin registered 'web' first
+ * ```
+ */
+export function replaceBuiltinDriver(name: string, source: DriverSource): boolean {
+  const current = registry.get(name);
+  if (current === undefined || !builtinEntries.has(current)) return false;
+  if (!isDriver(source) && !isDriverPackage(source)) {
+    throw new PrismError({
+      code: 'invalid-request',
+      message: `replaceBuiltinDriver("${name}") needs a Driver ({ name, platforms, launch }) or a package ({ packageName, exportName, importModule? }).`,
+      details: { param: 'source' },
+    });
+  }
+  register(name, source);
+  // Still core's default: a later replaceBuiltinDriver (a second copy of prismtest) may update it.
+  const replaced = registry.get(name);
+  if (replaced !== undefined) builtinEntries.add(replaced);
+  return true;
 }
 
 /** The closest registered name: a typo (edit distance <= 2) or the same first four letters. */

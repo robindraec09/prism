@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import { PrismError } from '../driver/errors.js';
 import { formatDuration } from '../format-duration.js';
-import { checkLaunchOptions } from '../launch/options.js';
+import { checkLaunchOptions, launchSecrets } from '../launch/options.js';
 import { SecretRegistry } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
 import {
@@ -358,6 +358,10 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   // Secrets of this run only: config.secrets plus what workers register while running.
   const secrets = new SecretRegistry();
   for (const secret of config.secrets ?? []) secrets.add(secret);
+  // Credentials in use.baseUrl and secret-named use.app.env values (launch.md §5).
+  for (const secret of config.use === undefined ? [] : launchSecrets(config.use)) {
+    secrets.add(secret);
+  }
   const reporters = [...(config.reporters ?? [])];
   const testDir = resolve(config.testDir ?? process.cwd());
 

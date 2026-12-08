@@ -6,6 +6,7 @@ import type { Screenshot, ScreenshotOptions } from '../driver/screenshot.js';
 import type { Platform } from '../driver/tree.js';
 import { maskUrl } from '../mask-url.js';
 import { act, type AutoWaitOptions } from '../wait/act.js';
+import { maskBaseUrl } from './options.js';
 import type { BoundLocator } from '../wait/expect.js';
 
 /**
@@ -247,7 +248,18 @@ function resolveUrl(url: string, baseUrl: string | undefined): string {
       details: { param: 'url' },
     });
   }
-  return new URL(url, baseUrl).href;
+  try {
+    return new URL(url, baseUrl).href;
+  } catch (error) {
+    // launch() checks baseUrl; createApp() callers may pass any string.
+    throw new PrismError({
+      code: 'invalid-request',
+      message: `navigate("${maskUrl(url)}") could not resolve the URL against baseUrl "${maskBaseUrl(baseUrl)}", which is not an absolute URL. Set baseUrl to an absolute http:, https: or file: URL, for example baseUrl: 'http://localhost:3000', or pass an absolute URL to navigate().`,
+      retryable: false,
+      details: { param: 'baseUrl' },
+      cause: error,
+    });
+  }
 }
 
 /**
