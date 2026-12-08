@@ -31,7 +31,8 @@ function isSensitiveQueryKey(key: string): boolean {
 // Authorization schemes are kept so logs still show how a request authenticated.
 const AUTH_SCHEME = /^([A-Za-z][A-Za-z0-9!#$%&'*+.^_`|~-]*)\s+\S/;
 
-function isSensitiveHeader(name: string, extra: ReadonlySet<string> | undefined): boolean {
+/** @internal */
+export function isSensitiveHeader(name: string, extra: ReadonlySet<string> | undefined): boolean {
   return SENSITIVE_HEADERS.has(name) || extra?.has(name) === true || SENSITIVE_NAME.test(name);
 }
 

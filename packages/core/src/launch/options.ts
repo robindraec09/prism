@@ -50,6 +50,13 @@ export interface LaunchOptions extends DriverLaunchOptions {
    */
   readonly baseUrl?: string;
   /**
+   * Options of the `api` fixture from `@prismtest/api` (`baseUrl`, `headers`,
+   * `timeoutMs`, …; see docs/design/api-testing.md). Core only checks that
+   * it is an object; `@prismtest/api` checks the rest. Never passed to the
+   * driver.
+   */
+  readonly api?: Readonly<Record<string, unknown>>;
+  /**
    * Cancels the launch, and is the default `signal` of every action the app
    * runs (the `app` fixture passes the test's `testInfo.signal`). Not allowed
    * in the config.
@@ -243,6 +250,16 @@ export function checkLaunchOptions(value: unknown, name: string, inConfig = fals
         break;
       case 'app':
         checkApp(v, param);
+        break;
+      case 'api':
+        // The api fixture's options (@prismtest/api checks them); never sent to a driver.
+        if (!isPlainObject(v)) {
+          throw invalid(
+            param,
+            `${param} must be an object, but got ${describe(v)}. For example: api: { baseUrl: 'http://localhost:3000/api' }.`,
+          );
+        }
+        if (inConfig) checkPlainData(v, param);
         break;
       case 'signal':
         if (inConfig) {

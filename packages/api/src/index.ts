@@ -1,6 +1,10 @@
 /**
- * `@prismtest/api`: Prism's HTTP engine. One request pipeline (defaults,
- * middleware, transport, metrics hooks) serves API tests and load tests.
+ * `@prismtest/api`: Prism's HTTP engine and API testing layer. One request
+ * pipeline (defaults, middleware, transport, metrics hooks) serves API tests
+ * and load tests. On top of it: auth middleware (API-2), retrying response
+ * assertions (API-3), JSON Schema validation (API-4), the `api` test fixture
+ * and session sharing with UI tests (API-8). See
+ * `docs/design/http-engine.md` and `docs/design/api-testing.md`.
  *
  * @example
  * ```ts
@@ -53,3 +57,56 @@ export type {
   StaleConnectionRetry,
   StreamBody,
 } from './types.js';
+
+export {
+  OAuth2Error,
+  apiKeyAuth,
+  basicAuth,
+  bearerAuth,
+  oauth2ClientCredentials,
+  type ApiKeyAuthOptions,
+  type OAuth2ClientCredentialsOptions,
+  type OAuth2Middleware,
+  type TokenSource,
+} from './auth.js';
+export {
+  expect,
+  type ResponseAssertions,
+  type ResponseSource,
+  type SendRequest,
+  type StatusClass,
+} from './expect.js';
+export {
+  apiFixture,
+  apiFixtures,
+  checkApiConfig,
+  createApiClient,
+  type ApiClient,
+  type ApiClientOptions,
+  type ApiConfig,
+  type ApiFixtures,
+} from './fixture.js';
+export {
+  formatJsonPath,
+  getJsonPath,
+  parseJsonPath,
+  type JsonPathResult,
+  type JsonPathSegment,
+} from './json-path.js';
+export {
+  validateSchema,
+  type JsonSchema,
+  type JsonSchemaDraft,
+  type SchemaError,
+  type SchemaResult,
+  type ValidateSchemaOptions,
+} from './schema.js';
+export {
+  ApiSession,
+  applySession,
+  exportSession,
+  importSession,
+  readSession,
+  type SessionCookie,
+  type SessionCookieStore,
+} from './session.js';

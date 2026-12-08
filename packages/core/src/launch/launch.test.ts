@@ -251,6 +251,11 @@ describe('launch options', () => {
         'use.timeoutMs must be a finite number of milliseconds >= 0, but got -1. Pass for example 5000 for 5 s.',
       ],
       [
+        { api: 'http://localhost:3000/api' },
+        `use.api must be an object, but got "http://localhost:3000/api". For example: api: { baseUrl: 'http://localhost:3000/api' }.`,
+      ],
+      [{ api: { onRequest: () => undefined } }, 'use.api.onRequest must be plain data'],
+      [
         [],
         `use must be an object, but got an array. For example: { platform: 'web', headless: true }.`,
       ],
@@ -391,13 +396,15 @@ describe('launch()', () => {
     );
   });
 
-  it('launches the registered driver with config defaults under call options, without platform and baseUrl', async () => {
+  it('launches the registered driver with config defaults under call options, without platform, baseUrl and api', async () => {
     const driver = fakeDriver();
     registerDriver('fake', driver);
     setLaunchDefaults({
       platform: 'fake',
       headless: true,
       baseUrl: 'http://shop.test',
+      // The api fixture's options (@prismtest/api): never sent to a driver.
+      api: { baseUrl: 'http://shop.test/api' },
       viewport: { width: 1, height: 1 },
     });
     const app = await launch({ headless: false, timeoutMs: 2_000 });

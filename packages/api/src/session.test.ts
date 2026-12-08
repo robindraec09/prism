@@ -1,0 +1,133 @@
+import { inspect } from 'node:util';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { createHttpClient, type HttpClient } from './client.js';
+import { CookieJar } from './cookies.js';
+import {
+  ApiSession,
+  applySession,
+  exportSession,
+  importSession,
+  readSession,
+  type SessionCookie,
+} from './session.js';
+import { startHandlerServer, type HandlerServer } from './test-utils/server.js';
+
+let server: HandlerServer | undefined;
+const clients: HttpClient[] = [];
+
+afterEach(async () => {
+  await Promise.all(clients.map((c) => c.close()));
+  clients.length = 0;
+  await server?.close();
+  server = undefined;
+});
+
+async function loginServer(): Promise<HandlerServer> {
+  server = await startHandlerServer((req, res) => {
+    if (req.url === '/login') {
+      res.writeHead(204, [
+        ['set-cookie', 'sid=session-value-42; Path=/; HttpOnly; SameSite=Lax'],
+        ['set-cookie', 'theme=dark; Domain=127.0.0.1; Max-Age=3600'],
+      ]);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end(req.headers.cookie ?? '');
+  });
+  return server;
+}
+
+describe('exportSession / importSession', () => {
+  it('moves a logged-in session from one client to another', async () => {
+    const { url } = await loginServer();
+    const a = createHttpClient({ baseURL: url, cookies: true });
+    const b = createHttpClient({ baseURL: url, cookies: true });
+    clients.push(a, b);
+    await a.post('/login');
+    const session = exportSession(a);
+    expect(session.cookies.map((c) => c.name)).toEqual(['sid', 'theme']);
+    expect(session.cookies[0]).toEqual({
+      name: 'sid',
+      value: 'session-value-42',
+      domain: '127.0.0.1',
+      hostOnly: true,
+      path: '/',
+      secure: false,
+      httpOnly: true,
+      sameSite: 'Lax',
+    });
+    expect(session.cookies[1]?.expires).toBeGreaterThan(Date.now());
+    expect(Object.isFrozen(session.cookies[0])).toBe(true);
+
+    expect(importSession(b, session)).toBe(2);
+    expect(await b.get('/me').text()).toBe('sid=session-value-42; theme=dark');
+  });
+
+  it('masks cookie values in JSON and console output', async () => {
+    const session = new ApiSession([
+      { name: 'sid', value: 'very-secret-sid', domain: '.Shop.Test' },
+    ]);
+    expect(JSON.stringify(session)).not.toContain('very-secret-sid');
+    expect(inspect(session)).not.toContain('very-secret-sid');
+    expect(inspect(session)).toContain("value: '***'");
+    expect(session.cookies[0]).toMatchObject({ domain: 'shop.test', hostOnly: true, path: '/' });
+  });
+
+  it('imports browser cookies with domain, path, Secure and expiry, and skips invalid or expired ones', () => {
+    const jar = new CookieJar();
+    const cookies: SessionCookie[] = [
+      { name: 'sid', value: 'abc1', domain: 'shop.test', secure: true, httpOnly: true },
+      { name: 'wide', value: 'w', domain: '.shop.test', hostOnly: false, path: '/app' },
+      { name: 'old', value: 'x', domain: 'shop.test', expires: Date.now() - 1000 },
+      { name: 'bad', value: 'x', domain: 'a b' },
+      { name: '', value: 'x', domain: 'shop.test' },
+    ];
+    expect(importSession(jar, cookies)).toBe(2);
+    expect(jar.getCookieHeader('https://shop.test/app/x')).toBe('wide=w; sid=abc1');
+    expect(jar.getCookieHeader('https://m.shop.test/app/')).toBe('wide=w');
+    expect(jar.getCookieHeader('http://shop.test/')).toBeUndefined(); // Secure
+  });
+
+  it('needs a client with cookies on', () => {
+    expect(() => exportSession(createHttpClient())).toThrow(
+      'exportSession() needs a client with cookies on, but this client has none.',
+    );
+  });
+});
+
+describe('applySession / readSession', () => {
+  const session = new ApiSession([{ name: 'sid', value: 'abcd', domain: 'localhost' }]);
+
+  it('sets cookies through setCookies on the target or on its session', async () => {
+    const received: (readonly SessionCookie[])[] = [];
+    const store = {
+      setCookies: (c: readonly SessionCookie[]) => {
+        received.push(c);
+        return Promise.resolve();
+      },
+      getCookies: () =>
+        Promise.resolve([{ name: 'ui', value: 'from-browser', domain: 'localhost' }]),
+    };
+    await applySession(store, session);
+    await applySession({ session: store }, session); // an App
+    expect(received).toEqual([session.cookies, session.cookies]);
+    const read = await readSession({ session: store });
+    expect(read.cookies[0]).toMatchObject({ name: 'ui', value: 'from-browser', hostOnly: true });
+  });
+
+  it('rejects with unsupported for an app whose driver has no cookie support', async () => {
+    const app = { session: { tap: () => Promise.resolve() } };
+    await expect(applySession(app, session)).rejects.toMatchObject({
+      code: 'unsupported',
+      message: expect.stringContaining(
+        'applySession() needs an app whose driver can read and set cookies, and this one cannot yet.',
+      ) as unknown,
+    });
+    await expect(readSession({ setCookies: () => Promise.resolve() })).rejects.toThrow(
+      'readSession() needs a target with getCookies()',
+    );
+  });
+});

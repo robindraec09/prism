@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./api": {
+      "types": "./dist/api.d.ts",
+      "import": "./dist/api.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -31,6 +35,7 @@
   },
   "dependencies": {
     "@prismtest/android": "workspace:*",
+    "@prismtest/api": "workspace:*",
     "@prismtest/core": "workspace:*",
     "@prismtest/reporter-html": "workspace:*",
     "@prismtest/reporter-junit": "workspace:*",

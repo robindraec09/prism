@@ -2,6 +2,7 @@ import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+import { checkApiConfig, type ApiConfig } from '@prismtest/api';
 import {
   checkLaunchOptions,
   isPrismError,
@@ -84,16 +85,23 @@ export interface PrismConfig {
    * call: `platform` (`web`, `chromium`, `android`), `headless`, `baseUrl`,
    * `device`, `app`, `timeoutMs`, plus driver options such as
    * `executablePath` or `viewport`. Plain data only. Options passed to
-   * `launch()` win.
+   * `launch()` win. `api` configures the `api` fixture (`baseUrl`, which
+   * defaults to `use.baseUrl`, `headers`, `timeoutMs`, `cookies`,
+   * `maskHeaders`); it is never passed to a driver.
    *
    * @example
    * ```ts
    * export default defineConfig({
-   *   use: { platform: 'web', headless: !process.env.HEADED, baseUrl: 'http://localhost:3000' },
+   *   use: {
+   *     platform: 'web',
+   *     headless: !process.env.HEADED,
+   *     baseUrl: 'http://localhost:3000',
+   *     api: { baseUrl: 'http://localhost:3000/api' },
+   *   },
    * });
    * ```
    */
-  readonly use?: LaunchConfig;
+  readonly use?: LaunchConfig & { readonly api?: ApiConfig };
 }
 
 /**
@@ -248,6 +256,8 @@ const CHECKS: Readonly<Record<keyof PrismConfig, Check>> = {
   use: (v, name, where) => {
     try {
       checkLaunchOptions(v, name, true);
+      const api = (v as { api?: unknown }).api;
+      if (api !== undefined) checkApiConfig(api, `${name}.api`);
     } catch (error) {
       if (!isPrismError(error)) throw error;
       throw new UsageError(`Invalid ${where}: ${error.message}`);

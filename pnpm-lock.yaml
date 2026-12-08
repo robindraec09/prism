@@ -46,6 +46,13 @@ importers:
         version: 3.2.7(@types/node@22.20.7)
 
   packages/api:
+    dependencies:
+      '@cfworker/json-schema':
+        specifier: 4.1.1
+        version: 4.1.1
+      '@prismtest/core':
+        specifier: workspace:*
+        version: link:../core
     devDependencies:
       '@types/node':
         specifier: ^22.10.0
@@ -74,6 +81,9 @@ importers:
       '@prismtest/android':
         specifier: workspace:*
         version: link:../android
+      '@prismtest/api':
+        specifier: workspace:*
+        version: link:../api
       '@prismtest/core':
         specifier: workspace:*
         version: link:../core
@@ -146,6 +156,9 @@ importers:
         version: 3.2.7(@types/node@22.20.7)
 
 packages:
+
+  '@cfworker/json-schema@4.1.1':
+    resolution: {integrity: sha512-gAmrUZSGtKc3AiBL71iNWxDsyUC5uMaKKGdvzYsBoTW/xi42JQHl7eKV2OYzCUqvc+D2RCcf7EXY2iCyFIk6og==}
 
   '@esbuild/aix-ppc64@0.28.2':
     resolution: {integrity: sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ==}
@@ -1138,6 +1151,8 @@ packages:
     engines: {node: '>=10'}
 
 snapshots:
+
+  '@cfworker/json-schema@4.1.1': {}
 
   '@esbuild/aix-ppc64@0.28.2':
     optional: true

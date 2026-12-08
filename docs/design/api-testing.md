@@ -1,0 +1,150 @@
+# Design note: API testing layer in `@prismtest/api`
+
+| | |
+| --- | --- |
+| Task | P0-25, proposed as **P0-25a** (this PR) and **P0-25b** (§8) |
+| Requirements | API-2, API-3, API-4 (JSON Schema part), API-8 (host side) |
+| Status | Draft, for review. Config key name (§5) and the P0-25b split need human confirmation |
+| Code | `packages/api/src/{auth,expect,json-path,schema,session,fixture}.ts`; `prismtest`'s `test`, `expect` and `prismtest/api`; one key in core's launch options |
+
+## 1. Public API
+
+```ts
+// prism.config.ts
+export default defineConfig({
+  use: {
+    platform: 'web',
+    baseUrl: 'http://localhost:3000',
+    api: { baseUrl: 'http://localhost:3000/api', headers: { authorization: `Bearer ${process.env.API_TOKEN}` } },
+  },
+});
+```
+
+```ts
+import { by, expect, test } from 'prismtest';
+import { applySession, bearerAuth } from 'prismtest/api';
+
+test('order shows in the app', async ({ api, app }) => {
+  const created = api.post('/orders', { json: { sku: 'TSHIRT-M', qty: 2 } });
+  await expect(created).toHaveStatus(201);
+  const order = await created.json<{ id: string }>();
+  await expect((signal) => api.get(`/orders/${order.id}`, { signal })).toHaveJsonPath('$.state', 'paid');
+  await expect(api.get(`/orders/${order.id}`)).toMatchSchema(orderSchema);
+  const admin = api.extend({ middleware: [bearerAuth(process.env.ADMIN_TOKEN ?? '')] });
+  await applySession(app, api.session); // needs driver cookie support (§6)
+});
+```
+
+| Export (`@prismtest/api`, all re-exported by `prismtest/api`) | Purpose |
+| --- | --- |
+| `bearerAuth`, `basicAuth`, `apiKeyAuth`, `oauth2ClientCredentials`, `OAuth2Error` | Auth middleware (API-2, §2) |
+| `expect` | One `expect` for locators (delegates to core) and responses (§3). `prismtest`'s `expect` is this one |
+| `ResponseAssertions`: `toHaveStatus`, `toHaveHeader`, `toHaveJsonPath`, `toMatchSchema`, `toRespondWithin`, `.not` | API-3, API-4 |
+| `validateSchema`, `parseJsonPath`, `getJsonPath`, `formatJsonPath` | Schema validation and the JSON-path subset, usable on any value |
+| `apiFixture`, `apiFixtures`, `ApiFixtures`, `createApiClient`, `checkApiConfig`, `ApiConfig`, `ApiClient` | The `api` fixture (§5) |
+| `ApiSession`, `exportSession`, `importSession`, `applySession`, `readSession`, `SessionCookie`, `SessionCookieStore` | Session sharing (API-8, §6) |
+
+`prismtest` gains the `api` fixture on its `test` (`coreTest.extend(apiFixtures)`), the combined `expect`, and a `prismtest/api` subpath that re-exports `@prismtest/api`, so users who install only `prismtest` can import auth helpers (under pnpm they cannot import a transitive `@prismtest/api`). This mirrors the PRD's `prismtest/perf`.
+
+**Package graph.** `@prismtest/api` now depends on `@prismtest/core` (for `registerSecret`, `PrismAssertionError`, the auto-wait defaults, `getLaunchDefaults`, fixture types) and on `@cfworker/json-schema`. `prismtest` depends on `@prismtest/api`. Core does not import `api`: no cycle. The HTTP engine's hot path is unchanged; importing `@prismtest/api` now also loads core's modules once per process (load engine workers included), which costs start-up time only.
+
+## 2. Auth helpers (API-2)
+
+All helpers are `Middleware` (http-engine.md §3), so they work on any client and in load tests, and compose with `extend()`.
+
+| Helper | Sends | Secrets registered |
+| --- | --- | --- |
+| `bearerAuth(token \| () => token)` | `authorization: Bearer …`; a function is called per request (rotating tokens) | each token |
+| `basicAuth(user, password)` | RFC 7617, UTF-8 `user:password` in base64; `:` in the user name is a `TypeError` | password and the base64 credentials |
+| `apiKeyAuth(key, { header? \| query? })` | `x-api-key` by default, another header, or a query parameter appended without re-encoding the existing query (§4.6 of the engine note) | the key |
+| `oauth2ClientCredentials({ tokenUrl, clientId, clientSecret, scope?, params?, clientAuthentication?, refreshMarginMs?, client?, timeout? })` | RFC 6749 §4.4 | client secret, Basic credentials, every access token |
+
+- **Precedence.** A header (or query parameter) already on the request wins, whether set per request or in the client's `headers`, matching "request headers override defaults".
+- **Masking.** Secrets go to core's registry, so reports mask them everywhere free text is masked (runner.md §7). Request logs mask `authorization` and the built-in secret-looking names already; a custom API-key header name must be added to the client's `maskHeaders` for logs (middleware cannot extend the client's mask list), reports mask it regardless.
+- **OAuth 2.0 client credentials.** Client authentication `basic` by default (the method every server must support, with the id and secret form-encoded before base64 as §2.3.1 says) or `body`. The token is cached until `expires_in` minus `refreshMarginMs` (30 s); no `expires_in` means until a 401. Concurrent requests share one token request; a failed token request is not cached. On `401` with a *cached* token the token is dropped and the request is sent once more with a new one, unless its body is a one-shot stream; a 401 with a token fetched for that request is returned as is (no loop). `token_type` other than bearer (for example `MAC`) is used as the scheme. Token requests go through a fresh client per request (closed afterwards) or `options.client`; they do not use the API request's `signal`, because concurrent requests share the token request. Errors are `OAuth2Error` with `status`, `error`, `description` (RFC 6749 §5.2); messages contain the masked token URL, never the secret or the body.
+
+## 3. Retrying response assertions (API-3)
+
+`expect(source)` with:
+
+| Source | Behaviour |
+| --- | --- |
+| `HttpResponse` | Checked once |
+| A pending request (`api.get('/x')`, any thenable) | Awaited, checked once; a request error rejects as is |
+| `(signal) => api.get('/x', { signal })` | **Retried**: sent, checked, and sent again until it passes or the timeout expires |
+
+Only the function form can retry, because a response or an in-flight request cannot be re-sent. A one-shot failure says so and shows the function form.
+
+**Semantics reuse core's** (auto-wait.md §3, §4): timeout `options.timeoutMs`, else `getAutoWaitDefaults().expectTimeoutMs` (5 s; the runner applies the config's and the test's `expectTimeoutMs`); pauses `AUTO_WAIT_BACKOFF_MS` (0, 50, 100, 250, 500, then 500 ms) capped at the time left; always a first attempt and a last one at the deadline; `options.signal` cancels with `cancelled` (also while a request runs); failures are `PrismAssertionError` (`assertion-failed`) with `matcher`, `negated`, `expected`, `actual` and `details` (`timeoutMs`, `elapsedMs`, `attempts`, `status`, masked `url`, `lastError`), messages in core's form: `expect(GET http://…/orders/1).toHaveJsonPath("$.state", "paid") failed after 5.0s (timeout 5.0s, 13 requests). Expected: $.state = "paid". Received: $.state = "pending".` Message, `expected`, `actual` and details go through `maskSecrets`.
+
+- **Request errors** (`HttpRequestError`: refused, reset, timeout) count as a failed check and are retried, so `expect(() => api.get('/health')).toHaveStatus(200)` can wait for a server to come up. Other errors thrown by the function (a bug in the test) are rethrown at once.
+- **Requests in flight at the deadline.** Each attempt gets an `AbortSignal` that aborts at the deadline, but no earlier than 1 s after the attempt started (core's minimum per-call budget). A function that ignores the signal is given up on 2 s later (core's host grace) with a message telling the user to pass `signal`.
+- **Unreadable bodies.** `toHaveJsonPath` and `toMatchSchema` on a body that is not JSON (or was discarded) fail with and without `.not`, like core's password-field rule; the message names the content type and size, never the body.
+
+| Matcher | Passes when |
+| --- | --- |
+| `toHaveStatus(n \| '2xx')` | status equals `n` / is in the class |
+| `toHaveHeader(name, value?)` | header present; string compares exactly, RegExp tests (`g`/`y` dropped); `set-cookie` lines joined with `\n` |
+| `toHaveJsonPath(path, value?)` | a value exists at `path`; with `value`, `util.isDeepStrictEqual`, or a RegExp tests a string. `'$'` is the whole body |
+| `toMatchSchema(schema)` | the JSON body is valid (§4) |
+| `toRespondWithin(ms)` | `res.elapsed <= ms` (all redirect hops, last body byte) |
+
+**JSON path subset.** `$`, `.name`, `[0]`, negative indexes (`[-1]`), quoted keys (`['content-type']`). No filters, wildcards or `..` (those return many values; an assertion needs one). Indexes only on arrays, keys only on own properties of objects. A malformed path is `invalid-request` with the syntax in the message.
+
+**One `expect`.** `prismtest` exports `@prismtest/api`'s `expect`: functions, responses and thenables go to the response assertions, everything else to core's `expect` unchanged. Value assertions (`expect(1).toBe(1)`) remain a core follow-up (auto-wait.md §5).
+
+## 4. Schema validation (API-4, JSON Schema part)
+
+`validateSchema(value, schema, { draft? })` and `toMatchSchema` use **`@cfworker/json-schema` 4.1.1** (MIT, zero dependencies, ~116 KB of ESM, no code generation), pinned to an exact version released in January 2025. Alternatives: Ajv 8 (MIT) is the most used but brings four dependencies, generates code with `new Function`, and needs `ajv-formats` (another package) for formats; a hand-written validator would be a maintenance burden. Licence checked: MIT, on the CLAUDE.md list.
+
+- Drafts 4, 6 (validated as 7), 7, 2019-09, 2020-12; picked from `$schema` (also the OpenAPI 3.1 dialect URI), else 2020-12, or the `draft` option.
+- Local `$ref`s (`#/$defs/…`, `$id`, `$anchor`). A reference to another document is `invalid-request`; loading referenced schemas is P0-25b with OpenAPI.
+- The validator writes resolved-ref data into the schema object it gets, so it gets a `structuredClone`; user schemas are never changed. Compiled validators are cached per schema object and draft (`WeakMap`), so a schema must not be mutated after first use.
+- Errors are reduced to the leaf failures as `{ path: '$.items[0].qty', keyword, schemaPath, message }`. The library reports "Property x does not match schema" wrappers, and a property that failed its own schema a second time under `additionalProperties` (it counts only passing properties as evaluated) plus a "False boolean schema" unit; these are dropped. Validity is unaffected (the noise only appears in already-failing objects). `toMatchSchema` shows the first five errors and keeps all of them in `details.schemaErrors`.
+
+## 5. The `api` fixture and its config
+
+- **Fixture.** Test-scoped, created only for tests that name it (a `...rest` parameter sets it up too: unlike `app` it cannot be marked `byNameOnly` through `extend`, and creating a client is cheap, it opens no connection). It is a client with its own cookie jar (`cookies: true` unless configured off), configured from `use.api`, whose requests carry the test's `testInfo.signal` (combined with a request's own signal through `AbortSignal.any`), so a timed-out test aborts its requests. Closed in teardown. `api.session` is `exportSession(api)`.
+- **Config key (needs human confirmation): `use.api`**, a nested object: `baseUrl` (absolute http(s); default `use.baseUrl` when that is http(s), Playwright's single-`baseURL` convention), `headers`, `timeoutMs`, `cookies`, `maskHeaders`. Nested under `use` because launch.md §5 chose `use` to leave room for non-launch defaults "for example the API base URL", and because `use` already reaches every worker (`setLaunchDefaults`), so no runner change is needed. Spelling follows `use` (`baseUrl`, `timeoutMs`), not the engine's `createHttpClient({ baseURL, timeout })`; the fixture maps them. Unknown keys are rejected (nothing else reads `use.api`). Values that look secret (by the header-masking rule plus `maskHeaders`) are registered as secrets in the worker when the fixture runs, as is the credential after an auth scheme.
+- **Alternatives considered:** a top-level `api` config key (clearer, but needs `RunConfig`, worker messages and runner changes in core); flat keys such as `use.apiBaseUrl` (do not scale to headers and timeouts).
+- **Core changes (minimal, core-engineer's package):** `LaunchOptions.api` (typed `Readonly<Record<string, unknown>>`, checked by core only as a plain-data object) and `launch()` strips `api` before calling the driver, next to `platform` and `baseUrl`. `prismtest`'s config check additionally runs `checkApiConfig`, so `prism test` exits 2 on a bad `use.api`; `runTests()` used directly only gets core's object check and the fixture's check per test.
+
+## 6. Session sharing with UI tests (API-8)
+
+API-created data is shared as values (the test holds `order.id`). Auth sessions are shared as cookies:
+
+- `exportSession(client)` / `api.session` → `ApiSession`: the jar's cookies (`jar.all()`, P0-24) as frozen plain `SessionCookie`s (`name`, `value`, `domain`, `hostOnly`, `path`, `expires` in epoch ms, `secure`, `httpOnly`, `sameSite`). `JSON.stringify`/`console.log` of an `ApiSession` mask values; the cookie objects are plain so a driver can serialise them to CDP or BiDi.
+- `importSession(client, session | cookies)` → stores them through `CookieJar.setCookie()` (built `Set-Cookie` lines against `https://<domain><path>`, so `Secure` cookies are accepted), with the jar's RFC 6265 rules; expired and invalid cookies are skipped.
+- `applySession(target, session)` / `readSession(source)` move cookies into or out of a UI session through a structural `SessionCookieStore` (`setCookies(cookies)`, `getCookies()`), found on the target or on its `session` (an `App`).
+
+**No driver has a cookie API yet**, so with a real `app` both reject with `unsupported` and a message naming this follow-up. This PR does not touch `packages/web`. Proposed follow-up work:
+
+1. core-engineer: optional `DriverSession.setCookies?(cookies, options?)` and `getCookies?(options?)` in the driver interface, with `SessionCookie` moved to core (api re-exports it), and `app.signInWith(api.session)` from the PRD sketch as a wrapper over `applySession`.
+2. web-driver-engineer: CDP `Network.setCookies` / `Storage.getCookies` (host-only cookie → `url`, domain cookie → `domain: '.' + domain`, `expires` ms → s) and BiDi `storage.setCookie` / `getCookies` later.
+3. Native/hybrid: WebView cookie stores through the agents (protocol change, version bump).
+
+## 7. Testing
+
+Vitest next to the code; every server is a local `node:http` server on 127.0.0.1 started in the test; no sleeps (state changes per request count; one test uses fake timers).
+
+- `auth.test.ts`: headers on the wire, masking in `res.request`, registered secrets, precedence of an existing header, rotating tokens, empty tokens, Basic with UTF-8 and colons in the password, API key in header/custom header/query (raw query kept), OAuth: Basic client auth with form-encoded credentials, scope and params, one token request for concurrent requests, `body` mode, non-bearer type, refresh before expiry (injected clock), 401 → new token → body re-sent, no loop on a fresh token, no re-send of a one-shot stream, token errors (status, OAuth fields, masked URL, retry next time), non-JSON and missing `access_token`, unreachable endpoint.
+- `expect.test.ts`: every matcher with and without `.not`, exact messages, `expected`/`actual`/details, invalid arguments, unreadable bodies, secrets masked, retry until a resource changes state (3 requests), timeout with request count, the auto-wait default timeout, network errors retried then reported, other errors rethrown, a hanging request aborted through its signal, a function that ignores the signal (fake timers), cancellation, delegation to core.
+- `schema.test.ts`, `json-path.test.ts`: leaf errors and paths, refs, boolean schemas, draft detection, formats, schema not mutated, unusable schemas; path grammar and lookups.
+- `session.test.ts`: login on one client, session moved to another, masking, import rules (Secure, domain cookies, expired, invalid), `applySession`/`readSession` with a fake store and an `App`-like target, `unsupported` without driver support.
+- `fixture.test.ts`: config checks and messages, `use.baseUrl` fallback, headers and secrets, `api.session`, cookies off, signal abort, the fixture with `setLaunchDefaults` and a test signal.
+- Core `launch.test.ts`: `use.api` validation; `api` never reaches the driver. `prismtest` `config.test.ts`: invalid `use.api` is a usage error. `cli.test.ts`: `prism test` end to end with `use.api` (base URL, bearer header) against a local server: a passing test (204 login, session cookie, retried JSON path, `validateSchema` from `prismtest/api`) and a failing `toHaveStatus` whose report masks the token.
+
+## 8. Split: P0-25b (proposed)
+
+P0-25 as written covers more than one reviewable PR. Left for **P0-25b** (api-engineer, with core-engineer and web-driver-engineer for item 3):
+
+1. **OpenAPI 3.x validation** (rest of API-4): `toMatchOpenApi(spec)` / `validateResponse(res, spec)`: find the operation by method and path template, the response by status (`200`, `2XX`, `default`) and content type, resolve `$ref`s across the document (`Validator.addSchema` on the whole spec), convert OpenAPI 3.0 `nullable`/`exclusiveMinimum` booleans to JSON Schema; 3.1 is 2020-12 already.
+2. **OAuth 2.0 authorization code with PKCE** (rest of API-2): `pkce()` (S256 verifier/challenge), an authorize step that follows the IdP with `redirect: 'manual'` (or through the `app` for a real login page) and reads `code` from the redirect, the token exchange, and refresh tokens.
+3. **Driver cookie support** for API-8 (§6), then `app.signInWith(api.session)`.
+
+## 9. Open points for review
+
+1. Config key `use.api` and its spelling (`baseUrl`, `timeoutMs`) versus the engine's `baseURL`, `timeout` (§5).
+2. `@cfworker/json-schema` 4.1.1 as a runtime dependency (§4).
+3. `@prismtest/api` depending on `@prismtest/core`, and `prismtest/api` as a new subpath export (§1).
+4. The `api` fixture is set up by a `...rest` parameter (no public `byNameOnly`).

@@ -26,21 +26,46 @@
  * @packageDocumentation
  */
 
+import { apiFixtures, type ApiFixtures } from '@prismtest/api';
+import { test as coreTest, type BuiltinFixtures, type TestType } from '@prismtest/core';
+
 import { registerBundledDrivers } from './drivers.js';
 
 registerBundledDrivers();
+
+/**
+ * Declares a test. Fixtures: `app` (a browser page or app, launched from the
+ * config's `use`) and `api` (an HTTP client from `use.api`, with its own
+ * cookie jar), each created only for tests that name it and closed after the
+ * test. See core's `test` for `describe`, hooks, `only`, `skip` and `extend`.
+ *
+ * @example
+ * ```ts
+ * import { by, expect, test } from 'prismtest';
+ *
+ * test('order shows in the app', async ({ api, app }) => {
+ *   const order = await api.post('/orders', { json: { sku: 'TSHIRT-M', qty: 2 } }).json<{ id: string }>();
+ *   await app.navigate('/orders');
+ *   await expect(app.find(by.text(order.id))).toBeVisible();
+ * });
+ * ```
+ */
+export const test: TestType<BuiltinFixtures & ApiFixtures, object> =
+  coreTest.extend<ApiFixtures>(apiFixtures);
+
+// One `expect` for locators (core) and HTTP responses (@prismtest/api).
+export { expect } from '@prismtest/api';
+export type { ApiClient, ApiConfig, ResponseAssertions } from '@prismtest/api';
 
 export {
   PrismAssertionError,
   PrismError,
   by,
-  expect,
   formatTestError,
   isPrismError,
   launch,
   registerSecret,
   runTests,
-  test,
 } from '@prismtest/core';
 export type {
   App,

@@ -126,6 +126,12 @@ describe('validateConfig', () => {
     ],
     [{ use: { signal: 1 } }, 'use.signal cannot be set in the config.'],
     [{ use: { launchHook: () => 1 } }, 'use.launchHook must be plain data'],
+    [
+      { use: { api: { baseURL: 'http://x' } } },
+      'Invalid prism.config.ts: use.api.baseURL is not an option of the api fixture.',
+    ],
+    [{ use: { api: { timeoutMs: '5s' } } }, 'use.api.timeoutMs must be a finite number'],
+    [{ use: { api: 'http://x' } }, 'use.api must be an object'],
   ] as const)('rejects %j', (config, message) => {
     expect(usageMessage(() => validateConfig(config, 'prism.config.ts'))).toContain(message);
   });
