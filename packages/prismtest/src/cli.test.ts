@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -242,7 +243,10 @@ describe('toFileFilters', () => {
 
 // End to end: the real `prism` binary (its source, src/bin.ts, which dist/bin.js is built from)
 // on a tiny project, with real worker processes. A small resolve hook maps the workspace
-// packages to their sources, as an installed prismtest would map them to dist/.
+// packages to their sources, as an installed prismtest would map them to dist/. Node runs the
+// sources with its own type stripping; a load hook compiles the few that use syntax stripping
+// cannot remove (see TRANSPILE), as `pnpm build` would, so no Node transform flag is needed
+// (--experimental-transform-types is gone in Node 26).
 const BIN = fileURLToPath(new URL('./bin.ts', import.meta.url));
 const SOURCES: Record<string, string> = {
   prismtest: new URL('./index.ts', import.meta.url).href,
@@ -252,13 +256,41 @@ const SOURCES: Record<string, string> = {
   '@prismtest/web': new URL('../../web/src/index.ts', import.meta.url).href,
   '@prismtest/android': new URL('../../android/src/index.ts', import.meta.url).href,
 };
+/**
+ * Source directories whose .ts files are compiled with TypeScript's transpileModule (with the
+ * repo's emit settings) instead of being stripped by Node: @prismtest/web uses parameter
+ * properties, which strip-only mode rejects.
+ */
+const TRANSPILE: readonly string[] = [new URL('../../web/src/', import.meta.url).href];
+const TYPESCRIPT = pathToFileURL(createRequire(import.meta.url).resolve('typescript')).href;
+const TRANSPILE_HOOK = `(url, source) => {
+  if (!url.endsWith('.ts') || !${JSON.stringify(TRANSPILE)}.some((dir) => url.startsWith(dir))) return undefined;
+  const ts = createRequire(${JSON.stringify(TYPESCRIPT)})(fileURLToPath(${JSON.stringify(TYPESCRIPT)}));
+  const text = typeof source === 'string' ? source : new TextDecoder().decode(source);
+  const { outputText } = ts.transpileModule(text, {
+    fileName: fileURLToPath(url),
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2023,
+      module: ts.ModuleKind.ESNext,
+      verbatimModuleSyntax: true,
+    },
+  });
+  return { format: 'module', source: outputText, shortCircuit: true };
+}`;
 const RETRY_AS_TS = `(error, specifier, parent) =>
   error?.code === 'ERR_MODULE_NOT_FOUND' && /^\\.{1,2}\\//.test(specifier) &&
   /\\.js$/.test(specifier) && /\\.ts$/.test(parent ?? '')`;
 /** For Node without module.registerHooks (before 22.15): async hooks on the loader thread. */
 const ASYNC_HOOKS = `
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 const MAP = ${JSON.stringify(SOURCES)};
 const retryAsTs = ${RETRY_AS_TS};
+const transpile = ${TRANSPILE_HOOK};
+export async function load(url, context, next) {
+  const loaded = await next(url, context);
+  return transpile(url, loaded.source) ?? loaded;
+}
 export async function resolve(specifier, context, next) {
   if (Object.hasOwn(MAP, specifier)) return { url: MAP[specifier], shortCircuit: true };
   try {
@@ -274,10 +306,17 @@ export async function resolve(specifier, context, next) {
  * has it: newer versions deprecate module.register (DEP0205) and would warn on stderr.
  */
 const REGISTER = `import * as nodeModule from 'node:module';
+import { fileURLToPath } from 'node:url';
+const { createRequire } = nodeModule;
 const MAP = ${JSON.stringify(SOURCES)};
 const retryAsTs = ${RETRY_AS_TS};
+const transpile = ${TRANSPILE_HOOK};
 if (typeof nodeModule.registerHooks === 'function') {
   nodeModule.registerHooks({
+    load(url, context, next) {
+      const loaded = next(url, context);
+      return transpile(url, loaded.source) ?? loaded;
+    },
     resolve(specifier, context, next) {
       if (Object.hasOwn(MAP, specifier)) return { url: MAP[specifier], shortCircuit: true };
       try {
@@ -306,23 +345,18 @@ function withoutNodeWarnings(stderr: string): string {
 }
 
 /**
- * Runs the `prism` binary from its source in `cwd`, with the resolve hook in `register`.
- * `transformTypes` runs Node with --experimental-transform-types (inherited by the workers), for
- * sources that use TypeScript syntax type stripping cannot remove, such as @prismtest/web's
- * parameter properties.
+ * Runs the `prism` binary from its source in `cwd`, with the resolve and load hooks in
+ * `register` (inherited by the workers through --import).
  */
 function runPrism(
   register: string,
   cwd: string,
   args: string[],
-  transformTypes = false,
 ): Promise<{ code: number | null; stdout: string; stderr: string; rawStderr: string }> {
   // Node 22.12 to 22.17 need the flag for the .ts binary and config; later versions strip by default.
-  const strip = transformTypes
-    ? ['--experimental-transform-types']
-    : (process.features as { typescript?: unknown }).typescript
-      ? []
-      : ['--experimental-strip-types'];
+  const strip = (process.features as { typescript?: unknown }).typescript
+    ? []
+    : ['--experimental-strip-types'];
   // --import takes a URL: a bare Windows path (C:\…) would read as a URL scheme.
   const hooks = pathToFileURL(register).href;
   const quiet =
@@ -554,12 +588,7 @@ test('reports a missing element', async ({ app }) => {
     });
 
     it('runs specs with a fresh app per test from prism.config.ts and reports failures', async () => {
-      const { code, stdout, stderr } = await runPrism(
-        register,
-        join(dir, 'project'),
-        ['test'],
-        true,
-      );
+      const { code, stdout, stderr } = await runPrism(register, join(dir, 'project'), ['test']);
       expect(stderr).toBe('');
       expect(stdout).toContain('✓ shop.test.ts › pays with the app fixture');
       expect(stdout).toContain(
