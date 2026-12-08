@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,7 +15,9 @@ import {
   linuxLiveGroupMembers,
   parsePsGroupMembers,
   posixGroupAlive,
+  posixGroupAliveAsync,
   psLiveGroupMembers,
+  psLiveGroupMembersAsync,
   waitUntilGone,
 } from './launcher.js';
 
@@ -319,17 +321,70 @@ describe('posixGroupAlive (injected signal and listing)', () => {
   });
 });
 
-describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
-  it('sees a live group, then not once it has been killed and reaped', async () => {
-    // A shell that leads its own group and starts a child in it. It says "ready" once its fork
-    // has returned, so the child is in the group: a SIGKILL sent while the shell is still
-    // forking can miss the child on macOS (see posixGroupAlive), and this test sends only one.
-    const leader = spawn('sh', ['-c', 'sleep 30 >/dev/null & echo ready; wait'], {
-      detached: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
+describe('async probes (injected signal and listing)', () => {
+  it('lists members from fake ps output without blocking', async () => {
+    const calls: (readonly string[])[] = [];
+    const members = await psLiveGroupMembersAsync(812, (args) => {
+      calls.push(args);
+      return Promise.resolve('  812   812 Ss\n  813   812 Z\n');
     });
-    const pgid = leader.pid ?? -1;
-    const exited = new Promise((resolve) => leader.once('exit', resolve));
+    expect(members).toEqual([812]);
+    expect(calls).toEqual([['-A', '-o', 'pid=', '-o', 'pgid=', '-o', 'stat=']]);
+    expect(await psLiveGroupMembersAsync(812, () => Promise.resolve(undefined))).toBeUndefined();
+  });
+
+  it('answers like posixGroupAlive', async () => {
+    const esrch = (): never => {
+      throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+    };
+    const exists = (): void => undefined;
+    expect(await posixGroupAliveAsync(812, { kill: esrch })).toBe(false);
+    expect(await posixGroupAliveAsync(812, { kill: exists, liveMembers: async () => [] })).toBe(
+      false,
+    );
+    expect(await posixGroupAliveAsync(812, { kill: exists, liveMembers: async () => [813] })).toBe(
+      true,
+    );
+    expect(
+      await posixGroupAliveAsync(812, { kill: exists, liveMembers: async () => undefined }),
+    ).toBe(true);
+  });
+
+  it('lets waitUntilGone await an async probe, and treats a rejection as alive', async () => {
+    let probes = 0;
+    expect(await waitUntilGone(async () => ++probes < 3, { timeoutMs: 1_000 })).toBe(true);
+    expect(probes).toBe(3);
+    expect(
+      await waitUntilGone(() => Promise.reject(new Error('ps failed')), { timeoutMs: 50 }),
+    ).toBe(false);
+  });
+});
+
+/** Kills a process group, ignoring ESRCH (already gone). */
+function killGroup(pgid: number): void {
+  try {
+    process.kill(-pgid, 'SIGKILL');
+  } catch {
+    // ESRCH: already gone.
+  }
+}
+
+/**
+ * Starts `sh` as the leader of its own group with a `sleep` child, and resolves once the
+ * shell's fork has returned (it prints "ready"), so the child is in the group. Rejects if the
+ * shell fails to start or exits first.
+ */
+async function startGroup(): Promise<{
+  leader: ChildProcess;
+  pgid: number;
+  exited: Promise<unknown>;
+}> {
+  const leader = spawn('sh', ['-c', 'sleep 30 >/dev/null & echo ready; wait'], {
+    detached: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const exited = new Promise((resolve) => leader.once('exit', resolve));
+  try {
     await new Promise<void>((resolve, reject) => {
       let out = '';
       leader.stdout?.on('data', (chunk: Buffer) => {
@@ -339,6 +394,20 @@ describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
       leader.once('error', reject);
       leader.once('exit', () => reject(new Error(`shell exited before it was ready: ${out}`)));
     });
+  } catch (err) {
+    leader.stdout?.destroy();
+    if (leader.pid !== undefined) killGroup(leader.pid);
+    throw err;
+  }
+  return { leader, pgid: leader.pid ?? -1, exited };
+}
+
+describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
+  it('sees a live group, then not once it has been killed and reaped', async () => {
+    // A shell that leads its own group and starts a child in it. It says "ready" once its fork
+    // has returned, so the child is in the group: a SIGKILL sent while the shell is still
+    // forking can miss the child on macOS (see posixGroupAlive), and this test sends only one.
+    const { leader, pgid, exited } = await startGroup();
     try {
       expect(posixGroupAlive(pgid)).toBe(true);
       process.kill(-pgid, 'SIGKILL');
@@ -349,11 +418,7 @@ describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
     } finally {
       leader.stdout?.destroy();
       // If an assertion failed before the kill, do not leave the group running.
-      try {
-        process.kill(-pgid, 'SIGKILL');
-      } catch {
-        // ESRCH: already gone.
-      }
+      killGroup(pgid);
     }
   });
 
@@ -408,40 +473,42 @@ describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
     // The kill lands while the shell starts its children, the window in which one SIGKILL to
     // the group can miss a child (macOS). kill() re-kills the group on every probe, so the
     // group must clear each time, with no warning.
+    // On Linux this cannot reproduce the race (the kernel makes an interrupted fork fail), so
+    // there it only shows the re-kill is safe. On macOS it is a regression guard; that it
+    // fails without the re-kill has not been demonstrated.
     const dir = await mkdtemp(join(tmpdir(), 'prism-forking-browser-'));
     const path = join(dir, 'browser.sh');
     await writeFile(path, '#!/bin/sh\nsleep 30 &\nsleep 30 &\nsleep 30 &\nwait\n', {
       mode: 0o755,
     });
+    const pgids: number[] = [];
     try {
       for (let i = 0; i < 20; i++) {
         const browser = await launchBrowserProcess({ executablePath: path, headless: true });
         const pgid = browser.pid ?? -1;
+        pgids.push(pgid);
         expect(await browser.kill(0)).toEqual({ cleared: true });
         expect(posixGroupAlive(pgid)).toBe(false);
       }
     } finally {
+      // A failed iteration must not leave `sleep 30` groups behind.
+      for (const pgid of pgids) killGroup(pgid);
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it('lists live members with ps on any POSIX system', async () => {
-    const leader = spawn('sh', ['-c', 'sleep 30 >/dev/null & echo ready; wait'], {
-      detached: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const pgid = leader.pid ?? -1;
+  it('lists live members with ps on any POSIX system, blocking and not', async () => {
+    const { leader, pgid } = await startGroup();
     try {
-      await new Promise<void>((resolve) => {
-        leader.stdout?.on('data', () => resolve());
-      });
-      const members = psLiveGroupMembers(pgid);
-      expect(members).toContain(pgid);
-      // The shell and its sleep.
-      expect(members).toHaveLength(2);
+      for (const members of [psLiveGroupMembers(pgid), await psLiveGroupMembersAsync(pgid)]) {
+        expect(members).toContain(pgid);
+        // The shell and its sleep.
+        expect(members).toHaveLength(2);
+      }
+      expect(await posixGroupAliveAsync(pgid)).toBe(true);
     } finally {
       leader.stdout?.destroy();
-      process.kill(-pgid, 'SIGKILL');
+      killGroup(pgid);
     }
   });
 
@@ -452,7 +519,7 @@ describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
     try {
       expect(linuxLiveGroupMembers(pgid)).toContain(pgid);
     } finally {
-      process.kill(-pgid, 'SIGKILL');
+      killGroup(pgid);
     }
   });
 });

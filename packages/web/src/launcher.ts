@@ -1,4 +1,4 @@
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import {
   accessSync,
   constants,
@@ -352,7 +352,8 @@ const realSleep = (ms: number): Promise<void> =>
  * Polls `isAlive` until it returns `false` or `timeoutMs` has passed. A probe that throws
  * counts as alive (the wait stays bounded either way). This is a bounded poll for processes
  * the OS is tearing down, not a fixed sleep: it returns as soon as the probe says they are
- * gone.
+ * gone. A probe may be async; it is awaited, and the bound is checked between probes, so one
+ * slow probe can overrun the bound by its own duration (`kill()`'s `ps` probe: at most 500 ms).
  *
  * @param isAlive - Whether anything is still alive.
  * @param options - Bound and pacing.
@@ -366,7 +367,7 @@ const realSleep = (ms: number): Promise<void> =>
  * ```
  */
 export async function waitUntilGone(
-  isAlive: () => boolean,
+  isAlive: () => boolean | Promise<boolean>,
   options: WaitUntilGoneOptions,
 ): Promise<boolean> {
   const now = options.now ?? monotonicNow;
@@ -374,14 +375,14 @@ export async function waitUntilGone(
   const maxIntervalMs = options.maxIntervalMs ?? 50;
   const deadline = now() + options.timeoutMs;
   let interval = options.intervalMs ?? 5;
-  const probe = (): boolean => {
+  const probe = async (): Promise<boolean> => {
     try {
-      return isAlive();
+      return await isAlive();
     } catch {
       return true;
     }
   };
-  while (probe()) {
+  while (await probe()) {
     const left = deadline - now();
     if (left <= 0) return false;
     await sleep(Math.min(interval, left));
@@ -514,13 +515,66 @@ const runPs: RunPs = (args) => {
  * ```
  */
 export function psLiveGroupMembers(pgid: number, run: RunPs = runPs): number[] | undefined {
-  const output = run(['-A', '-o', 'pid=', '-o', 'pgid=', '-o', 'stat=']);
+  const output = run(PS_ARGS);
+  return output === undefined ? undefined : parsePsGroupMembers(output, pgid);
+}
+
+const PS_ARGS: readonly string[] = ['-A', '-o', 'pid=', '-o', 'pgid=', '-o', 'stat='];
+
+/**
+ * Runs `ps` without blocking, for {@link psLiveGroupMembersAsync}.
+ *
+ * @example
+ * ```ts
+ * import type { RunPsAsync } from './launcher.js'; // internal module
+ *
+ * const fake: RunPsAsync = () => Promise.resolve('  812   812 Ss\n');
+ * ```
+ */
+export type RunPsAsync = (args: readonly string[]) => Promise<string | undefined>;
+
+const runPsAsync: RunPsAsync = (args) =>
+  new Promise((resolve) => {
+    execFile(
+      'ps',
+      [...args],
+      { encoding: 'utf8', timeout: PS_TIMEOUT_MS, windowsHide: true },
+      (err, stdout) => resolve(err === null ? stdout : undefined),
+    );
+  });
+
+/**
+ * {@link psLiveGroupMembers} without blocking the event loop: `kill()` polls with it, so a
+ * slow `ps` delays only the wait, never other work.
+ *
+ * @param pgid - Process group ID.
+ * @param run - Runs `ps` and resolves to its stdout, or `undefined` if it failed; tests pass fakes.
+ * @returns PIDs, or `undefined` when `ps` could not be run, failed or timed out.
+ *
+ * @example
+ * ```ts
+ * import { psLiveGroupMembersAsync } from './launcher.js'; // internal module
+ *
+ * await psLiveGroupMembersAsync(1234); // [1240, 1251]
+ * ```
+ */
+export async function psLiveGroupMembersAsync(
+  pgid: number,
+  run: RunPsAsync = runPsAsync,
+): Promise<number[] | undefined> {
+  const output = await run(PS_ARGS);
   return output === undefined ? undefined : parsePsGroupMembers(output, pgid);
 }
 
 /** Live members of a process group on this system: `/proc` on Linux, `ps` elsewhere. */
 const liveGroupMembers: LiveGroupMembers = (pgid) =>
   process.platform === 'linux' ? linuxLiveGroupMembers(pgid) : psLiveGroupMembers(pgid);
+
+/** {@link liveGroupMembers} without blocking: `/proc` reads are fast, `ps` runs async. */
+const liveGroupMembersAsync = (pgid: number): Promise<number[] | undefined> =>
+  process.platform === 'linux'
+    ? Promise.resolve(linuxLiveGroupMembers(pgid))
+    : psLiveGroupMembersAsync(pgid);
 
 /**
  * Options for {@link posixGroupAlive}.
@@ -570,14 +624,68 @@ export interface GroupProbeOptions {
  * ```
  */
 export function posixGroupAlive(pgid: number, options: GroupProbeOptions = {}): boolean {
+  const signalled = signalGroup(pgid, options);
+  if (signalled !== 'exists') return signalled === 'alive';
+  return anyLive((options.liveMembers ?? liveGroupMembers)(pgid));
+}
+
+/**
+ * Options for {@link posixGroupAliveAsync}: those of {@link posixGroupAlive}, with a member
+ * listing that may be asynchronous.
+ *
+ * @example
+ * ```ts
+ * import type { AsyncGroupProbeOptions } from './launcher.js'; // internal module
+ *
+ * const opts: AsyncGroupProbeOptions = { signal: 'SIGKILL', liveMembers: async () => [] };
+ * ```
+ */
+export interface AsyncGroupProbeOptions extends Omit<GroupProbeOptions, 'liveMembers'> {
+  /** Lists live members once the group is known to exist. Default: `/proc` on Linux, else `ps`. */
+  readonly liveMembers?: (pgid: number) => Promise<number[] | undefined>;
+}
+
+/**
+ * {@link posixGroupAlive} with a member listing that does not block the event loop (`ps` runs
+ * async off Linux). `kill()` polls with it.
+ *
+ * @param pgid - Process group ID.
+ * @param options - Probe signal and injectable member listing.
+ * @returns `false` once no live member is left.
+ *
+ * @example
+ * ```ts
+ * import { posixGroupAliveAsync } from './launcher.js'; // internal module
+ *
+ * if (await posixGroupAliveAsync(browser.pid)) console.log('still tearing down');
+ * ```
+ */
+export async function posixGroupAliveAsync(
+  pgid: number,
+  options: AsyncGroupProbeOptions = {},
+): Promise<boolean> {
+  const signalled = signalGroup(pgid, options);
+  if (signalled !== 'exists') return signalled === 'alive';
+  return anyLive(await (options.liveMembers ?? liveGroupMembersAsync)(pgid));
+}
+
+/** Sends the probe signal to `-pgid`: `gone` (ESRCH), `alive` (EPERM) or `exists`. */
+function signalGroup(
+  pgid: number,
+  options: Pick<GroupProbeOptions, 'signal' | 'kill'>,
+): 'gone' | 'alive' | 'exists' {
   const kill = options.kill ?? ((pid: number, signal: 0 | 'SIGKILL') => process.kill(pid, signal));
   try {
     kill(-pgid, options.signal ?? 0);
   } catch (err) {
     // EPERM: a member exists that we may not signal; it is alive.
-    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+    return (err as NodeJS.ErrnoException).code === 'ESRCH' ? 'gone' : 'alive';
   }
-  const live = (options.liveMembers ?? liveGroupMembers)(pgid);
+  return 'exists';
+}
+
+/** Whether a member listing of an existing group shows a live member. */
+function anyLive(live: number[] | undefined): boolean {
   // Members not listable (`/proc` hidden, `ps` missing, failing or too slow): we cannot tell
   // zombies from live members, so the group existing is the answer. If only zombies are left,
   // the wait runs to its bound and kill() reports a warning; it never hangs.
@@ -644,9 +752,9 @@ function killTree(child: ChildProcess): string | undefined {
 }
 
 /** PIDs still alive in the browser's group, for the warning (POSIX only; else empty). */
-function leftoverDescription(pid: number | undefined): string {
+async function leftoverDescription(pid: number | undefined): Promise<string> {
   if (pid === undefined || process.platform === 'win32') return '';
-  const live = liveGroupMembers(pid);
+  const live = await liveGroupMembersAsync(pid);
   return live === undefined || live.length === 0 ? '' : `PIDs ${live.join(', ')}`;
 }
 
@@ -744,13 +852,17 @@ export async function launchBrowserProcess(
   // group (it leads one, spawned detached); on Windows the browser process itself, since Node
   // cannot list the children that taskkill /T ended. On POSIX each probe sends the group a
   // fresh SIGKILL, which also kills a child forked while the first kill was being delivered
-  // (see posixGroupAlive).
-  const treeAlive = (): boolean =>
-    pid === undefined
-      ? false
-      : process.platform === 'win32'
-        ? !hasExited()
-        : posixGroupAlive(pid, { signal: 'SIGKILL' }) || !hasExited();
+  // (see posixGroupAlive). Members are listed only once Node has reaped the browser: until
+  // then the tree counts as alive anyway, so a listing (a `ps` run off Linux) would be wasted.
+  const treeAlive = async (): Promise<boolean> => {
+    if (pid === undefined) return false;
+    if (process.platform === 'win32') return !hasExited();
+    if (!hasExited()) {
+      signalGroup(pid, { signal: 'SIGKILL' });
+      return true;
+    }
+    return posixGroupAliveAsync(pid, { signal: 'SIGKILL' });
+  };
   let killing: Promise<KillOutcome> | undefined;
   return {
     pid: child.pid,
@@ -775,7 +887,7 @@ export async function launchBrowserProcess(
         // so `exited` has resolved by the time this returns.
         const started = monotonicNow();
         const cleared = await waitUntilGone(treeAlive, { timeoutMs: killWaitMs });
-        const leftover = cleared ? '' : leftoverDescription(pid);
+        const leftover = cleared ? '' : await leftoverDescription(pid);
         await removeProfile();
         if (cleared && partial === undefined) return { cleared: true };
         const reasons = [

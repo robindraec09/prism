@@ -57,7 +57,8 @@ to 50 ms) until no live member of the group is left. Each poll sends SIGKILL to 
 again: one group kill can miss a child that the browser is forking at that moment (macOS gives
 no guarantee against this), and the next poll kills it. The group is gone when the kill answers
 ESRCH, or when every member left is a zombie, read from `/proc` on Linux and from
-`ps -A -o pid= -o pgid= -o stat=` elsewhere (in a container whose PID 1 does not reap orphans,
+`ps -A -o pid= -o pgid= -o stat=` elsewhere, run without blocking and only once the browser
+process itself has exited (in a container whose PID 1 does not reap orphans,
 exited renderers stay zombies). If the members cannot be listed, the group existing counts as
 alive. On Windows there are no process groups:
 `taskkill /T /F` ends the tree, and `close()` waits for the browser process itself to exit,
