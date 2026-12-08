@@ -1,7 +1,11 @@
 import { fileURLToPath } from 'node:url';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
+import type { DriverLaunchOptions, DriverSession } from '../driver/driver.js';
+import { createApp, type App } from '../launch/app.js';
+import { setLaunchDefaults } from '../launch/options.js';
+import { registerDriver } from '../launch/registry.js';
 import { getAutoWaitDefaults } from '../wait/config.js';
 import { collectFile, test, type TestNode } from './collect.js';
 import { runFile } from './execute.js';
@@ -793,5 +797,106 @@ describe('fixtures', () => {
       timeoutMs: 5_000,
       workerIndex: 0,
     });
+  });
+});
+
+describe('built-in app fixture (launch.md §4)', () => {
+  let undo: (() => void) | undefined;
+  afterEach(() => {
+    undo?.();
+    undo = undefined;
+  });
+
+  /** Registers a fake `fake` driver and makes it the launch default, like `use: { platform: 'fake' }`. */
+  function fakePlatform() {
+    const launched: (AbortSignal | undefined)[] = [];
+    let closed = 0;
+    const session = {
+      info: { id: 'fake.sess-1', platform: 'web' },
+      capabilities: new Set<string>(),
+      close: async () => {
+        closed++;
+      },
+    } as unknown as DriverSession;
+    const restore = registerDriver('fake', {
+      name: '@acme/fake',
+      platforms: ['web'],
+      launch: async (options?: DriverLaunchOptions) => {
+        launched.push(options?.signal);
+        return session;
+      },
+    });
+    const previous = setLaunchDefaults({ platform: 'fake', headless: true });
+    undo = () => {
+      restore();
+      setLaunchDefaults(previous);
+    };
+    return { launched, closed: () => closed, session };
+  }
+
+  it('launches a fresh app for each test that names it, with the test signal, and closes it after', async () => {
+    const fake = fakePlatform();
+    const seen: { session: DriverSession; signal: AbortSignal }[] = [];
+    const { statuses } = await runInline(() => {
+      test('one', ({ app }, { signal }) => void seen.push({ session: app.session, signal }));
+      test('two', ({ app }, { signal }) => void seen.push({ session: app.session, signal }));
+      test('none', () => undefined);
+    });
+    expect([statuses('one'), statuses('two'), statuses('none')]).toEqual([
+      ['passed'],
+      ['passed'],
+      ['passed'],
+    ]);
+    expect(fake.launched).toHaveLength(2);
+    expect(fake.launched).toEqual(seen.map((s) => s.signal));
+    expect(seen[0]?.session).toBe(fake.session);
+    expect(fake.closed()).toBe(2);
+  });
+
+  it('closes the app when the test fails', async () => {
+    const fake = fakePlatform();
+    const { statuses } = await runInline(() => {
+      test('fails', ({ app }) => {
+        void app;
+        throw new Error('boom');
+      });
+    });
+    expect(statuses('fails')).toEqual(['failed']);
+    expect(fake.closed()).toBe(1);
+  });
+
+  it('is never set up through a rest element', async () => {
+    const fake = fakePlatform();
+    let keys: string[] = [];
+    await runInline(() => {
+      test('rest', ({ ...all }) => {
+        keys = Object.keys(all);
+      });
+    });
+    expect(keys).toEqual([]);
+    expect(fake.launched).toHaveLength(0);
+  });
+
+  it('fails the test with the launch error when no platform is configured', async () => {
+    const { statuses, attempts } = await runInline(() => {
+      test('needs app', ({ app }) => void app);
+    });
+    expect(statuses('needs app')).toEqual(['failed']);
+    expect(attempts('needs app')[0]?.errors[0]?.message).toContain(
+      'launch() needs a platform, and none is set.',
+    );
+  });
+
+  it('can be replaced with test.extend', async () => {
+    const it2 = test.extend<{ app: App }>({
+      app: async (_, use) => use(createApp({ info: { platform: 'ios' } } as DriverSession)),
+    });
+    let platform = '';
+    await runInline(() => {
+      it2('custom', ({ app }) => {
+        platform = app.platform;
+      });
+    });
+    expect(platform).toBe('ios');
   });
 });

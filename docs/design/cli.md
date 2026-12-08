@@ -13,11 +13,11 @@
 
 | Export | From |
 | --- | --- |
-| `test`, `expect`, `by`, `runTests`, `registerSecret`, `PrismError`, `PrismAssertionError`, `isPrismError`, `formatTestError` | `@prismtest/core` |
-| types `Reporter`, `RunConfig`, `RunResult`, `TestCaseResult`, `TestAttemptResult`, `TestInfo`, `WorkerInfo`, `TestDetails`, `TestType`, `Locator` | `@prismtest/core` |
+| `test` (with the built-in `app` fixture), `expect`, `by`, `launch`, `runTests`, `registerSecret`, `PrismError`, `PrismAssertionError`, `isPrismError`, `formatTestError` | `@prismtest/core` |
+| types `App`, `LaunchOptions`, `LaunchConfig`, `Reporter`, `RunConfig`, `RunResult`, `TestCaseResult`, `TestAttemptResult`, `TestInfo`, `WorkerInfo`, `TestDetails`, `TestType`, `Locator` | `@prismtest/core` |
 | `defineConfig`, `PrismConfig`, `ReporterSpec`, `listReporter`, `ListReporterOptions` | `prismtest` itself |
 
-The rest of core (driver interface, protocol types, `act`, locator internals) stays in `@prismtest/core` for driver and plugin authors. `launch()` joins the list with P0-18.
+The rest of core (driver interface, protocol types, `act`, locator internals, the driver registry) stays in `@prismtest/core` for driver and plugin authors. Importing `prismtest` registers its bundled drivers (`web`, `chromium`, `android`) for `launch()` (launch.md §3).
 
 Dependencies: `@prismtest/core`, `@prismtest/reporter-junit` (so `--reporter junit` works out of the box), `@prismtest/web` (`findChromium`) and `@prismtest/android` (`resolveAdbPath`, `parseDevices`) for `doctor`. The driver packages are imported lazily, only by `doctor`, so `prism test` does not load them. No external dependencies: arguments are parsed with `node:util` `parseArgs`.
 
@@ -67,7 +67,7 @@ export default defineConfig({
 });
 ```
 
-`PrismConfig` holds the serialisable part of `RunConfig`: `testDir`, `testMatch`, `testIgnore`, `workers`, `retries`, `timeoutMs`, `actionTimeoutMs`, `expectTimeoutMs`, `forbidOnly`, `grep`, `shard`, `reporters`, `secrets` (undefined and empty entries are dropped, so unset environment variables are harmless), `execArgv` and `workerWatchdogMs`. `testDir` is resolved from the config file's directory, so `prism test` behaves the same from any working directory when `--config` is given.
+`PrismConfig` holds the serialisable part of `RunConfig`: `testDir`, `testMatch`, `testIgnore`, `workers`, `retries`, `timeoutMs`, `actionTimeoutMs`, `expectTimeoutMs`, `forbidOnly`, `grep`, `shard`, `reporters`, `secrets` (undefined and empty entries are dropped, so unset environment variables are harmless), `execArgv`, `workerWatchdogMs` and `use` (launch defaults for the `app` fixture and `launch()`; plain data only, checked as in launch.md §5). `testDir` is resolved from the config file's directory, so `prism test` behaves the same from any working directory when `--config` is given.
 
 - `defineConfig(config)` returns its argument unchanged; it exists for types and editor completion.
 - The file's default export must be the config object. Unknown keys are an error that lists the known ones and suggests the closest (`Unknown option "retry" in prism.config.ts. Did you mean "retries"?`). Values are type-checked with the same kind of message.
@@ -136,4 +136,4 @@ Each line shows the status, the check, what was found and, unless ok, a `fix:` h
 
 ## 8. Out of scope
 
-`prism load`, `devices`, `inspect`, `import`, `report`, `trace`, `snapshots`, `heal`; `launch()` and its config (P0-18); watch mode; listing tests (`--list`); percentage worker counts; publishing.
+`prism load`, `devices`, `inspect`, `import`, `report`, `trace`, `snapshots`, `heal`; watch mode; listing tests (`--list`); percentage worker counts; publishing.

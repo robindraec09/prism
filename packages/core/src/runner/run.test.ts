@@ -7,7 +7,7 @@ import { basename, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { runTests, workerExecArgv } from './run.js';
-import type { Reporter, RunResult, TestCaseResult } from './types.js';
+import type { Reporter, RunConfig, RunResult, TestCaseResult } from './types.js';
 
 /** Test files import core from its sources, as a user's files import `prismtest`. */
 const CORE = new URL('../index.ts', import.meta.url).href;
@@ -771,8 +771,11 @@ test('kept @smoke', () => {});
       { fileFilters: [''] },
       'runTests() option "fileFilters" must be an array of non-empty strings',
     ],
+    [{ use: { headless: 'yes' } }, 'use.headless must be true or false, but got "yes".'],
+    [{ use: { hook: () => 1 } }, 'use.hook must be plain data'],
   ] as const)('rejects invalid options %o', async (options, message) => {
-    await expect(runTests({ testDir: dir, ...options })).rejects.toThrow(message);
+    // Cast: some cases are invalid on purpose, as from a JavaScript config.
+    await expect(runTests({ testDir: dir, ...(options as RunConfig) })).rejects.toThrow(message);
   });
 });
 

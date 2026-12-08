@@ -2,7 +2,14 @@ import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import type { Reporter, RunConfig, Shard } from '@prismtest/core';
+import {
+  checkLaunchOptions,
+  isPrismError,
+  type LaunchConfig,
+  type Reporter,
+  type RunConfig,
+  type Shard,
+} from '@prismtest/core';
 
 import { UsageError, didYouMean } from './errors.js';
 
@@ -72,6 +79,21 @@ export interface PrismConfig {
   readonly execArgv?: readonly string[];
   /** How long a worker may block its event loop before it is killed, in ms. */
   readonly workerWatchdogMs?: number;
+  /**
+   * What the `app` fixture launches, and the defaults of every `launch()`
+   * call: `platform` (`web`, `chromium`, `android`), `headless`, `baseUrl`,
+   * `device`, `app`, `timeoutMs`, plus driver options such as
+   * `executablePath` or `viewport`. Plain data only. Options passed to
+   * `launch()` win.
+   *
+   * @example
+   * ```ts
+   * export default defineConfig({
+   *   use: { platform: 'web', headless: !process.env.HEADED, baseUrl: 'http://localhost:3000' },
+   * });
+   * ```
+   */
+  readonly use?: LaunchConfig;
 }
 
 /**
@@ -223,6 +245,14 @@ const CHECKS: Readonly<Record<keyof PrismConfig, Check>> = {
     }
   },
   execArgv: strings,
+  use: (v, name, where) => {
+    try {
+      checkLaunchOptions(v, name, true);
+    } catch (error) {
+      if (!isPrismError(error)) throw error;
+      throw new UsageError(`Invalid ${where}: ${error.message}`);
+    }
+  },
 };
 
 function checkReporterSpec(spec: unknown, name: string, where: string): void {

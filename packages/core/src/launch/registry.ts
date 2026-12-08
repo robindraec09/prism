@@ -1,0 +1,254 @@
+/**
+ * The driver registry (CORE-1, RUN-6): which {@link Driver} `launch()` uses
+ * for a platform name such as `web` or `android`. Drivers live in their own
+ * packages and are imported lazily, so core never imports a driver package
+ * statically (launch.md §3).
+ */
+import type { Driver } from '../driver/driver.js';
+import { PrismError } from '../driver/errors.js';
+import { levenshtein } from '../wait/nearest.js';
+
+/**
+ * A driver that lives in a package and is imported on first use.
+ *
+ * `importModule` imports the package. It defaults to `import(packageName)`
+ * from `@prismtest/core`'s own location, which finds the package only where
+ * the package manager hoists it next to core (npm, Yarn classic). Packages
+ * that depend on the driver package (such as `prismtest`) pass their own
+ * `() => import('…')` so it resolves from their dependencies.
+ *
+ * @example
+ * ```ts
+ * import { registerDriver, type DriverPackage } from '@prismtest/core';
+ *
+ * const firefox: DriverPackage = {
+ *   packageName: '@acme/prism-firefox',
+ *   exportName: 'firefox',
+ *   importModule: () => import('@acme/prism-firefox'),
+ * };
+ * registerDriver('firefox', firefox);
+ * ```
+ */
+export interface DriverPackage {
+  /** npm package name, for example `@prismtest/web`. Shown in errors with how to install it. */
+  readonly packageName: string;
+  /** Named export holding the `Driver`, for example `chromium`. */
+  readonly exportName: string;
+  /** Imports the package. Default: `import(packageName)` from `@prismtest/core`. */
+  readonly importModule?: () => Promise<unknown>;
+}
+
+/**
+ * What {@link registerDriver} accepts: a driver object, or a package to import
+ * it from on first use.
+ *
+ * @example
+ * ```ts
+ * import type { DriverSource } from '@prismtest/core';
+ *
+ * const lazy: DriverSource = { packageName: '@prismtest/web', exportName: 'chromium' };
+ * ```
+ */
+export type DriverSource = Driver<never> | DriverPackage;
+
+interface Entry {
+  readonly source: DriverSource;
+  /** The loaded driver, or the load in progress. Cleared when loading fails. */
+  loaded?: Promise<Driver<never>>;
+}
+
+const NAME = /^[a-z][a-z0-9-]*$/;
+
+/** Built-in names. `web` is Chromium until Firefox (WEB-2) adds a choice of browser. */
+function builtins(): Map<string, Entry> {
+  const web: DriverPackage = { packageName: '@prismtest/web', exportName: 'chromium' };
+  const android: DriverPackage = { packageName: '@prismtest/android', exportName: 'android' };
+  return new Map([
+    ['web', { source: web }],
+    ['chromium', { source: web }],
+    ['android', { source: android }],
+  ]);
+}
+
+let registry = builtins();
+
+function isDriver(value: unknown): value is Driver<never> {
+  const d = value as Partial<Driver<never>> | null;
+  return (
+    typeof d === 'object' &&
+    d !== null &&
+    typeof d.launch === 'function' &&
+    typeof d.name === 'string' &&
+    Array.isArray(d.platforms)
+  );
+}
+
+function isDriverPackage(value: unknown): value is DriverPackage {
+  const p = value as Partial<DriverPackage> | null;
+  return (
+    typeof p === 'object' &&
+    p !== null &&
+    typeof p.packageName === 'string' &&
+    p.packageName !== '' &&
+    typeof p.exportName === 'string' &&
+    p.exportName !== '' &&
+    (p.importModule === undefined || typeof p.importModule === 'function')
+  );
+}
+
+/**
+ * Registers a driver under a platform name, replacing any earlier one with
+ * that name (the built-in `web`, `chromium` and `android` included). Names are
+ * lower case: letters, digits and `-`. This is the driver part of the plugin
+ * API (RUN-6).
+ *
+ * @param name - What `launch({ platform })` and `use.platform` in
+ *   `prism.config.ts` call it, for example `web`.
+ * @param source - The driver, or a {@link DriverPackage} to import it from on
+ *   first use.
+ * @returns A function that restores the previous registration (or removes
+ *   the name if there was none).
+ * @throws PrismError `invalid-request` for a bad name or source.
+ *
+ * @example
+ * ```ts
+ * import { launch, registerDriver } from '@prismtest/core';
+ * import { chromium } from '@prismtest/web';
+ *
+ * const restore = registerDriver('web', chromium); // use this exact copy of the driver
+ * const app = await launch({ platform: 'web' });
+ * await app.close();
+ * restore();
+ * ```
+ */
+export function registerDriver(name: string, source: DriverSource): () => void {
+  if (typeof name !== 'string' || !NAME.test(name)) {
+    throw new PrismError({
+      code: 'invalid-request',
+      message: `registerDriver() needs a lower-case name of letters, digits and "-", for example "web" or "my-farm", but got ${JSON.stringify(name)}.`,
+      details: { param: 'name' },
+    });
+  }
+  if (!isDriver(source) && !isDriverPackage(source)) {
+    throw new PrismError({
+      code: 'invalid-request',
+      message: `registerDriver("${name}") needs a Driver ({ name, platforms, launch }) or a package ({ packageName, exportName, importModule? }).`,
+      details: { param: 'source' },
+    });
+  }
+  const previous = registry.get(name);
+  const entry: Entry = { source };
+  registry.set(name, entry);
+  return () => {
+    // Only undo this registration: a later one stays.
+    if (registry.get(name) !== entry) return;
+    if (previous === undefined) registry.delete(name);
+    else registry.set(name, previous);
+  };
+}
+
+/**
+ * The registered platform names, sorted.
+ *
+ * @example
+ * ```ts
+ * import { registeredDrivers } from '@prismtest/core';
+ *
+ * registeredDrivers(); // ['android', 'chromium', 'web']
+ * ```
+ */
+export function registeredDrivers(): string[] {
+  return [...registry.keys()].sort();
+}
+
+/**
+ * Returns the driver registered under `name`, importing its package on first
+ * use. Plugin authors use it to wrap a driver; tests use `launch()`.
+ *
+ * @throws PrismError `invalid-request` for an unknown name (listing the known
+ *   ones); `unsupported` when the driver's package is not installed or does not
+ *   export a driver.
+ *
+ * @example
+ * ```ts
+ * import { resolveDriver } from '@prismtest/core';
+ *
+ * const driver = await resolveDriver('web');
+ * driver.name; // '@prismtest/web'
+ * ```
+ */
+export async function resolveDriver(name: string): Promise<Driver<never>> {
+  const entry = registry.get(name);
+  if (entry === undefined) {
+    throw new PrismError({
+      code: 'invalid-request',
+      message: `No driver is registered for platform "${name}".${suggest(name)} Known platforms: ${registeredDrivers().join(', ')}. A plugin adds one with registerDriver("${name}", driver).`,
+      details: { param: 'platform', platform: name },
+    });
+  }
+  if (isDriver(entry.source)) return entry.source;
+  const source = entry.source;
+  entry.loaded ??= load(name, source);
+  try {
+    return await entry.loaded;
+  } catch (error) {
+    // Not cached: installing the package, or registering a driver, fixes it without a restart.
+    entry.loaded = undefined;
+    throw error;
+  }
+}
+
+async function load(name: string, source: DriverPackage): Promise<Driver<never>> {
+  const install = `npm install --save-dev ${source.packageName} (or pnpm add -D, yarn add -D)`;
+  let module: unknown;
+  try {
+    module = await (source.importModule ?? (() => import(/* @vite-ignore */ source.packageName)))();
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    const message = error instanceof Error ? error.message : String(error);
+    const missing =
+      (code === 'ERR_MODULE_NOT_FOUND' || code === 'MODULE_NOT_FOUND') &&
+      message.includes(source.packageName);
+    throw new PrismError({
+      code: 'unsupported',
+      message: missing
+        ? `Platform "${name}" needs the package ${source.packageName}, which is not installed (or not resolvable from @prismtest/core). Install it with: ${install}. If it is installed, import "prismtest" in your tests, which registers its bundled drivers, or call registerDriver("${name}", driver) with the driver object.`
+        : `Could not load ${source.packageName} for platform "${name}": ${message}`,
+      details: { feature: 'driver', platform: name, package: source.packageName },
+      cause: error,
+    });
+  }
+  const driver = (module as Record<string, unknown> | null)?.[source.exportName];
+  if (!isDriver(driver)) {
+    throw new PrismError({
+      code: 'unsupported',
+      message: `${source.packageName} does not export a driver named "${source.exportName}", so platform "${name}" cannot be launched yet. Update ${source.packageName}, or register a driver with registerDriver("${name}", driver).`,
+      details: { feature: 'driver', platform: name, package: source.packageName },
+    });
+  }
+  return driver;
+}
+
+/** Whether two names are registered with the same driver (`web` and `chromium` are). */
+export function sameDriver(a: string, b: string): boolean {
+  if (a === b) return true;
+  const x = registry.get(a)?.source;
+  return x !== undefined && x === registry.get(b)?.source;
+}
+
+/** The closest registered name: a typo (edit distance <= 2) or the same first four letters. */
+function suggest(name: string): string {
+  const lower = name.toLowerCase();
+  let best: { name: string; distance: number } | undefined;
+  for (const known of registeredDrivers()) {
+    const distance = levenshtein(lower, known);
+    const close = distance <= 2 || (lower.length >= 4 && known.startsWith(lower.slice(0, 4)));
+    if (close && (best === undefined || distance < best.distance)) best = { name: known, distance };
+  }
+  return best === undefined || best.name === name ? '' : ` Did you mean "${best.name}"?`;
+}
+
+/** Test helper: back to the built-in registrations. */
+export function resetDriverRegistry(): void {
+  registry = builtins();
+}

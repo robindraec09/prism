@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import { PrismError } from '../driver/errors.js';
 import { formatDuration } from '../format-duration.js';
+import { checkLaunchOptions } from '../launch/options.js';
 import { SecretRegistry } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
 import {
@@ -337,6 +338,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   const retries = checkWhole(config.retries ?? 0, 'retries', 0, 'Use retries: 0 for no retries.');
   if (config.actionTimeoutMs !== undefined) checkTimeout(config.actionTimeoutMs, 'actionTimeoutMs');
   if (config.expectTimeoutMs !== undefined) checkTimeout(config.expectTimeoutMs, 'expectTimeoutMs');
+  if (config.use !== undefined) checkLaunchOptions(config.use, 'use', true);
   const watchdogMs = checkTimeout(
     config.workerWatchdogMs ?? (timeoutMs === 0 ? 0 : 2 * timeoutMs + WATCHDOG_GRACE_MS),
     'workerWatchdogMs',
@@ -737,6 +739,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         ...(config.expectTimeoutMs === undefined
           ? {}
           : { expectTimeoutMs: config.expectTimeoutMs }),
+        ...(config.use === undefined ? {} : { use: config.use }),
       };
       sendTo(w, { type: 'init', config: workerConfig });
     };

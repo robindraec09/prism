@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { PrismError } from '../driver/errors.js';
+import { appFixture, type BuiltinFixtures } from '../launch/fixture.js';
 import {
   defineFixtures,
   requestedFixtures,
@@ -490,15 +491,21 @@ function makeTest<T extends object, W extends object>(registry: FixtureRegistry)
  * friends for hooks, `test.only`/`test.skip` to focus or skip, and
  * `test.extend` to add fixtures. Run test files with {@link runTests}.
  *
+ * Built-in fixture: `app`, a fresh browser page or app for each test that
+ * destructures it, launched from the config's `use` section and closed
+ * after the test (launch.md §4). Tests that do not ask for it start nothing.
+ *
  * @example
  * ```ts
- * import { test } from '@prismtest/core';
+ * import { by, expect, test } from '@prismtest/core';
  *
  * test.describe('cart', () => {
  *   test.beforeEach(async (_, testInfo) => console.log(`starting ${testInfo.title}`));
  *
- *   test('adds an item', async () => {
- *     // …
+ *   test('adds an item', async ({ app }) => {
+ *     await app.navigate('https://shop.example.com');
+ *     await app.tap(by.role('button', { name: 'Add to cart' }));
+ *     await expect(app.find(by.text('1 item'))).toBeVisible();
  *   });
  *
  *   test('survives a slow backend', { timeoutMs: 60_000, retries: 2 }, async (_, { signal }) => {
@@ -507,4 +514,10 @@ function makeTest<T extends object, W extends object>(registry: FixtureRegistry)
  * });
  * ```
  */
-export const test: TestType<object, object> = makeTest(new Map());
+export const test: TestType<BuiltinFixtures, object> = makeTest(builtinFixtures());
+
+/** The built-in fixtures, set up only when a test names them (never through `...rest`). */
+function builtinFixtures(): FixtureRegistry {
+  const defs = defineFixtures(new Map(), { app: appFixture });
+  return new Map([...defs].map(([name, def]) => [name, { ...def, byNameOnly: true }]));
+}

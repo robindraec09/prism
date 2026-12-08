@@ -56,6 +56,14 @@ describe('validateConfig', () => {
       secrets: ['tok3n', undefined],
       execArgv: ['--max-old-space-size=4096'],
       workerWatchdogMs: 10_000,
+      use: {
+        platform: 'web',
+        headless: true,
+        baseUrl: 'http://localhost:3000',
+        timeoutMs: 20_000,
+        viewport: { width: 390, height: 844 },
+        executablePath: undefined,
+      },
       // A value left undefined (for example from an unset environment variable) is ignored.
       retries: undefined,
     };
@@ -106,6 +114,15 @@ describe('validateConfig', () => {
     ],
     [{ secrets: [1] }, '"secrets" must be an array of strings, but got an array.'],
     [{ execArgv: '--inspect' }, '"execArgv" must be an array of strings, but got "--inspect".'],
+    [
+      { use: { headless: 'yes' } },
+      'Invalid prism.config.ts: use.headless must be true or false, but got "yes". For example: headless: true.',
+    ],
+    [{ use: 'web' }, `Invalid prism.config.ts: use must be an object, but got "web".`],
+    [{ use: { platform: 1 } }, 'use.platform must be a non-empty string, but got 1.'],
+    [{ use: { baseUrl: '/app' } }, 'use.baseUrl must be an absolute URL, but got "/app".'],
+    [{ use: { signal: 1 } }, 'use.signal cannot be set in the config.'],
+    [{ use: { launchHook: () => 1 } }, 'use.launchHook must be plain data'],
   ] as const)('rejects %j', (config, message) => {
     expect(usageMessage(() => validateConfig(config, 'prism.config.ts'))).toContain(message);
   });
@@ -121,10 +138,21 @@ describe('toRunConfig', () => {
   it('resolves testDir from the config directory, drops empty secrets and leaves reporters out', () => {
     expect(
       toRunConfig(
-        { testDir: 'tests', secrets: [undefined, '', 'tok3n'], reporters: ['list'], retries: 1 },
+        {
+          testDir: 'tests',
+          secrets: [undefined, '', 'tok3n'],
+          reporters: ['list'],
+          retries: 1,
+          use: { platform: 'web' },
+        },
         resolve('/repo', 'app'),
       ),
-    ).toEqual({ testDir: resolve('/repo', 'app', 'tests'), secrets: ['tok3n'], retries: 1 });
+    ).toEqual({
+      testDir: resolve('/repo', 'app', 'tests'),
+      secrets: ['tok3n'],
+      retries: 1,
+      use: { platform: 'web' },
+    });
     // resolve(), as the code uses: on Windows '/repo' becomes 'C:\repo'.
     expect(toRunConfig({}, '/repo')).toEqual({ testDir: resolve('/repo') });
   });

@@ -1,11 +1,14 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { RunConfig, RunResult } from '@prismtest/core';
+import { findChromium } from '@prismtest/web';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { EXIT_USAGE, main, toFileFilters, type CliIO } from './cli.js';
@@ -245,6 +248,9 @@ const SOURCES: Record<string, string> = {
   prismtest: new URL('./index.ts', import.meta.url).href,
   '@prismtest/core': new URL('../../core/src/index.ts', import.meta.url).href,
   '@prismtest/reporter-junit': new URL('../../reporter-junit/src/index.ts', import.meta.url).href,
+  // Imported lazily by `prismtest` when a test launches the `web` or `android` platform.
+  '@prismtest/web': new URL('../../web/src/index.ts', import.meta.url).href,
+  '@prismtest/android': new URL('../../android/src/index.ts', import.meta.url).href,
 };
 const RETRY_AS_TS = `(error, specifier, parent) =>
   error?.code === 'ERR_MODULE_NOT_FOUND' && /^\\.{1,2}\\//.test(specifier) &&
@@ -299,6 +305,53 @@ function withoutNodeWarnings(stderr: string): string {
     .join('');
 }
 
+/**
+ * Runs the `prism` binary from its source in `cwd`, with the resolve hook in `register`.
+ * `transformTypes` runs Node with --experimental-transform-types (inherited by the workers), for
+ * sources that use TypeScript syntax type stripping cannot remove, such as @prismtest/web's
+ * parameter properties.
+ */
+function runPrism(
+  register: string,
+  cwd: string,
+  args: string[],
+  transformTypes = false,
+): Promise<{ code: number | null; stdout: string; stderr: string; rawStderr: string }> {
+  // Node 22.12 to 22.17 need the flag for the .ts binary and config; later versions strip by default.
+  const strip = transformTypes
+    ? ['--experimental-transform-types']
+    : (process.features as { typescript?: unknown }).typescript
+      ? []
+      : ['--experimental-strip-types'];
+  // --import takes a URL: a bare Windows path (C:\…) would read as a URL scheme.
+  const hooks = pathToFileURL(register).href;
+  const quiet =
+    process.env['PRISM_E2E_NODE_WARNINGS'] === '1'
+      ? []
+      : ['--disable-warning=ExperimentalWarning', '--disable-warning=DEP0205'];
+  const child = spawn(process.execPath, [...strip, ...quiet, '--import', hooks, BIN, ...args], {
+    cwd,
+    env: {
+      ...process.env,
+      NO_COLOR: '1',
+      FORCE_COLOR: undefined,
+      CI: undefined,
+      PRISM_DEBUG: undefined,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (t: string) => (stdout += t));
+  child.stderr.setEncoding('utf8').on('data', (t: string) => (stderr += t));
+  return new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) =>
+      resolve({ code, stdout, stderr: withoutNodeWarnings(stderr), rawStderr: stderr }),
+    );
+  });
+}
+
 describe('prism binary end to end', () => {
   let dir = '';
   let register = '';
@@ -340,41 +393,7 @@ test('other passes', () => {});
     await rm(dir, { recursive: true, force: true });
   });
 
-  function prism(
-    args: string[],
-  ): Promise<{ code: number | null; stdout: string; stderr: string; rawStderr: string }> {
-    // Node 22.12 to 22.17 need the flag for the .ts binary and config; later versions strip by default.
-    const strip = (process.features as { typescript?: unknown }).typescript
-      ? []
-      : ['--experimental-strip-types'];
-    // --import takes a URL: a bare Windows path (C:\…) would read as a URL scheme.
-    const hooks = pathToFileURL(register).href;
-    const quiet =
-      process.env['PRISM_E2E_NODE_WARNINGS'] === '1'
-        ? []
-        : ['--disable-warning=ExperimentalWarning', '--disable-warning=DEP0205'];
-    const child = spawn(process.execPath, [...strip, ...quiet, '--import', hooks, BIN, ...args], {
-      cwd: join(dir, 'project'),
-      env: {
-        ...process.env,
-        NO_COLOR: '1',
-        FORCE_COLOR: undefined,
-        CI: undefined,
-        PRISM_DEBUG: undefined,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8').on('data', (t: string) => (stdout += t));
-    child.stderr.setEncoding('utf8').on('data', (t: string) => (stderr += t));
-    return new Promise((resolve, reject) => {
-      child.on('error', reject);
-      child.on('close', (code) =>
-        resolve({ code, stdout, stderr: withoutNodeWarnings(stderr), rawStderr: stderr }),
-      );
-    });
-  }
+  const prism = (args: string[]) => runPrism(register, join(dir, 'project'), args);
 
   it('runs the project with its prism.config.ts, prints the list report, writes JUnit and exits 1 on a failure', async () => {
     const { code, stdout } = await prism(['test']);
@@ -443,3 +462,113 @@ test('other passes', () => {});
     expect(stdout).toBe(`${packageInfo().version}\n`);
   }, 30_000);
 });
+
+// End to end against a real browser (CORE-1): `prism test` runs specs that use the `app` fixture,
+// configured by `use` in prism.config.ts. Skipped without a browser, except in CI or with
+// PRISM_REQUIRE_BROWSER=1, like the @prismtest/web integration tests.
+const browserPath = findChromium().path;
+const browserRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_BROWSER'] === '1';
+if (browserPath === undefined && !browserRequired) {
+  console.warn(
+    '[prismtest] Skipping the app fixture end-to-end test: no Chrome, Chromium or Edge found. ' +
+      'Install one or set PRISM_CHROMIUM_PATH.',
+  );
+}
+
+const SHOP_PAGE = `<!doctype html>
+<html><head><title>Shop</title></head>
+<body>
+  <label for="name">Name</label>
+  <input id="name" data-testid="name">
+  <button onclick="setTimeout(() => { document.getElementById('out').textContent = 'Paid by ' + document.getElementById('name').value }, 150)">Pay</button>
+  <p id="out" data-testid="out">Not paid</p>
+</body></html>`;
+
+describe.skipIf(browserPath === undefined && !browserRequired)(
+  'app fixture end to end (real Chromium)',
+  () => {
+    let dir = '';
+    let register = '';
+    let server: Server | undefined;
+
+    beforeAll(async () => {
+      if (browserPath === undefined) {
+        throw new Error(
+          `No Chrome, Chromium or Edge found, and CI or PRISM_REQUIRE_BROWSER=1 requires one. Looked in: ${findChromium().searched.join(', ')}. Set PRISM_CHROMIUM_PATH.`,
+        );
+      }
+      server = createServer((_, res) => {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(SHOP_PAGE);
+      });
+      await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as AddressInfo;
+      dir = await mkdtemp(join(tmpdir(), 'prism-app-'));
+      register = join(dir, 'hooks', 'register.mjs');
+      await writeFiles(dir, {
+        'hooks/register.mjs': REGISTER,
+        'project/prism.config.ts': `import { defineConfig } from 'prismtest';
+
+export default defineConfig({
+  testDir: 'tests',
+  workers: 2,
+  retries: 0,
+  use: { platform: 'web', headless: true, baseUrl: 'http://127.0.0.1:${port}/' },
+});
+`,
+        'project/tests/shop.test.ts': `import { by, expect, launch, test } from 'prismtest';
+
+test('pays with the app fixture', async ({ app }) => {
+  if (app.platform !== 'web') throw new Error('expected a web app, got ' + app.platform);
+  await app.navigate('/shop');
+  await app.fill(by.testId('name'), 'Ada');
+  await app.tap(by.role('button', { name: 'Pay' }));
+  await expect(app.find(by.testId('out'))).toHaveText('Paid by Ada');
+  const shot = await app.screenshot();
+  if (shot.format !== 'png' || shot.data.length === 0) throw new Error('no screenshot');
+});
+
+test('launch() takes the config defaults, and call options win', async () => {
+  const second = await launch({ viewport: { width: 400, height: 300 } });
+  try {
+    await second.navigate('/');
+    await expect(second.find(by.role('button', { name: 'Pay' }))).toBeVisible();
+    if (second.info.device.screen.width !== 400) throw new Error('viewport not applied');
+  } finally {
+    await second.close();
+  }
+});
+`,
+        'project/tests/fail.test.ts': `import { by, expect, test } from 'prismtest';
+
+test('reports a missing element', async ({ app }) => {
+  await app.navigate('/');
+  await expect(app.find(by.text('Refund'))).toBeVisible({ timeoutMs: 300 });
+});
+`,
+      });
+    });
+    afterAll(async () => {
+      await new Promise((resolve) => server?.close(resolve));
+      if (dir !== '') await rm(dir, { recursive: true, force: true });
+    });
+
+    it('runs specs with a fresh app per test from prism.config.ts and reports failures', async () => {
+      const { code, stdout, stderr } = await runPrism(
+        register,
+        join(dir, 'project'),
+        ['test'],
+        true,
+      );
+      expect(stderr).toBe('');
+      expect(stdout).toContain('✓ shop.test.ts › pays with the app fixture');
+      expect(stdout).toContain(
+        '✓ shop.test.ts › launch() takes the config defaults, and call options win',
+      );
+      expect(stdout).toContain('✘ fail.test.ts › reports a missing element');
+      expect(stdout).toContain('toBeVisible');
+      expect(stdout).toMatch(/ {2}1 failed, 2 passed \(/);
+      expect(code).toBe(1);
+    }, 120_000);
+  },
+);
