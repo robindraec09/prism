@@ -142,9 +142,12 @@ describe('bodies', () => {
     expect(echo.headers['content-type']).toBe('application/octet-stream');
   });
 
-  it('refuses json and body together', async () => {
+  it('refuses more than one body option', async () => {
     await expect(api.post('/echo', { json: {}, body: 'x' })).rejects.toThrow(
-      /cannot have both `json` and `body`/,
+      /only one body, but it has `json` and `body`/,
+    );
+    await expect(api.post('/echo', { form: { a: 1 }, multipart: { b: 2 } })).rejects.toThrow(
+      /only one body, but it has `form` and `multipart`/,
     );
   });
 });

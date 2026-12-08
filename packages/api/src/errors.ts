@@ -9,6 +9,12 @@ import type { SerializedRequest } from './types.js';
  * - `TOO_MANY_REDIRECTS`: more than `maxRedirects` redirects.
  * - `REDIRECT_BLOCKED`: a redirect arrived with `redirect: 'error'`, or pointed to a non-HTTP URL.
  * - `INVALID_REQUEST`: Node refused to send the request (bad header value, bad method).
+ * - `REQUEST_BODY`: a streamed request body (a multipart file stream) failed, did not
+ *   match its declared `size`, or would have had to be sent a second time (a 307/308
+ *   redirect) although it can be read only once.
+ * - `BODY_TOO_LARGE`: the response body exceeded `maxBodySize` ({@link HttpBodyTooLargeError}).
+ * - `DECOMPRESSION`: the response body could not be decompressed (corrupt gzip, deflate,
+ *   br or zstd data).
  *
  * @example
  * ```ts
@@ -21,7 +27,10 @@ export type HttpErrorCode =
   | 'NETWORK'
   | 'TOO_MANY_REDIRECTS'
   | 'REDIRECT_BLOCKED'
-  | 'INVALID_REQUEST';
+  | 'INVALID_REQUEST'
+  | 'REQUEST_BODY'
+  | 'BODY_TOO_LARGE'
+  | 'DECOMPRESSION';
 
 /**
  * Thrown (as a rejected promise) when a request produced no usable response.
@@ -103,5 +112,53 @@ export class HttpTimeoutError extends HttpRequestError {
     );
     this.timeout = timeout;
     this.phase = phase;
+  }
+}
+
+/**
+ * Thrown when a response body is larger than the request's `maxBodySize`.
+ * The connection is destroyed (never returned to the pool) and nothing read
+ * so far is kept. With decompression on, the limit applies to the
+ * decompressed size, so a small compressed "bomb" is stopped too.
+ *
+ * @example
+ * ```ts
+ * import { HttpBodyTooLargeError } from '@prismtest/api';
+ *
+ * await expect(client.get('/export', { maxBodySize: 1_000_000 })).rejects.toThrow(
+ *   HttpBodyTooLargeError,
+ * );
+ * ```
+ */
+export class HttpBodyTooLargeError extends HttpRequestError {
+  override name = 'HttpBodyTooLargeError';
+  /** The limit that was exceeded, in bytes. */
+  readonly limit: number;
+  /**
+   * Bytes known when the request was stopped: the declared `content-length`
+   * when that alone was over the limit, otherwise the bytes read so far.
+   */
+  readonly received: number;
+  /** The status of the response whose body was too large. */
+  readonly status: number;
+
+  constructor(
+    request: SerializedRequest,
+    limit: number,
+    received: number,
+    status: number,
+    declared: boolean,
+  ) {
+    super(
+      `${request.method} ${request.url} answered ${status} with a response body ${
+        declared ? `of ${received} bytes (content-length)` : `of more than ${limit} bytes`
+      }, over the maxBodySize limit of ${limit} bytes; the connection was closed. ` +
+        "Raise `maxBodySize` for this request, or use responseBody: 'discard' to count the bytes without keeping them.",
+      'BODY_TOO_LARGE',
+      request,
+    );
+    this.limit = limit;
+    this.received = received;
+    this.status = status;
   }
 }

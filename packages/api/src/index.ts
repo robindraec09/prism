@@ -20,7 +20,9 @@ export {
   type HttpClient,
   type ResponsePromise,
 } from './client.js';
+export { CookieJar, type Cookie, type CookieJarOptions, type CookieSameSite } from './cookies.js';
 export {
+  HttpBodyTooLargeError,
   HttpRequestError,
   HttpTimeoutError,
   type HttpErrorCode,
@@ -29,12 +31,16 @@ export {
 export { MASK, maskHeaders, maskUrl, serializeRequest } from './mask.js';
 export { HttpResponse } from './response.js';
 export type {
+  FormFields,
   HeaderInput,
   HttpClientOptions,
   HttpMethod,
   HttpTimings,
   MetricsHook,
   Middleware,
+  MultipartFields,
+  MultipartFile,
+  MultipartValue,
   PreparedRequest,
   QueryParams,
   QueryValue,
@@ -42,6 +48,8 @@ export type {
   RequestHandler,
   RequestMetrics,
   RequestOptions,
+  ResponseBodyMode,
   SerializedRequest,
   StaleConnectionRetry,
+  StreamBody,
 } from './types.js';

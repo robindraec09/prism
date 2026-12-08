@@ -2,8 +2,16 @@ import http from 'node:http';
 import https from 'node:https';
 import type { Socket } from 'node:net';
 import { performance } from 'node:perf_hooks';
+import type { Readable, Transform } from 'node:stream';
 
-import { HttpRequestError, HttpTimeoutError, type TimeoutPhase } from './errors.js';
+import type { CookieJar } from './cookies.js';
+import { createDecoders, decodingsFor } from './decode.js';
+import {
+  HttpBodyTooLargeError,
+  HttpRequestError,
+  HttpTimeoutError,
+  type TimeoutPhase,
+} from './errors.js';
 import { maskUrl, serializeRequest } from './mask.js';
 import { lowerCaseHeaders, withChanges } from './request.js';
 import { HttpResponse } from './response.js';
@@ -21,6 +29,7 @@ export interface TransportContext {
   hooks: readonly MetricsHook[];
   maskNames: ReadonlySet<string> | undefined;
   retryStale: StaleConnectionRetry;
+  jar: CookieJar | undefined;
   agentFor(protocol: string): http.Agent;
 }
 
@@ -33,9 +42,11 @@ const BODY_HEADERS = [
   'content-encoding',
   'content-language',
   'content-location',
+  'transfer-encoding',
 ];
 
 // Credentials that must not follow a redirect to another origin (as in the Fetch standard).
+// Cookies from the client's jar are chosen again for every hop, by the jar's own rules.
 const CREDENTIAL_HEADERS = ['authorization', 'proxy-authorization', 'cookie'];
 
 // Re-sends after a reused keep-alive socket failed before any response byte. Each failed
@@ -52,21 +63,27 @@ const IDEMPOTENT_METHODS: ReadonlySet<string> = new Set([
   'PUT',
   'DELETE',
 ]);
+const EMPTY_BODY = Buffer.alloc(0);
 
 /**
  * How many times a request may be re-sent after a stale-socket failure. A server may
  * have processed the request before resetting the connection, so non-idempotent
- * requests are re-sent only with an Idempotency-Key or when the user opted in.
+ * requests are re-sent only with an Idempotency-Key or when the user opted in. A body
+ * stream that can be read only once is never re-sent.
  */
 function staleRetryLimit(
   policy: StaleConnectionRetry,
-  method: string,
+  req: PreparedRequest,
   headers: Readonly<Record<string, string>>,
 ): number {
   if (policy === 'none') {
     return 0;
   }
-  if (IDEMPOTENT_METHODS.has(method) || headers['idempotency-key'] !== undefined) {
+  const body = req.body;
+  if (body !== undefined && !Buffer.isBuffer(body) && !body.replayable) {
+    return 0;
+  }
+  if (IDEMPOTENT_METHODS.has(req.method) || headers['idempotency-key'] !== undefined) {
     return MAX_STALE_RETRIES;
   }
   return policy === 'all' ? MAX_STALE_RETRIES_UNSAFE : 0;
@@ -78,6 +95,8 @@ interface Exchange {
   statusText: string;
   headers: http.IncomingHttpHeaders;
   body: Buffer;
+  encodedBodySize: number;
+  bodyDiscarded: boolean;
   timings: HttpTimings;
   startTime: number;
   bytesSent: number;
@@ -94,11 +113,23 @@ interface Marks {
   secure: number;
   sent: number;
   firstByte: number;
+  /** Last body byte received; set only when the body is decompressed. */
+  wireEnd: number;
   end: number;
 }
 
 function newMarks(start: number): Marks {
-  return { start, socket: 0, lookup: 0, connect: 0, secure: 0, sent: 0, firstByte: 0, end: 0 };
+  return {
+    start,
+    socket: 0,
+    lookup: 0,
+    connect: 0,
+    secure: 0,
+    sent: 0,
+    firstByte: 0,
+    wireEnd: 0,
+    end: 0,
+  };
 }
 
 function computeTimings(m: Marks): HttpTimings {
@@ -107,6 +138,7 @@ function computeTimings(m: Marks): HttpTimings {
   const ready = m.secure || m.connect || socket;
   const sent = Math.max(m.sent || ready, ready);
   const firstByte = m.firstByte || end;
+  const wireEnd = m.wireEnd || end;
   return {
     queued: socket - m.start,
     dns: m.lookup ? m.lookup - socket : 0,
@@ -114,7 +146,8 @@ function computeTimings(m: Marks): HttpTimings {
     tls: m.secure ? m.secure - m.connect : 0,
     send: sent - ready,
     wait: m.firstByte ? Math.max(0, firstByte - sent) : 0,
-    receive: m.firstByte ? end - firstByte : 0,
+    receive: m.firstByte ? wireEnd - firstByte : 0,
+    decode: m.wireEnd ? end - wireEnd : 0,
     ttfb: m.firstByte ? firstByte - m.start : 0,
     total: end - m.start,
   };
@@ -155,24 +188,56 @@ function reportExchange(
     timings: ex.timings,
     bytesSent: ex.bytesSent,
     bytesReceived: ex.bytesReceived,
+    encodedBodySize: ex.encodedBodySize,
     socketReused: ex.socketReused,
     retries: ex.retries,
     tags: req.tags,
   });
 }
 
-/** Headers as sent: lower-case names, `content-length` from the body. */
-function wireHeaders(req: PreparedRequest): Record<string, string> {
-  const headers = lowerCaseHeaders(req.headers);
-  return req.body === undefined
-    ? headers
-    : { ...headers, 'content-length': String(req.body.length) };
+/**
+ * Headers as sent: lower-case names, `content-length` (or chunked encoding) from the
+ * body, and cookies from the jar after any `cookie` header the request carries.
+ */
+function wireHeaders(req: PreparedRequest, jar: CookieJar | undefined): Record<string, string> {
+  let headers = lowerCaseHeaders(req.headers);
+  const body = req.body;
+  if (body !== undefined) {
+    headers = { ...headers };
+    if (Buffer.isBuffer(body)) {
+      headers['content-length'] = String(body.length);
+      Reflect.deleteProperty(headers, 'transfer-encoding');
+    } else if (body.length !== undefined) {
+      headers['content-length'] = String(body.length);
+      Reflect.deleteProperty(headers, 'transfer-encoding');
+    } else {
+      // Unknown length: chunked. Set explicitly because Node does not use chunked
+      // encoding by default for GET, DELETE and OPTIONS.
+      Reflect.deleteProperty(headers, 'content-length');
+      headers['transfer-encoding'] = 'chunked';
+    }
+  }
+  if (jar !== undefined) {
+    const fromJar = jar.getCookieHeader(req.url);
+    if (fromJar !== undefined) {
+      const own = headers.cookie;
+      headers = {
+        ...headers,
+        cookie: own === undefined || own === '' ? fromJar : `${own}; ${fromJar}`,
+      };
+    }
+  }
+  return headers;
+}
+
+function hasNoBody(method: string, status: number): boolean {
+  return method === 'HEAD' || status === 204 || status === 304 || (status >= 100 && status < 200);
 }
 
 /**
- * Performs one HTTP exchange (no redirects) and reads the whole body. Reports
- * failures to the metrics hooks; the caller reports successes, because only
- * it knows whether a redirect will be followed.
+ * Performs one HTTP exchange (no redirects) and reads the body according to the
+ * request's body options. Reports failures to the metrics hooks; the caller reports
+ * successes, because only it knows whether a redirect will be followed.
  */
 function exchange(
   req: PreparedRequest,
@@ -190,11 +255,27 @@ function exchange(
     let read0 = 0;
     let socketReused = false;
     let staleRetries = 0;
+    let status: number | undefined;
+    let encodedBytes = 0;
     let timer: NodeJS.Timeout | undefined;
     let current: http.ClientRequest | undefined;
+    // Streams of the current attempt that must be destroyed if it is abandoned.
+    let upload: Readable | undefined;
+    let decoders: Transform[] | undefined;
 
     const bytesSent = (): number => (socketRef ? socketRef.bytesWritten - written0 : 0);
     const bytesReceived = (): number => (socketRef ? socketRef.bytesRead - read0 : 0);
+
+    const release = (): void => {
+      upload?.destroy();
+      upload = undefined;
+      if (decoders !== undefined) {
+        for (const decoder of decoders) {
+          decoder.destroy();
+        }
+        decoders = undefined;
+      }
+    };
 
     const cleanup = (): void => {
       settled = true;
@@ -214,19 +295,23 @@ function exchange(
           name: req.name,
           method: req.method,
           url: maskUrl(req.url),
-          status: undefined,
+          status,
           error,
           redirect: false,
           startTime: performance.timeOrigin + start,
           timings: computeTimings(marks),
           bytesSent: bytesSent(),
           bytesReceived: bytesReceived(),
+          encodedBodySize: encodedBytes,
           socketReused,
           retries: staleRetries,
           tags: req.tags,
         });
       }
+      // Destroying the request destroys its socket, so a half-read connection never
+      // goes back to the pool.
       current?.destroy();
+      release();
       reject(error);
     };
 
@@ -246,14 +331,30 @@ function exchange(
       return;
     }
 
-    const headers = wireHeaders(req);
+    const headers = wireHeaders(req, ctx.jar);
     const isHttps = req.url.protocol === 'https:';
-    const retryLimit = staleRetryLimit(ctx.retryStale, req.method, headers);
+    const retryLimit = staleRetryLimit(ctx.retryStale, req, headers);
+    const limit = req.maxBodySize > 0 ? req.maxBodySize : Infinity;
+    const discard = req.responseBody === 'discard';
+
+    const tooLarge = (received: number, declared: boolean): void => {
+      fail(
+        new HttpBodyTooLargeError(
+          serializeRequest(req, ctx.maskNames),
+          limit,
+          received,
+          status ?? 0,
+          declared,
+        ),
+      );
+    };
 
     const send = (): void => {
       phase = 'queue';
       socketRef = undefined;
       socketReused = false;
+      status = undefined;
+      encodedBytes = 0;
       let cr: http.ClientRequest;
       try {
         cr = (isHttps ? https : http).request(req.url, {
@@ -330,23 +431,44 @@ function exchange(
         }
         marks.firstByte = performance.now();
         phase = 'body';
-        const chunks: Buffer[] = [];
-        let size = 0;
-        res.on('data', (chunk: Buffer) => {
-          chunks.push(chunk);
-          size += chunk.length;
-        });
-        res.on('end', () => {
-          if (!active()) {
+        const code = res.statusCode ?? 0;
+        status = code;
+        const noBody = hasNoBody(req.method, code);
+        const codings =
+          discard || !req.decompress || noBody
+            ? undefined
+            : decodingsFor(res.headers['content-encoding']);
+        if (limit !== Infinity && codings === undefined && !noBody) {
+          const declared = Number(res.headers['content-length']);
+          if (declared > limit) {
+            tooLarge(declared, true);
             return;
           }
+        }
+
+        const chunks: Buffer[] = [];
+        let size = 0;
+        const finish = (): void => {
           marks.end = performance.now();
           cleanup();
+          if (upload !== undefined && !upload.readableEnded) {
+            // The server answered before reading the whole upload (a 413, say): stop
+            // sending and do not reuse the connection.
+            cr.destroy();
+          }
+          release();
           resolve({
-            status: res.statusCode ?? 0,
+            status: code,
             statusText: res.statusMessage ?? '',
             headers: res.headers,
-            body: chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks, size),
+            body:
+              chunks.length === 0
+                ? EMPTY_BODY
+                : chunks.length === 1
+                  ? (chunks[0] as Buffer)
+                  : Buffer.concat(chunks, size),
+            encodedBodySize: encodedBytes,
+            bodyDiscarded: discard,
             timings: computeTimings(marks),
             startTime: performance.timeOrigin + start,
             bytesSent: bytesSent(),
@@ -354,7 +476,77 @@ function exchange(
             socketReused,
             retries: staleRetries,
           });
-        });
+        };
+
+        if (codings === undefined) {
+          // Hot path: no decompression. In discard mode only the count is kept.
+          res.on('data', (chunk: Buffer) => {
+            encodedBytes += chunk.length;
+            if (encodedBytes > limit) {
+              if (active()) tooLarge(encodedBytes, false);
+              return;
+            }
+            if (!discard) {
+              chunks.push(chunk);
+              size += chunk.length;
+            }
+          });
+          res.on('end', () => {
+            if (active()) finish();
+          });
+        } else {
+          const onDecodeError = (cause: Error): void => {
+            if (active()) {
+              fail(
+                new HttpRequestError(
+                  `${req.method} ${maskUrl(req.url)} answered ${code} with a ${String(res.headers['content-encoding'])} ` +
+                    `body that could not be decompressed: ${cause.message}. Pass decompress: false to read the raw bytes.`,
+                  'DECOMPRESSION',
+                  serializeRequest(req, ctx.maskNames),
+                  { cause },
+                ),
+              );
+            }
+          };
+          res.on('data', (chunk: Buffer) => {
+            encodedBytes += chunk.length;
+            if (decoders !== undefined || !active()) {
+              return;
+            }
+            // Decoders are created on the first byte, so an empty body (which zlib would
+            // call truncated) needs none, and raw deflate can be told from zlib deflate.
+            const chain = createDecoders(codings, chunk);
+            decoders = chain;
+            for (const decoder of chain) {
+              decoder.on('error', onDecodeError);
+            }
+            const head = chain[0] as Transform;
+            const tail = chain[chain.length - 1] as Transform;
+            tail.on('data', (out: Buffer) => {
+              size += out.length;
+              if (size > limit) {
+                if (active()) tooLarge(size, false);
+                return;
+              }
+              chunks.push(out);
+            });
+            tail.on('end', () => {
+              if (active()) finish();
+            });
+            head.write(chunk);
+            // Chunks after this one reach the decoder through the pipe, with backpressure.
+            res.pipe(head);
+          });
+          res.on('end', () => {
+            if (!active()) {
+              return;
+            }
+            marks.wireEnd = performance.now();
+            if (decoders === undefined) {
+              finish();
+            }
+          });
+        }
         res.on('error', (cause: Error) => {
           if (active()) {
             fail(networkError(req, ctx, cause));
@@ -381,6 +573,7 @@ function exchange(
         ) {
           staleRetries++;
           cr.destroy();
+          release();
           marks = newMarks(start);
           send();
           return;
@@ -388,7 +581,25 @@ function exchange(
         fail(networkError(req, ctx, cause));
       });
 
-      cr.end(req.body);
+      const body = req.body;
+      if (body === undefined || Buffer.isBuffer(body)) {
+        cr.end(body);
+        return;
+      }
+      let source: Readable;
+      try {
+        source = body.open();
+      } catch (cause) {
+        fail(requestBodyError(req, ctx, cause as Error));
+        return;
+      }
+      upload = source;
+      source.on('error', (cause: Error) => {
+        if (active()) {
+          fail(requestBodyError(req, ctx, cause));
+        }
+      });
+      source.pipe(cr);
     };
 
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -409,6 +620,19 @@ function networkError(req: PreparedRequest, ctx: TransportContext, cause: Error)
   return new HttpRequestError(
     `${req.method} ${maskUrl(req.url)} failed: ${cause.message}${code !== undefined && !cause.message.includes(code) ? ` (${code})` : ''}`,
     'NETWORK',
+    serializeRequest(req, ctx.maskNames),
+    { cause },
+  );
+}
+
+function requestBodyError(
+  req: PreparedRequest,
+  ctx: TransportContext,
+  cause: Error,
+): HttpRequestError {
+  return new HttpRequestError(
+    `${req.method} ${maskUrl(req.url)} could not send its request body: ${cause.message}`,
+    'REQUEST_BODY',
     serializeRequest(req, ctx.maskNames),
     { cause },
   );
@@ -485,6 +709,16 @@ function redirectTarget(
   return target;
 }
 
+/** Stores the cookies of one exchange; invalid ones are ignored without logging. */
+function storeCookies(jar: CookieJar, setCookie: readonly string[] | undefined, url: URL): void {
+  if (setCookie === undefined) {
+    return;
+  }
+  for (const header of setCookie) {
+    jar.setCookie(header, url);
+  }
+}
+
 /**
  * Creates the pipeline's last step: sends the request, follows redirects
  * according to its policy and returns the response.
@@ -499,6 +733,9 @@ export function createTransport(ctx: TransportContext): RequestHandler {
     let req = request;
     for (;;) {
       const ex = await exchange(req, deadline, ctx);
+      if (ctx.jar !== undefined) {
+        storeCookies(ctx.jar, ex.headers['set-cookie'], req.url);
+      }
       const location = ex.headers.location;
       if (
         req.redirect === 'manual' ||
@@ -511,6 +748,8 @@ export function createTransport(ctx: TransportContext): RequestHandler {
           statusText: ex.statusText,
           headers: ex.headers,
           body: ex.body,
+          encodedBodySize: ex.encodedBodySize,
+          bodyDiscarded: ex.bodyDiscarded,
           url: req.url,
           timings: ex.timings,
           elapsed: performance.now() - start,

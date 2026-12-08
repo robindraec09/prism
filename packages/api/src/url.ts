@@ -46,29 +46,47 @@ export function resolveUrl(input: string | URL, base: URL | undefined): URL {
 }
 
 /**
- * Appends query parameters to `url` in place. `null` and `undefined` values
- * are skipped; arrays repeat the key.
+ * Encodes query or form parameters as `application/x-www-form-urlencoded`
+ * (`a=1&b=x+y`). `null` and `undefined` values are skipped; arrays repeat the
+ * key.
  *
  * @internal
  */
-export function appendQuery(url: URL, query: QueryParams): void {
-  const params = url.searchParams;
-  if (query instanceof URLSearchParams) {
-    for (const [key, value] of query) {
-      params.append(key, value);
-    }
-    return;
+export function encodeParams(params: QueryParams): string {
+  if (params instanceof URLSearchParams) {
+    return params.toString();
   }
-  for (const [key, value] of Object.entries(query)) {
+  const out = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
     if (value === null || value === undefined) {
       continue;
     }
     if (Array.isArray(value)) {
       for (const item of value as readonly (string | number | boolean)[]) {
-        params.append(key, String(item));
+        out.append(key, String(item));
       }
     } else {
-      params.append(key, String(value));
+      out.append(key, String(value));
     }
   }
+  return out.toString();
+}
+
+/**
+ * Appends query parameters to `url` in place. `null` and `undefined` values
+ * are skipped; arrays repeat the key. The query already in the URL is kept
+ * byte for byte: only the new parameters are encoded, then the two raw
+ * strings are joined. (`url.searchParams.append` would re-serialise the whole
+ * query, turning `%20` into `+`, `~` into `%7E` and `?flag` into `?flag=`,
+ * which breaks signed URLs.)
+ *
+ * @internal
+ */
+export function appendQuery(url: URL, query: QueryParams): void {
+  const added = encodeParams(query);
+  if (added === '') {
+    return;
+  }
+  const existing = url.search;
+  url.search = existing === '' || existing === '?' ? added : `${existing.slice(1)}&${added}`;
 }

@@ -1,6 +1,9 @@
 import http from 'node:http';
 import https from 'node:https';
 
+import { encodeForm, encodeMultipart } from './body.js';
+import { CookieJar } from './cookies.js';
+import { ACCEPT_ENCODING } from './decode.js';
 import { PreparedRequestImpl } from './request.js';
 import type { HttpResponse } from './response.js';
 import { createTransport } from './transport.js';
@@ -12,6 +15,7 @@ import type {
   Middleware,
   RequestHandler,
   RequestOptions,
+  StreamBody,
 } from './types.js';
 import { appendQuery, resolveUrl } from './url.js';
 
@@ -83,6 +87,18 @@ export interface HttpClient {
    */
   extend(options: HttpClientOptions): HttpClient;
   /**
+   * The client's cookie jar, or `undefined` when cookies are off (the
+   * default). Read it to inspect a session or hand it to another client.
+   *
+   * @example
+   * ```ts
+   * const api = createHttpClient({ baseURL, cookies: true });
+   * await api.post('/login', { form: { user: 'ada', password: 'pw' } });
+   * api.cookies?.getCookies(`${baseURL}/`).map((c) => c.name); // ['sid']
+   * ```
+   */
+  readonly cookies: CookieJar | undefined;
+  /**
    * Closes the connection pools this client created. Clients made with
    * {@link HttpClient.extend} share their parent's pools and close nothing.
    *
@@ -140,6 +156,38 @@ function checkMaxRedirects(value: number | undefined, where: string): void {
   }
 }
 
+function checkMaxBodySize(value: number | undefined, where: string): void {
+  if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+    throw new RangeError(
+      `${where} maxBodySize must be an integer number of bytes >= 0 (0 disables it), but got ${String(value)}.`,
+    );
+  }
+}
+
+const BODY_OPTIONS = ['json', 'body', 'form', 'multipart'] as const;
+
+function checkSingleBody(opts: RequestOptions): void {
+  const set = BODY_OPTIONS.filter((key) => opts[key] !== undefined);
+  if (set.length > 1) {
+    throw new TypeError(
+      `A request can have only one body, but it has ${set.map((key) => `\`${key}\``).join(' and ')}. ` +
+        'Use `json` for a value to serialise, `form` for URL-encoded fields, `multipart` for fields and files, ' +
+        'or `body` for a string or bytes.',
+    );
+  }
+}
+
+/** Resolves the `cookies` option: `undefined` keeps the inherited jar. */
+function resolveJar(
+  option: HttpClientOptions['cookies'],
+  inherited: CookieJar | undefined,
+): CookieJar | undefined {
+  if (option === undefined) return inherited;
+  if (option === true) return new CookieJar();
+  if (option === false) return undefined;
+  return option;
+}
+
 function toResponsePromise(promise: Promise<HttpResponse>): ResponsePromise {
   return Object.assign(promise, {
     json: <T>() => promise.then((res) => res.json<T>()),
@@ -161,13 +209,27 @@ function buildClient(
   pools: OwnedPools,
   userAgents: UserAgents,
   owner: boolean,
+  inheritedJar: CookieJar | undefined,
 ): HttpClient {
   checkTimeout(options.timeout, 'createHttpClient()');
   checkMaxRedirects(options.maxRedirects, 'createHttpClient()');
+  checkMaxBodySize(options.maxBodySize, 'createHttpClient()');
   const baseURL =
     options.baseURL === undefined ? undefined : resolveUrl(options.baseURL, undefined);
-  const defaultHeaders: Record<string, string> = {};
+  const defaultDecompress = options.decompress ?? true;
+  // `accept-encoding` is a default header, so middleware sees it and users can override
+  // or remove it like any other default.
+  const defaultHeaders: Record<string, string> = defaultDecompress
+    ? { 'accept-encoding': ACCEPT_ENCODING }
+    : {};
   mergeHeaders(defaultHeaders, options.headers);
+  if (!defaultDecompress && defaultHeaders['accept-encoding'] === ACCEPT_ENCODING) {
+    // Inherited from a parent client that decompresses.
+    Reflect.deleteProperty(defaultHeaders, 'accept-encoding');
+  }
+  const defaultMaxBodySize = options.maxBodySize ?? 0;
+  const defaultResponseBody = options.responseBody ?? 'buffer';
+  const jar = resolveJar(options.cookies, inheritedJar);
   const defaultTimeout = options.timeout ?? DEFAULT_TIMEOUT;
   const defaultRedirect = options.redirect ?? 'follow';
   const defaultMaxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
@@ -182,6 +244,7 @@ function buildClient(
     hooks: hooks.length === 0 ? NO_HOOKS : hooks,
     maskNames,
     retryStale: options.retryStaleConnections ?? 'idempotent',
+    jar,
     agentFor(protocol) {
       if (protocol === 'https:') {
         return (
@@ -208,20 +271,34 @@ function buildClient(
   function prepare(url: string | URL, opts: RequestOptions, method: string): PreparedRequestImpl {
     checkTimeout(opts.timeout, 'Request');
     checkMaxRedirects(opts.maxRedirects, 'Request');
-    if (opts.json !== undefined && opts.body !== undefined) {
-      throw new TypeError(
-        'A request cannot have both `json` and `body`. Use `json` for a value to serialise, or `body` for a string or bytes.',
-      );
-    }
+    checkMaxBodySize(opts.maxBodySize, 'Request');
+    checkSingleBody(opts);
     const target = resolveUrl(url, baseURL);
     if (opts.query !== undefined) {
       appendQuery(target, opts.query);
     }
     const headers = { ...defaultHeaders };
     mergeHeaders(headers, opts.headers);
+    const decompress = opts.decompress ?? defaultDecompress;
+    if (decompress !== defaultDecompress) {
+      // Only the engine's own value is added or removed; a value the user set stays.
+      if (decompress) {
+        headers['accept-encoding'] ??= ACCEPT_ENCODING;
+      } else if (headers['accept-encoding'] === ACCEPT_ENCODING) {
+        Reflect.deleteProperty(headers, 'accept-encoding');
+      }
+    }
 
-    let body: Buffer | undefined;
-    if (opts.json !== undefined) {
+    let body: Buffer | StreamBody | undefined;
+    if (opts.multipart !== undefined) {
+      const encoded = encodeMultipart(opts.multipart);
+      body = encoded.body;
+      // Always ours: a content type without this boundary could not be parsed.
+      headers['content-type'] = encoded.contentType;
+    } else if (opts.form !== undefined) {
+      body = encodeForm(opts.form);
+      headers['content-type'] ??= 'application/x-www-form-urlencoded';
+    } else if (opts.json !== undefined) {
       const text = JSON.stringify(opts.json) as string | undefined;
       if (text === undefined) {
         throw new TypeError(
@@ -252,6 +329,9 @@ function buildClient(
         signal: opts.signal,
         name: opts.name,
         tags: opts.tags === undefined ? defaultTags : { ...defaultTags, ...opts.tags },
+        maxBodySize: opts.maxBodySize ?? defaultMaxBodySize,
+        responseBody: opts.responseBody ?? defaultResponseBody,
+        decompress,
       },
       maskNames,
     );
@@ -291,9 +371,12 @@ function buildClient(
         middleware: [...(options.middleware ?? []), ...(more.middleware ?? [])],
         onMetrics: [...hooks, ...toArray(more.onMetrics)],
         maskHeaders: [...(options.maskHeaders ?? []), ...(more.maskHeaders ?? [])],
+        // Left out, the parent's jar (this session) is kept; `true` starts a new one.
+        cookies: more.cookies,
       };
-      return buildClient(merged, pools, { ...userAgents, ...more.agents }, false);
+      return buildClient(merged, pools, { ...userAgents, ...more.agents }, false, jar);
     },
+    cookies: jar,
     close() {
       if (owner) {
         pools.http?.destroy();
@@ -335,5 +418,11 @@ function buildClient(
  * ```
  */
 export function createHttpClient(options: HttpClientOptions = {}): HttpClient {
-  return buildClient(options, { http: undefined, https: undefined }, { ...options.agents }, true);
+  return buildClient(
+    options,
+    { http: undefined, https: undefined },
+    { ...options.agents },
+    true,
+    undefined,
+  );
 }
