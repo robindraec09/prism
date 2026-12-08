@@ -16,6 +16,9 @@ const init = (): PreparedRequest => ({
   signal: undefined,
   name: undefined,
   tags: {},
+  maxBodySize: 0,
+  responseBody: 'buffer',
+  decompress: true,
 });
 
 describe('PreparedRequestImpl.with', () => {

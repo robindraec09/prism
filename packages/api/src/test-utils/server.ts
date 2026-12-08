@@ -1,5 +1,55 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
+
+/** A local server with a custom handler, for tests that need one behaviour. */
+export interface HandlerServer extends TestServer {
+  /** Sockets currently open on the server side. */
+  openSockets(): number;
+}
+
+/**
+ * Starts a local `node:http` server on 127.0.0.1 with `handler`. No external
+ * network is used.
+ */
+export async function startHandlerServer(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+): Promise<HandlerServer> {
+  let connections = 0;
+  const open = new Set<Socket>();
+  const server: Server = createServer(handler);
+  server.on('connection', (socket: Socket) => {
+    connections++;
+    open.add(socket);
+    socket.on('close', () => open.delete(socket));
+  });
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    connections: () => connections,
+    openSockets: () => open.size,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      }),
+  };
+}
+
+/** Reads a request body into a Buffer. */
+export function readRaw(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
 
 /** What `/echo` answers with. */
 export interface Echo {

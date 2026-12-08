@@ -4,6 +4,7 @@
  * (runner.md §5). Routing fields (`type`, `file`, `index`, `stream`) are
  * never masked; only free text is (runner.md §7).
  */
+import type { LaunchConfig } from '../launch/options.js';
 import type { AttemptStatus, SerializedError, SourceLocation } from './types.js';
 
 /** Settings a worker gets once, at start-up. */
@@ -13,6 +14,8 @@ export interface WorkerConfig {
   readonly retries: number;
   readonly actionTimeoutMs?: number;
   readonly expectTimeoutMs?: number;
+  /** `RunConfig.use`, checked by the host. */
+  readonly use?: LaunchConfig;
   readonly secrets: readonly string[];
   /** `RunConfig.grep`, compiled and checked by the host. */
   readonly grep?: { readonly source: string; readonly flags: string };

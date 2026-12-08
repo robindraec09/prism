@@ -132,6 +132,20 @@ export type {
 export { nearestCandidates } from './wait/nearest.js';
 export type { NearestCandidate } from './wait/nearest.js';
 
+export { launch } from './launch/launch.js';
+export { createApp } from './launch/app.js';
+export type { App, AppSettings, LongPressActionOptions, TypeTextOptions } from './launch/app.js';
+export { checkLaunchOptions, getLaunchDefaults, setLaunchDefaults } from './launch/options.js';
+export type { DriverSpecificOptions, LaunchConfig, LaunchOptions } from './launch/options.js';
+export {
+  registerDriver,
+  registeredDrivers,
+  replaceBuiltinDriver,
+  resolveDriver,
+} from './launch/registry.js';
+export type { DriverPackage, DriverSource } from './launch/registry.js';
+export type { BuiltinFixtures } from './launch/fixture.js';
+
 export { isLocatorTarget, isNodeTarget, isPointTarget } from './driver/actions.js';
 export type {
   ActedOn,

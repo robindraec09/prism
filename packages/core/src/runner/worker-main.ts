@@ -6,6 +6,7 @@ import { ChildProcess, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 import { formatDuration } from '../format-duration.js';
+import { setLaunchDefaults } from '../launch/options.js';
 import { globalSecrets } from '../secrets.js';
 import { setAutoWaitDefaults } from '../wait/config.js';
 import { collectFile } from './collect.js';
@@ -265,6 +266,7 @@ process.on('message', (message: HostMessage) => {
       if (config.actionTimeoutMs !== undefined) changes.actionTimeoutMs = config.actionTimeoutMs;
       if (config.expectTimeoutMs !== undefined) changes.expectTimeoutMs = config.expectTimeoutMs;
       setAutoWaitDefaults(changes);
+      if (config.use !== undefined) setLaunchDefaults(config.use);
       workerPool = new FixturePool('worker', { workerIndex: config.workerIndex });
       if (config.heartbeatMs > 0) {
         // Proof that the event loop is not blocked (runner.md §5, watchdog).
