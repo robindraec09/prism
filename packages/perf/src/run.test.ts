@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
-import { runLoadTest, workerExecArgv } from './run.js';
+import { rejectedFlags, runLoadTest, withoutFlags, workerExecArgv } from './run.js';
 import type { SaturationWarning } from './saturation.js';
 import { fixture, sourceExecArgv, startServer, TARGET_ENV } from './test-fixtures/hooks.js';
 
@@ -12,6 +12,7 @@ const RUN_TIMEOUT = 60_000;
 let server: Awaited<ReturnType<typeof startServer>>;
 const hits = { hello: 0, fail: 0, login: 0, me: 0 };
 let sessions = 0;
+let onHang: (() => void) | undefined;
 
 function handler(req: IncomingMessage, res: ServerResponse): void {
   const path = (req.url ?? '').split('?')[0];
@@ -33,6 +34,11 @@ function handler(req: IncomingMessage, res: ServerResponse): void {
       res.setHeader('x-sid', sid);
       res.end();
     });
+  } else if (path === '/hang') {
+    // Never answered; the client must abort it.
+    const cb = onHang;
+    onHang = undefined;
+    cb?.();
   } else if (path === '/me') {
     hits.me++;
     const sid = /(?:^|;\s*)sid=([^;]*)/.exec(req.headers.cookie ?? '')?.[1] ?? '';
@@ -67,8 +73,10 @@ describe('runLoadTest', () => {
       expect(result.workers).toBe(2);
       expect(result.stopped).toBe(false);
       // Every due arrival is accounted for exactly once, however fast the machine is.
+      expect(result.planned).toBe(200);
       expect(it.scheduled).toBe(200);
       expect(it.started + it.dropped).toBe(200);
+      expect(it.missed).toBe(0);
       expect(it.completed + it.failed + it.interrupted).toBe(it.started);
       expect(it.failed).toBe(0);
       expect(it.completed).toBeGreaterThan(0);
@@ -201,7 +209,7 @@ describe('runLoadTest', () => {
   );
 
   test(
-    'stops early through an AbortSignal',
+    'an already aborted signal resolves as stopped without running anything',
     async () => {
       const ac = new AbortController();
       ac.abort();
@@ -211,8 +219,98 @@ describe('runLoadTest', () => {
         signal: ac.signal,
       });
       expect(result.stopped).toBe(true);
-      // Stopped as soon as it started: at most the arrival at offset 0 was due.
-      expect(result.iterations.scheduled).toBeLessThanOrEqual(1);
+      expect(result.elapsedMs).toBe(0);
+      expect(result.planned).toBe(2);
+      expect(result.iterations).toMatchObject({ scheduled: 0, started: 0, dropped: 0, missed: 0 });
+      expect(result.health.every((h) => h.intervals === 0)).toBe(true);
+      expect(result.warnings).toEqual([]);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test(
+    'an abort before the workers are ready terminates them and resolves at once',
+    async () => {
+      const ac = new AbortController();
+      // The workers never finish importing the module, so without the abort this never settles.
+      const timer = setTimeout(() => ac.abort(), 300);
+      const result = await runLoadTest(fixture('hang.load.ts'), {
+        workers: 2,
+        execArgv: sourceExecArgv,
+        signal: ac.signal,
+      });
+      clearTimeout(timer);
+      expect(result.stopped).toBe(true);
+      expect(result.elapsedMs).toBe(0);
+      expect(result.iterations).toMatchObject({ scheduled: 0, started: 0, dropped: 0 });
+      expect(result.health.every((h) => h.intervals === 0)).toBe(true);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test(
+    'stops early through an AbortSignal once running, aborting requests in flight',
+    async () => {
+      reset();
+      const ac = new AbortController();
+      onHang = () => ac.abort(); // the first iteration's request reached the server
+      const result = await runLoadTest(fixture('abort.load.ts'), {
+        workers: 1,
+        execArgv: sourceExecArgv,
+        signal: ac.signal,
+      });
+      const it = result.iterations;
+      expect(result.stopped).toBe(true);
+      expect(result.planned).toBe(100);
+      expect(result.elapsedMs).toBeLessThan(10_000);
+      // Only what was due by the stop is scheduled, and all of it is accounted for.
+      expect(it.scheduled).toBeGreaterThanOrEqual(1);
+      expect(it.scheduled).toBeLessThan(100);
+      expect(it.started + it.dropped).toBe(it.scheduled);
+      expect(it.missed).toBe(0);
+      // Every started iteration was waiting on /hang: interrupted, never completed.
+      expect(it.started).toBeGreaterThanOrEqual(1);
+      expect(it.interrupted).toBe(it.started);
+      expect(it.completed + it.failed).toBe(0);
+      // The interrupted iterations' requests were aborted (no response: status 0).
+      expect(result.requests['hang']?.count).toBe(it.started);
+      expect(result.requests['hang']?.statuses).toEqual({ '0': it.started });
+    },
+    RUN_TIMEOUT,
+  );
+
+  test(
+    'runs when the host process has flags Node.js rejects in workers',
+    async () => {
+      reset();
+      const saved = process.execArgv;
+      // V8 and per-process flags: passing them to `new Worker` throws ERR_WORKER_INVALID_EXEC_ARGV.
+      process.execArgv = [...saved, '--max-old-space-size=2048', '--title', 'prism-perf-test'];
+      let result;
+      try {
+        result = await runLoadTest(fixture('basic.load.ts'), {
+          exportName: 'buffered',
+          workers: 1,
+          execArgv: sourceExecArgv,
+        });
+      } finally {
+        process.execArgv = saved;
+      }
+      expect(result.iterations.scheduled).toBe(10);
+      expect(result.iterations.failed).toBe(0);
+    },
+    RUN_TIMEOUT,
+  );
+
+  test(
+    'rejects when the caller passes a flag Node.js rejects in workers',
+    async () => {
+      await expect(
+        runLoadTest(fixture('basic.load.ts'), {
+          workers: 1,
+          execArgv: [...sourceExecArgv, '--max-old-space-size=2048'],
+        }),
+      ).rejects.toThrow(/Load worker 0 could not start: .*--max-old-space-size=2048/);
     },
     RUN_TIMEOUT,
   );
@@ -244,5 +342,28 @@ describe('workerExecArgv', () => {
   test('adds --experimental-strip-types when TypeScript must load and Node does not strip', () => {
     expect(workerExecArgv(true, [], ['--x'], false)).toEqual(['--x', '--experimental-strip-types']);
     expect(workerExecArgv(true, [], ['--no-experimental-strip-types'], false)).toBeUndefined();
+  });
+
+  test("leaves out rejected host flags and their separate values, never the caller's", () => {
+    const host = ['--max-old-space-size=2048', '--title', 'x', '--import', 'y', '--expose-gc'];
+    const rejected = new Set(['--max-old-space-size=2048', '--title', '--expose-gc']);
+    expect(workerExecArgv(false, ['--z'], host, true, rejected)).toEqual(['--import', 'y', '--z']);
+    expect(withoutFlags(['--title', '--x'], new Set(['--title']))).toEqual(['--x']);
+  });
+});
+
+describe('rejectedFlags', () => {
+  test('reads the flags from ERR_WORKER_INVALID_EXEC_ARGV and ignores other errors', async () => {
+    const { Worker } = await import('node:worker_threads');
+    let error: unknown;
+    try {
+      // Throws synchronously, before a thread starts.
+      new Worker('', { eval: true, execArgv: ['--max-old-space-size=2048', '--title', 'x'] });
+    } catch (err) {
+      error = err;
+    }
+    expect(rejectedFlags(error)).toEqual(['--max-old-space-size=2048', '--title']);
+    expect(rejectedFlags(new Error('x: --y'))).toBeUndefined();
+    expect(rejectedFlags(undefined)).toBeUndefined();
   });
 });

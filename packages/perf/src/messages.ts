@@ -16,7 +16,10 @@ export interface WorkerInit {
 export interface IntervalHealth {
   readonly elu: number;
   readonly eventLoopDelayP99Ms: number;
-  /** `NaN` when nothing started or was dropped in the interval. */
+  /**
+   * p99 of actual minus intended start of the arrivals that found a free virtual user in the
+   * interval (queued and dropped arrivals carry no lag); `NaN` when there were none.
+   */
   readonly scheduleLagP99Ms: number;
 }
 

@@ -124,6 +124,17 @@ export interface ResolvedModel {
 }
 
 const DEFAULT_GRACEFUL_STOP_MS = 30_000;
+/** Longest timer Node.js supports (2^31 - 1 ms, about 24.8 days); longer ones fire at once. */
+export const MAX_DURATION_MS = 2 ** 31 - 1;
+
+function checkTimer(ms: number, what: string): number {
+  if (ms > MAX_DURATION_MS) {
+    throw new RangeError(
+      `${what} must be at most ${MAX_DURATION_MS} ms (about 24.8 days, the longest Node.js timer), but got ${ms} ms.`,
+    );
+  }
+  return ms;
+}
 
 /** Validates a model and converts its durations to milliseconds. */
 export function resolveModel(model: LoadModel): ResolvedModel {
@@ -145,7 +156,7 @@ export function resolveModel(model: LoadModel): ResolvedModel {
   if (!Number.isSafeInteger(model.vus) || model.vus < 1) {
     throw new RangeError(`model.vus must be an integer >= 1, but got ${String(model.vus)}.`);
   }
-  const durationMs = parseDuration(model.duration, 'model.duration');
+  const durationMs = checkTimer(parseDuration(model.duration, 'model.duration'), 'model.duration');
   if (durationMs <= 0) throw new RangeError('model.duration must be greater than 0.');
   return {
     type: model.type,
@@ -155,7 +166,7 @@ export function resolveModel(model: LoadModel): ResolvedModel {
     gracefulStopMs:
       model.gracefulStop === undefined
         ? DEFAULT_GRACEFUL_STOP_MS
-        : parseDuration(model.gracefulStop, 'model.gracefulStop'),
+        : checkTimer(parseDuration(model.gracefulStop, 'model.gracefulStop'), 'model.gracefulStop'),
   };
 }
 

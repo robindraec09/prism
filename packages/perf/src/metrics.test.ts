@@ -113,6 +113,7 @@ describe('ThreadMetrics + RunMetrics', () => {
     t.iterationStarted(0);
     t.iterationInterrupted(3000);
     t.iterationDropped(4000);
+    t.arrivalsDue(4);
     const run = new RunMetrics();
     run.add(t.flush());
     const it = run.iterations(500);
@@ -122,6 +123,7 @@ describe('ThreadMetrics + RunMetrics', () => {
       completed: 1,
       failed: 1,
       dropped: 1,
+      missed: 0,
       interrupted: 1,
       throughput: 4,
       correctedIsLowerBound: true,
@@ -130,5 +132,25 @@ describe('ThreadMetrics + RunMetrics', () => {
     expect(it.corrected.maxMs).toBe(4);
     expect(it.duration.count).toBe(2);
     expect(run.errorList()).toEqual([{ message: 'Error: x', count: 1 }]);
+  });
+
+  test('a shortfall against the plan or the reported due count counts as dropped and missed', () => {
+    const t = new ThreadMetrics();
+    t.iterationStarted(0);
+    t.iterationEnded(1000, 1000);
+    t.arrivalsDue(3); // a worker said 3 were due but accounted for 1
+    const run = new RunMetrics();
+    run.add(t.flush());
+    expect(run.iterations(1000)).toMatchObject({
+      scheduled: 3,
+      started: 1,
+      dropped: 2,
+      missed: 2,
+      correctedIsLowerBound: true,
+    });
+    // The plan wins over what the workers reported.
+    expect(run.iterations(1000, 5)).toMatchObject({ scheduled: 5, dropped: 4, missed: 4 });
+    // `due` is reported once: later deltas carry 0.
+    expect(t.flush().due).toBe(0);
   });
 });

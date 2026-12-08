@@ -6,7 +6,7 @@
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 
-import type { HttpClient } from '@prismtest/api';
+import type { BodylessRequestOptions, HttpClient, RequestOptions } from '@prismtest/api';
 
 import type { Scenario, ScenarioContext, VirtualUser } from './define.js';
 import { parseDuration, type Duration } from './duration.js';
@@ -32,15 +32,73 @@ interface Vu {
     iterations: number;
     readonly state: Record<string, unknown>;
   };
+  /** The user's client, wrapped so every request carries the current iteration's signal. */
   readonly api: HttpClient;
-  readonly abort: AbortController;
+  /** Signal of the iteration this user runs now (read by `api` when a request is sent). */
+  signal: AbortSignal;
 }
 
 interface InFlight {
   readonly intended: number;
   readonly start: number;
   readonly vu: Vu;
+  /** One per iteration, so listeners a scenario adds die with the iteration. */
+  readonly abort: AbortController;
   interrupted: boolean;
+}
+
+type Opts = BodylessRequestOptions | RequestOptions | undefined;
+
+/**
+ * Adds `signal` to a request's options, combined with a signal the scenario passed itself.
+ * Allocates one options object per request (and a combined signal only when the scenario passed
+ * its own).
+ */
+function withSignal<T extends Opts>(opts: T, signal: AbortSignal): T {
+  const own = opts?.signal;
+  return {
+    ...opts,
+    signal: own === undefined || own === signal ? signal : AbortSignal.any([own, signal]),
+  } as T;
+}
+
+/**
+ * A virtual user's client: the same pipeline, cookie jar and pools as `client`, but every request
+ * (also through clients made with `extend()`) carries `signal()`, the user's current iteration
+ * signal, so an interrupted iteration aborts its requests in flight.
+ */
+export function iterationClient(client: HttpClient, signal: () => AbortSignal): HttpClient {
+  return {
+    request: (url, o) => client.request(url, withSignal(o, signal())),
+    get: (url, o) => client.get(url, withSignal(o, signal())),
+    head: (url, o) => client.head(url, withSignal(o, signal())),
+    post: (url, o) => client.post(url, withSignal(o, signal())),
+    put: (url, o) => client.put(url, withSignal(o, signal())),
+    patch: (url, o) => client.patch(url, withSignal(o, signal())),
+    delete: (url, o) => client.delete(url, withSignal(o, signal())),
+    options: (url, o) => client.options(url, withSignal(o, signal())),
+    extend: (more) => iterationClient(client.extend(more), signal),
+    get cookies() {
+      return client.cookies;
+    },
+    close: () => client.close(),
+  };
+}
+
+const NEVER = new AbortController().signal;
+
+/**
+ * Number of a worker's arrivals whose intended time `t0 + arrivalOffset(share, k)` is at or before
+ * `cutoff` (all of them once `cutoff - t0` reaches the duration).
+ */
+export function arrivalsDue(share: WorkerShare, t0: number, cutoff: number): number {
+  if (share.arrivals === 0 || cutoff < t0) return 0;
+  const exact = (((cutoff - t0) * share.rate) / 1000 - share.index) / share.workers;
+  let k = Math.min(share.arrivals, Math.max(0, Math.floor(exact) + 1));
+  // Float rounding: settle on the same comparison the scheduler uses.
+  while (k > 0 && t0 + arrivalOffset(share, k - 1) > cutoff) k--;
+  while (k < share.arrivals && t0 + arrivalOffset(share, k) <= cutoff) k++;
+  return k;
 }
 
 /**
@@ -48,8 +106,9 @@ interface InFlight {
  * next arrival; Node timers have 1 ms granularity), runs each on a free virtual user or queues it,
  * and on stop drops what never started and interrupts what outlives the graceful stop.
  *
- * Invariant: `started + dropped` = arrivals due before the stop, and every started iteration
- * ends exactly once as completed, failed or interrupted.
+ * Invariant: `started + dropped` = {@link ArrivalExecutor.due} (every arrival of the share when
+ * the duration ends the run, those due by the stop when {@link ArrivalExecutor.stop} does), and
+ * every started iteration ends exactly once as completed, failed or interrupted.
  */
 export class ArrivalExecutor<TData> {
   private readonly o: ExecutorOptions<TData>;
@@ -68,6 +127,8 @@ export class ArrivalExecutor<TData> {
   private drainImmediate: ReturnType<typeof setImmediate> | undefined;
   private resolveDone: (() => void) | undefined;
   private finished = false;
+  private stopRequested = false;
+  private dueCount = 0;
 
   constructor(options: ExecutorOptions<TData>) {
     this.o = options;
@@ -84,39 +145,71 @@ export class ArrivalExecutor<TData> {
     return this.queue.length - this.qHead;
   }
 
-  /** Starts generating; resolves when every iteration has ended or been interrupted. */
+  /** Arrivals due in this run, known once generation has ended: `started + dropped`. */
+  get due(): number {
+    return this.dueCount;
+  }
+
+  /**
+   * Starts generating; resolves when every iteration has ended or been interrupted. After an
+   * earlier {@link ArrivalExecutor.stop} it resolves at once, with no arrival due.
+   */
   run(): Promise<void> {
     const done = new Promise<void>((resolve) => {
       this.resolveDone = resolve;
     });
+    if (this.stopRequested) {
+      this.o.metrics.arrivalsDue(0);
+      this.checkDone();
+      return done;
+    }
     this.t0 = this.now();
     this.generating = true;
-    this.endTimer = setTimeout(() => this.stop(), this.o.durationMs);
+    this.endTimer = setTimeout(this.onEnd, this.o.durationMs);
     this.tick();
     return done;
   }
 
   /**
-   * Ends generation now (also called when the duration is over). Arrivals already due are still
-   * generated (late, which their schedule lag shows: the end timer can fire before the scheduler's
-   * last tick); those that find no free virtual user are dropped with the queue. Running
-   * iterations then get the graceful stop.
+   * Node timers have whole-ms resolution and can fire up to ~1 ms early against
+   * `performance.now()`: wait out the rest, so every planned arrival is due (and none starts
+   * before its time) when the duration ends the run.
+   */
+  private readonly onEnd = (): void => {
+    const left = this.t0 + this.o.durationMs - this.now();
+    if (left > 0) this.endTimer = setTimeout(this.onEnd, Math.ceil(left));
+    else this.endGeneration(this.t0 + this.o.durationMs);
+  };
+
+  /**
+   * Ends generation now (the run's `signal`). Arrivals due by now are still generated (late,
+   * which their schedule lag shows); those that find no free virtual user are dropped with the
+   * queue. Running iterations then get the graceful stop. Called before
+   * {@link ArrivalExecutor.run}, it makes `run()` end at once.
    */
   stop(): void {
-    if (!this.generating) return;
+    if (this.generating) this.endGeneration(Number.NEGATIVE_INFINITY);
+    else if (this.resolveDone === undefined) this.stopRequested = true;
+  }
+
+  /**
+   * Generation ends: every arrival due by `max(now, minCutoff)` is generated (with the end of the
+   * duration as `minCutoff`, that is every arrival of the share), then the queue is dropped.
+   */
+  private endGeneration(minCutoff: number): void {
     clearTimeout(this.tickTimer);
     clearTimeout(this.endTimer);
     const stopAt = this.now();
     const { share, metrics } = this.o;
-    for (; this.next < share.arrivals; this.next++) {
-      const intended = this.t0 + arrivalOffset(share, this.next);
-      if (intended > stopAt) break;
-      this.arrive(intended);
+    this.dueCount = arrivalsDue(share, this.t0, Math.max(stopAt, minCutoff));
+    for (; this.next < this.dueCount; this.next++) {
+      this.arrive(this.t0 + arrivalOffset(share, this.next));
     }
     this.generating = false;
     for (; this.qHead < this.queue.length; this.qHead++) {
       metrics.iterationDropped((stopAt - (this.queue[this.qHead] ?? stopAt)) * 1000);
     }
+    metrics.arrivalsDue(this.dueCount);
     this.queue.length = 0;
     this.qHead = 0;
     if (this.inFlight.size > 0) {
@@ -130,7 +223,7 @@ export class ArrivalExecutor<TData> {
     for (const it of this.inFlight) {
       it.interrupted = true;
       this.o.metrics.iterationInterrupted((at - it.intended) * 1000);
-      it.vu.abort.abort(new Error('Iteration interrupted: the graceful stop ran out.'));
+      it.abort.abort(new Error('Iteration interrupted: the graceful stop ran out.'));
     }
     this.inFlight.clear();
     this.checkDone();
@@ -155,7 +248,7 @@ export class ArrivalExecutor<TData> {
       this.next++;
       this.arrive(intended);
     }
-    if (this.next >= share.arrivals) return; // the end timer stops the run
+    if (this.next >= share.arrivals) return; // the end timer ends the run
     const wait = this.t0 + arrivalOffset(share, this.next) - this.now();
     this.tickTimer = setTimeout(this.tick, Math.max(0, wait));
   };
@@ -164,11 +257,10 @@ export class ArrivalExecutor<TData> {
     const vu = this.idle.pop();
     if (vu !== undefined || this.created >= this.o.share.vus) return vu;
     this.created++;
-    return {
-      user: { id: this.o.share.vuIdOffset + this.created, iterations: 0, state: {} },
-      api: this.o.newClient(),
-      abort: new AbortController(),
-    };
+    const user = { id: this.o.share.vuIdOffset + this.created, iterations: 0, state: {} };
+    const client = this.o.newClient();
+    const created: Vu = { user, api: iterationClient(client, () => created.signal), signal: NEVER };
+    return created;
   }
 
   private arrive(intended: number): void {
@@ -185,10 +277,12 @@ export class ArrivalExecutor<TData> {
   private start(vu: Vu, intended: number, fromQueue: boolean): void {
     const start = this.now();
     this.o.metrics.iterationStarted((start - intended) * 1000, fromQueue);
-    const it: InFlight = { intended, start, vu, interrupted: false };
+    const abort = new AbortController();
+    const it: InFlight = { intended, start, vu, abort, interrupted: false };
     this.inFlight.add(it);
     const data = this.o.data;
-    const signal = vu.abort.signal;
+    const signal = abort.signal;
+    vu.signal = signal;
     const context: ScenarioContext<TData> = {
       api: vu.api,
       vu: vu.user as VirtualUser,

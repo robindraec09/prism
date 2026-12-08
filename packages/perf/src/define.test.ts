@@ -35,6 +35,7 @@ describe('resolveModel', () => {
       gracefulStopMs: 30_000,
     });
     expect(resolveModel({ ...model, gracefulStop: '2s' }).gracefulStopMs).toBe(2000);
+    expect(resolveModel({ ...model, duration: 2 ** 31 - 1 }).durationMs).toBe(2 ** 31 - 1);
   });
 
   test.each([
@@ -44,6 +45,9 @@ describe('resolveModel', () => {
     [{ duration: 0 }, /model\.duration must be greater than 0/],
     [{ duration: 'soon' }, /model\.duration must be milliseconds/],
     [{ gracefulStop: -1 }, /model\.gracefulStop must be/],
+    [{ duration: 2 ** 31 }, /model\.duration must be at most 2147483647 ms/],
+    [{ duration: '600h' }, /model\.duration must be at most 2147483647 ms/],
+    [{ gracefulStop: 2 ** 31 }, /model\.gracefulStop must be at most 2147483647 ms/],
   ])('rejects %j', (over, message) => {
     expect(() => resolveModel({ ...model, ...over } as LoadModel)).toThrow(message);
   });

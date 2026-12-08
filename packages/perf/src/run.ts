@@ -25,7 +25,11 @@ export interface RunLoadTestOptions {
   readonly exportName?: string;
   /** Worker threads; overrides the load test's `workers` and the automatic count. */
   readonly workers?: number;
-  /** Stops the run early: arrivals end, running iterations get the graceful stop. */
+  /**
+   * Stops the run early: arrivals end, running iterations get the graceful stop. Aborted before
+   * every worker is ready (or already aborted), the workers are terminated at once and the run
+   * resolves as stopped with nothing scheduled (`elapsedMs` 0, every count 0).
+   */
   readonly signal?: AbortSignal;
   /** Called as soon as a saturation warning is raised (they are also in the result). */
   readonly onWarning?: (warning: SaturationWarning) => void;
@@ -33,7 +37,11 @@ export interface RunLoadTestOptions {
   readonly saturation?: Partial<SaturationThresholds>;
   /** Metrics and saturation interval in ms. Default 1000. */
   readonly intervalMs?: number;
-  /** Extra Node.js flags for the worker threads. */
+  /**
+   * Extra Node.js flags for the worker threads. Flags Node.js rejects in workers (V8 and
+   * per-process flags such as `--max-old-space-size` or `--title`) make the run reject; the same
+   * flags inherited from the host process are left out of the workers' flags instead.
+   */
   readonly execArgv?: readonly string[];
 }
 
@@ -46,6 +54,8 @@ export interface LoadResult {
   readonly elapsedMs: number;
   /** `true` when the run was stopped through `signal`. */
   readonly stopped: boolean;
+  /** Arrivals the whole plan has (`iterations.scheduled` is less when the run was stopped). */
+  readonly planned: number;
   /** Scenario iterations. */
   readonly iterations: IterationStats;
   /** All requests together. */
@@ -69,22 +79,64 @@ function moduleHref(module: string | URL): string {
 const isTs = (href: string): boolean => /\.[mc]?ts$/i.test(new URL(href).pathname);
 
 /**
+ * `hostArgv` without the flags in `rejected` (as Node.js names them in
+ * `ERR_WORKER_INVALID_EXEC_ARGV`), together with the separate value of a rejected flag
+ * (`--title x`): in `execArgv`, a token that does not start with `-` is the value of the flag
+ * before it.
+ */
+export function withoutFlags(hostArgv: readonly string[], rejected: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < hostArgv.length; i++) {
+    const a = hostArgv[i] ?? '';
+    if (!rejected.has(a)) {
+      out.push(a);
+      continue;
+    }
+    const value = hostArgv[i + 1];
+    if (!a.includes('=') && value !== undefined && !value.startsWith('-')) i++;
+  }
+  return out;
+}
+
+/**
  * Node flags for the workers: inherited unless something must be added. On Node versions that do
  * not strip TypeScript types by default (22.12 to 22.17), `--experimental-strip-types` is added
- * when TypeScript must load, unless the host already decided about type stripping.
+ * when TypeScript must load, unless the host already decided about type stripping. When the
+ * flags are passed explicitly, host flags in `rejected` (ones Node.js does not accept in a worker,
+ * see {@link rejectedFlags}) are left out; Node.js leaves them out itself when it inherits.
  */
 export function workerExecArgv(
   needsTypeScript: boolean,
   extra: readonly string[],
   hostArgv: readonly string[] = process.execArgv,
   stripsTypes = Boolean((process.features as { typescript?: unknown }).typescript),
+  rejected: ReadonlySet<string> = new Set(),
 ): string[] | undefined {
   const decided = [...hostArgv, ...extra].some((a) =>
     /^--(no-)?experimental-(strip|transform)-types$/.test(a.split('=')[0] ?? ''),
   );
   const addStrip = needsTypeScript && !stripsTypes && !decided;
   if (!addStrip && extra.length === 0) return undefined;
-  return [...hostArgv, ...extra, ...(addStrip ? ['--experimental-strip-types'] : [])];
+  return [
+    ...withoutFlags(hostArgv, rejected),
+    ...extra,
+    ...(addStrip ? ['--experimental-strip-types'] : []),
+  ];
+}
+
+/**
+ * The flags a `new Worker()` error says Node.js rejected (`ERR_WORKER_INVALID_EXEC_ARGV`, for
+ * example V8 or per-process flags such as `--max-old-space-size=2048`), or `undefined` for any
+ * other error.
+ */
+export function rejectedFlags(err: unknown): string[] | undefined {
+  if ((err as { code?: unknown } | null)?.code !== 'ERR_WORKER_INVALID_EXEC_ARGV') return undefined;
+  const message = (err as { message?: unknown }).message;
+  const list = typeof message === 'string' ? /:\s*(\S.*)$/s.exec(message)?.[1] : undefined;
+  return list
+    ?.split(/,\s*/)
+    .map((f) => f.trim())
+    .filter((f) => f.startsWith('-'));
 }
 
 /**
@@ -132,7 +184,24 @@ export async function runLoadTest(
 
   const here = import.meta.url;
   const entry = new URL(here.endsWith('.ts') ? './worker-entry.ts' : './worker-entry.js', here);
-  const execArgv = workerExecArgv(isTs(entry.href) || isTs(href), options.execArgv ?? []);
+  const needsTypeScript = isTs(entry.href) || isTs(href);
+  const hostArgv = process.execArgv;
+  const extraArgv = options.execArgv ?? [];
+  const rejected = new Set<string>();
+  /** A worker; host flags Node.js rejects in workers are dropped and the worker made again. */
+  const newWorker = (workerData: WorkerInit): Worker => {
+    for (;;) {
+      const execArgv = workerExecArgv(needsTypeScript, extraArgv, hostArgv, undefined, rejected);
+      try {
+        return new Worker(entry, { workerData, ...(execArgv ? { execArgv } : {}) });
+      } catch (err) {
+        const flags = rejectedFlags(err)?.filter((f) => hostArgv.includes(f) && !rejected.has(f));
+        if (flags === undefined || flags.length === 0) throw err;
+        for (const f of flags) rejected.add(f);
+      }
+    }
+  };
+  const planned = shares.reduce((n, s) => n + s.arrivals, 0);
 
   const metrics = new RunMetrics();
   const monitor = new SaturationMonitor(shares.length, options.saturation, options.onWarning);
@@ -147,16 +216,16 @@ export async function runLoadTest(
     let stopped = false;
     let cpuTimer: ReturnType<typeof setInterval> | undefined;
 
-    const cleanup = (): void => {
+    /** Stops timers and listeners; resolves once every worker has terminated. */
+    const cleanup = async (): Promise<void> => {
       clearInterval(cpuTimer);
       options.signal?.removeEventListener('abort', onAbort);
-      for (const w of workers) void w.terminate();
+      await Promise.allSettled(workers.map((w) => w.terminate()));
     };
     const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
-      cleanup();
-      reject(err);
+      void cleanup().then(() => reject(err));
     };
     const send = (m: HostMessage): void => {
       for (const [i, w] of workers.entries()) if (!done.has(i)) w.postMessage(m);
@@ -164,13 +233,16 @@ export async function runLoadTest(
     function onAbort(): void {
       stopped = true;
       if (started) send({ type: 'stop' });
+      else finish(); // before start nothing ran: end without waiting for slow workers
     }
 
     const start = (): void => {
       started = true;
       startedAt = performance.now();
       send({ type: 'start' });
-      if (stopped) send({ type: 'stop' });
+      // Process CPU covers the whole host process: the workers, the coordinator and anything else
+      // running in it (a test runner, or a target server started in-process), measured against
+      // `workers` cores.
       let cpuMark = process.cpuUsage();
       let tMark = startedAt;
       cpuTimer = setInterval(() => {
@@ -187,34 +259,51 @@ export async function runLoadTest(
       }, intervalMs);
     };
 
-    const finish = (): void => {
+    function finish(): void {
       if (settled) return;
       settled = true;
-      const elapsedMs = performance.now() - startedAt;
-      cleanup();
-      const iterations = metrics.iterations(elapsedMs);
+      const elapsedMs = started ? performance.now() - startedAt : 0;
+      // Every worker ran the whole plan unless the run was stopped; then each reported what was
+      // due by its stop (nothing if the run never started).
+      const iterations = metrics.iterations(elapsedMs, stopped ? undefined : planned);
       monitor.finish(elapsedMs, iterations, iterations.scheduleLag.p99Ms);
-      resolve({
+      const result: LoadResult = {
         name,
         model,
         workers: shares.length,
         elapsedMs,
         stopped,
+        planned,
         iterations,
         http: metrics.http(elapsedMs),
         requests: metrics.byRequest(elapsedMs),
         errors: metrics.errorList(),
         warnings: [...monitor.warnings],
         health: monitor.health(),
-      });
-    };
+      };
+      void cleanup().then(() => resolve(result));
+    }
 
+    if (options.signal?.aborted) {
+      stopped = true;
+      finish();
+      return;
+    }
     options.signal?.addEventListener('abort', onAbort, { once: true });
-    if (options.signal?.aborted) stopped = true;
 
     for (const share of shares) {
       const workerData: WorkerInit = { moduleUrl: href, exportName, model, share, intervalMs };
-      const w = new Worker(entry, { workerData, ...(execArgv ? { execArgv } : {}) });
+      let w: Worker;
+      try {
+        w = newWorker(workerData);
+      } catch (err) {
+        fail(
+          new Error(`Load worker ${share.index} could not start: ${(err as Error).message}`, {
+            cause: err,
+          }),
+        );
+        return;
+      }
       workers.push(w);
       const i = share.index;
       w.on('message', (m: WorkerMessage) => {

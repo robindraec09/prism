@@ -38,6 +38,8 @@ export interface IntervalDelta {
   interrupted: number;
   /** Arrivals that found every virtual user busy and had to wait. */
   queued: number;
+  /** Arrivals due in the run; reported once, when generation ends (0 in earlier intervals). */
+  due: number;
   errors: [string, number][];
 }
 
@@ -97,6 +99,7 @@ export class ThreadMetrics {
   private dropped = 0;
   private interrupted = 0;
   private queued = 0;
+  private due = 0;
   private errors = new Map<string, number>();
 
   /**
@@ -160,6 +163,11 @@ export class ThreadMetrics {
     this.queued++;
   }
 
+  /** Generation ended with `n` arrivals due in the run (`started + dropped` should equal it). */
+  arrivalsDue(n: number): void {
+    this.due += n;
+  }
+
   /** Ends the interval: returns its delta and resets every counter. */
   flush(): IntervalDelta {
     const requests: RequestDelta[] = [];
@@ -188,12 +196,14 @@ export class ThreadMetrics {
       dropped: this.dropped,
       interrupted: this.interrupted,
       queued: this.queued,
+      due: this.due,
       errors: [...this.errors],
     };
     this.iterationDuration.reset();
     this.iterationCorrected.reset();
     this.scheduleLag.reset();
     this.started = this.completed = this.failed = this.dropped = this.interrupted = this.queued = 0;
+    this.due = 0;
     this.errors.clear();
     return delta;
   }
@@ -217,15 +227,27 @@ export interface RequestStats {
 
 /** Iteration (scenario) metrics, PERF-3. */
 export interface IterationStats {
-  /** Arrivals due in the run: `started + dropped`. */
+  /**
+   * Arrivals due in the run: every planned arrival, or those due by the stop when `signal`
+   * stopped it. `started + dropped` always equals it (a shortfall counts as dropped and `missed`).
+   */
   scheduled: number;
   started: number;
   /** Finished without throwing. */
   completed: number;
   /** Threw or rejected. */
   failed: number;
-  /** Due but never started (every virtual user busy, or the generator fell behind). */
+  /**
+   * Due but never started (every virtual user busy, or the generator fell behind), including
+   * `missed`.
+   */
   dropped: number;
+  /**
+   * Due arrivals the engine never accounted for, neither started nor dropped by a worker (an
+   * engine fault: always 0 unless something is wrong). Counted in `dropped` and warned about;
+   * having no times, they are not in `corrected`.
+   */
+  missed: number;
   /** Still running when the graceful stop ran out (or the run was stopped). */
   interrupted: number;
   /** Arrivals that had to wait for a free virtual user. */
@@ -254,7 +276,15 @@ export class RunMetrics {
   private iterationDuration = new Histogram();
   private iterationCorrected = new Histogram();
   private scheduleLag = new Histogram();
-  private counts = { started: 0, completed: 0, failed: 0, dropped: 0, interrupted: 0, queued: 0 };
+  private counts = {
+    started: 0,
+    completed: 0,
+    failed: 0,
+    dropped: 0,
+    interrupted: 0,
+    queued: 0,
+    due: 0,
+  };
   private errors = new Map<string, number>();
 
   add(delta: IntervalDelta): void {
@@ -281,6 +311,7 @@ export class RunMetrics {
     this.counts.dropped += delta.dropped;
     this.counts.interrupted += delta.interrupted;
     this.counts.queued += delta.queued;
+    this.counts.due += delta.due;
     for (const [message, n] of delta.errors) countError(this.errors, message, n);
   }
 
@@ -305,20 +336,27 @@ export class RunMetrics {
     return out;
   }
 
-  iterations(elapsedMs: number): IterationStats {
+  /**
+   * Iteration totals. `planned` (the arrivals of the whole plan) replaces the due count the workers
+   * reported when the run was not stopped early, so a worker that came up short cannot hide it.
+   */
+  iterations(elapsedMs: number, planned?: number): IterationStats {
     const c = this.counts;
+    const scheduled = Math.max(planned ?? c.due, c.started + c.dropped);
+    const missed = scheduled - c.started - c.dropped;
     return {
-      scheduled: c.started + c.dropped,
+      scheduled,
       started: c.started,
       completed: c.completed,
       failed: c.failed,
-      dropped: c.dropped,
+      dropped: c.dropped + missed,
+      missed,
       interrupted: c.interrupted,
       queued: c.queued,
       throughput: perSecond(c.completed + c.failed, elapsedMs),
       duration: summarize(this.iterationDuration),
       corrected: summarize(this.iterationCorrected),
-      correctedIsLowerBound: c.dropped + c.interrupted > 0,
+      correctedIsLowerBound: c.dropped + missed + c.interrupted > 0,
       scheduleLag: summarize(this.scheduleLag),
     };
   }

@@ -31,7 +31,7 @@ export interface WorkerSample {
   readonly atMs: number;
   readonly elu: number;
   readonly eventLoopDelayP99Ms: number;
-  /** `NaN` when no iteration started in the interval. */
+  /** `NaN` when no arrival started on a free virtual user in the interval (queued starts carry no lag). */
   readonly scheduleLagP99Ms: number;
   /** Arrivals in the interval that found every virtual user busy. */
   readonly queued: number;
@@ -212,7 +212,7 @@ export class SaturationMonitor {
    */
   finish(
     atMs: number,
-    totals: { scheduled: number; dropped: number; interrupted: number },
+    totals: { scheduled: number; dropped: number; interrupted: number; missed?: number },
     scheduleLagP99Ms = 0,
   ): void {
     const t = this.t;
@@ -230,12 +230,16 @@ export class SaturationMonitor {
       });
     }
     if (totals.dropped > 0) {
+      const missed = totals.missed ?? 0;
       this.emit({
         kind: 'dropped-iterations',
         worker: undefined,
         atMs,
         message:
           `${totals.dropped} of ${totals.scheduled} scheduled iterations never started (every virtual user busy, or the generator fell behind), so the requested rate was not reached. ` +
+          (missed > 0
+            ? `${missed} of them were never generated at all, which is a load-engine fault: please report it. `
+            : '') +
           'Corrected latency percentiles are lower bounds.',
       });
     }

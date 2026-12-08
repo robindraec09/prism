@@ -1,10 +1,10 @@
 import type { HttpClient } from '@prismtest/api';
 import { describe, expect, test } from 'vitest';
 
-import { ArrivalExecutor } from './arrival.js';
+import { ArrivalExecutor, arrivalsDue, iterationClient } from './arrival.js';
 import type { Scenario } from './define.js';
 import { ThreadMetrics, type IntervalDelta } from './metrics.js';
-import { splitModel, type WorkerShare } from './plan.js';
+import { arrivalOffset, splitModel, type WorkerShare } from './plan.js';
 import { resolveModel } from './define.js';
 
 const client = {} as HttpClient;
@@ -21,7 +21,13 @@ async function run<T>(
   s: WorkerShare,
   durationMs: number,
   scenario: Scenario<T>,
-  extra: { gracefulStopMs?: number; data?: T[]; stopAfterStart?: boolean } = {},
+  extra: {
+    gracefulStopMs?: number;
+    data?: T[];
+    stopAfterStart?: boolean;
+    stopBeforeRun?: boolean;
+    newClient?: () => HttpClient;
+  } = {},
 ): Promise<IntervalDelta> {
   const metrics = new ThreadMetrics();
   const ex = new ArrivalExecutor<T>({
@@ -29,21 +35,41 @@ async function run<T>(
     durationMs,
     gracefulStopMs: extra.gracefulStopMs ?? 10_000,
     scenario,
-    newClient: () => client,
+    newClient: extra.newClient ?? (() => client),
     data: extra.data,
     metrics,
   });
+  if (extra.stopBeforeRun) ex.stop();
   const done = ex.run();
   if (extra.stopAfterStart) ex.stop();
   await done;
   expect(ex.active).toBe(0);
   expect(ex.queued).toBe(0);
-  return metrics.flush();
+  const d = metrics.flush();
+  // The invariant every run keeps, whatever the timing.
+  expect(d.due).toBe(ex.due);
+  expect(d.started + d.dropped).toBe(d.due);
+  expect(d.completed + d.failed + d.interrupted).toBe(d.started);
+  return d;
+}
+
+/** A fake client whose requests settle only when their signal aborts; records each signal. */
+function hangingClient(signals: AbortSignal[]): HttpClient {
+  const hang = (_url: unknown, o?: { signal?: AbortSignal }) => {
+    const signal = o?.signal;
+    if (signal === undefined) throw new Error('request sent without a signal');
+    signals.push(signal);
+    return new Promise((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason as Error), { once: true }),
+    );
+  };
+  return { get: hang, post: hang, extend: () => hangingClient(signals) } as unknown as HttpClient;
 }
 
 describe('ArrivalExecutor', () => {
   test('accounts for every due arrival exactly once', async () => {
     const d = await run(share(1000, 50, 5), 50, () => undefined);
+    expect(d.due).toBe(50);
     expect(d.started + d.dropped).toBe(50);
     expect(d.completed).toBe(d.started);
     expect(d.failed + d.interrupted).toBe(0);
@@ -122,9 +148,121 @@ describe('ArrivalExecutor', () => {
     expect((errors.get('TypeError: odd') ?? 0) + (errors.get('Error: even') ?? 0)).toBe(d.failed);
   });
 
-  test('stop() before the first arrival is due ends the run without dropping later arrivals', async () => {
+  test('stop() before the second arrival is due ends the run without dropping later arrivals', async () => {
     const d = await run(share(10, 10_000, 1), 10_000, () => undefined, { stopAfterStart: true });
-    // Only the arrival at offset 0 can have been due.
-    expect(d.started + d.dropped).toBeLessThanOrEqual(1);
+    // run() starts the arrival at offset 0 at once; the next one is due 100 ms later.
+    expect(d).toMatchObject({ due: 1, started: 1, completed: 1, dropped: 0 });
+  });
+
+  test('stop() before run() makes run() end at once with nothing due', async () => {
+    let calls = 0;
+    const t = performance.now();
+    const d = await run(share(1000, 10_000, 1), 10_000, () => void calls++, {
+      stopBeforeRun: true,
+    });
+    expect(performance.now() - t).toBeLessThan(5_000);
+    expect(calls).toBe(0);
+    expect(d).toMatchObject({ due: 0, started: 0, dropped: 0 });
+  });
+
+  // Above 1,000/s per worker several arrivals share each 1 ms timer tick, and the end timer can
+  // fire up to 1 ms before the duration against performance.now(): every planned arrival must
+  // still be accounted for, in every run.
+  test.each([
+    [10_000, 30, 20],
+    [2_000, 50, 30],
+  ])('accounts for all of %i/s × %i ms in each of %i runs', async (rate, durationMs, runs) => {
+    for (let i = 0; i < runs; i++) {
+      const s = share(rate, durationMs, 10_000);
+      const d = await run(s, durationMs, () => undefined);
+      // Synchronous iterations with enough users: nothing waits, nothing is dropped.
+      expect(d).toMatchObject({ due: s.arrivals, started: s.arrivals, dropped: 0, queued: 0 });
+      expect(d.iterationCorrected.total).toBe(s.arrivals);
+    }
+  });
+
+  test("gives each iteration its own signal and passes it to the user's requests", async () => {
+    const scenarioSignals: AbortSignal[] = [];
+    const requestSignals: AbortSignal[] = [];
+    const own = new AbortController();
+    const d = await run(
+      share(1000, 20, 1), // one user runs every iteration
+      20,
+      async ({ api, signal }) => {
+        scenarioSignals.push(signal);
+        // Listeners on the iteration's signal must not pile up on the user across iterations.
+        signal.addEventListener('abort', () => undefined);
+        const first = api.get('/a').catch(() => undefined);
+        const second = api
+          .extend({})
+          .post('/b', { signal: own.signal })
+          .catch(() => undefined);
+        // The fake requests hang until aborted: end the iteration by aborting this one.
+        if (scenarioSignals.length < 3) {
+          await Promise.race([first, Promise.resolve()]);
+          return;
+        }
+        await Promise.all([first, second]);
+      },
+      { gracefulStopMs: 0, newClient: () => hangingClient(requestSignals) },
+    );
+    expect(d.completed).toBe(2);
+    expect(d.interrupted).toBe(1);
+    expect(new Set(scenarioSignals).size).toBe(scenarioSignals.length);
+    // Every request carried its iteration's signal (the second combined with the scenario's).
+    expect(requestSignals).toHaveLength(6);
+    for (const [i, signal] of scenarioSignals.entries()) {
+      expect(requestSignals[2 * i]).toBe(signal);
+      expect(requestSignals[2 * i + 1]).not.toBe(signal);
+    }
+    // Interrupting the third iteration aborted its requests in flight, and only its own.
+    expect(scenarioSignals.map((s) => s.aborted)).toEqual([false, false, true]);
+    expect(requestSignals.map((s) => s.aborted)).toEqual([false, false, false, false, true, true]);
+  });
+});
+
+describe('arrivalsDue', () => {
+  test("matches the scheduler's own comparison for any cutoff", () => {
+    for (const [rate, durationMs, workers] of [
+      [3, 2_000, 1],
+      [1000, 50, 1],
+      [7, 1_000, 3],
+      [10_000, 30, 4],
+      [333.3, 100, 2],
+    ] as const) {
+      for (let index = 0; index < workers; index++) {
+        const s = share(rate, durationMs, 1_000, workers, index);
+        const t0 = 1234.5678;
+        for (let c = -2; c <= durationMs + 2; c += 0.25) {
+          let want = 0;
+          while (want < s.arrivals && t0 + arrivalOffset(s, want) <= t0 + c) want++;
+          expect(arrivalsDue(s, t0, t0 + c)).toBe(want);
+        }
+        expect(arrivalsDue(s, t0, t0 + durationMs)).toBe(s.arrivals);
+      }
+    }
+  });
+});
+
+describe('iterationClient', () => {
+  test('passes through cookies and close, and keeps a signal the request already has', async () => {
+    const seen: unknown[] = [];
+    let closed = 0;
+    const base = {
+      request: (_u: unknown, o: unknown) => seen.push(o),
+      cookies: 'jar',
+      close: () => {
+        closed++;
+        return Promise.resolve();
+      },
+    } as unknown as HttpClient;
+    const sig = new AbortController().signal;
+    const c = iterationClient(base, () => sig);
+    void c.request('/x', { method: 'PURGE', signal: sig });
+    void c.request('/y');
+    expect(seen).toEqual([{ method: 'PURGE', signal: sig }, { signal: sig }]);
+    expect(c.cookies).toBe('jar');
+    await c.close();
+    expect(closed).toBe(1);
   });
 });

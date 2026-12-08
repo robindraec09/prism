@@ -81,6 +81,14 @@ describe('SaturationMonitor', () => {
     m.finish(5000, { scheduled: 100, dropped: 7, interrupted: 2 });
     expect(m.warnings.map((w) => w.kind)).toEqual(['dropped-iterations', 'interrupted-iterations']);
     expect(m.warnings[0]?.message).toMatch(/^7 of 100 scheduled iterations never started/);
+    expect(m.warnings[0]?.message).not.toMatch(/never generated/);
+  });
+
+  test('finish() says when due arrivals were never generated', () => {
+    const m = new SaturationMonitor(1);
+    m.finish(5000, { scheduled: 100, dropped: 3, interrupted: 0, missed: 2 });
+    expect(m.warnings.map((w) => w.kind)).toEqual(['dropped-iterations']);
+    expect(m.warnings[0]?.message).toMatch(/2 of them were never generated at all/);
   });
 
   test('finish() warns once on run-wide generator lag unless saturation was already reported', () => {
