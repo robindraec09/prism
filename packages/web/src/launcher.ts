@@ -309,7 +309,7 @@ export interface KillOutcome {
    * the exit hook.
    */
   readonly cleared: boolean;
-  /** Set when `cleared` is `false`: what was still alive (PIDs on Linux) and for how long. */
+  /** Set when `cleared` is `false`: what was still alive (PIDs on POSIX, when they can be listed) and for how long. */
   readonly warning?: string;
 }
 
@@ -430,11 +430,136 @@ export function linuxLiveGroupMembers(pgid: number): number[] | undefined {
 }
 
 /**
- * Whether any process of a POSIX process group is still running. `kill(-pgid, 0)` answers
- * ESRCH once the group is empty; on Linux a group that still exists is checked in `/proc`, so
- * zombies alone count as gone.
+ * Lists the live (not zombie) members of a process group, or returns `undefined` when it cannot
+ * tell. Injectable so {@link posixGroupAlive} can be tested with fake listings.
+ *
+ * @example
+ * ```ts
+ * import type { LiveGroupMembers } from './launcher.js'; // internal module
+ *
+ * const none: LiveGroupMembers = () => [];
+ * ```
+ */
+export type LiveGroupMembers = (pgid: number) => number[] | undefined;
+
+/**
+ * Live members of a process group in the output of `ps -A -o pid= -o pgid= -o stat=`: one
+ * line per process, three whitespace-separated columns, no header. A state starting with `Z`
+ * (zombie) or `X` (dead, procps) is not live. Lines that do not parse are skipped.
+ *
+ * @param output - What `ps` printed.
+ * @param pgid - Process group ID.
+ * @returns PIDs of the group's live members.
+ *
+ * @example
+ * ```ts
+ * import { parsePsGroupMembers } from './launcher.js'; // internal module
+ *
+ * parsePsGroupMembers('  812   812 Ss\n  815   812 Z\n  900     1 S\n', 812); // [812]
+ * ```
+ */
+export function parsePsGroupMembers(output: string, pgid: number): number[] {
+  const live: number[] = [];
+  for (const line of output.split('\n')) {
+    const [pid, group, state] = line.trim().split(/\s+/);
+    if (pid === undefined || group === undefined || state === undefined) continue;
+    if (!/^\d+$/.test(pid) || group !== String(pgid)) continue;
+    if (state.startsWith('Z') || state.startsWith('X')) continue;
+    live.push(Number(pid));
+  }
+  return live;
+}
+
+/**
+ * Runs `ps` with the given arguments for {@link psLiveGroupMembers}.
+ *
+ * @example
+ * ```ts
+ * import type { RunPs } from './launcher.js'; // internal module
+ *
+ * const fake: RunPs = () => '  812   812 Ss\n';
+ * ```
+ */
+export type RunPs = (args: readonly string[]) => string | undefined;
+
+/** How long one `ps` run may take; the probe is synchronous, so this bounds its stall. */
+const PS_TIMEOUT_MS = 500;
+
+const runPs: RunPs = (args) => {
+  const result = spawnSync('ps', args, {
+    encoding: 'utf8',
+    timeout: PS_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  return result.status === 0 && typeof result.stdout === 'string' ? result.stdout : undefined;
+};
+
+/**
+ * Live (not zombie) members of a process group, from `ps` (macOS, BSD and other non-Linux
+ * POSIX systems). It lists every process (`-A`) and filters by group here, because `-g` means
+ * different things to BSD `ps` (it selects no process group) and to procps (a session or group
+ * name). `-A` and `-o pid=`, `-o pgid=`, `-o stat=` mean the same in BSD `ps` and procps, and
+ * the empty headers suppress the header line.
+ *
+ * @param pgid - Process group ID.
+ * @param run - Runs `ps` and returns its stdout, or `undefined` if it failed; tests pass fakes.
+ * @returns PIDs, or `undefined` when `ps` could not be run, failed or timed out.
+ *
+ * @example
+ * ```ts
+ * import { psLiveGroupMembers } from './launcher.js'; // internal module
+ *
+ * psLiveGroupMembers(1234); // [1240, 1251]
+ * ```
+ */
+export function psLiveGroupMembers(pgid: number, run: RunPs = runPs): number[] | undefined {
+  const output = run(['-A', '-o', 'pid=', '-o', 'pgid=', '-o', 'stat=']);
+  return output === undefined ? undefined : parsePsGroupMembers(output, pgid);
+}
+
+/** Live members of a process group on this system: `/proc` on Linux, `ps` elsewhere. */
+const liveGroupMembers: LiveGroupMembers = (pgid) =>
+  process.platform === 'linux' ? linuxLiveGroupMembers(pgid) : psLiveGroupMembers(pgid);
+
+/**
+ * Options for {@link posixGroupAlive}.
+ *
+ * @example
+ * ```ts
+ * import type { GroupProbeOptions } from './launcher.js'; // internal module
+ *
+ * const opts: GroupProbeOptions = { signal: 'SIGKILL' };
+ * ```
+ */
+export interface GroupProbeOptions {
+  /**
+   * Signal the probe sends to the group. Default `0`, which only checks. `'SIGKILL'` also
+   * kills any member still running; `kill()` probes that way (see {@link posixGroupAlive}).
+   */
+  readonly signal?: 0 | 'SIGKILL';
+  /** Lists live members once the group is known to exist. Default: `/proc` on Linux, else `ps`. */
+  readonly liveMembers?: LiveGroupMembers;
+  /** Sends the signal. Default `process.kill`. */
+  readonly kill?: (pid: number, signal: 0 | 'SIGKILL') => void;
+}
+
+/**
+ * Whether any process of a POSIX process group is still running. Signalling `-pgid` answers
+ * ESRCH once the group is empty. A group that still exists is checked member by member
+ * (`/proc` on Linux, `ps` elsewhere), so zombies alone count as gone: Linux and FreeBSD count
+ * a zombie as a group member until it is reaped, and an orphan's new parent (PID 1) may reap
+ * it late or, in some containers, never. If the members cannot be listed, the signal's answer
+ * stands.
+ *
+ * With `signal: 'SIGKILL'` the probe also kills the group again. One SIGKILL to a group can
+ * miss a child that a member is forking at that moment: the parent dies, but the child joins
+ * the group after the kernel walked its members and keeps running. Linux makes such a fork
+ * fail; macOS documents no such guarantee. The leader is dead after the first kill, so killing
+ * again on every probe reaches such children, and theirs.
  *
  * @param pgid - Process group ID (the browser's PID: it leads its own group).
+ * @param options - Probe signal and injectable member listing.
  * @returns `false` once no live member is left.
  *
  * @example
@@ -444,21 +569,19 @@ export function linuxLiveGroupMembers(pgid: number): number[] | undefined {
  * if (posixGroupAlive(browser.pid)) console.log('still tearing down');
  * ```
  */
-export function posixGroupAlive(pgid: number): boolean {
+export function posixGroupAlive(pgid: number, options: GroupProbeOptions = {}): boolean {
+  const kill = options.kill ?? ((pid: number, signal: 0 | 'SIGKILL') => process.kill(pid, signal));
   try {
-    process.kill(-pgid, 0);
+    kill(-pgid, options.signal ?? 0);
   } catch (err) {
     // EPERM: a member exists that we may not signal; it is alive.
     return (err as NodeJS.ErrnoException).code !== 'ESRCH';
   }
-  // The group exists. Elsewhere (macOS: launchd reaps orphans at once) that is the answer.
-  const groupExists = true;
-  if (process.platform !== 'linux') return groupExists;
-  const live = linuxLiveGroupMembers(pgid);
-  // `/proc` unreadable (hidepid, an unusual mount): we cannot tell zombies from live members,
-  // so fall back to what kill(-pgid, 0) said. If only zombies are left, the wait runs to its
-  // bound and kill() reports a warning; it never hangs.
-  if (live === undefined) return groupExists;
+  const live = (options.liveMembers ?? liveGroupMembers)(pgid);
+  // Members not listable (`/proc` hidden, `ps` missing, failing or too slow): we cannot tell
+  // zombies from live members, so the group existing is the answer. If only zombies are left,
+  // the wait runs to its bound and kill() reports a warning; it never hangs.
+  if (live === undefined) return true;
   return live.length > 0;
 }
 
@@ -520,10 +643,10 @@ function killTree(child: ChildProcess): string | undefined {
   return undefined;
 }
 
-/** PIDs still alive in the browser's group, for the warning (Linux only; else empty). */
+/** PIDs still alive in the browser's group, for the warning (POSIX only; else empty). */
 function leftoverDescription(pid: number | undefined): string {
-  if (pid === undefined || process.platform !== 'linux') return '';
-  const live = linuxLiveGroupMembers(pid);
+  if (pid === undefined || process.platform === 'win32') return '';
+  const live = liveGroupMembers(pid);
   return live === undefined || live.length === 0 ? '' : `PIDs ${live.join(', ')}`;
 }
 
@@ -619,13 +742,15 @@ export async function launchBrowserProcess(
   const hasExited = (): boolean => child.exitCode !== null || child.signalCode !== null;
   // What "the tree is still alive" means: on POSIX any live member of the browser's process
   // group (it leads one, spawned detached); on Windows the browser process itself, since Node
-  // cannot list the children that taskkill /T ended.
+  // cannot list the children that taskkill /T ended. On POSIX each probe sends the group a
+  // fresh SIGKILL, which also kills a child forked while the first kill was being delivered
+  // (see posixGroupAlive).
   const treeAlive = (): boolean =>
     pid === undefined
       ? false
       : process.platform === 'win32'
         ? !hasExited()
-        : posixGroupAlive(pid) || !hasExited();
+        : posixGroupAlive(pid, { signal: 'SIGKILL' }) || !hasExited();
   let killing: Promise<KillOutcome> | undefined;
   return {
     pid: child.pid,

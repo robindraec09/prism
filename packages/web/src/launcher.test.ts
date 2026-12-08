@@ -13,7 +13,9 @@ import {
   findChromium,
   launchBrowserProcess,
   linuxLiveGroupMembers,
+  parsePsGroupMembers,
   posixGroupAlive,
+  psLiveGroupMembers,
   waitUntilGone,
 } from './launcher.js';
 
@@ -215,13 +217,128 @@ describe('waitUntilGone', () => {
   });
 });
 
+describe('group member listing with ps (recorded output)', () => {
+  // `ps -A -o pid= -o pgid= -o stat=` as printed by macOS (BSD ps): right-aligned columns,
+  // BSD state flags (`Ss`, `S+`, `Z`, `R`, `U`, `E` while exiting).
+  const macOs = [
+    '    1     1 Ss',
+    '  812   812 Ss',
+    '  813   812 S',
+    '  814   812 Z',
+    '  815   812 Z+',
+    '  816   812 UE',
+    '  900   900 R+',
+    ' 9812   812 S',
+    '',
+  ].join('\n');
+
+  it('keeps the members of the group that are not zombies', () => {
+    expect(parsePsGroupMembers(macOs, 812)).toEqual([812, 813, 816, 9812]);
+  });
+
+  it('matches the group exactly, not as a prefix or suffix', () => {
+    expect(parsePsGroupMembers(macOs, 81)).toEqual([]);
+    expect(parsePsGroupMembers(macOs, 9812)).toEqual([]);
+  });
+
+  it('returns none when only zombies are left (procps X counts as dead too)', () => {
+    expect(parsePsGroupMembers('  814   812 Z\n  815   812 Z+\n  817   812 X\n', 812)).toEqual([]);
+  });
+
+  it('skips lines that do not parse', () => {
+    expect(
+      parsePsGroupMembers('  PID  PGID STAT\nnoise\n  812   812\n  813   812 S\n', 812),
+    ).toEqual([813]);
+  });
+
+  it('asks ps for every process with headerless pid, pgid and stat columns', () => {
+    const calls: (readonly string[])[] = [];
+    const members = psLiveGroupMembers(812, (args) => {
+      calls.push(args);
+      return macOs;
+    });
+    expect(members).toEqual([812, 813, 816, 9812]);
+    expect(calls).toEqual([['-A', '-o', 'pid=', '-o', 'pgid=', '-o', 'stat=']]);
+  });
+
+  it('returns undefined when ps fails', () => {
+    expect(psLiveGroupMembers(812, () => undefined)).toBeUndefined();
+  });
+});
+
+describe('posixGroupAlive (injected signal and listing)', () => {
+  const esrch = (): never => {
+    throw Object.assign(new Error('kill ESRCH'), { code: 'ESRCH' });
+  };
+  const eperm = (): never => {
+    throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+  };
+  const unreachable = (): never => {
+    throw new Error('members must not be listed');
+  };
+
+  it('is false when the group is empty, without listing members', () => {
+    expect(posixGroupAlive(812, { kill: esrch, liveMembers: unreachable })).toBe(false);
+  });
+
+  it('is true for a member it may not signal, without listing members', () => {
+    expect(posixGroupAlive(812, { kill: eperm, liveMembers: unreachable })).toBe(true);
+  });
+
+  it('is false when the group exists but only zombies are left', () => {
+    expect(posixGroupAlive(812, { kill: () => undefined, liveMembers: () => [] })).toBe(false);
+  });
+
+  it('is true while a live member is listed', () => {
+    expect(posixGroupAlive(812, { kill: () => undefined, liveMembers: () => [813] })).toBe(true);
+  });
+
+  it('falls back to the signal answer when members cannot be listed', () => {
+    expect(posixGroupAlive(812, { kill: () => undefined, liveMembers: () => undefined })).toBe(
+      true,
+    );
+  });
+
+  it('works on fake ps output end to end', () => {
+    const liveMembers = (pgid: number): number[] | undefined =>
+      psLiveGroupMembers(pgid, () => '  812   812 Z\n  813   812 Z\n');
+    expect(posixGroupAlive(812, { kill: () => undefined, liveMembers })).toBe(false);
+  });
+
+  it('signals 0 by default and SIGKILL when asked, always to the whole group', () => {
+    const sent: [number, 0 | 'SIGKILL'][] = [];
+    const kill = (pid: number, signal: 0 | 'SIGKILL'): void => {
+      sent.push([pid, signal]);
+    };
+    posixGroupAlive(812, { kill, liveMembers: () => [] });
+    posixGroupAlive(812, { kill, liveMembers: () => [], signal: 'SIGKILL' });
+    expect(sent).toEqual([
+      [-812, 0],
+      [-812, 'SIGKILL'],
+    ]);
+  });
+});
+
 describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
   it('sees a live group, then not once it has been killed and reaped', async () => {
-    // A shell that leads its own group and starts a child in it.
-    const leader = spawn('sh', ['-c', 'sleep 30 & wait'], { detached: true, stdio: 'ignore' });
-    await new Promise((resolve) => leader.once('spawn', resolve));
+    // A shell that leads its own group and starts a child in it. It says "ready" once its fork
+    // has returned, so the child is in the group: a SIGKILL sent while the shell is still
+    // forking can miss the child on macOS (see posixGroupAlive), and this test sends only one.
+    const leader = spawn('sh', ['-c', 'sleep 30 >/dev/null & echo ready; wait'], {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
     const pgid = leader.pid ?? -1;
     const exited = new Promise((resolve) => leader.once('exit', resolve));
+    await new Promise<void>((resolve, reject) => {
+      let out = '';
+      leader.stdout?.on('data', (chunk: Buffer) => {
+        out += chunk.toString('utf8');
+        if (out.includes('ready')) resolve();
+      });
+      leader.once('error', reject);
+      leader.once('exit', () => reject(new Error(`shell exited before it was ready: ${out}`)));
+    });
     try {
       expect(posixGroupAlive(pgid)).toBe(true);
       process.kill(-pgid, 'SIGKILL');
@@ -230,6 +347,7 @@ describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
       // not count as alive.
       expect(await waitUntilGone(() => posixGroupAlive(pgid), { timeoutMs: 3_000 })).toBe(true);
     } finally {
+      leader.stdout?.destroy();
       // If an assertion failed before the kill, do not leave the group running.
       try {
         process.kill(-pgid, 'SIGKILL');
@@ -284,6 +402,47 @@ describe.skipIf(process.platform === 'win32')('process groups (POSIX)', () => {
         await rm(dirname(path), { recursive: true, force: true });
       }
     });
+  });
+
+  it('kills a browser that is still forking when the kill comes, every time', async () => {
+    // The kill lands while the shell starts its children, the window in which one SIGKILL to
+    // the group can miss a child (macOS). kill() re-kills the group on every probe, so the
+    // group must clear each time, with no warning.
+    const dir = await mkdtemp(join(tmpdir(), 'prism-forking-browser-'));
+    const path = join(dir, 'browser.sh');
+    await writeFile(path, '#!/bin/sh\nsleep 30 &\nsleep 30 &\nsleep 30 &\nwait\n', {
+      mode: 0o755,
+    });
+    try {
+      for (let i = 0; i < 20; i++) {
+        const browser = await launchBrowserProcess({ executablePath: path, headless: true });
+        const pgid = browser.pid ?? -1;
+        expect(await browser.kill(0)).toEqual({ cleared: true });
+        expect(posixGroupAlive(pgid)).toBe(false);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lists live members with ps on any POSIX system', async () => {
+    const leader = spawn('sh', ['-c', 'sleep 30 >/dev/null & echo ready; wait'], {
+      detached: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const pgid = leader.pid ?? -1;
+    try {
+      await new Promise<void>((resolve) => {
+        leader.stdout?.on('data', () => resolve());
+      });
+      const members = psLiveGroupMembers(pgid);
+      expect(members).toContain(pgid);
+      // The shell and its sleep.
+      expect(members).toHaveLength(2);
+    } finally {
+      leader.stdout?.destroy();
+      process.kill(-pgid, 'SIGKILL');
+    }
   });
 
   it.skipIf(process.platform !== 'linux')('lists live members from /proc', async () => {

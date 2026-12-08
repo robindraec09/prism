@@ -53,14 +53,18 @@ page (a settle wait, a stability sample, an input event being handled) runs to c
 **What `close()` waits for (P0-27b).** The browser runs as the leader of its own process group
 (POSIX). `close()` sends `Browser.close`, gives the browser 2 s to exit, then sends SIGKILL to
 the whole group. SIGKILL only starts the teardown, so `close()` then polls (5 ms, doubling up
-to 50 ms) until no live member of the group is left: `kill(-pgid, 0)` answering ESRCH, and on
-Linux a check of `/proc` so that zombies count as gone (in a container whose PID 1 does not
-reap orphans, exited renderers stay zombies). On Windows there are no process groups:
+to 50 ms) until no live member of the group is left. Each poll sends SIGKILL to the group
+again: one group kill can miss a child that the browser is forking at that moment (macOS gives
+no guarantee against this), and the next poll kills it. The group is gone when the kill answers
+ESRCH, or when every member left is a zombie, read from `/proc` on Linux and from
+`ps -A -o pid= -o pgid= -o stat=` elsewhere (in a container whose PID 1 does not reap orphans,
+exited renderers stay zombies). If the members cannot be listed, the group existing counts as
+alive. On Windows there are no process groups:
 `taskkill /T /F` ends the tree, and `close()` waits for the browser process itself to exit,
 which is as far as Node can see the tree. The wait is bounded (3 s, internal). If the bound
 expires, or `taskkill` fails, `close()` still resolves, so it never hangs, and emits a Node
 process warning with code `PRISM_BROWSER_SHUTDOWN` (exported as `SHUTDOWN_WARNING_CODE`)
-naming what was left (PIDs on Linux).
+naming what was left (PIDs on Linux and macOS).
 Warnings print to stderr by default and can be observed with `process.on('warning')`.
 The process-exit hook that kills browsers a test run forgot to close cannot wait (only
 synchronous work runs at exit), so it only sends the kill.
