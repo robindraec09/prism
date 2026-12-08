@@ -23,7 +23,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --root ../.. packages/api/",
-    "bench": "node bench/overhead.mjs"
+    "bench": "node bench/overhead.mjs",
+    "bench:throughput": "node bench/throughput.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

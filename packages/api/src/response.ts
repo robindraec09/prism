@@ -10,6 +10,8 @@ export interface HttpResponseInit {
   statusText: string;
   headers: IncomingHttpHeaders;
   body: Buffer;
+  encodedBodySize: number;
+  bodyDiscarded: boolean;
   url: URL;
   timings: HttpTimings;
   elapsed: number;
@@ -39,8 +41,22 @@ export class HttpResponse {
   readonly status: number;
   /** Reason phrase sent by the server, for example `"OK"`. */
   readonly statusText: string;
-  /** The raw body bytes. */
+  /**
+   * The body bytes, decompressed when the response had a supported
+   * `content-encoding` (see the `decompress` option). Empty when the body was
+   * discarded.
+   */
   readonly body: Buffer;
+  /**
+   * Body size as received, before decompression; the same as
+   * `body.length` for an uncompressed body. The `content-length` and
+   * `content-encoding` headers are kept as the server sent them, so
+   * `res.header('content-length')` matches this value, not `body.length`.
+   * Counted in discard mode too.
+   */
+  readonly encodedBodySize: number;
+  /** `true` when the body was read with `responseBody: 'discard'` and not kept. */
+  readonly bodyDiscarded: boolean;
   /**
    * Final URL, after redirects. Not masked: it may contain secrets such as
    * `?api_key=`. Log `maskUrl(res.url)` or `JSON.stringify(res)` instead.
@@ -66,6 +82,8 @@ export class HttpResponse {
     this.status = init.status;
     this.statusText = init.statusText;
     this.body = init.body;
+    this.encodedBodySize = init.encodedBodySize;
+    this.bodyDiscarded = init.bodyDiscarded;
     this.url = init.url.href;
     this.timings = init.timings;
     this.elapsed = init.elapsed;
@@ -126,12 +144,20 @@ export class HttpResponse {
    * Decodes the body as text, using the `charset` from `content-type` when
    * it names one, otherwise UTF-8.
    *
+   * @throws {@link TypeError} If the body was discarded (`responseBody: 'discard'`).
+   *
    * @example
    * ```ts
    * (await client.get('/robots.txt')).text(); // 'User-agent: *\n...'
    * ```
    */
   text(): string {
+    if (this.bodyDiscarded) {
+      throw new TypeError(
+        `The body of ${this.#request.method} ${maskUrl(this.url)} (${this.encodedBodySize} bytes) was discarded ` +
+          "because the request used responseBody: 'discard'. Use responseBody: 'buffer' to read it.",
+      );
+    }
     const charset = /;\s*charset="?([^";\s]+)/i.exec(this.#rawHeaders['content-type'] ?? '')?.[1];
     if (charset !== undefined && !/^utf-?8$/i.test(charset)) {
       try {
@@ -153,6 +179,7 @@ export class HttpResponse {
    * names the request, status, content type and body size, but not the body
    * or the parser's message (which quotes the body), since bodies may hold
    * secrets.
+   * @throws {@link TypeError} If the body was discarded (`responseBody: 'discard'`).
    *
    * @example
    * ```ts
@@ -198,6 +225,8 @@ export class HttpResponse {
       elapsed: this.elapsed,
       request: this.request,
       bodyBytes: this.body.length,
+      encodedBodySize: this.encodedBodySize,
+      ...(this.bodyDiscarded ? { bodyDiscarded: true } : {}),
     };
   }
 

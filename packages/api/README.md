@@ -1,0 +1,119 @@
+# @prismtest/api
+
+Prism's HTTP engine: one request pipeline (defaults, middleware, transport, metrics hooks) shared
+by API tests and load tests. Built on `node:http`, `node:https` and `node:zlib`; no runtime
+dependencies. Design: [`docs/design/http-engine.md`](../../docs/design/http-engine.md).
+
+```ts
+import { createHttpClient } from '@prismtest/api';
+
+const api = createHttpClient({ baseURL: 'http://localhost:3000/api', timeout: 5_000 });
+const order = await api.post('/orders', { json: { sku: 'TSHIRT-M', qty: 2 } }).json();
+await api.close();
+```
+
+## Request bodies
+
+Set one of `json`, `body`, `form` or `multipart`.
+
+```ts
+// application/json
+await api.post('/orders', { json: { sku: 'TSHIRT-M' } });
+
+// application/x-www-form-urlencoded
+await api.post('/oauth/token', { form: { grant_type: 'client_credentials', scope: ['read'] } });
+
+// multipart/form-data: text fields and files (bytes, a stream, or a function that opens one)
+import { createReadStream, statSync } from 'node:fs';
+
+await api.post('/upload', {
+  multipart: {
+    title: 'Q3 report',
+    file: {
+      data: () => createReadStream('q3.pdf'), // streamed, never read into memory
+      filename: 'q3.pdf',
+      contentType: 'application/pdf',
+      size: statSync('q3.pdf').size, // optional: content-length instead of chunked
+    },
+  },
+});
+```
+
+A stream given directly (`data: createReadStream(...)`) can be sent once; use a function when
+the request may be sent again (307/308 redirects, re-sends on a stale keep-alive connection).
+
+## Query
+
+`query` is appended to the URL. A query already in the URL is kept byte for byte, so signed URLs
+stay valid:
+
+```ts
+await api.get('/files?sig=a%2Fb%20c', { query: { page: 2 } });
+// GET /files?sig=a%2Fb%20c&page=2
+```
+
+## Cookies
+
+Off by default. Turn them on per client; each client (or `extend({ cookies: true })`) has its
+own session:
+
+```ts
+const user = createHttpClient({ baseURL, cookies: true });
+await user.post('/login', { form: { user: 'ada', password: process.env.PASSWORD } });
+await user.get('/me'); // sends the session cookie
+
+const sameSession = user.extend({ headers: { 'x-tenant': 'acme' } }); // shares the jar
+const otherUser = user.extend({ cookies: true }); // new, empty jar
+```
+
+`CookieJar` follows RFC 6265 (`Domain`, `Path`, `Expires`, `Max-Age`, `Secure`, `HttpOnly`,
+`SameSite`, `__Secure-`/`__Host-`). Values never appear in logs: `JSON.stringify` and
+`console.log` of a jar or cookie show `***`.
+
+## Compression
+
+`accept-encoding: gzip, deflate, br` (and `zstd` on Node versions that have it) is sent by
+default and responses are decompressed. `res.header('content-length')` and
+`res.encodedBodySize` describe the bytes on the wire, `res.body.length` the decoded body, and
+`res.timings.decode` the decompression time after the last byte. Pass `decompress: false` to get
+the raw bytes. A corrupt body fails with code `DECOMPRESSION`.
+
+## Body size limit and discard mode
+
+```ts
+// Fail with HttpBodyTooLargeError (code BODY_TOO_LARGE) above 1 MB, after decompression.
+await api.get('/export', { maxBodySize: 1_000_000 });
+
+// Load tests: read and count the body, keep nothing, and do not decompress it.
+const load = createHttpClient({ baseURL, responseBody: 'discard', maxBodySize: 10_000_000 });
+const res = await load.get('/catalog');
+res.encodedBodySize; // bytes received; res.body is empty and res.text() throws
+```
+
+When the limit is exceeded the connection is destroyed, never returned to the pool. In discard
+mode the body is not decompressed, so `maxBodySize` counts the encoded bytes as received.
+
+Use `discard` for load generation: in the default `buffer` mode every compressed response is
+also decompressed by the client, which costs CPU on the load generator (see
+`docs/design/http-engine.md` §6).
+
+## Errors
+
+HTTP error statuses are responses. `HttpRequestError` (codes `TIMEOUT`, `ABORTED`, `NETWORK`,
+`TOO_MANY_REDIRECTS`, `REDIRECT_BLOCKED`, `INVALID_REQUEST`, `REQUEST_BODY`, `BODY_TOO_LARGE`,
+`DECOMPRESSION`) is thrown only when there is no usable response; its `request` and message are
+masked.
+
+## Metrics
+
+`onMetrics` hooks get one `RequestMetrics` record per network exchange: timings (`queued`, `dns`,
+`connect`, `tls`, `send`, `wait`, `receive`, `decode`, `ttfb`, `total`), bytes, `encodedBodySize`,
+status, error, tags. See the design note, §5.
+
+## Benchmarks
+
+```sh
+pnpm --filter @prismtest/api build
+pnpm --filter @prismtest/api bench             # added latency per request vs bare node:http
+pnpm --filter @prismtest/api bench:throughput  # body modes with 64 requests in flight
+```

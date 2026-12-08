@@ -1,7 +1,7 @@
 import { inspect } from 'node:util';
 
 import { serializeRequest } from './mask.js';
-import type { PreparedRequest, RedirectPolicy } from './types.js';
+import type { PreparedRequest, RedirectPolicy, ResponseBodyMode, StreamBody } from './types.js';
 
 /**
  * The prepared request the client hands to middleware. A class so that
@@ -13,13 +13,16 @@ export class PreparedRequestImpl implements PreparedRequest {
   method: string;
   url: URL;
   headers: Record<string, string>;
-  body: Buffer | undefined;
+  body: Buffer | StreamBody | undefined;
   timeout: number;
   redirect: RedirectPolicy;
   maxRedirects: number;
   signal: AbortSignal | undefined;
   name: string | undefined;
   tags: Readonly<Record<string, string>>;
+  maxBodySize: number;
+  responseBody: ResponseBodyMode;
+  decompress: boolean;
   readonly #maskNames: ReadonlySet<string> | undefined;
 
   constructor(init: PreparedRequest, maskNames: ReadonlySet<string> | undefined) {
@@ -33,6 +36,9 @@ export class PreparedRequestImpl implements PreparedRequest {
     this.signal = init.signal;
     this.name = init.name;
     this.tags = init.tags;
+    this.maxBodySize = init.maxBodySize;
+    this.responseBody = init.responseBody;
+    this.decompress = init.decompress;
     this.#maskNames = maskNames;
   }
 

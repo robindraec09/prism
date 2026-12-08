@@ -1,6 +1,8 @@
 import type { Agent as HttpAgent } from 'node:http';
 import type { Agent as HttpsAgent } from 'node:https';
+import type { Readable } from 'node:stream';
 
+import type { CookieJar } from './cookies.js';
 import type { HttpRequestError } from './errors.js';
 import type { HttpResponse } from './response.js';
 
@@ -81,6 +83,137 @@ export type QueryValue =
 export type QueryParams = Readonly<Record<string, QueryValue>> | URLSearchParams;
 
 /**
+ * Fields of an `application/x-www-form-urlencoded` body. Same rules as
+ * {@link QueryParams}: `null` and `undefined` skip a field, arrays repeat it.
+ *
+ * @example
+ * ```ts
+ * await client.post('/oauth/token', {
+ *   form: { grant_type: 'client_credentials', scope: ['read', 'write'] },
+ * });
+ * ```
+ */
+export type FormFields = QueryParams;
+
+/**
+ * A file part of a multipart body. `data` is sent as it is; streams are
+ * piped to the socket chunk by chunk and never buffered whole.
+ *
+ * A `Readable` can be read only once, so a request with one cannot be sent
+ * again (stale keep-alive re-send, 307/308 redirect). Pass a function that
+ * returns a new stream, such as `() => fs.createReadStream(path)`, to allow
+ * that. Give `size` for streams when you know it: the request then has a
+ * `content-length` instead of chunked encoding, and a stream that delivers a
+ * different number of bytes fails the request with code `REQUEST_BODY`.
+ *
+ * @example
+ * ```ts
+ * import { createReadStream, statSync } from 'node:fs';
+ *
+ * const file: MultipartFile = {
+ *   data: () => createReadStream('report.pdf'),
+ *   filename: 'report.pdf',
+ *   contentType: 'application/pdf',
+ *   size: statSync('report.pdf').size,
+ * };
+ * ```
+ */
+export interface MultipartFile {
+  /** The file content: bytes, a stream, or a function that opens a new stream. */
+  data: Uint8Array | Readable | (() => Readable);
+  /** File name sent in `content-disposition`. Default `blob` (as browsers do). */
+  filename?: string;
+  /** Part content type. Default `application/octet-stream`. */
+  contentType?: string;
+  /** Size of a stream in bytes, if known. Ignored for `Uint8Array` data. */
+  size?: number;
+}
+
+/**
+ * The value of one multipart field. Strings, numbers and booleans are text
+ * fields; {@link MultipartFile} objects are file parts; arrays repeat the
+ * field; `null` and `undefined` skip it.
+ *
+ * @example
+ * ```ts
+ * const value: MultipartValue = [{ data: Buffer.from('a'), filename: 'a.txt' }, 'note'];
+ * ```
+ */
+export type MultipartValue =
+  | string
+  | number
+  | boolean
+  | MultipartFile
+  | null
+  | undefined
+  | readonly (string | number | boolean | MultipartFile)[];
+
+/**
+ * Fields of a `multipart/form-data` body, sent in insertion order.
+ *
+ * @example
+ * ```ts
+ * await client.post('/upload', {
+ *   multipart: {
+ *     title: 'Q3 report',
+ *     file: { data: Buffer.from('%PDF-1.7 ...'), filename: 'q3.pdf', contentType: 'application/pdf' },
+ *   },
+ * });
+ * ```
+ */
+export type MultipartFields = Readonly<Record<string, MultipartValue>>;
+
+/**
+ * A request body that is streamed instead of held in memory, as built for a
+ * multipart body with stream parts. Middleware sees it in
+ * {@link PreparedRequest.body}.
+ *
+ * @example
+ * ```ts
+ * const log: Middleware = (req, next) => {
+ *   const size = Buffer.isBuffer(req.body) ? req.body.length : req.body?.length;
+ *   console.log(`${req.method} ${size ?? 'chunked'} bytes`);
+ *   return next(req);
+ * };
+ * ```
+ */
+export interface StreamBody {
+  /** Total size in bytes, or `undefined` when unknown (sent with chunked encoding). */
+  readonly length: number | undefined;
+  /** `false` when the body contains a stream that can be read only once. */
+  readonly replayable: boolean;
+  /**
+   * Returns a new stream of the body. For a body that is not replayable, a
+   * second call throws.
+   */
+  open(): Readable;
+  /**
+   * Releases every stream the body holds, read or not. The client calls it
+   * once the request settles (response, error or abort), so a file stream the
+   * request never reached does not keep its file descriptor open. `open()`
+   * throws afterwards.
+   */
+  dispose?(): void;
+}
+
+/**
+ * What the engine does with a response body.
+ *
+ * - `buffer` (default): read it into `res.body` (decompressed, see `decompress`).
+ * - `discard`: read and count the bytes but keep none of them, for load tests.
+ *   `res.body` is empty, `res.encodedBodySize` has the count, `text()` and
+ *   `json()` throw. The body is not decompressed (the bytes are not used), but
+ *   `accept-encoding` is still sent, so the server does the same work as for
+ *   a real client.
+ *
+ * @example
+ * ```ts
+ * const load = createHttpClient({ baseURL, responseBody: 'discard' });
+ * ```
+ */
+export type ResponseBodyMode = 'buffer' | 'discard';
+
+/**
  * Options for one request. Every option except the body overrides the client
  * default of the same name.
  *
@@ -103,16 +236,31 @@ export interface RequestOptions {
   query?: QueryParams;
   /**
    * A value serialised with `JSON.stringify`. Sets `content-type:
-   * application/json` unless the request already has a content type. Cannot
-   * be combined with `body`.
+   * application/json` unless the request already has a content type. Only
+   * one of `json`, `body`, `form` and `multipart` may be set.
    */
   json?: unknown;
   /**
    * A raw body. A string is sent as UTF-8 with `content-type:
    * text/plain;charset=utf-8`, bytes with `application/octet-stream`, unless
-   * the request already has a content type. Cannot be combined with `json`.
+   * the request already has a content type. Only one of `json`, `body`,
+   * `form` and `multipart` may be set.
    */
   body?: string | Uint8Array;
+  /**
+   * An `application/x-www-form-urlencoded` body (`a=1&b=x+y`). Sets that
+   * content type unless the request already has one. Only one of `json`,
+   * `body`, `form` and `multipart` may be set.
+   */
+  form?: FormFields;
+  /**
+   * A `multipart/form-data` body with text fields and files. The content type
+   * and its random boundary are always set by the engine (a `content-type`
+   * header without the boundary could not be parsed by the server). Files
+   * given as streams are streamed, not buffered. Only one of `json`, `body`,
+   * `form` and `multipart` may be set.
+   */
+  multipart?: MultipartFields;
   /**
    * Time limit in milliseconds for the whole request, redirects and reading
    * the body included. `0` disables the limit. Default: the client's
@@ -132,6 +280,21 @@ export interface RequestOptions {
   name?: string;
   /** Free-form tags passed to metrics hooks, merged over the client's tags. */
   tags?: Readonly<Record<string, string>>;
+  /**
+   * Largest response body to accept, in bytes. With `responseBody: 'buffer'`
+   * the decompressed size counts; with `responseBody: 'discard'` the body is
+   * not decompressed, so the encoded bytes as received count. Bigger bodies
+   * fail with {@link HttpBodyTooLargeError} and the connection is closed. `0`
+   * means no limit. Default: the client's, which defaults to no limit.
+   */
+  maxBodySize?: number;
+  /** Keep (`buffer`) or only count (`discard`) the response body. Default: the client's. */
+  responseBody?: ResponseBodyMode;
+  /**
+   * Decompress `gzip`, `deflate`, `br` (and `zstd` when Node supports it)
+   * response bodies. Default: the client's, which defaults to `true`.
+   */
+  decompress?: boolean;
 }
 
 /**
@@ -191,6 +354,31 @@ export interface HttpClientOptions {
    * client.
    */
   agents?: { http?: HttpAgent; https?: HttpsAgent };
+  /**
+   * Default largest response body in bytes; `0` means no limit. Default `0`.
+   * Counts the decompressed size in `buffer` mode and the encoded bytes as
+   * received in `discard` mode (see {@link RequestOptions.maxBodySize}).
+   */
+  maxBodySize?: number;
+  /** Default response body mode. Default `buffer`. See {@link ResponseBodyMode}. */
+  responseBody?: ResponseBodyMode;
+  /**
+   * Send `accept-encoding` and decompress `gzip`, `deflate`, `br` (and `zstd`
+   * on Node versions that have it) responses. Default `true`. With `false`
+   * no `accept-encoding` is sent and bodies are returned as received.
+   */
+  decompress?: boolean;
+  /**
+   * A cookie jar for this client (opt-in). `true` creates a new, empty jar;
+   * a {@link CookieJar} uses that jar, so several clients can share one
+   * session; `false` turns cookies off. Cookies from `Set-Cookie` are stored
+   * on every hop (redirects included) and sent on later matching requests.
+   *
+   * With {@link HttpClient.extend}, leaving `cookies` out keeps the parent's
+   * jar (same session); pass `true` to give the new client its own session,
+   * as each virtual user of a load test needs.
+   */
+  cookies?: boolean | CookieJar;
 }
 
 /**
@@ -231,8 +419,11 @@ export interface PreparedRequest {
   method: string;
   url: URL;
   headers: Record<string, string>;
-  /** Encoded body. `content-length` is set from it when the request is sent. */
-  body: Buffer | undefined;
+  /**
+   * Encoded body. `content-length` is set from it when the request is sent
+   * (for a {@link StreamBody} of unknown length, chunked encoding is used).
+   */
+  body: Buffer | StreamBody | undefined;
   /** Time limit in milliseconds; `0` means none. */
   timeout: number;
   redirect: RedirectPolicy;
@@ -240,6 +431,10 @@ export interface PreparedRequest {
   signal: AbortSignal | undefined;
   name: string | undefined;
   tags: Readonly<Record<string, string>>;
+  /** Largest response body in bytes; `0` means no limit. */
+  maxBodySize: number;
+  responseBody: ResponseBodyMode;
+  decompress: boolean;
 }
 
 /**
@@ -293,11 +488,17 @@ export interface HttpTimings {
   send: number;
   /** From the request being written to the first response byte (server time). */
   wait: number;
-  /** Reading the response body. */
+  /** Receiving the response body: from the response headers to the last body byte. */
   receive: number;
+  /**
+   * Finishing decompression after the last body byte arrived. Decompression
+   * runs while the body streams in, so this is only the tail; `0` for an
+   * uncompressed or discarded body.
+   */
+  decode: number;
   /** Time to first byte: from the start of the exchange to the response headers. */
   ttfb: number;
-  /** The whole exchange, from start to the last body byte. */
+  /** The whole exchange, from start until the body is ready (decompression included). */
   total: number;
 }
 
@@ -335,6 +536,11 @@ export interface RequestMetrics {
   bytesSent: number;
   /** Bytes read from the socket for this exchange (HTTP/1.1, after TLS). */
   bytesReceived: number;
+  /**
+   * Response body bytes as received, before decompression (`0` when no
+   * response arrived). Counted in `discard` mode too.
+   */
+  encodedBodySize: number;
   /**
    * `true` when a keep-alive connection was reused. If a reused connection
    * had been closed by the server and the request was re-sent on another
