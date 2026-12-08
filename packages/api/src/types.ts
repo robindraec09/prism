@@ -187,6 +187,13 @@ export interface StreamBody {
    * second call throws.
    */
   open(): Readable;
+  /**
+   * Releases every stream the body holds, read or not. The client calls it
+   * once the request settles (response, error or abort), so a file stream the
+   * request never reached does not keep its file descriptor open. `open()`
+   * throws afterwards.
+   */
+  dispose?(): void;
 }
 
 /**
@@ -274,10 +281,11 @@ export interface RequestOptions {
   /** Free-form tags passed to metrics hooks, merged over the client's tags. */
   tags?: Readonly<Record<string, string>>;
   /**
-   * Largest response body to accept, in bytes (after decompression).
-   * Bigger bodies fail with {@link HttpBodyTooLargeError} and the connection
-   * is closed. `0` means no limit. Default: the client's, which defaults to
-   * no limit.
+   * Largest response body to accept, in bytes. With `responseBody: 'buffer'`
+   * the decompressed size counts; with `responseBody: 'discard'` the body is
+   * not decompressed, so the encoded bytes as received count. Bigger bodies
+   * fail with {@link HttpBodyTooLargeError} and the connection is closed. `0`
+   * means no limit. Default: the client's, which defaults to no limit.
    */
   maxBodySize?: number;
   /** Keep (`buffer`) or only count (`discard`) the response body. Default: the client's. */
@@ -347,8 +355,9 @@ export interface HttpClientOptions {
    */
   agents?: { http?: HttpAgent; https?: HttpsAgent };
   /**
-   * Default largest response body in bytes (after decompression); `0` means
-   * no limit. Default `0`.
+   * Default largest response body in bytes; `0` means no limit. Default `0`.
+   * Counts the decompressed size in `buffer` mode and the encoded bytes as
+   * received in `discard` mode (see {@link RequestOptions.maxBodySize}).
    */
   maxBodySize?: number;
   /** Default response body mode. Default `buffer`. See {@link ResponseBodyMode}. */

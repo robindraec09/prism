@@ -84,13 +84,18 @@ the raw bytes. A corrupt body fails with code `DECOMPRESSION`.
 // Fail with HttpBodyTooLargeError (code BODY_TOO_LARGE) above 1 MB, after decompression.
 await api.get('/export', { maxBodySize: 1_000_000 });
 
-// Load tests: read and count the body, keep nothing.
+// Load tests: read and count the body, keep nothing, and do not decompress it.
 const load = createHttpClient({ baseURL, responseBody: 'discard', maxBodySize: 10_000_000 });
 const res = await load.get('/catalog');
 res.encodedBodySize; // bytes received; res.body is empty and res.text() throws
 ```
 
-When the limit is exceeded the connection is destroyed, never returned to the pool.
+When the limit is exceeded the connection is destroyed, never returned to the pool. In discard
+mode the body is not decompressed, so `maxBodySize` counts the encoded bytes as received.
+
+Use `discard` for load generation: in the default `buffer` mode every compressed response is
+also decompressed by the client, which costs CPU on the load generator (see
+`docs/design/http-engine.md` §6).
 
 ## Errors
 

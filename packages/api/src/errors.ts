@@ -118,8 +118,10 @@ export class HttpTimeoutError extends HttpRequestError {
 /**
  * Thrown when a response body is larger than the request's `maxBodySize`.
  * The connection is destroyed (never returned to the pool) and nothing read
- * so far is kept. With decompression on, the limit applies to the
- * decompressed size, so a small compressed "bomb" is stopped too.
+ * so far is kept. In `buffer` mode with decompression on, the limit applies
+ * to the decompressed size, so a small compressed "bomb" is stopped too. In
+ * `discard` mode the body is not decompressed and the limit applies to the
+ * encoded bytes as received.
  *
  * @example
  * ```ts

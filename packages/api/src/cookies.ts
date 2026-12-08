@@ -190,6 +190,16 @@ export class CookieJar {
     this.#now = options.now ?? Date.now;
   }
 
+  #shadowsSecure(name: string, domain: string, path: string): boolean {
+    for (const [storedDomain, list] of this.#store) {
+      if (!domainMatches(storedDomain, domain) && !domainMatches(domain, storedDomain)) continue;
+      for (const c of list) {
+        if (c.secure && c.name === name && pathMatches(path, c.path)) return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Stores the cookie of one `Set-Cookie` header value received from `url`.
    * Invalid cookies are ignored, as browsers do, and nothing is logged.
@@ -271,21 +281,27 @@ export class CookieJar {
     }
     const cookieDomain = hostOnly ? host : (domain as string);
     if (secure && !isSecureOrigin(target)) return false;
-    if (name.startsWith('__Secure-') && !secure) return false;
-    if (name.startsWith('__Host-') && (!secure || domain !== undefined || path !== '/')) {
+    // RFC 6265bis 5.7: the prefixes are matched case-insensitively.
+    const lowerName = name.toLowerCase();
+    if (lowerName.startsWith('__secure-') && !secure) return false;
+    if (lowerName.startsWith('__host-') && (!secure || domain !== undefined || path !== '/')) {
       return false;
     }
 
     const expiry = maxAge ?? expires;
     const cookiePath = path ?? defaultPath(target);
+    // RFC 6265bis 5.7: a non-secure origin cannot set a cookie that would overwrite or
+    // shadow a Secure cookie of the same name whose domain matches (either way) and whose
+    // path the new path is under.
+    if (!isSecureOrigin(target) && this.#shadowsSecure(name, cookieDomain, cookiePath)) {
+      return false;
+    }
     const list = this.#store.get(cookieDomain) ?? [];
     // RFC 6265bis 5.7: same name, domain, host-only flag and path replace a cookie.
     const index = list.findIndex(
       (c) => c.name === name && c.path === cookiePath && c.hostOnly === hostOnly,
     );
     const previous = index < 0 ? undefined : list[index];
-    // RFC 6265bis 5.7: a non-secure origin cannot overwrite a Secure cookie.
-    if (previous?.secure === true && !isSecureOrigin(target)) return false;
     if (expiry !== undefined && expiry <= now) {
       if (previous !== undefined) {
         list.splice(index, 1);

@@ -191,12 +191,20 @@ describe('multipart bodies', () => {
     );
   });
 
-  it('refuses a file content type with a line break', async () => {
-    await expect(
-      api.post('/echo', {
-        multipart: { f: { data: Buffer.from('x'), contentType: 'text/plain\r\nX-Evil: 1' } },
-      }),
-    ).rejects.toThrow(TypeError);
+  it('refuses a file content type with a control character other than tab', async () => {
+    for (const contentType of ['text/plain\r\nX-Evil: 1', 'text/plain\0', 'a\x1bb', 'a\x7fb']) {
+      await expect(
+        api.post('/echo', { multipart: { f: { data: Buffer.from('x'), contentType } } }),
+      ).rejects.toThrow(/control character/);
+    }
+    await api.post('/echo', {
+      multipart: { f: { data: Buffer.from('x'), contentType: 'text/plain;\tcharset=utf-8' } },
+    });
+    expect(
+      parseMultipart(received().body, received().headers['content-type'])[0]?.headers[
+        'content-type'
+      ],
+    ).toBe('text/plain;\tcharset=utf-8');
   });
 
   it('always sets its own content type with the boundary', async () => {
@@ -400,5 +408,140 @@ describe('multipart bodies', () => {
     expect(Buffer.isBuffer(seen)).toBe(false);
     expect((seen as StreamBody).replayable).toBe(false);
     expect((seen as StreamBody).length).toBe(received().body.length);
+  });
+});
+
+describe('stream disposal', () => {
+  // Every one-shot stream passed in a multipart body is destroyed once the request
+  // settles, also the ones the upload never reached; otherwise a file stream would keep
+  // its file descriptor open.
+  it('destroys every stream when the server answers before the body is read', async () => {
+    const first = lazySource(Number.MAX_SAFE_INTEGER);
+    const second = lazySource(Number.MAX_SAFE_INTEGER);
+    onRequest = (_req, res) => {
+      res.writeHead(401, { 'content-type': 'text/plain' });
+      res.end('no');
+    };
+    try {
+      const res = await api.post('/upload', {
+        multipart: { a: { data: first }, b: { data: second } },
+      });
+      expect(res.status).toBe(401);
+      expect(first.destroyed).toBe(true);
+      expect(second.destroyed).toBe(true);
+      expect(second.produced).toBe(0);
+    } finally {
+      onRequest = undefined;
+    }
+  });
+
+  it('destroys a stream opened from a function that the upload was still reading', async () => {
+    const opened: Readable[] = [];
+    onRequest = (req, res) => {
+      req.once('data', () => {
+        res.writeHead(401);
+        res.end();
+      });
+    };
+    try {
+      const res = await api.post('/upload', {
+        multipart: {
+          f: {
+            data: () => {
+              // Sends one chunk, then waits forever (until destroyed).
+              let sent = false;
+              const stream = new Readable({
+                read() {
+                  if (!sent) this.push(Buffer.alloc(1024));
+                  sent = true;
+                },
+              });
+              opened.push(stream);
+              return stream;
+            },
+          },
+        },
+      });
+      expect(res.status).toBe(401);
+      expect(opened).toHaveLength(1);
+      expect(opened[0]?.destroyed).toBe(true);
+    } finally {
+      onRequest = undefined;
+    }
+  });
+
+  it('destroys the streams of a request aborted before it was sent', async () => {
+    const stream = lazySource(10);
+    const controller = new AbortController();
+    controller.abort();
+    const err = await failure(
+      api.post('/echo', { multipart: { f: { data: stream } }, signal: controller.signal }),
+    );
+    expect(err.code).toBe('ABORTED');
+    expect(stream.destroyed).toBe(true);
+    expect(stream.produced).toBe(0);
+  });
+
+  it('destroys the streams the server did not read before a 303 dropped the body', async () => {
+    const stream = lazySource(Number.MAX_SAFE_INTEGER);
+    const unread = lazySource(10);
+    onRequest = (req, res) => {
+      if (req.method === 'POST') {
+        res.writeHead(303, { location: '/done' });
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.end('done');
+    };
+    try {
+      const res = await api.post('/upload', {
+        multipart: { f: { data: stream }, g: { data: unread } },
+      });
+      expect(res.status).toBe(200);
+      expect(res.redirects).toHaveLength(1);
+      expect(stream.destroyed).toBe(true);
+      expect(unread.destroyed).toBe(true);
+      expect(unread.produced).toBe(0);
+    } finally {
+      onRequest = undefined;
+    }
+  });
+
+  it('destroys the streams when middleware answers without sending the request', async () => {
+    const stream = lazySource(10);
+    const cached = await api.get('/echo');
+    const res = await api
+      .extend({ middleware: [() => Promise.resolve(cached)] })
+      .post('/upload', { multipart: { f: { data: stream } } });
+    expect(res).toBe(cached);
+    expect(stream.destroyed).toBe(true);
+    expect(stream.produced).toBe(0);
+  });
+
+  it('destroys the streams when the request options are invalid', async () => {
+    const before = lazySource(10);
+    await expect(
+      api.post('/upload', {
+        multipart: {
+          a: { data: before },
+          b: { data: Buffer.from('x'), contentType: 'text/plain\r\nX-Evil: 1' },
+        },
+      }),
+    ).rejects.toThrow(TypeError);
+    expect(before.destroyed).toBe(true);
+
+    const other = lazySource(10);
+    await expect(
+      api.post('/upload', { multipart: { f: { data: other } }, timeout: -1 }),
+    ).rejects.toThrow(RangeError);
+    expect(other.destroyed).toBe(true);
+  });
+
+  it('cannot be opened again after it was disposed', () => {
+    const { body } = encodeMultipart({ f: { data: () => Readable.from([Buffer.from('x')]) } });
+    const stream = body as StreamBody;
+    stream.dispose?.();
+    expect(() => stream.open()).toThrow(/disposed/);
   });
 });

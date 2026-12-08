@@ -162,6 +162,31 @@ describe('CookieJar parsing (RFC 6265)', () => {
       false,
     );
     expect(jar.setCookie('__Host-b=1; Secure; Path=/', 'https://h.test/')).toBe(true);
+    // RFC 6265bis: the prefixes are matched case-insensitively.
+    expect(jar.setCookie('__SECURE-c=1', 'https://h.test/')).toBe(false);
+    expect(jar.setCookie('__secure-c=1', 'https://h.test/')).toBe(false);
+    expect(jar.setCookie('__host-d=1; Secure', 'https://h.test/x')).toBe(false);
+    expect(jar.setCookie('__HOST-d=1; Secure; Path=/; Domain=h.test', 'https://h.test/')).toBe(
+      false,
+    );
+    expect(jar.setCookie('__HoSt-d=1; Secure; Path=/', 'https://h.test/')).toBe(true);
+  });
+
+  it('refuses a non-secure cookie from http that would shadow a Secure cookie of the same name', () => {
+    const { jar } = jarAt();
+    expect(jar.setCookie('s=1; Secure; Path=/app', 'https://example.com/')).toBe(true);
+    // Host-only from a subdomain or the parent domain, and a narrower path, all shadow it.
+    expect(jar.setCookie('s=evil', 'http://www.example.com/app/x')).toBe(false);
+    expect(jar.setCookie('s=evil; Path=/app/admin', 'http://example.com/')).toBe(false);
+    expect(jar.setCookie('s=evil; Domain=example.com; Path=/app', 'http://a.example.com/')).toBe(
+      false,
+    );
+    // A path outside the Secure cookie's path, another name or an unrelated domain is fine.
+    expect(jar.setCookie('s=ok; Path=/other', 'http://example.com/')).toBe(true);
+    expect(jar.setCookie('t=ok; Path=/app', 'http://example.com/')).toBe(true);
+    expect(jar.setCookie('s=ok', 'http://example.org/app/x')).toBe(true);
+    // A secure origin may still replace it.
+    expect(jar.setCookie('s=2; Secure; Path=/app', 'https://example.com/')).toBe(true);
   });
 
   it('stores SameSite but ignores unknown values', () => {
@@ -326,6 +351,18 @@ describe('cookies in the HTTP client', () => {
     expect(everything).not.toContain('zed-secret');
     expect(everything).not.toContain('own-secret');
     expect(err.request.headers.cookie).toBe('***');
+    await api.close();
+  });
+
+  it('shows a masked cookie header in res.request when the jar sent cookies', async () => {
+    const api = createHttpClient({ baseURL: server.url, cookies: true });
+    const before = await api.get('/echo');
+    expect(before.request.headers.cookie).toBeUndefined();
+    await api.get('/login?user=zed');
+    const res = await api.get('/echo', { headers: { Cookie: 'own=own-secret' } });
+    expect(res.request.headers.cookie).toBe('***');
+    expect(res.request.headers.Cookie).toBeUndefined();
+    expect(JSON.stringify(res)).not.toContain('secret');
     await api.close();
   });
 });

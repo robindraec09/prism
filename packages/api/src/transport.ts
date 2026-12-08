@@ -103,6 +103,8 @@ interface Exchange {
   bytesReceived: number;
   socketReused: boolean;
   retries: number;
+  /** The `cookie` header sent, when the jar added cookies to it. */
+  jarCookie: string | undefined;
 }
 
 interface Marks {
@@ -475,6 +477,11 @@ function exchange(
             bytesReceived: bytesReceived(),
             socketReused,
             retries: staleRetries,
+            jarCookie:
+              headers.cookie === undefined ||
+              headers.cookie === lowerCaseHeaders(req.headers).cookie
+                ? undefined
+                : headers.cookie,
           });
         };
 
@@ -754,7 +761,13 @@ export function createTransport(ctx: TransportContext): RequestHandler {
           timings: ex.timings,
           elapsed: performance.now() - start,
           redirects,
-          request: req,
+          // Show that the jar sent cookies (masked as `cookie: ***` like any cookie header).
+          request:
+            ex.jarCookie === undefined
+              ? req
+              : withChanges(req, {
+                  headers: { ...lowerCaseHeaders(req.headers), cookie: ex.jarCookie },
+                }),
           maskNames: ctx.maskNames,
         });
       }

@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Task | P0-13; P0-24 (bodies, cookies, decompression, body limits, discard mode, query fix: §4.1 to §4.5) |
+| Task | P0-13; P0-24 (bodies, cookies, decompression, body limits, discard mode, query fix, `PreparedRequest` change: §4.1 to §4.6) |
 | Requirements | API-1 (partly, see §8), groundwork for API-2, API-3, API-8, PERF-1, PERF-3, PERF-5 |
 | Package | `@prismtest/api` (`packages/api`, private, MIT, no runtime dependencies) |
 | Status | Draft for review. The metrics hook interface (§5) needs sign-off from `perf-engineer` (P0-12) |
@@ -46,7 +46,7 @@ client.post(url, options)
 ## 4. Semantics
 
 - **URLs.** Relative paths are appended to `baseURL`'s path (`http://h/api` + `/users` → `http://h/api/users`), unlike `new URL(path, base)`, which would drop `/api`. A query in `baseURL` is kept and the path's query appended (`http://h/api?api-version=2024` + `/x?y=1` → `/api/x?api-version=2024&y=1`); both raw query strings are joined as they are, without re-encoding. Only `scheme://…` is absolute and bypasses `baseURL`, so colon paths such as `files:batchDelete` are joined. Only `http:` and `https:`.
-- **Query.** `query` is appended to any query already in the URL; arrays repeat the key; `null`/`undefined` are skipped. `URLSearchParams` is accepted. Only the new parameters are encoded (`application/x-www-form-urlencoded`, space as `+`); the query already in the URL is kept byte for byte and the two raw strings are joined with `&` (§4.5).
+- **Query.** `query` is appended to any query already in the URL; arrays repeat the key; `null`/`undefined` are skipped. `URLSearchParams` is accepted. Only the new parameters are encoded (`application/x-www-form-urlencoded`, space as `+`); the query already in the URL is kept byte for byte and the two raw strings are joined with `&` (§4.6).
 - **Headers.** Names are lower-cased. Request headers override defaults; `undefined`/`null` removes a default. Middleware may write mixed-case names (`req.headers.Authorization = …`); the transport lower-cases all names again before sending and before applying redirect rules, so credential stripping and the automatic `content-length` cannot be bypassed or duplicated.
 - **Bodies.** `json` → `JSON.stringify`, `content-type: application/json`. `body: string` → UTF-8, `text/plain;charset=utf-8`. `body: Uint8Array` → `application/octet-stream`. `form` and `multipart`: §4.1. An explicit content type always wins, except for `multipart`, whose content type carries the boundary. Only one of `json`, `body`, `form` and `multipart` may be set (`TypeError` otherwise). `content-length` is set by the transport from the final body, so middleware can change the body safely.
 - **Methods.** Any method token, sent upper-cased.
@@ -95,11 +95,20 @@ client.post(url, options)
 
 ### 4.4 Maximum body size and discard mode (P0-24, PERF-5)
 
-- **`maxBodySize`** (bytes, client default or per request; `0` = no limit, the default, as in v0). It applies to the decoded size, so a small compression bomb is stopped (a test sends 50 MiB of zeros gzipped to ~50 KB against a 1 MiB limit). Without decoding, a `content-length` over the limit fails at once, before any body byte is read; otherwise the count is checked on every chunk. `HEAD`, 1xx, 204 and 304 are exempt. Going over fails with `HttpBodyTooLargeError` (`BODY_TOO_LARGE`, `limit`, `received`, `status`), the request and its socket are destroyed (the connection never returns to the pool; tests check the server sees it close and the agent holds no socket), decoders and upload streams are destroyed, and the buffered chunks become garbage.
-- **`responseBody: 'discard'`** reads the body to the end so the keep-alive connection can be reused, counts it (`res.encodedBodySize`, `RequestMetrics.encodedBodySize`), and keeps nothing: `res.body` is empty, `res.bodyDiscarded` is `true`, `text()` and `json()` throw a `TypeError` that names the mode. Discarded bodies are not decompressed (the bytes are unused), but `accept-encoding` is still sent so the server does the work a real client causes. `maxBodySize` still applies, to the encoded count.
+- **`maxBodySize`** (bytes, client default or per request; `0` = no limit, the default, as in v0). In `buffer` mode it applies to the decoded size, so a small compression bomb is stopped (a test sends 50 MiB of zeros gzipped to ~50 KB against a 1 MiB limit). Without decoding, a `content-length` over the limit fails at once, before any body byte is read; otherwise the count is checked on every chunk. `HEAD`, 1xx, 204 and 304 are exempt. Going over fails with `HttpBodyTooLargeError` (`BODY_TOO_LARGE`, `limit`, `received`, `status`), the request and its socket are destroyed (the connection never returns to the pool; tests check the server sees it close and the agent holds no socket), decoders and upload streams are destroyed, and the buffered chunks become garbage.
+- **`responseBody: 'discard'`** reads the body to the end so the keep-alive connection can be reused, counts it (`res.encodedBodySize`, `RequestMetrics.encodedBodySize`), and keeps nothing: `res.body` is empty, `res.bodyDiscarded` is `true`, `text()` and `json()` throw a `TypeError` that names the mode. Discarded bodies are not decompressed (the bytes are unused), but `accept-encoding` is still sent so the server does the work a real client causes. `maxBodySize` still applies, but to the encoded bytes as received, not to a decompressed size (the TSDoc of `maxBodySize` and `HttpBodyTooLargeError` says so).
 - **Failures after the headers** (`BODY_TOO_LARGE`, `DECOMPRESSION`, a body cut short, a timeout in the body phase) now report the response `status` and the body bytes counted so far in the metrics record; `status` is `undefined` only when no response head arrived.
 
-### 4.5 `query` option bug (P0-24)
+### 4.5 `PreparedRequest` type change (P0-24, breaking for middleware)
+
+`PreparedRequest` (what middleware receives and passes to `next`) changed in a source-incompatible way for code that builds one from scratch rather than copying the request it got:
+
+- `body` is now `Buffer | StreamBody | undefined` (was `Buffer | undefined`). Middleware that reads `req.body` as a `Buffer` (to sign it, say) must check `Buffer.isBuffer(req.body)` first; a multipart body with a streamed file is a `StreamBody`.
+- New required fields `maxBodySize`, `responseBody` and `decompress`. A middleware that returns `{ method, url, headers, ... }` without spreading the incoming request no longer type-checks; spread it (`{ ...req, headers }`) as the examples do.
+
+`StreamBody` gained an optional `dispose()`. The client calls it when the request settles (response, error, abort, a redirect that dropped the body, or middleware answering without `next`) and destroys every one-shot stream of a multipart body, so file streams the upload never reached do not leak file descriptors. If the request options are invalid, the one-shot streams in `multipart` are destroyed too. The package is `0.0.0` and private, so no published API breaks; the change is listed here for users of the workspace build.
+
+### 4.6 `query` option bug (P0-24)
 
 v0 appended `query` with `url.searchParams.append`, which re-serialises the whole query: `%20` became `+`, `~` became `%7E`, `?flag` became `?flag=`, and so on, which breaks signed URLs and APIs that distinguish the forms. `appendQuery` now encodes only the new parameters and joins raw strings (`url.search = existing + '&' + added`); the URL setter leaves existing percent-escapes alone. A regression test sends `?sig=a%2Fb%2B%3D&q=x+y&s=a%20b&u=%E2%9C%93&flag` plus a `query` option and checks the server receives the original bytes followed by the new parameters.
 
@@ -174,6 +183,17 @@ Branch and `main` are within run-to-run noise of each other (another A/B run put
 | Prism `buffer` | 13 502 | 4 750 / 5 476 | 6 444 (decompressed) |
 | Prism `discard` | 12 139 | 5 205 / 6 049 | 13 858 (not decompressed) |
 | Prism `discard` + metrics hook | 10 939 | 5 751 / 5 864 | — |
+
+**Decompression cost on a load generator.** `accept-encoding` is now sent by default, so in `buffer` mode every response a server compresses is also decompressed by the client, which `main` never did (it sent no `accept-encoding`, so servers answered uncompressed). The `/gzip` route of `throughput.mjs` negotiates like a real server (gzip only when asked; the gzip body is precomputed, so the rows measure client cost only), and `BENCH_COMPARE` adds a row for another build. `origin/main` transpiled with esbuild against this branch, same container, 64 in flight, two runs of 4 000 requests × 9 rounds:
+
+| Row, 10 KiB JSON (91 B gzipped), req/s median | Run 1 | Run 2 |
+| --- | --- | --- |
+| `main` `buffer` (no `accept-encoding`, server sends 10 KiB identity) | 20 058 | 20 308 |
+| branch `buffer`, default (gzip sent, decompressed) | 11 107 | 11 549 |
+| branch `buffer`, `decompress: false` (identity, as `main`) | 18 859 | 19 788 |
+| branch `discard` (gzip sent, not decompressed) | 21 520 | 20 998 |
+
+Decompressing costs about 40 µs of client CPU per 10 KiB response here (about 43 % fewer requests per second than `main` from one process). That is far below the 5 ms latency budget for API tests, but it caps how much load one generator process can produce. **Load tests should use `responseBody: 'discard'`**: the server still compresses (it does the work a real client causes) and the generator skips decompression, which here is slightly faster than `main`. Use `decompress: false` only to measure the server without compression. P0-26 should make `discard` the default for the load engine's client.
 
 For 1 KiB bodies the modes are within noise of each other and of bare `node:http`. For 64 KiB bodies discard is about 10 % faster than `buffer` (no chunk array, no `Buffer.concat`, nothing left for the GC) and close to bare `node:http` buffering. For compressed responses discard also skips decompression, about 2.2× the request rate of `buffer`. Results from a dedicated 8-core machine (P0-12's harness, once `packages/perf` uses this engine in P0-26) are still needed for PERF-5 sign-off.
 

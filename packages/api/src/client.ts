@@ -1,7 +1,7 @@
 import http from 'node:http';
 import https from 'node:https';
 
-import { encodeForm, encodeMultipart } from './body.js';
+import { destroyStreams, encodeForm, encodeMultipart } from './body.js';
 import { CookieJar } from './cookies.js';
 import { ACCEPT_ENCODING } from './decode.js';
 import { PreparedRequestImpl } from './request.js';
@@ -344,8 +344,18 @@ function buildClient(
   ): ResponsePromise {
     let promise: Promise<HttpResponse>;
     try {
-      promise = handler(prepare(url, opts ?? {}, method));
+      const prepared = prepare(url, opts ?? {}, method);
+      const body = prepared.body;
+      promise = handler(prepared);
+      if (body !== undefined && !Buffer.isBuffer(body) && body.dispose !== undefined) {
+        // The upload is over once the request settles: release file streams it never
+        // reached (early response, abort, a redirect that dropped the body).
+        promise = promise.finally(() => body.dispose?.());
+      }
     } catch (err) {
+      if (typeof opts?.multipart === 'object' && opts.multipart !== null) {
+        destroyStreams(opts.multipart);
+      }
       promise = Promise.reject(err as Error);
     }
     return toResponsePromise(promise);

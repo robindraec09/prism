@@ -52,9 +52,11 @@ function escapeParam(value: string): string {
 }
 
 function checkContentType(type: string, field: string): string {
-  if (/[\r\n]/.test(type)) {
+  // Control characters other than tab are not allowed in a header value (RFC 9110 field-value).
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(type)) {
     throw new TypeError(
-      `The content type of multipart field "${field}" contains a line break, which would inject a header.`,
+      `The content type of multipart field "${field}" contains a control character; a line break would inject a header.`,
     );
   }
   return type;
@@ -155,7 +157,10 @@ class MultipartStream implements StreamBody {
   readonly length: number | undefined;
   readonly replayable: boolean;
   readonly #segments: readonly Segment[];
+  /** File streams opened from functions and not yet read to the end. */
+  readonly #open = new Set<Readable>();
   #opened = false;
+  #disposed = false;
 
   constructor(segments: readonly Segment[]) {
     this.#segments = segments;
@@ -175,6 +180,9 @@ class MultipartStream implements StreamBody {
   }
 
   open(): Readable {
+    if (this.#disposed) {
+      throw new RequestBodyError('The multipart body was already disposed.');
+    }
     if (this.#opened && !this.replayable) {
       throw new RequestBodyError(
         'The multipart body contains a stream that can be read only once, but the request had to be ' +
@@ -183,7 +191,26 @@ class MultipartStream implements StreamBody {
       );
     }
     this.#opened = true;
-    return Readable.from(generate(this.#segments), { objectMode: false });
+    return Readable.from(generate(this.#segments, this.#open), { objectMode: false });
+  }
+
+  dispose(): void {
+    if (this.#disposed) {
+      return;
+    }
+    this.#disposed = true;
+    // Destroying a stream that was read to the end does nothing, so every stream the
+    // caller passed is destroyed: one the request never reached (early response, abort,
+    // a redirect that dropped the body) would otherwise keep its file descriptor open.
+    for (const segment of this.#segments) {
+      if (!Buffer.isBuffer(segment) && typeof segment.source !== 'function') {
+        segment.source.destroy();
+      }
+    }
+    for (const stream of this.#open) {
+      stream.destroy();
+    }
+    this.#open.clear();
   }
 
   toJSON(): unknown {
@@ -191,24 +218,33 @@ class MultipartStream implements StreamBody {
   }
 }
 
-async function* generate(segments: readonly Segment[]): AsyncGenerator<Buffer> {
+async function* generate(
+  segments: readonly Segment[],
+  open: Set<Readable>,
+): AsyncGenerator<Buffer> {
   for (const segment of segments) {
     if (Buffer.isBuffer(segment)) {
       yield segment;
       continue;
     }
-    const stream = typeof segment.source === 'function' ? segment.source() : segment.source;
+    const opened = typeof segment.source === 'function';
+    const stream = opened ? (segment.source as () => Readable)() : (segment.source as Readable);
+    if (opened) open.add(stream);
     let read = 0;
-    // `for await` destroys the source stream when the consumer stops early.
-    for await (const chunk of stream as AsyncIterable<Buffer | string>) {
-      const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
-      read += bytes.length;
-      if (segment.size !== undefined && read > segment.size) {
-        throw new RequestBodyError(
-          `The stream of ${segment.label} delivered more than its declared size of ${segment.size} bytes.`,
-        );
+    try {
+      // `for await` destroys the source stream when the consumer stops early.
+      for await (const chunk of stream as AsyncIterable<Buffer | string>) {
+        const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+        read += bytes.length;
+        if (segment.size !== undefined && read > segment.size) {
+          throw new RequestBodyError(
+            `The stream of ${segment.label} delivered more than its declared size of ${segment.size} bytes.`,
+          );
+        }
+        yield bytes;
       }
-      yield bytes;
+    } finally {
+      open.delete(stream);
     }
     if (segment.size !== undefined && read !== segment.size) {
       throw new RequestBodyError(
@@ -216,6 +252,28 @@ async function* generate(segments: readonly Segment[]): AsyncGenerator<Buffer> {
       );
     }
   }
+}
+
+/**
+ * Destroys the one-shot file streams of multipart fields, for a request that
+ * failed before its body could take them over.
+ *
+ * @internal
+ */
+export function destroyStreams(fields: MultipartFields): void {
+  for (const { value } of collectParts(fields)) {
+    if (typeof value !== 'string' && isReadable(value.data)) {
+      value.data.destroy();
+    }
+  }
+}
+
+function isReadable(data: MultipartFile['data']): data is Readable {
+  return (
+    !(data instanceof Uint8Array) &&
+    typeof data !== 'function' &&
+    typeof (data as Partial<Readable> | null)?.destroy === 'function'
+  );
 }
 
 /**

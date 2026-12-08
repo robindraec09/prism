@@ -4,10 +4,17 @@
 // `discard` modes. Run after a build:
 //   pnpm --filter @prismtest/api build && node packages/api/bench/throughput.mjs
 // Client and server share one process (as in overhead.mjs), so compare rows, not absolutes.
+// BENCH_COMPARE=/path/to/other/dist/index.js adds rows for another build (for example main).
 import http from 'node:http';
+import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 
 import { createHttpClient } from '../dist/index.js';
+
+const compare =
+  process.env.BENCH_COMPARE === undefined
+    ? undefined
+    : await import(pathToFileURL(process.env.BENCH_COMPARE).href);
 
 const REQUESTS = Number(process.env.BENCH_REQUESTS ?? 20_000);
 const CONCURRENCY = Number(process.env.BENCH_CONCURRENCY ?? 64);
@@ -24,8 +31,14 @@ const gzLabel = `${gzipped.length} B -> ${(json.length / 1024).toFixed(0)} KiB`;
 const server = http.createServer((req, res) => {
   req.resume();
   if (req.url === '/gzip') {
-    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
-    res.end(gzipped);
+    // Negotiates like a real server: gzip only when the client asks for it.
+    if (/\bgzip\b/.test(req.headers['accept-encoding'] ?? '')) {
+      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+      res.end(gzipped);
+    } else {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(json);
+    }
     return;
   }
   const body = bodies[decodeURIComponent(req.url.slice(1))];
@@ -63,6 +76,11 @@ const prismAgent = new http.Agent(agentOptions);
 const buffered = createHttpClient({ baseURL: base, agents: { http: prismAgent } });
 const discard = buffered.extend({ responseBody: 'discard' });
 const withHook = discard.extend({ onMetrics: () => undefined });
+const identity = buffered.extend({ decompress: false });
+const other =
+  compare === undefined
+    ? undefined
+    : compare.createHttpClient({ baseURL: base, agents: { http: prismAgent } });
 
 async function run(send) {
   let next = 0;
@@ -93,8 +111,12 @@ for (const name of Object.keys(SIZES)) {
 }
 cases.push(
   [`gzip ${gzLabel}  prism buffer (decompress)`, () => buffered.get('/gzip')],
+  [`gzip ${gzLabel}  prism buffer, decompress: false (identity)`, () => identity.get('/gzip')],
   [`gzip ${gzLabel}  prism discard (not decompressed)`, () => discard.get('/gzip')],
 );
+if (other !== undefined) {
+  cases.push([`gzip ${gzLabel}  BENCH_COMPARE buffer`, () => other.get('/gzip')]);
+}
 
 // BENCH_ONLY=64 runs only the rows whose name contains "64".
 const only = process.env.BENCH_ONLY;
@@ -117,6 +139,7 @@ for (const [name, values] of results) {
 }
 
 await buffered.close();
+await other?.close();
 bareAgent.destroy();
 prismAgent.destroy();
 server.close();
