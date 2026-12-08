@@ -5,7 +5,7 @@ import {
   highestEquivalent,
   indexOf,
   lowestEquivalent,
-} from './histogram.ts';
+} from './histogram.js';
 
 describe('bucket layout', () => {
   test('values below 2048 µs are exact', () => {
@@ -107,5 +107,42 @@ describe('Histogram', () => {
     const m = new Histogram();
     m.merge(h.snapshot());
     expect(m.invalid).toBe(3);
+  });
+});
+
+describe('encode / mergeEncoded', () => {
+  test('round-trips the counters and totals', () => {
+    const h = new Histogram();
+    for (const v of [0, 5, 5, 2047, 2048, 1_000_000, 2 ** 40]) h.record(v);
+    h.record(Number.NaN);
+    const e = h.encode();
+    expect(e.index.length).toBe(6);
+    const m = new Histogram();
+    m.mergeEncoded(e);
+    expect([...m.counts]).toEqual([...h.counts]);
+    expect([m.total, m.min, m.max, m.sum, m.clamped, m.invalid]).toEqual([
+      h.total,
+      h.min,
+      h.max,
+      h.sum,
+      h.clamped,
+      h.invalid,
+    ]);
+  });
+
+  test('an empty encoding leaves the target unchanged', () => {
+    const m = new Histogram();
+    m.record(10);
+    m.mergeEncoded(new Histogram().encode());
+    expect([m.total, m.min, m.max]).toEqual([1, 10, 10]);
+  });
+
+  test('is a copy: resetting the source does not change it', () => {
+    const h = new Histogram();
+    h.record(42);
+    const e = h.encode();
+    h.reset();
+    expect([...e.count]).toEqual([1]);
+    expect(e.total).toBe(1);
   });
 });

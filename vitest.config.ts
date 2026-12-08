@@ -13,6 +13,9 @@ export default defineConfig({
       '@prismtest/android': fileURLToPath(
         new URL('./packages/android/src/index.ts', import.meta.url),
       ),
+      // perf (P0-26) runs on the HTTP engine. Its worker threads do not go through Vitest; tests
+      // give them their own hook for the api sources (packages/perf/src/test-fixtures).
+      '@prismtest/api': fileURLToPath(new URL('./packages/api/src/index.ts', import.meta.url)),
       '@prismtest/reporter-junit': fileURLToPath(
         new URL('./packages/reporter-junit/src/index.ts', import.meta.url),
       ),

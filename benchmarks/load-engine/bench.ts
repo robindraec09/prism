@@ -14,7 +14,7 @@ import { performance } from 'node:perf_hooks';
 import { parseArgs } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import type { ClientKind } from './clients.ts';
-import { Histogram, summarize, type LatencySummary } from './histogram.ts';
+import { Histogram, summarize, type LatencySummary } from '../../packages/perf/src/histogram.ts';
 import { runLoad, type LoadHooks, type LoadOptions, type ThreadResult } from './load.ts';
 
 type WorkerMessage =

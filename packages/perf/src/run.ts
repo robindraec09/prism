@@ -1,0 +1,253 @@
+/**
+ * Coordinator (main thread). It never sends requests: it imports the load test module for the
+ * plan, starts the workers, merges their interval deltas, watches saturation and builds the
+ * result (`docs/design/load-engine.md`, Architecture).
+ */
+import { basename, resolve as resolvePath } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
+
+import { isLoadTest, resolveModel, type LoadTest, type ResolvedModel } from './define.js';
+import type { HostMessage, WorkerInit, WorkerMessage } from './messages.js';
+import { RunMetrics, type IterationStats, type RequestStats } from './metrics.js';
+import { autoWorkers, splitModel } from './plan.js';
+import {
+  SaturationMonitor,
+  type SaturationThresholds,
+  type SaturationWarning,
+  type WorkerHealth,
+} from './saturation.js';
+
+/** Options of {@link runLoadTest}. */
+export interface RunLoadTestOptions {
+  /** Which export of the module holds the `loadTest()`. Default `'default'`. */
+  readonly exportName?: string;
+  /** Worker threads; overrides the load test's `workers` and the automatic count. */
+  readonly workers?: number;
+  /** Stops the run early: arrivals end, running iterations get the graceful stop. */
+  readonly signal?: AbortSignal;
+  /** Called as soon as a saturation warning is raised (they are also in the result). */
+  readonly onWarning?: (warning: SaturationWarning) => void;
+  /** Override saturation thresholds (defaults: {@link DEFAULT_SATURATION}). */
+  readonly saturation?: Partial<SaturationThresholds>;
+  /** Metrics and saturation interval in ms. Default 1000. */
+  readonly intervalMs?: number;
+  /** Extra Node.js flags for the worker threads. */
+  readonly execArgv?: readonly string[];
+}
+
+/** The outcome of {@link runLoadTest} (PERF-3). Latencies are in milliseconds. */
+export interface LoadResult {
+  readonly name: string;
+  readonly model: ResolvedModel;
+  readonly workers: number;
+  /** From the start signal to the last worker's end, coordinator clock. */
+  readonly elapsedMs: number;
+  /** `true` when the run was stopped through `signal`. */
+  readonly stopped: boolean;
+  /** Scenario iterations. */
+  readonly iterations: IterationStats;
+  /** All requests together. */
+  readonly http: RequestStats;
+  /** Per request `name` (or method and URL without query). */
+  readonly requests: Readonly<Record<string, RequestStats>>;
+  /** Iteration errors by message, most frequent first. */
+  readonly errors: readonly { readonly message: string; readonly count: number }[];
+  /** Saturation and trustworthiness warnings, in the order raised. */
+  readonly warnings: readonly SaturationWarning[];
+  /** Per-worker health over the run. */
+  readonly health: readonly WorkerHealth[];
+}
+
+function moduleHref(module: string | URL): string {
+  if (module instanceof URL) return module.href;
+  if (/^file:/i.test(module)) return module;
+  return pathToFileURL(resolvePath(module)).href;
+}
+
+const isTs = (href: string): boolean => /\.[mc]?ts$/i.test(new URL(href).pathname);
+
+/**
+ * Node flags for the workers: inherited unless something must be added. On Node versions that do
+ * not strip TypeScript types by default (22.12 to 22.17), `--experimental-strip-types` is added
+ * when TypeScript must load, unless the host already decided about type stripping.
+ */
+export function workerExecArgv(
+  needsTypeScript: boolean,
+  extra: readonly string[],
+  hostArgv: readonly string[] = process.execArgv,
+  stripsTypes = Boolean((process.features as { typescript?: unknown }).typescript),
+): string[] | undefined {
+  const decided = [...hostArgv, ...extra].some((a) =>
+    /^--(no-)?experimental-(strip|transform)-types$/.test(a.split('=')[0] ?? ''),
+  );
+  const addStrip = needsTypeScript && !stripsTypes && !decided;
+  if (!addStrip && extra.length === 0) return undefined;
+  return [...hostArgv, ...extra, ...(addStrip ? ['--experimental-strip-types'] : [])];
+}
+
+/**
+ * Runs a load test module (PERF-1, PERF-3, PERF-5): imports it, splits its model across
+ * `worker_threads`, runs every virtual user on `@prismtest/api`, and resolves with merged metrics
+ * and saturation warnings. Rejects if the module is not a load test or a worker fails.
+ *
+ * Saturation warnings do not fail the run; thresholds with exit codes come with PERF-4.
+ *
+ * The coordinator reads the model from its own import of the module, which the ESM cache keeps
+ * for the life of the process: a module whose model depends on the environment is read once per
+ * process (add a query such as `?run=2` to the URL to import it afresh). Workers always import
+ * it afresh, but run the coordinator's model.
+ *
+ * @example
+ * ```ts
+ * import { runLoadTest } from '@prismtest/perf';
+ *
+ * const result = await runLoadTest(new URL('./checkout.load.ts', import.meta.url));
+ * console.log(result.http.throughput, result.iterations.corrected.p95Ms, result.warnings);
+ * ```
+ */
+export async function runLoadTest(
+  module: string | URL,
+  options: RunLoadTestOptions = {},
+): Promise<LoadResult> {
+  const href = moduleHref(module);
+  const exportName = options.exportName ?? 'default';
+  const mod = (await import(href)) as Record<string, unknown>;
+  const def = mod[exportName];
+  if (!isLoadTest(def)) {
+    throw new TypeError(
+      `Export "${exportName}" of ${href} is not a load test: export the value returned by loadTest().`,
+    );
+  }
+  const test = def as LoadTest;
+  const model = resolveModel(test.options.model);
+  const wanted = options.workers ?? test.options.workers ?? autoWorkers(model);
+  if (!Number.isSafeInteger(wanted) || wanted < 1) {
+    throw new RangeError(`workers must be an integer >= 1, but got ${String(wanted)}.`);
+  }
+  const shares = splitModel(model, wanted);
+  const intervalMs = options.intervalMs ?? 1000;
+  const name = test.options.name ?? basename(fileURLToPath(href)).replace(/\.[^.]+$/, '');
+
+  const here = import.meta.url;
+  const entry = new URL(here.endsWith('.ts') ? './worker-entry.ts' : './worker-entry.js', here);
+  const execArgv = workerExecArgv(isTs(entry.href) || isTs(href), options.execArgv ?? []);
+
+  const metrics = new RunMetrics();
+  const monitor = new SaturationMonitor(shares.length, options.saturation, options.onWarning);
+
+  return new Promise<LoadResult>((resolve, reject) => {
+    const workers: Worker[] = [];
+    const ready = new Set<number>();
+    const done = new Set<number>();
+    let startedAt = 0;
+    let started = false;
+    let settled = false;
+    let stopped = false;
+    let cpuTimer: ReturnType<typeof setInterval> | undefined;
+
+    const cleanup = (): void => {
+      clearInterval(cpuTimer);
+      options.signal?.removeEventListener('abort', onAbort);
+      for (const w of workers) void w.terminate();
+    };
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const send = (m: HostMessage): void => {
+      for (const [i, w] of workers.entries()) if (!done.has(i)) w.postMessage(m);
+    };
+    function onAbort(): void {
+      stopped = true;
+      if (started) send({ type: 'stop' });
+    }
+
+    const start = (): void => {
+      started = true;
+      startedAt = performance.now();
+      send({ type: 'start' });
+      if (stopped) send({ type: 'stop' });
+      let cpuMark = process.cpuUsage();
+      let tMark = startedAt;
+      cpuTimer = setInterval(() => {
+        const now = performance.now();
+        const cpu = process.cpuUsage(cpuMark);
+        cpuMark = process.cpuUsage();
+        const busyMs = (cpu.user + cpu.system) / 1000;
+        monitor.observeProcess(
+          now - startedAt,
+          busyMs / ((now - tMark) * shares.length),
+          shares.length,
+        );
+        tMark = now;
+      }, intervalMs);
+    };
+
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      const elapsedMs = performance.now() - startedAt;
+      cleanup();
+      const iterations = metrics.iterations(elapsedMs);
+      monitor.finish(elapsedMs, iterations, iterations.scheduleLag.p99Ms);
+      resolve({
+        name,
+        model,
+        workers: shares.length,
+        elapsedMs,
+        stopped,
+        iterations,
+        http: metrics.http(elapsedMs),
+        requests: metrics.byRequest(elapsedMs),
+        errors: metrics.errorList(),
+        warnings: [...monitor.warnings],
+        health: monitor.health(),
+      });
+    };
+
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted) stopped = true;
+
+    for (const share of shares) {
+      const workerData: WorkerInit = { moduleUrl: href, exportName, model, share, intervalMs };
+      const w = new Worker(entry, { workerData, ...(execArgv ? { execArgv } : {}) });
+      workers.push(w);
+      const i = share.index;
+      w.on('message', (m: WorkerMessage) => {
+        switch (m.type) {
+          case 'ready':
+            ready.add(i);
+            if (ready.size === shares.length) start();
+            break;
+          case 'interval':
+          case 'done':
+            metrics.add(m.delta);
+            monitor.observeWorker(i, {
+              atMs: m.atMs,
+              ...m.health,
+              queued: m.delta.queued,
+            });
+            if (m.type === 'done') {
+              done.add(i);
+              if (done.size === shares.length) finish();
+            }
+            break;
+          case 'error':
+            fail(new Error(`Load worker ${i} failed: ${m.message}`));
+            break;
+        }
+      });
+      w.on('error', (err) =>
+        fail(new Error(`Load worker ${i} crashed: ${err.message}`, { cause: err })),
+      );
+      w.on('exit', (code) => {
+        if (!done.has(i))
+          fail(new Error(`Load worker ${i} exited (code ${code}) before it finished.`));
+      });
+    }
+  });
+}

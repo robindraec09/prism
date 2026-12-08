@@ -10,16 +10,23 @@
  *
  * Memory: 23,552 float64 counters (184 KiB), fixed, independent of sample count. Recording is
  * O(1) with no allocation. Histograms merge by adding counters, so worker threads can ship their
- * `counts` buffer to the main thread.
+ * counters (dense, or only the non-zero ones with {@link Histogram.encode}) to the main thread.
  *
  * Percentiles return the highest value equivalent to the bucket that holds the requested rank
  * (HdrHistogram convention), so a percentile is never under-reported, and over-reported by at most
  * one bucket width.
  *
+ * Moved here from the P0-12 benchmark (`benchmarks/load-engine` now imports this file); method
+ * and precision: `docs/design/load-engine.md`.
+ *
  * @example
+ * ```ts
  * const h = new Histogram();
  * h.record(1234); // µs
  * h.percentile(95); // -> 1234
+ * ```
+ *
+ * @module
  */
 export const SUB_BUCKET_BITS = 11;
 const SUB_BUCKET_COUNT = 1 << SUB_BUCKET_BITS; // 2048
@@ -28,6 +35,7 @@ const MAX_VALUE = 0xffffffff;
 /** Number of counters: bucket 0 (2048) + 21 half-buckets of 1024 for msb 11..31. */
 export const COUNTS_LENGTH = (31 - (SUB_BUCKET_BITS - 1) + 2) * SUB_BUCKET_HALF; // 23552
 
+/** Counter index for a value in µs (an integer in 0 .. 2^32-1). */
 export function indexOf(valueUs: number): number {
   const v = valueUs >>> 0;
   if (v < SUB_BUCKET_COUNT) return v;
@@ -52,6 +60,7 @@ export function highestEquivalent(index: number): number {
   return lowestEquivalent(index) + 2 ** bucket - 1;
 }
 
+/** The counters and totals of a {@link Histogram} in dense form. */
 export interface HistogramSnapshot {
   counts: Float64Array;
   total: number;
@@ -62,6 +71,33 @@ export interface HistogramSnapshot {
   invalid: number;
 }
 
+/**
+ * A histogram's non-zero counters only, for shipping interval deltas between threads: a
+ * one-second delta usually touches a few hundred of the 23,552 counters.
+ */
+export interface EncodedHistogram {
+  /** Counter indexes, ascending. */
+  index: Uint32Array;
+  /** Count for each entry of `index`. */
+  count: Float64Array;
+  total: number;
+  min: number;
+  max: number;
+  sum: number;
+  clamped: number;
+  invalid: number;
+}
+
+/**
+ * Log-linear latency histogram in integer microseconds (see the module comment).
+ *
+ * @example
+ * ```ts
+ * const h = new Histogram();
+ * for (const us of [120, 340, 95_000]) h.record(us);
+ * h.percentile(50); // 340
+ * ```
+ */
 export class Histogram {
   counts: Float64Array;
   total = 0;
@@ -98,6 +134,7 @@ export class Histogram {
     if (v > this.max) this.max = v;
   }
 
+  /** Clears every counter and total. */
   reset(): void {
     this.counts.fill(0);
     this.total = 0;
@@ -140,10 +177,12 @@ export class Histogram {
     return this.max;
   }
 
+  /** Mean of the recorded values in µs (exact, from the sum); 0 when empty. */
   mean(): number {
     return this.total === 0 ? 0 : this.sum / this.total;
   }
 
+  /** The live counters and totals (not a copy: `counts` is this histogram's own array). */
   snapshot(): HistogramSnapshot {
     return {
       counts: this.counts,
@@ -156,6 +195,53 @@ export class Histogram {
     };
   }
 
+  /**
+   * The non-zero counters and the totals, as a copy. Merge it elsewhere with
+   * {@link Histogram.mergeEncoded}.
+   */
+  encode(): EncodedHistogram {
+    const c = this.counts;
+    let n = 0;
+    for (const v of c) if (v !== 0) n++;
+    const index = new Uint32Array(n);
+    const count = new Float64Array(n);
+    let j = 0;
+    for (let i = 0; i < c.length; i++) {
+      const v = c[i] ?? 0;
+      if (v !== 0) {
+        index[j] = i;
+        count[j] = v;
+        j++;
+      }
+    }
+    return {
+      index,
+      count,
+      total: this.total,
+      min: this.min,
+      max: this.max,
+      sum: this.sum,
+      clamped: this.clamped,
+      invalid: this.invalid,
+    };
+  }
+
+  /** Adds an {@link EncodedHistogram} into this one (same result as {@link Histogram.merge}). */
+  mergeEncoded(e: EncodedHistogram): void {
+    const c = this.counts;
+    for (let j = 0; j < e.index.length; j++) {
+      const i = e.index[j] ?? 0;
+      c[i] = (c[i] ?? 0) + (e.count[j] ?? 0);
+    }
+    this.total += e.total;
+    this.sum += e.sum;
+    this.clamped += e.clamped;
+    this.invalid += e.invalid;
+    if (e.min < this.min) this.min = e.min;
+    if (e.max > this.max) this.max = e.max;
+  }
+
+  /** A new histogram with a copy of a snapshot's counters. */
   static from(s: HistogramSnapshot): Histogram {
     const h = new Histogram(new Float64Array(s.counts));
     h.total = s.total;
@@ -168,6 +254,7 @@ export class Histogram {
   }
 }
 
+/** Percentiles of a latency histogram in milliseconds, rounded to 1 µs. */
 export interface LatencySummary {
   count: number;
   minMs: number;
@@ -179,6 +266,14 @@ export interface LatencySummary {
   maxMs: number;
 }
 
+/**
+ * Summarises a µs histogram in milliseconds.
+ *
+ * @example
+ * ```ts
+ * summarize(h).p95Ms; // e.g. 1.234
+ * ```
+ */
 export function summarize(h: Histogram): LatencySummary {
   const ms = (us: number): number => Math.round(us) / 1000;
   return {
