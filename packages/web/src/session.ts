@@ -445,6 +445,14 @@ function notInteractable(
   });
 }
 
+/**
+ * A point 1 px beside `point`, inside the viewport: where the input-readiness probe moves the
+ * pointer first when it is already at `point`, so the move to `point` is a real movement.
+ */
+function stepOff(point: Point): Point {
+  return { x: point.x >= 1 ? point.x - 1 : point.x + 1, y: point.y };
+}
+
 /** `details.found` for a node of a snapshot. */
 function foundOf(entry: NodeEntry): FoundNode {
   const { node } = entry;
@@ -520,6 +528,12 @@ export class ChromiumSession implements DriverSession {
   private rectsNext = false;
   /** Execution context of the isolated world in the current document, once made. */
   private worldContext: number | undefined;
+  /**
+   * Where this session last moved the mouse, or `undefined` when unknown (no move yet, or a
+   * move failed). The browser keeps the pointer across navigations. Used by the input-readiness
+   * probe, which must make a real movement (see {@link ChromiumSession.untilFrameTakesInput}).
+   */
+  private pointer: Point | undefined;
   private readonly frameId: string;
   private closing: Promise<void> | undefined;
 
@@ -2124,6 +2138,27 @@ export class ChromiumSession implements DriverSession {
    * then fails the action as `not-interactable` with reason `unstable` (retryable, so core's
    * auto-wait tries again) rather than pressing in the wrong document.
    *
+   * Readiness is read from the absence of an event, so every probe is a real movement: a move
+   * to where the pointer already is may not produce a `mousemove` at all, which would read as
+   * "routed into the frame". Before a probe whose pointer is at the point, or unknown, the
+   * pointer first steps 1 px off it (before the listener is armed, so that step is not
+   * counted). A frame that takes input therefore sees one extra `mousemove` 1 px from the point
+   * on a retry. Known false "ready": a page listener for `mousemove` in the capture phase on
+   * the holding window, added before the probe's, that calls `stopImmediatePropagation()`
+   * keeps the probe from seeing the move; the press then goes where the browser routes it, as
+   * before P0-27a.
+   *
+   * Without an isolated world (`Page.createIsolatedWorld` failed for a reason other than a
+   * navigation) the driver does not probe in the page's main world, where page script could
+   * fake or hide events; readiness is unknown and the press goes ahead as before P0-27a, so it
+   * may reach the document holding a fresh frame. Failing as `unstable` instead would fail
+   * every point tap on such a page, frame or not, since the driver cannot even tell whether a
+   * frame is there.
+   *
+   * With `settle` on a page that never goes idle, the idle wait uses all of `settle.maxWaitMs`
+   * and readiness gets one probe only: a frame that is not taking input at that instant fails
+   * the attempt as `unstable`, and core's auto-wait tries again.
+   *
    * Answers whether the mouse is already at the point (a probe moved it there), so the click
    * need not move it again: a ready frame sees the same events as without the probe.
    *
@@ -2132,7 +2167,8 @@ export class ChromiumSession implements DriverSession {
    * frame targets. Not covered: an out-of-process frame nested in another one (the probe sees
    * only the outer frame), and a frame whose first document has not committed yet (its owner
    * still holds the same-origin initial `about:blank`). With `followNavigation` (point targets),
-   * a navigation during the probe probes the new document; otherwise the context-lost error
+   * a navigation during the probe probes the new document, within the same budget (a page that
+   * keeps navigating fails as `unstable` when it ends); otherwise the context-lost error
    * propagates, so a node target becomes `stale-node`.
    */
   private async untilFrameTakesInput(
@@ -2142,37 +2178,87 @@ export class ChromiumSession implements DriverSession {
     signal: AbortSignal,
   ): Promise<boolean> {
     const deadline = performance.now() + budgetMs;
+    const unstable = (why: string): PrismError =>
+      notInteractable(
+        'unstable',
+        `The cross-origin frame at (${point.x}, ${point.y}) is not taking input yet: ${why} (waited ${Math.round(budgetMs)} ms). Retrying; if it persists, the frame's renderer may have crashed or the frame may be inert.`,
+        { frame: 'not-taking-input', point },
+      );
+    // The mouse is at the point because this call moved it there.
     let moved = false;
+    // A retry probe: a frame was under the point, and the pointer is still on it.
+    let retry = false;
     for (;;) {
       try {
         const contextId = await this.isolatedWorld(signal);
+        // No isolated world: readiness is unknown; never probe in the main world.
+        if (contextId === undefined) return moved;
         const inWorld = <T>(expression: string): Promise<T> =>
           this.evaluate<T>(expression, signal, contextId);
-        const armed = await inWorld<boolean>(`(${INPUT_PROBE_ARM_SOURCE})(${point.x}, ${point.y})`);
-        if (armed !== true) return moved;
-        await this.send(
-          'Input.dispatchMouseEvent',
-          { x: point.x, y: point.y, type: 'mouseMoved', button: 'none', modifiers: 0 },
-          signal,
-        );
-        moved = true;
-        const notYet = await inWorld<boolean>(INPUT_PROBE_READ_EXPRESSION);
-        if (notYet !== true) return true;
+        const arm = (): Promise<boolean> =>
+          inWorld<boolean>(`(${INPUT_PROBE_ARM_SOURCE})(${point.x}, ${point.y})`);
+        if (retry) {
+          // Step off before arming: the last probe left the pointer on the point.
+          moved = false;
+          await this.moveMouse(stepOff(point), signal);
+        }
+        // Arm first, so a point with no such frame costs one call and no extra move.
+        if ((await arm()) !== true) return moved;
+        if (!this.pointerAwayFrom(point)) {
+          // The move to the point must be a real movement: step off, then arm again so the
+          // step is not counted.
+          moved = false;
+          await this.moveMouse(stepOff(point), signal);
+          if ((await arm()) !== true) return false;
+        }
+        let notYet: boolean;
+        try {
+          await this.moveMouse(point, signal);
+          moved = true;
+          notYet = (await inWorld<boolean>(INPUT_PROBE_READ_EXPRESSION)) === true;
+        } catch (err) {
+          // Best effort: take the listener down again; the context may be gone, or the call
+          // cancelled, so this neither waits nor reports.
+          if (!isContextLost(err)) {
+            this.evaluate(INPUT_PROBE_READ_EXPRESSION, AbortSignal.timeout(1_000), contextId).catch(
+              () => undefined,
+            );
+          }
+          throw err;
+        }
+        if (!notYet) return true;
         if (performance.now() >= deadline) {
-          throw notInteractable(
-            'unstable',
-            `The cross-origin frame at (${point.x}, ${point.y}) is not taking input yet: the browser still sends input there to the page that holds the frame (waited ${Math.round(budgetMs)} ms). Retrying; if it persists, the frame's renderer may have crashed or the frame may be inert.`,
-            { frame: 'not-taking-input', point },
-          );
+          throw unstable('the browser still sends input there to the page that holds the frame');
         }
         await inWorld(NEXT_FRAMES_EXPRESSION);
+        retry = true;
       } catch (err) {
         if (!followNavigation || signal.aborted || !isContextLost(err)) throw err;
-        // The page navigated under the probe: probe the new document, within the same bound.
+        // The page navigated under the probe: probe the new document, within the same budget.
         this.worldContext = undefined;
         moved = false;
+        retry = false;
+        if (performance.now() >= deadline) {
+          throw unstable('the page kept navigating while the driver waited for it');
+        }
       }
     }
+  }
+
+  /** Whether the pointer is known to be somewhere other than `point`. */
+  private pointerAwayFrom(point: Point): boolean {
+    return this.pointer !== undefined && (this.pointer.x !== point.x || this.pointer.y !== point.y);
+  }
+
+  /** Moves the mouse to `point`, keeping track of where the pointer is. */
+  private async moveMouse(point: Point, signal: AbortSignal): Promise<void> {
+    this.pointer = undefined;
+    await this.send(
+      'Input.dispatchMouseEvent',
+      { x: point.x, y: point.y, type: 'mouseMoved', button: 'none', modifiers: 0 },
+      signal,
+    );
+    this.pointer = { x: point.x, y: point.y };
   }
 
   /**
@@ -2187,13 +2273,7 @@ export class ChromiumSession implements DriverSession {
   /** Moves to the point (unless the mouse is already there), presses and releases. */
   private async mouseClick(point: Point, signal: AbortSignal, moved = false): Promise<void> {
     const base = { x: point.x, y: point.y, button: 'left', modifiers: 0 };
-    if (!moved) {
-      await this.send(
-        'Input.dispatchMouseEvent',
-        { ...base, type: 'mouseMoved', button: 'none' },
-        signal,
-      );
-    }
+    if (!moved) await this.moveMouse(point, signal);
     await this.send(
       'Input.dispatchMouseEvent',
       { ...base, type: 'mousePressed', clickCount: 1, buttons: 1 },

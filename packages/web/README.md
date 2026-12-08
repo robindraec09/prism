@@ -103,7 +103,7 @@ browser output in a launch error. Snapshots are not masked: `raw.href` (with
 | `navigate` runs out of time, or is cancelled | `timeout` (not retryable), or `cancelled` | A navigation still waiting for the server is stopped (`Page.stopLoading`) |
 | `navigate` gets an HTTP error status (404, 500), including Chrome's own page for one without a body (`ERR_HTTP_RESPONSE_CODE_FAILURE`) | success | The page loaded; `navigate` waits for its `load` |
 | `navigate` to a download, or to a 204/205 response (both `ERR_ABORTED`) | success, at once | The page stays in place. Downloads are refused (`Browser.setDownloadBehavior` `deny`), so nothing is written to disk |
-| `tap` or `type` at a point (or a node's action point) over a cross-origin frame that does not take input yet (P0-27a, protocol.md §7.1) | `not-interactable`, reason `unstable` (retryable) | `details.frame: 'not-taking-input'`, `details.point`. Only after the readiness wait: what `settle.maxWaitMs` left after the idle wait, else 1 s. Nothing is pressed |
+| `tap` or `type` at a point (or a node's action point) over a cross-origin frame that does not take input yet (P0-27a, protocol.md §7.1) | `not-interactable`, reason `unstable` (retryable) | `details.frame: 'not-taking-input'`, `details.point`. Only after the readiness wait: what `settle.maxWaitMs` left after the idle wait (one probe if nothing is left), else 1 s; also when the page keeps navigating that long. The probe moves the pointer; nothing is pressed |
 | `type` into a target that is not a text field, or with no target while the focused element is not one | `not-interactable`, reason `not-editable` (not retryable) | `details.found`: `{ role, nativeType, name }`. Checked before the click and before the other checks |
 | `type` into a disabled text field | `not-interactable`, reason `disabled` (retryable) | Whatever the requested checks, at its place in the §9.2 order |
 | `type` into a read-only text field (`readonly`, `aria-readonly="true"`) | `not-interactable`, reason `disabled` (retryable) | `details.readOnly: true`; the message says read-only |
@@ -408,9 +408,32 @@ itself, in the isolated world:
    a point tap pays one `Runtime.evaluate`.
 2. If one is, a capturing `mousemove` listener goes on the window of the document holding the
    frame, the mouse moves to the point, and the listener says whether the move reached that
-   document. If it did not, the browser routed it into the frame, and the press follows without
+   document. Readiness is read from the absence of that event, so every probe is a real
+   movement: when the pointer is already on the point (a retry, a second tap at the same point)
+   or its position is unknown, it first steps 1 px off the point, before the listener is armed.
+   A frame that takes input may therefore see one extra `mousemove` 1 px from the point. If it did not, the browser routed it into the frame, and the press follows without
    another move. If it did, the driver waits two animation frames and checks again, within what
    `settle.maxWaitMs` left (1 s without `settle`), and then fails as `not-interactable`/`unstable`.
+
+Limits of the probe:
+
+- **False "ready".** A page `mousemove` listener on the holding window, in the capture phase,
+  added before the probe's and calling `stopImmediatePropagation()`, keeps the probe from seeing
+  the move. The driver then presses at once, where the browser routes the press: as before
+  P0-27a, into the parent page if the frame is not taking input yet.
+- **No isolated world.** The probe runs only in the driver's isolated world, where page script
+  cannot fake or hide its events. If `Page.createIsolatedWorld` fails (other than through a
+  navigation), the driver does not probe in the page's main world: readiness is unknown and it
+  presses as before P0-27a. Failing as `unstable` instead would fail every point tap on that
+  page, with or without a frame, since the driver cannot even tell whether a frame is there.
+- **`settle` on a page that never goes idle.** The idle wait then uses all of
+  `settle.maxWaitMs`, and readiness gets a single probe: a frame not taking input at that
+  moment fails the attempt as `unstable`, and core's auto-wait tries again. There is no floor,
+  so the action never waits longer than `settle.maxWaitMs` allows (protocol.md §9.1).
+- **A page that keeps navigating** (a redirect loop) during a point tap's probe fails as
+  `unstable` once the readiness budget is spent; each new document gets a fresh probe until then.
+- **Sandboxed frames** without `allow-same-origin` count as cross-origin even in the same
+  process (page script cannot read them): they cost one probe, which passes at once.
 
 Why not `Target.setAutoAttach` with per-frame sessions and a two-frame wait inside the frame:
 that is the condition P0-27 found necessary but not sufficient, and the move above observes the

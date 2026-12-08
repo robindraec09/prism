@@ -468,6 +468,11 @@ const REMOTE_FRAME_SOURCE = String.raw`
  * driver then moves the mouse to the point and reads {@link INPUT_PROBE_READ_EXPRESSION}. A
  * trusted move that reaches that document went to the frame owner, not into the frame: the
  * frame does not take input yet.
+ *
+ * Readiness is the absence of an event, so the driver makes sure the move is a real movement
+ * (it steps off the point first when the pointer is already there), and runs this only in its
+ * isolated world. A page capture-phase `mousemove` listener on that window, added earlier and
+ * calling `stopImmediatePropagation()`, hides the move from this listener and reads as ready.
  */
 export const INPUT_PROBE_ARM_SOURCE = String.raw`function (x, y) {
   ${REMOTE_FRAME_SOURCE}
