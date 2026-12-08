@@ -1,4 +1,7 @@
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
@@ -249,7 +252,73 @@ describe('runLoadTest', () => {
   );
 
   test(
-    'stops early through an AbortSignal once running, aborting requests in flight',
+    'an abort that lands while ready messages are queued leaves no timer behind',
+    async () => {
+      const markers = mkdtempSync(join(tmpdir(), 'prism-perf-ready-'));
+      vi.stubEnv('PRISM_PERF_MARKERS', markers);
+      const timers = (): number =>
+        process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+      const before = timers();
+      // The coordinator's CPU timer is the only interval of `intervalMs` (50 ms): every one made
+      // must be cleared.
+      const made: unknown[] = [];
+      const cleared = new Set<unknown>();
+      const realSet = globalThis.setInterval;
+      const realClear = globalThis.clearInterval;
+      const setSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation(((
+        fn: () => void,
+        ms?: number,
+      ) => {
+        const h = realSet(fn, ms);
+        if (ms === 50) made.push(h);
+        return h;
+      }) as typeof setInterval);
+      const clearSpy = vi.spyOn(globalThis, 'clearInterval').mockImplementation(((
+        h?: Parameters<typeof clearInterval>[0],
+      ) => {
+        cleared.add(h);
+        realClear(h);
+      }) as typeof clearInterval);
+      const ac = new AbortController();
+      // Once both workers are 300 ms from posting `ready`, block this thread for 1.5 s so their
+      // `ready` messages are queued before the abort is handled, then abort.
+      const poll = setInterval(() => {
+        if (readdirSync(markers).length < 2) return;
+        clearInterval(poll);
+        const until = performance.now() + 1_500;
+        while (performance.now() < until) {
+          // busy: the workers post `ready` meanwhile
+        }
+        ac.abort();
+      }, 5);
+      try {
+        const result = await runLoadTest(fixture('late-ready.load.ts'), {
+          workers: 2,
+          execArgv: sourceExecArgv,
+          signal: ac.signal,
+          intervalMs: 50,
+        });
+        expect(result.stopped).toBe(true);
+        expect(result.elapsedMs).toBe(0);
+        expect(result.iterations).toMatchObject({ scheduled: 0, started: 0 });
+        // Let the queued `ready` messages be delivered, then look for a leftover CPU timer.
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(made.filter((h) => !cleared.has(h))).toEqual([]);
+        expect(timers()).toBeLessThanOrEqual(before);
+      } finally {
+        setSpy.mockRestore();
+        clearSpy.mockRestore();
+        for (const h of made) realClear(h as Parameters<typeof clearInterval>[0]);
+        clearInterval(poll);
+        vi.unstubAllEnvs();
+        rmSync(markers, { recursive: true, force: true });
+      }
+    },
+    RUN_TIMEOUT,
+  );
+
+  test(
+    'stops early through an AbortSignal once running, cutting off requests in flight',
     async () => {
       reset();
       const ac = new AbortController();
@@ -272,9 +341,16 @@ describe('runLoadTest', () => {
       expect(it.started).toBeGreaterThanOrEqual(1);
       expect(it.interrupted).toBe(it.started);
       expect(it.completed + it.failed).toBe(0);
-      // The interrupted iterations' requests were aborted (no response: status 0).
-      expect(result.requests['hang']?.count).toBe(it.started);
-      expect(result.requests['hang']?.statuses).toEqual({ '0': it.started });
+      // The interrupted iterations' requests were cut off when the worker closed its pools, and
+      // count as interrupted, not as failed requests.
+      expect(result.requests['hang']).toMatchObject({
+        count: 0,
+        failed: 0,
+        interrupted: it.started,
+        statuses: {},
+      });
+      expect(result.http).toMatchObject({ count: 0, failed: 0, errorRate: 0 });
+      expect(result.http.interrupted).toBe(it.started);
     },
     RUN_TIMEOUT,
   );

@@ -1,7 +1,7 @@
 import type { HttpClient } from '@prismtest/api';
 import { describe, expect, test } from 'vitest';
 
-import { ArrivalExecutor, arrivalsDue, iterationClient } from './arrival.js';
+import { ArrivalExecutor, arrivalsDue } from './arrival.js';
 import type { Scenario } from './define.js';
 import { ThreadMetrics, type IntervalDelta } from './metrics.js';
 import { arrivalOffset, splitModel, type WorkerShare } from './plan.js';
@@ -27,6 +27,7 @@ async function run<T>(
     stopAfterStart?: boolean;
     stopBeforeRun?: boolean;
     newClient?: () => HttpClient;
+    onInterrupt?: () => void;
   } = {},
 ): Promise<IntervalDelta> {
   const metrics = new ThreadMetrics();
@@ -38,6 +39,7 @@ async function run<T>(
     newClient: extra.newClient ?? (() => client),
     data: extra.data,
     metrics,
+    onInterrupt: extra.onInterrupt,
   });
   if (extra.stopBeforeRun) ex.stop();
   const done = ex.run();
@@ -53,17 +55,20 @@ async function run<T>(
   return d;
 }
 
-/** A fake client whose requests settle only when their signal aborts; records each signal. */
-function hangingClient(signals: AbortSignal[]): HttpClient {
+/**
+ * A fake client whose requests hang until their own `signal` aborts or `cut()` is called (as the
+ * worker closing its pools would); records the options each request got.
+ */
+function hangingClient(seen: unknown[], cut: { fns: (() => void)[] }): HttpClient {
   const hang = (_url: unknown, o?: { signal?: AbortSignal }) => {
-    const signal = o?.signal;
-    if (signal === undefined) throw new Error('request sent without a signal');
-    signals.push(signal);
-    return new Promise((_, reject) =>
-      signal.addEventListener('abort', () => reject(signal.reason as Error), { once: true }),
-    );
+    seen.push(o);
+    return new Promise((_, reject) => {
+      const fail = () => reject(new Error('socket hang up'));
+      o?.signal?.addEventListener('abort', fail, { once: true });
+      cut.fns.push(fail);
+    });
   };
-  return { get: hang, post: hang, extend: () => hangingClient(signals) } as unknown as HttpClient;
+  return { get: hang } as unknown as HttpClient;
 }
 
 describe('ArrivalExecutor', () => {
@@ -181,43 +186,47 @@ describe('ArrivalExecutor', () => {
     }
   });
 
-  test("gives each iteration its own signal and passes it to the user's requests", async () => {
+  test('gives each iteration its own signal; requests get it only when the scenario passes it', async () => {
     const scenarioSignals: AbortSignal[] = [];
-    const requestSignals: AbortSignal[] = [];
-    const own = new AbortController();
+    const seen: unknown[] = [];
+    const cut = { fns: [] as (() => void)[] };
+    let interrupts = 0;
+    let abortedAtInterrupt: boolean[] = [];
     const d = await run(
       share(1000, 20, 1), // one user runs every iteration
       20,
       async ({ api, signal }) => {
         scenarioSignals.push(signal);
-        // Listeners on the iteration's signal must not pile up on the user across iterations.
+        // A listener per iteration: with one signal per user these would pile up.
         signal.addEventListener('abort', () => undefined);
-        const first = api.get('/a').catch(() => undefined);
-        const second = api
-          .extend({})
-          .post('/b', { signal: own.signal })
-          .catch(() => undefined);
-        // The fake requests hang until aborted: end the iteration by aborting this one.
-        if (scenarioSignals.length < 3) {
-          await Promise.race([first, Promise.resolve()]);
-          return;
-        }
-        await Promise.all([first, second]);
+        if (scenarioSignals.length < 3) return;
+        // The third iteration hangs until interrupted: one request with its signal, one without.
+        await Promise.allSettled([api.get('/a', { signal }), api.get('/b')]);
       },
-      { gracefulStopMs: 0, newClient: () => hangingClient(requestSignals) },
+      {
+        gracefulStopMs: 0,
+        newClient: () => hangingClient(seen, cut),
+        onInterrupt: () => {
+          interrupts++;
+          abortedAtInterrupt = scenarioSignals.map((s) => s.aborted);
+          for (const f of cut.fns) f();
+        },
+      },
     );
     expect(d.completed).toBe(2);
     expect(d.interrupted).toBe(1);
-    expect(new Set(scenarioSignals).size).toBe(scenarioSignals.length);
-    // Every request carried its iteration's signal (the second combined with the scenario's).
-    expect(requestSignals).toHaveLength(6);
-    for (const [i, signal] of scenarioSignals.entries()) {
-      expect(requestSignals[2 * i]).toBe(signal);
-      expect(requestSignals[2 * i + 1]).not.toBe(signal);
-    }
-    // Interrupting the third iteration aborted its requests in flight, and only its own.
-    expect(scenarioSignals.map((s) => s.aborted)).toEqual([false, false, true]);
-    expect(requestSignals.map((s) => s.aborted)).toEqual([false, false, false, false, true, true]);
+    expect(new Set(scenarioSignals).size).toBe(3);
+    // The engine adds nothing to a request's options.
+    expect(seen).toEqual([{ signal: scenarioSignals[2] }, undefined]);
+    // onInterrupt runs once, after the interrupted iteration's signal was aborted.
+    expect(interrupts).toBe(1);
+    expect(abortedAtInterrupt).toEqual([false, false, true]);
+  });
+
+  test('a run without interrupts never calls onInterrupt', async () => {
+    let interrupts = 0;
+    await run(share(1000, 10, 2), 10, () => undefined, { onInterrupt: () => interrupts++ });
+    expect(interrupts).toBe(0);
   });
 });
 
@@ -241,28 +250,5 @@ describe('arrivalsDue', () => {
         expect(arrivalsDue(s, t0, t0 + durationMs)).toBe(s.arrivals);
       }
     }
-  });
-});
-
-describe('iterationClient', () => {
-  test('passes through cookies and close, and keeps a signal the request already has', async () => {
-    const seen: unknown[] = [];
-    let closed = 0;
-    const base = {
-      request: (_u: unknown, o: unknown) => seen.push(o),
-      cookies: 'jar',
-      close: () => {
-        closed++;
-        return Promise.resolve();
-      },
-    } as unknown as HttpClient;
-    const sig = new AbortController().signal;
-    const c = iterationClient(base, () => sig);
-    void c.request('/x', { method: 'PURGE', signal: sig });
-    void c.request('/y');
-    expect(seen).toEqual([{ method: 'PURGE', signal: sig }, { signal: sig }]);
-    expect(c.cookies).toBe('jar');
-    await c.close();
-    expect(closed).toBe(1);
   });
 });

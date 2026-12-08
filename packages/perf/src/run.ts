@@ -237,6 +237,9 @@ export async function runLoadTest(
     }
 
     const start = (): void => {
+      // Ready messages queued behind an abort still arrive after finish(): never start then (the
+      // CPU timer would outlive the run and keep the process alive).
+      if (settled || started) return;
       started = true;
       startedAt = performance.now();
       send({ type: 'start' });
@@ -309,6 +312,7 @@ export async function runLoadTest(
       w.on('message', (m: WorkerMessage) => {
         switch (m.type) {
           case 'ready':
+            if (settled) break;
             ready.add(i);
             if (ready.size === shares.length) start();
             break;

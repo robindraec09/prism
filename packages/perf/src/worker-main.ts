@@ -33,6 +33,22 @@ const init = workerData as WorkerInit;
 const eld = monitorEventLoopDelay({ resolution: ELD_RESOLUTION_MS });
 eld.enable();
 
+const busy = (a: http.Agent): boolean =>
+  Object.keys(a.sockets).length > 0 || Object.keys(a.requests).length > 0;
+
+/** Waits (one event-loop turn at a time) until no request uses these agents, or `maxMs`. */
+async function socketsClosed(
+  agents: { http: http.Agent; https: https.Agent },
+  maxMs: number,
+): Promise<void> {
+  const until = performance.now() + maxMs;
+  while ((busy(agents.http) || busy(agents.https)) && performance.now() < until) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  // The transport reports a destroyed request after its socket's 'close': one more turn.
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
 async function main(): Promise<void> {
   const mod = (await import(init.moduleUrl)) as Record<string, unknown>;
   const def = mod[init.exportName];
@@ -67,6 +83,7 @@ async function main(): Promise<void> {
     onMetrics: [...userHooks, metrics.onRequest],
   });
 
+  let cutOff = false;
   const executor = new ArrivalExecutor({
     share: init.share,
     durationMs: init.model.durationMs,
@@ -76,6 +93,13 @@ async function main(): Promise<void> {
     // Each virtual user has its own cookie jar, so sessions never leak between users.
     newClient: () => root.extend({ cookies: true }),
     metrics,
+    // Interrupted iterations' requests are not aborted one by one (a signal on every request cost
+    // CPU on every request); closing the pools ends them and releases their sockets.
+    onInterrupt: () => {
+      cutOff = true;
+      ownAgents?.http.destroy();
+      ownAgents?.https.destroy();
+    },
   });
 
   let t0 = 0;
@@ -110,6 +134,9 @@ async function main(): Promise<void> {
   const timer = setInterval(() => sample('interval'), init.intervalMs);
   try {
     await executor.run();
+    // Requests cut off at an interrupt report their error once their sockets have closed: let
+    // them land in the final delta (bounded, in case a user-supplied agent keeps them open).
+    if (cutOff && ownAgents !== undefined) await socketsClosed(ownAgents, 1_000);
   } finally {
     clearInterval(timer);
   }

@@ -6,7 +6,7 @@
 import { performance } from 'node:perf_hooks';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 
-import type { BodylessRequestOptions, HttpClient, RequestOptions } from '@prismtest/api';
+import type { HttpClient } from '@prismtest/api';
 
 import type { Scenario, ScenarioContext, VirtualUser } from './define.js';
 import { parseDuration, type Duration } from './duration.js';
@@ -22,6 +22,12 @@ export interface ExecutorOptions<TData> {
   readonly newClient: () => HttpClient;
   readonly data?: readonly TData[] | undefined;
   readonly metrics: ThreadMetrics;
+  /**
+   * Called when running iterations are interrupted, after their signals were aborted: the worker
+   * destroys its own connection pools there, so requests the interrupted iterations still have in
+   * flight end and release their sockets (and are counted as interrupted, not failed).
+   */
+  readonly onInterrupt?: () => void;
   /** Clock in ms; defaults to `performance.now`. */
   readonly now?: () => number;
 }
@@ -32,10 +38,7 @@ interface Vu {
     iterations: number;
     readonly state: Record<string, unknown>;
   };
-  /** The user's client, wrapped so every request carries the current iteration's signal. */
   readonly api: HttpClient;
-  /** Signal of the iteration this user runs now (read by `api` when a request is sent). */
-  signal: AbortSignal;
 }
 
 interface InFlight {
@@ -46,46 +49,6 @@ interface InFlight {
   readonly abort: AbortController;
   interrupted: boolean;
 }
-
-type Opts = BodylessRequestOptions | RequestOptions | undefined;
-
-/**
- * Adds `signal` to a request's options, combined with a signal the scenario passed itself.
- * Allocates one options object per request (and a combined signal only when the scenario passed
- * its own).
- */
-function withSignal<T extends Opts>(opts: T, signal: AbortSignal): T {
-  const own = opts?.signal;
-  return {
-    ...opts,
-    signal: own === undefined || own === signal ? signal : AbortSignal.any([own, signal]),
-  } as T;
-}
-
-/**
- * A virtual user's client: the same pipeline, cookie jar and pools as `client`, but every request
- * (also through clients made with `extend()`) carries `signal()`, the user's current iteration
- * signal, so an interrupted iteration aborts its requests in flight.
- */
-export function iterationClient(client: HttpClient, signal: () => AbortSignal): HttpClient {
-  return {
-    request: (url, o) => client.request(url, withSignal(o, signal())),
-    get: (url, o) => client.get(url, withSignal(o, signal())),
-    head: (url, o) => client.head(url, withSignal(o, signal())),
-    post: (url, o) => client.post(url, withSignal(o, signal())),
-    put: (url, o) => client.put(url, withSignal(o, signal())),
-    patch: (url, o) => client.patch(url, withSignal(o, signal())),
-    delete: (url, o) => client.delete(url, withSignal(o, signal())),
-    options: (url, o) => client.options(url, withSignal(o, signal())),
-    extend: (more) => iterationClient(client.extend(more), signal),
-    get cookies() {
-      return client.cookies;
-    },
-    close: () => client.close(),
-  };
-}
-
-const NEVER = new AbortController().signal;
 
 /**
  * Number of a worker's arrivals whose intended time `t0 + arrivalOffset(share, k)` is at or before
@@ -220,12 +183,15 @@ export class ArrivalExecutor<TData> {
 
   private interrupt(): void {
     const at = this.now();
+    // From now on, requests that end without a response were cut off by the engine.
+    this.o.metrics.interrupting();
     for (const it of this.inFlight) {
       it.interrupted = true;
       this.o.metrics.iterationInterrupted((at - it.intended) * 1000);
       it.abort.abort(new Error('Iteration interrupted: the graceful stop ran out.'));
     }
     this.inFlight.clear();
+    this.o.onInterrupt?.();
     this.checkDone();
   }
 
@@ -259,8 +225,7 @@ export class ArrivalExecutor<TData> {
     this.created++;
     const user = { id: this.o.share.vuIdOffset + this.created, iterations: 0, state: {} };
     const client = this.o.newClient();
-    const created: Vu = { user, api: iterationClient(client, () => created.signal), signal: NEVER };
-    return created;
+    return { user, api: client };
   }
 
   private arrive(intended: number): void {
@@ -282,7 +247,6 @@ export class ArrivalExecutor<TData> {
     this.inFlight.add(it);
     const data = this.o.data;
     const signal = abort.signal;
-    vu.signal = signal;
     const context: ScenarioContext<TData> = {
       api: vu.api,
       vu: vu.user as VirtualUser,

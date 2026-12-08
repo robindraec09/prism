@@ -21,6 +21,8 @@ export interface RequestDelta {
   latency: EncodedHistogram;
   count: number;
   failed: number;
+  /** Requests cut off by the engine at an interrupt; not in `count`, `latency` or `statuses`. */
+  interrupted: number;
   /** `[status, count]`; status 0 means no response. */
   statuses: [number, number][];
 }
@@ -47,11 +49,12 @@ interface RequestAcc {
   latency: Histogram;
   count: number;
   failed: number;
+  interrupted: number;
   statuses: Map<number, number>;
 }
 
 function newAcc(): RequestAcc {
-  return { latency: new Histogram(), count: 0, failed: 0, statuses: new Map() };
+  return { latency: new Histogram(), count: 0, failed: 0, interrupted: 0, statuses: new Map() };
 }
 
 /** Request key: the `name` option, else method and URL without its query. */
@@ -100,11 +103,14 @@ export class ThreadMetrics {
   private interrupted = 0;
   private queued = 0;
   private due = 0;
+  private cutOff = false;
   private errors = new Map<string, number>();
 
   /**
    * `@prismtest/api` metrics hook. Counts one request per logical request: followed redirect hops
-   * (`redirect: true`) are left out, the final hop carries the outcome.
+   * (`redirect: true`) are left out, the final hop carries the outcome. After
+   * {@link ThreadMetrics.interrupting}, a request that ends with an error was cut off by the engine
+   * and counts as interrupted, not as failed.
    */
   readonly onRequest = (m: RequestMetrics): void => {
     if (m.redirect) return;
@@ -117,6 +123,10 @@ export class ThreadMetrics {
         acc = newAcc();
         this.requests.set(key, acc);
       }
+    }
+    if (this.cutOff && m.error !== undefined) {
+      acc.interrupted++;
+      return;
     }
     acc.latency.record(m.timings.total * 1000);
     acc.count++;
@@ -163,6 +173,14 @@ export class ThreadMetrics {
     this.queued++;
   }
 
+  /**
+   * Running iterations are being interrupted: requests that end with an error from now on were cut
+   * off by the engine (their iteration's signal, or the worker closing its pools).
+   */
+  interrupting(): void {
+    this.cutOff = true;
+  }
+
   /** Generation ended with `n` arrivals due in the run (`started + dropped` should equal it). */
   arrivalsDue(n: number): void {
     this.due += n;
@@ -172,17 +190,19 @@ export class ThreadMetrics {
   flush(): IntervalDelta {
     const requests: RequestDelta[] = [];
     for (const [key, acc] of this.requests) {
-      if (acc.count === 0) continue;
+      if (acc.count === 0 && acc.interrupted === 0) continue;
       requests.push({
         key,
         latency: acc.latency.encode(),
         count: acc.count,
         failed: acc.failed,
+        interrupted: acc.interrupted,
         statuses: [...acc.statuses],
       });
       acc.latency.reset();
       acc.count = 0;
       acc.failed = 0;
+      acc.interrupted = 0;
       acc.statuses.clear();
     }
     const delta: IntervalDelta = {
@@ -215,6 +235,11 @@ export interface RequestStats {
   count: number;
   /** Requests with no response or status >= 400. */
   failed: number;
+  /**
+   * Requests cut off by the engine when their iteration was interrupted (graceful stop ran out).
+   * Not counted in `count`, `failed`, `latency` or `statuses`.
+   */
+  interrupted: number;
   /** `failed / count`, 0 without requests. */
   errorRate: number;
   /** Requests per second over the run's elapsed time. */
@@ -299,6 +324,7 @@ export class RunMetrics {
       acc.latency.mergeEncoded(r.latency);
       acc.count += r.count;
       acc.failed += r.failed;
+      acc.interrupted += r.interrupted;
       for (const [status, n] of r.statuses)
         acc.statuses.set(status, (acc.statuses.get(status) ?? 0) + n);
     }
@@ -322,6 +348,7 @@ export class RunMetrics {
       all.latency.merge(acc.latency.snapshot());
       all.count += acc.count;
       all.failed += acc.failed;
+      all.interrupted += acc.interrupted;
       for (const [s, n] of acc.statuses) all.statuses.set(s, (all.statuses.get(s) ?? 0) + n);
     }
     return stats(all, elapsedMs);
@@ -381,6 +408,7 @@ function stats(acc: RequestAcc, elapsedMs: number): RequestStats {
   return {
     count: acc.count,
     failed: acc.failed,
+    interrupted: acc.interrupted,
     errorRate: acc.count === 0 ? 0 : acc.failed / acc.count,
     throughput: perSecond(acc.count, elapsedMs),
     latency: summarize(acc.latency),

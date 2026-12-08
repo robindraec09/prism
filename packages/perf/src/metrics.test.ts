@@ -134,6 +134,25 @@ describe('ThreadMetrics + RunMetrics', () => {
     expect(run.errorList()).toEqual([{ message: 'Error: x', count: 1 }]);
   });
 
+  test('after interrupting(), requests ending with an error count as interrupted, not failed', () => {
+    const t = new ThreadMetrics();
+    t.onRequest(record({ name: 'a', status: 500 }));
+    t.onRequest(record({ name: 'a', status: undefined, error: new Error('reset') as never }));
+    t.interrupting();
+    t.onRequest(record({ name: 'a', status: undefined, error: new Error('hang up') as never }));
+    t.onRequest(record({ name: 'b', status: 200, error: new Error('aborted body') as never }));
+    t.onRequest(record({ name: 'a', status: 200 })); // finished normally after the interrupt
+    const d = t.flush();
+    const a = d.requests.find((r) => r.key === 'a');
+    expect(a).toMatchObject({ count: 3, failed: 2, interrupted: 1 });
+    expect(a?.latency.total).toBe(3);
+    expect(d.requests.find((r) => r.key === 'b')).toMatchObject({ count: 0, interrupted: 1 });
+    const run = new RunMetrics();
+    run.add(d);
+    expect(run.http(1000)).toMatchObject({ count: 3, failed: 2, interrupted: 2 });
+    expect(run.byRequest(1000)['b']).toMatchObject({ count: 0, interrupted: 1, statuses: {} });
+  });
+
   test('a shortfall against the plan or the reported due count counts as dropped and missed', () => {
     const t = new ThreadMetrics();
     t.iterationStarted(0);

@@ -74,7 +74,14 @@ export interface ScenarioContext<TData> {
   readonly vu: VirtualUser;
   /** This user's row of `data`: `data[(vu.id - 1) % data.length]`, or `undefined` without data. */
   readonly data: TData | undefined;
-  /** Aborted when the iteration is interrupted (graceful stop elapsed or the run was stopped). */
+  /**
+   * This iteration's signal (a new one each iteration), aborted when the iteration is interrupted
+   * because the graceful stop ran out. Requests do not get it automatically (that cost CPU on
+   * every request): pass it to a request to have that request cancelled at once on interrupt, as
+   * in `api.get('/slow', { signal })`. Requests still in flight without it end when the worker
+   * closes its connection pools at the interrupt (unless the test passes its own `http.agents`).
+   * Either way they are counted as interrupted, not failed.
+   */
   readonly signal: AbortSignal;
   /** Think time: waits `duration`, rejecting early if `signal` aborts. */
   sleep(duration: Duration): Promise<void>;
