@@ -1143,6 +1143,13 @@ describe('ChromiumSession.navigate', () => {
     const turn = () => new Promise((resolve) => setImmediate(resolve));
     for (let i = 0; i < 100 && !transport.methods().includes('Network.disable'); i++) await turn();
     // Everything else navigate waits for has happened; give it a few more turns to settle.
+    // A fixed count is acceptable here: nothing in this test waits on a timer or real I/O
+    // (the fake transport answers in microtasks, and each setImmediate turn drains them all),
+    // so the code after the disable is reached in a few turns, not after some amount of time.
+    // Ten is several times that. It can only err one way: if navigate needed more turns to
+    // resolve wrongly, `before` would read false and the test would pass without catching it;
+    // it cannot fail a correct driver. With this count the test failed on the driver before
+    // the P0-27 fix (PR #35), which resolved without waiting for the disable.
     for (let i = 0; i < 10; i++) await turn();
     const before = settled;
     const disable = transport.sent.find((c) => c.method === 'Network.disable');
