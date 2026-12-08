@@ -89,7 +89,7 @@ Two `RunConfig` options are added to `runTests` so the CLI does not filter behin
 | --- | --- | --- |
 | `list` | built into `prismtest` | `listReporter` |
 | `junit` | `@prismtest/reporter-junit` | `junitReporter` |
-| `html` | `@prismtest/reporter-html` (P0-07b) | `htmlReporter` |
+| `html` | `@prismtest/reporter-html` | `htmlReporter` |
 | a path (`./x.mjs`, `../x.js`, absolute, `file:` URL) | that module | default export |
 | a scoped package (`@acme/prism-reporter`) or `prism-reporter-*` | that package | default export |
 | any other bare word (`dot`, `json`) | none: an error, `Unknown reporter "dot". Built-in reporters: list, junit, html. …`, with a "did you mean" | |
@@ -105,7 +105,7 @@ A custom reporter module's default export is a `Reporter` object or a function `
 1. the package's `exports` for `.` or the exact subpath, with the `import`, `node` or `default` condition (nested conditions and arrays included), else `main`, else `index.js` (this finds ESM-only packages, which Node's `require` resolution rejects);
 2. otherwise Node's CommonJS resolution from the config directory (`createRequire`), which adds `exports` patterns (`./*`), `require`-only packages and extension guessing for subpaths without `exports`.
 
-Limits: an `exports` pattern or subpath offered only under `import` is not found, and neither step reads `imports` or custom conditions; the error names the package directory and suggests a path to the reporter file instead. A package that is not in the project is imported from `prismtest`'s own dependencies (that is how `junit` works without installing anything). A missing package is a usage error: `The "html" reporter needs the package @prismtest/reporter-html, which is not installed. Install it with: npm install --save-dev @prismtest/reporter-html`. When P0-07b lands, `@prismtest/reporter-html` becomes a dependency of `prismtest` and the `html` row needs no other change.
+Limits: an `exports` pattern or subpath offered only under `import` is not found, and neither step reads `imports` or custom conditions; the error names the package directory and suggests a path to the reporter file instead. A package that is not in the project is imported from `prismtest`'s own dependencies (that is how `junit` works without installing anything). A missing package is a usage error: `The "html" reporter needs the package @prismtest/reporter-html, which is not installed. Install it with: npm install --save-dev @prismtest/reporter-html`. `@prismtest/reporter-html` (P0-07b) is a dependency of `prismtest`, so `html`, like `junit`, works without installing anything; the message only appears if the package is missing.
 
 **`list` reporter.** One line per attempt (`✓`, `✘`, `-` for skipped; `(retry #1)` after a retry; duration), run errors as they happen, then every failed and flaky test with `formatTestError` output and its captured stdout/stderr, then a summary (`3 passed, 1 flaky, 1 failed, 2 skipped (4.1s)`). Output a test writes is shown with its failure, not live; output written outside any test is passed through as it arrives. Colours only when stdout is a TTY and `NO_COLOR` is unset, or when `FORCE_COLOR` is set.
 

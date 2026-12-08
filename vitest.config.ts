@@ -16,6 +16,9 @@ export default defineConfig({
       '@prismtest/reporter-junit': fileURLToPath(
         new URL('./packages/reporter-junit/src/index.ts', import.meta.url),
       ),
+      '@prismtest/reporter-html': fileURLToPath(
+        new URL('./packages/reporter-html/src/index.ts', import.meta.url),
+      ),
     },
   },
   test: {

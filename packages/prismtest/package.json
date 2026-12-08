@@ -30,6 +30,7 @@
   "dependencies": {
     "@prismtest/android": "workspace:*",
     "@prismtest/core": "workspace:*",
+    "@prismtest/reporter-html": "workspace:*",
     "@prismtest/reporter-junit": "workspace:*",
     "@prismtest/web": "workspace:*"
   },

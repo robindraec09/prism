@@ -6,7 +6,12 @@
  * The public surface is the driver and browser discovery. CDP plumbing, tree mapping and page
  * scripts are internal and may change without notice.
  */
-export { chromium, createChromiumDriver, type ChromiumLaunchOptions } from './driver.js';
+export {
+  chromium,
+  createChromiumDriver,
+  SHUTDOWN_WARNING_CODE,
+  type ChromiumLaunchOptions,
+} from './driver.js';
 export {
   CHROMIUM_PATH_ENV,
   findChromium,

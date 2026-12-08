@@ -5,7 +5,7 @@
 | Task | P0-07 (first slice, proposed as P0-07a; see §9) |
 | Requirements | RUN-1, RUN-3 |
 | Status | Draft, for review |
-| Code | `packages/core/src/runner/*.ts`, `packages/core/src/secrets.ts`, `packages/reporter-junit` |
+| Code | `packages/core/src/runner/*.ts`, `packages/core/src/secrets.ts`, `packages/reporter-junit`, `packages/reporter-html` |
 
 ## 1. Public API
 
@@ -189,6 +189,31 @@ Errors cross the process boundary as `SerializedError`: `name`, `message`, `stac
 
 **Package placement.** Reporters live in `packages/reporter-*` as CLAUDE.md lays out. The reporter types and `formatTestError` stay in core, because every reporter (and plugins, RUN-6) needs them.
 
+### 6.2 HTML reporter (`@prismtest/reporter-html`, P0-07b)
+
+```ts
+import { runTests } from '@prismtest/core';
+import { htmlReporter, toHtml } from '@prismtest/reporter-html';
+
+await runTests({
+  testDir: 'tests',
+  reporters: [htmlReporter({ outputFile: 'test-results/report.html', title: 'Checkout e2e' })],
+});
+const html: string = toHtml(result, { title: 'Checkout e2e' }); // the same document, for tools and tests
+```
+
+`htmlReporter({ outputFile = 'test-results/report.html', title = 'Prism test report', open = false })` writes one file in `onEnd`. `open: true` (open the report in a browser after the run) is a follow-up and is refused with `invalid-request` for now, so nobody relies on a no-op.
+
+**One static file.** Inline CSS and one small inline script; no fonts, images, links or requests, so the file works offline, from `file://`, as a CI artifact and as an e-mail attachment. Contents, top to bottom: title, run outcome, start time (UTC), duration, workers and shard; the counts (total, passed, flaky, failed, skipped); run errors; outcome filters; then one section per file, one collapsible `<details>` per test (failed tests open) with its outcome, title path, duration, attempt count, call site (`file:line:column` relative to `testDir`), retries and timeout, and per attempt its status, duration, worker, errors (`formatTestError`, so `Expected:`/`Received:` lines; the whole expected and received values are highlighted, however many lines they span) and captured stdout/stderr (never highlighted). No absolute paths besides those inside stacks, and no hostname.
+
+**Readable without JS.** All content is server-rendered HTML; `<details>` gives expand and collapse. The outcome filters are radio buttons that CSS alone applies (`:has()`), so they work with scripts off too, including the "No tests match the filter" message when an outcome has no tests. The script only adds a title search and keeps the chosen filter in the URL hash. Light and dark themes follow `prefers-color-scheme`.
+
+**Escaping and injection.** Every piece of run data (titles, file names, messages, stacks, `expected`/`actual`, output, the report title) goes through one `escapeHtml()` that escapes `& < > " '`, strips ANSI CSI colour sequences and drops control characters and lone surrogates, and it only ever lands in text or double-quoted attributes. Numbers (counts, workers, shard, retries, attempt and worker indexes) go through `num()`, which prints anything that is not a finite number as `?`, since a stored `RunResult` read from disk can hold any type. **No run data is embedded as JSON or inside the `<script>` block**: the script is a constant in the package, so there is nothing that could break out of it. As defence in depth, a `Content-Security-Policy` meta tag allows only that script (by its SHA-256 hash) and inline styles, and forbids every request (`default-src 'none'`), so even an escaping bug could neither run injected script nor load anything.
+
+**Secrets.** The runner masks before reporters see anything (§7), as for JUnit. `toHtml` additionally runs `maskSecrets()` over the result and the `title` option, so a caller that builds a report from a stored `RunResult` in a process that registered secrets still gets them masked.
+
+**Size.** The fixed part (CSS, script, summary) is about 9 KB and a clean passing test about 0.36 KB of markup. Measured for 1,000 tests in 50 files: 368 KB when all pass; 469 KB with 5 % failed (two attempts each, with an assertion error and two lines of output), 5 % flaky and 5 % skipped; 1.6 MB when every test fails twice. A clean passing test is rendered as one line (no attempt list) to keep this down. Captured output is capped per stream and attempt at 64,000 characters (the first and last 32,000 are kept, with a note of how much was left out), so one chatty test cannot make the file unusable. Splitting into a data file plus viewer, or paging, is only worth it for far larger runs and would cost the single-file property.
+
 ## 7. Secrets
 
 `registerSecret(text)` adds `text` to a process-wide set, kept on `globalThis` under `Symbol.for('prismtest.secrets')` (like the collector, so every copy of core in a process shares it); `maskSecrets(value)` replaces every occurrence of each registered secret by `***` inside the strings of a value (arrays and plain objects walked; keys untouched). `act()` registers the text of every `type` action with `secret: true` and of every `type` into a password field.
@@ -212,4 +237,4 @@ This PR is the first slice. Proposed sub-tasks:
 | **P0-07a** (this PR) | `test`/`describe`/hooks/fixtures/retries/timeouts, worker processes, file sharding, reporter API, JUnit reporter, secret masking, auto-wait mapping | Vitest tests for each behaviour, including a real multi-worker run that produces JUnit XML with expected/actual and no secret text |
 | **P0-07b** | `@prismtest/reporter-html`: one static, self-contained HTML file (inline CSS/JS, no external assets) with a summary, filters by outcome, per-test attempts, errors with `Expected:`/`Received:`, output; masked like JUnit | Unit tests on the generated HTML (escaping, expected/actual, flaky attempts, no secret text); an end-to-end run through `runTests` |
 
-Later follow-ups, not P0-07: one `expect` for values and locators (auto-wait.md §5); dropping the `module.register()` fallback once the floor is 22.15 (§5.1); global `only`; test-level sharding; fixture overrides that use the parent's value; `testInfo.attach()` for screenshots and traces (CORE-9, RUN-3 trace viewer); per-test reporting of skipped or shortened waits (principle 5).
+Later follow-ups, not P0-07: one `expect` for values and locators (auto-wait.md §5); dropping the `module.register()` fallback once the floor is 22.15 (§5.1); global `only`; test-level sharding; fixture overrides that use the parent's value; `testInfo.attach()` for screenshots and traces (CORE-9, RUN-3 trace viewer); per-test reporting of skipped or shortened waits (principle 5); `htmlReporter({ open: true })` and `prism report` to open the HTML report (§6.2).
