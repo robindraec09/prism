@@ -8,6 +8,17 @@ export default defineConfig({
       // Packages that depend on core test against its sources, so `pnpm test` does not need
       // `pnpm build` first (the package's `exports` point at dist/).
       '@prismtest/core': fileURLToPath(new URL('./packages/core/src/index.ts', import.meta.url)),
+      // prismtest (P0-08) imports these; `prism doctor` loads the drivers lazily.
+      '@prismtest/web': fileURLToPath(new URL('./packages/web/src/index.ts', import.meta.url)),
+      '@prismtest/android': fileURLToPath(
+        new URL('./packages/android/src/index.ts', import.meta.url),
+      ),
+      '@prismtest/reporter-junit': fileURLToPath(
+        new URL('./packages/reporter-junit/src/index.ts', import.meta.url),
+      ),
+      '@prismtest/reporter-html': fileURLToPath(
+        new URL('./packages/reporter-html/src/index.ts', import.meta.url),
+      ),
     },
   },
   test: {

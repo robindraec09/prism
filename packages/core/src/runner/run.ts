@@ -7,7 +7,13 @@ import { PrismError } from '../driver/errors.js';
 import { formatDuration } from '../format-duration.js';
 import { SecretRegistry } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
-import { DEFAULT_TEST_IGNORE, DEFAULT_TEST_MATCH, findTestFiles, relativeTo } from './glob.js';
+import {
+  DEFAULT_TEST_IGNORE,
+  DEFAULT_TEST_MATCH,
+  findTestFiles,
+  relativeTo,
+  toPosix,
+} from './glob.js';
 import type {
   CollectedTest,
   HostMessage,
@@ -88,6 +94,38 @@ function checkShard(shard: Shard): Shard {
     );
   }
   return { current, total };
+}
+
+/**
+ * Compiles `RunConfig.grep`. The `g` and `y` flags are dropped: they make
+ * `RegExp.test` stateful, so every other test would be left out.
+ */
+function compileGrep(grep: RegExp | string): RegExp {
+  if (grep instanceof RegExp) return new RegExp(grep.source, grep.flags.replace(/[gy]/g, ''));
+  if (typeof grep !== 'string' || grep === '') {
+    throw invalid(
+      `runTests() option "grep" must be a RegExp or a non-empty string, but got ${grep === '' ? 'an empty string' : typeof grep}. Pass for example grep: /@smoke/.`,
+      'grep',
+    );
+  }
+  try {
+    return new RegExp(grep);
+  } catch (error) {
+    throw invalid(
+      `runTests() option "grep" is not a valid regular expression: ${(error as Error).message}. Escape special characters such as ( [ + ? with a backslash.`,
+      'grep',
+    );
+  }
+}
+
+function checkFileFilters(filters: unknown): string[] {
+  if (!Array.isArray(filters) || filters.some((f) => typeof f !== 'string' || f === '')) {
+    throw invalid(
+      'runTests() option "fileFilters" must be an array of non-empty strings, for example ["cart", "tests/login.test.ts"].',
+      'fileFilters',
+    );
+  }
+  return filters.map((f: string) => f.replaceAll('\\', '/'));
 }
 
 /** `true` when the CI environment variable is set to something other than "", "0" or "false". */
@@ -312,6 +350,8 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     'Use workers: 1 to run files one after another.',
   );
   const shard = config.shard === undefined ? undefined : checkShard(config.shard);
+  const grep = config.grep === undefined ? undefined : compileGrep(config.grep);
+  const fileFilters = config.fileFilters === undefined ? [] : checkFileFilters(config.fileFilters);
   const forbidOnly = config.forbidOnly ?? isCI();
   // Secrets of this run only: config.secrets plus what workers register while running.
   const secrets = new SecretRegistry();
@@ -325,6 +365,13 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     ...(config.testIgnore === undefined ? {} : { testIgnore: config.testIgnore }),
   });
   const found = files.length;
+  if (fileFilters.length > 0) {
+    files = files.filter((file) => {
+      const path = toPosix(file);
+      return fileFilters.some((filter) => path.includes(filter));
+    });
+  }
+  const filtered = files.length;
   // findTestFiles sorts by the `/` relative path, so shards are the same on every OS.
   if (shard !== undefined) files = files.filter((_, i) => i % shard.total === shard.current - 1);
 
@@ -378,9 +425,11 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       name: 'PrismError',
       code: 'invalid-request',
       message:
-        found > 0 && shard !== undefined
-          ? `Shard ${shard.current}/${shard.total} has no test files: only ${found} file(s) were found for ${shard.total} shards. Use fewer shards.`
-          : `No test files found in ${testDir} matching ${patterns} (ignoring ${ignored}). Check testDir and testMatch.`,
+        found > 0 && filtered === 0
+          ? `No test files match the filter${fileFilters.length === 1 ? '' : 's'} ${fileFilters.map((f) => `"${f}"`).join(', ')}: ${found} test file(s) were found in ${testDir}, but none has a path that contains a filter. Check the spelling, or run without filters to see every file.`
+          : filtered > 0 && shard !== undefined
+            ? `Shard ${shard.current}/${shard.total} has no test files: only ${filtered} file(s) were found for ${shard.total} shards. Use fewer shards.`
+            : `No test files found in ${testDir} matching ${patterns} (ignoring ${ignored}). Check testDir and testMatch.`,
     });
   } else {
     // SIGINT/SIGTERM: the first one cancels the run (workers tear down, reports are
@@ -424,6 +473,24 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   }
 
   await reporting;
+  // Not per shard: one shard of a filtered run may hold no match while others do, so with
+  // shard set an empty result is fine (runner.md §5.2).
+  if (
+    grep !== undefined &&
+    shard === undefined &&
+    pendingSignal === undefined &&
+    errors.length === 0
+  ) {
+    const collected = [...fileStates.values()].reduce((n, s) => n + (s.tests?.size ?? 0), 0);
+    if (collected === 0) {
+      addError({
+        name: 'PrismError',
+        code: 'invalid-request',
+        message: `No tests match grep ${String(grep)} in ${files.length} file(s). grep is matched against the describe titles and the test title, joined with spaces (not the file name; pass file filters for that). Check the pattern.`,
+      });
+      await reporting;
+    }
+  }
   const tests = collectResults();
   const count = (outcome: TestOutcome) => tests.filter((t) => t.outcome === outcome).length;
   const stats = {
@@ -663,6 +730,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         retries,
         secrets: config.secrets ?? [],
         heartbeatMs,
+        ...(grep === undefined ? {} : { grep: { source: grep.source, flags: grep.flags } }),
         ...(config.actionTimeoutMs === undefined
           ? {}
           : { actionTimeoutMs: config.actionTimeoutMs }),

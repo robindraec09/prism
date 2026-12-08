@@ -405,6 +405,7 @@ export interface Shard {
  *   timeoutMs: 30_000,
  *   expectTimeoutMs: 10_000,
  *   shard: { current: 1, total: 2 },
+ *   grep: /@smoke/,
  * };
  * ```
  */
@@ -431,6 +432,23 @@ export interface RunConfig {
    * environment variable is set (and not `0` or `false`), else `false`.
    */
   readonly forbidOnly?: boolean;
+  /**
+   * Keep only test files whose path contains one of these strings (the
+   * positional filters of `prism test cart login`). Matched against the
+   * absolute path with `/` separators, so `cart`, `tests/cart.test.ts` and
+   * `checkout/` all work; a backslash in a filter is read as `/`. Applied before
+   * sharding. Default: every file `testMatch` finds.
+   */
+  readonly fileFilters?: readonly string[];
+  /**
+   * Run only tests whose describe titles and test title, joined with spaces,
+   * match this regular expression (a string is compiled with `new RegExp`).
+   * Other tests are left out of the run and the reports. Tags in titles work:
+   * `grep: /@smoke/`. No matching test in the run is a run error (not checked
+   * when `shard` is set: a shard may hold no match). `only` focuses among the
+   * tests grep kept.
+   */
+  readonly grep?: RegExp | string;
   /** Run only this shard of the files. */
   readonly shard?: Shard;
   readonly reporters?: readonly Reporter[];

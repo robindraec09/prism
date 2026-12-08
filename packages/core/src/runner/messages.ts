@@ -14,6 +14,8 @@ export interface WorkerConfig {
   readonly actionTimeoutMs?: number;
   readonly expectTimeoutMs?: number;
   readonly secrets: readonly string[];
+  /** `RunConfig.grep`, compiled and checked by the host. */
+  readonly grep?: { readonly source: string; readonly flags: string };
   /** How often to send `alive`; 0 for never. */
   readonly heartbeatMs: number;
 }

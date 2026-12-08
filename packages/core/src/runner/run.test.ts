@@ -584,13 +584,28 @@ for (;;) { /* never yields */ }
 test.beforeAll(() => process.exit(4));
 test('needs setup', () => {});
 `,
+      'grep/tags.test.mjs': `import { test } from '${CORE}';
+test.describe('cart @smoke', () => {
+  test.beforeAll(() => console.log('cart beforeAll ran'));
+  test('adds an item', () => {});
+});
+test.describe('checkout', () => {
+  test.beforeAll(() => { throw new Error('a hook of a describe without matching tests must not run'); });
+  test('pays', () => {});
+});
+test('refunds @smoke', () => {});
+`,
+      'grep-only/focus.test.mjs': `import { test } from '${CORE}';
+test.only('focused, untagged', () => {});
+test('kept @smoke', () => {});
+`,
     });
   });
   afterAll(async () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  const ignoreExtras = ['broken/**', 'hang/**', 'crash/**'];
+  const ignoreExtras = ['broken/**', 'hang/**', 'crash/**', 'grep/**', 'grep-only/**'];
 
   it('runs one shard of the files, and applies only per file', async () => {
     const result = await runTests({
@@ -657,6 +672,86 @@ test('needs setup', () => {});
     );
   }, 30_000);
 
+  it('keeps only files whose path contains a file filter, before sharding', async () => {
+    const result = await runTests({
+      testDir: dir,
+      testIgnore: ignoreExtras,
+      fileFilters: ['c.test', `${dir.replace(/\\/g, '/')}/a.`],
+      workers: 1,
+    });
+    expect(result.files.map((f) => f.slice(dir.length + 1))).toEqual(['a.test.mjs', 'c.test.mjs']);
+    expect(result.status).toBe('passed');
+
+    const none = await runTests({ testDir: dir, testIgnore: ignoreExtras, fileFilters: ['zzz'] });
+    expect(none.status).toBe('failed');
+    expect(none.errors[0]?.error.message).toBe(
+      `No test files match the filter "zzz": 3 test file(s) were found in ${dir}, but none has a path that contains a filter. Check the spelling, or run without filters to see every file.`,
+    );
+  }, 30_000);
+
+  it('runs only tests whose title path matches grep, and no hooks of describes without one', async () => {
+    const outputs: string[] = [];
+    const result = await runTests({
+      testDir: dir,
+      testMatch: 'grep/*.test.mjs',
+      grep: /@smoke/g,
+      reporters: [{ onOutput: (o) => void outputs.push(o.text) }],
+    });
+    expect(result.tests.map((t) => `${t.titlePath.join(' ')} ${t.outcome}`)).toEqual([
+      'cart @smoke adds an item passed',
+      'refunds @smoke passed',
+    ]);
+    expect(result.stats.total).toBe(2);
+    expect(result.status).toBe('passed');
+    expect(outputs.join('')).toContain('cart beforeAll ran');
+
+    const strings = await runTests({ testDir: dir, testMatch: 'grep/*.test.mjs', grep: 'pays$' });
+    expect(strings.tests.map((t) => t.title)).toEqual(['pays']);
+    // Its describe's beforeAll throws, so the one matching test fails through it.
+    expect(strings.status).toBe('failed');
+  }, 30_000);
+
+  it('focuses only among the tests grep kept, so a filtered-out test.only cannot skip them', async () => {
+    const result = await runTests({
+      testDir: dir,
+      testMatch: 'grep-only/*.test.mjs',
+      grep: '@smoke',
+      forbidOnly: false,
+    });
+    expect(result.tests.map((t) => `${t.title} ${t.outcome}`)).toEqual(['kept @smoke passed']);
+    // forbidOnly still sees the test.only that grep left out.
+    const forbidden = await runTests({
+      testDir: dir,
+      testMatch: 'grep-only/*.test.mjs',
+      grep: '@smoke',
+      forbidOnly: true,
+    });
+    expect(forbidden.status).toBe('failed');
+  }, 30_000);
+
+  it('does not fail a shard whose files hold no grep match', async () => {
+    // grep/tags.test.mjs has @smoke tests; the shard of the other file has none.
+    const result = await runTests({
+      testDir: dir,
+      testMatch: ['grep/*.test.mjs', 'a.test.mjs'],
+      grep: '@smoke',
+      shard: { current: 1, total: 2 },
+    });
+    expect(result.files.map((f) => f.slice(dir.length + 1))).toEqual(['a.test.mjs']);
+    expect(result.tests).toEqual([]);
+    expect(result.errors).toEqual([]);
+    expect(result.status).toBe('passed');
+  }, 30_000);
+
+  it('fails the run when grep matches no test', async () => {
+    const result = await runTests({ testDir: dir, testMatch: 'grep/*.test.mjs', grep: 'nothing' });
+    expect(result.status).toBe('failed');
+    expect(result.tests).toEqual([]);
+    expect(result.errors[0]?.error.message).toMatch(
+      /^No tests match grep \/nothing\/ in 1 file\(s\)\. grep is matched against the describe titles/,
+    );
+  }, 30_000);
+
   it('fails the run when no file matches, naming the directory and patterns', async () => {
     const result = await runTests({ testDir: dir, testMatch: '**/*.nothing.ts' });
     expect(result.status).toBe('failed');
@@ -671,6 +766,11 @@ test('needs setup', () => {});
     [{ timeoutMs: -1 }, 'timeoutMs must be a finite number of milliseconds >= 0, but got -1.'],
     [{ shard: { current: 3, total: 2 } }, 'shard.current cannot be more than shard.total'],
     [{ workerWatchdogMs: -5 }, 'workerWatchdogMs must be a finite number'],
+    [{ grep: '(' }, 'runTests() option "grep" is not a valid regular expression'],
+    [
+      { fileFilters: [''] },
+      'runTests() option "fileFilters" must be an array of non-empty strings',
+    ],
   ] as const)('rejects invalid options %o', async (options, message) => {
     await expect(runTests({ testDir: dir, ...options })).rejects.toThrow(message);
   });

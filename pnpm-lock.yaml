@@ -69,6 +69,34 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.7)
 
+  packages/prismtest:
+    dependencies:
+      '@prismtest/android':
+        specifier: workspace:*
+        version: link:../android
+      '@prismtest/core':
+        specifier: workspace:*
+        version: link:../core
+      '@prismtest/reporter-html':
+        specifier: workspace:*
+        version: link:../reporter-html
+      '@prismtest/reporter-junit':
+        specifier: workspace:*
+        version: link:../reporter-junit
+      '@prismtest/web':
+        specifier: workspace:*
+        version: link:../web
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.0
+        version: 22.20.7
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.7)
+
   packages/reporter-html:
     dependencies:
       '@prismtest/core':

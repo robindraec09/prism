@@ -5,6 +5,7 @@
 export {
   Adb,
   AGENT_INSTRUMENTATION,
+  androidSdkRoot,
   AGENT_PACKAGE,
   buildInstrumentArgs,
   DEFAULT_DEVICE_PORT,

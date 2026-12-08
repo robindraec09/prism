@@ -219,6 +219,7 @@ async function runOne(
       workerPool: pool,
       timeoutMs: c.timeoutMs,
       retries: c.retries,
+      ...(c.grep === undefined ? {} : { grep: new RegExp(c.grep.source, c.grep.flags) }),
       emit: send,
     },
     current,
