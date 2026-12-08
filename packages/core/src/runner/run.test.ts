@@ -7,7 +7,7 @@ import { basename, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { runTests, workerExecArgv } from './run.js';
-import type { Reporter, RunResult, TestCaseResult } from './types.js';
+import type { Reporter, RunConfig, RunResult, TestCaseResult } from './types.js';
 
 /** Test files import core from its sources, as a user's files import `prismtest`. */
 const CORE = new URL('../index.ts', import.meta.url).href;
@@ -294,6 +294,25 @@ describe('runTests with secrets that look like routing data', () => {
     expect(fails?.attempts[0]?.errors[0]?.message).toBe('*** failed');
     const passes = result.tests.find((t) => t.title === 'passes');
     expect(passes?.attempts[0]?.stdout.join('')).toBe('*** *** ***\n');
+  }, 30_000);
+
+  it('masks the credentials of use.baseUrl and secret-named use.app.env values', async () => {
+    await writeFiles(dir, {
+      'use/leak.test.mjs': `import { test } from '${CORE}';\ntest('leaks', () => { console.log('base-pw-1234 tok-5678 http://10.0.2.2'); throw new Error('saw base-pw-1234'); });\n`,
+    });
+    const result = await runTests({
+      testDir: dir,
+      testMatch: 'use/*.test.mjs',
+      workers: 1,
+      forbidOnly: false,
+      use: {
+        baseUrl: 'https://admin:base-pw-1234@shop.test/',
+        app: { id: 'x', env: { API_TOKEN: 'tok-5678', API_URL: 'http://10.0.2.2' } },
+      },
+    });
+    const attempt = result.tests[0]?.attempts[0];
+    expect(attempt?.stdout.join('')).toBe('*** *** http://10.0.2.2\n');
+    expect(attempt?.errors[0]?.message).toBe('saw ***');
   }, 30_000);
 
   it('masks a secret split across writes, in captured and raw output and the stderr tail', async () => {
@@ -771,8 +790,11 @@ test('kept @smoke', () => {});
       { fileFilters: [''] },
       'runTests() option "fileFilters" must be an array of non-empty strings',
     ],
+    [{ use: { headless: 'yes' } }, 'use.headless must be true or false, but got "yes".'],
+    [{ use: { hook: () => 1 } }, 'use.hook must be plain data'],
   ] as const)('rejects invalid options %o', async (options, message) => {
-    await expect(runTests({ testDir: dir, ...options })).rejects.toThrow(message);
+    // Cast: some cases are invalid on purpose, as from a JavaScript config.
+    await expect(runTests({ testDir: dir, ...(options as RunConfig) })).rejects.toThrow(message);
   });
 });
 

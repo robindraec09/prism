@@ -1,11 +1,15 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { RunConfig, RunResult } from '@prismtest/core';
+import { findChromium } from '@prismtest/web';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { EXIT_USAGE, main, toFileFilters, type CliIO } from './cli.js';
@@ -239,20 +243,54 @@ describe('toFileFilters', () => {
 
 // End to end: the real `prism` binary (its source, src/bin.ts, which dist/bin.js is built from)
 // on a tiny project, with real worker processes. A small resolve hook maps the workspace
-// packages to their sources, as an installed prismtest would map them to dist/.
+// packages to their sources, as an installed prismtest would map them to dist/. Node runs the
+// sources with its own type stripping; a load hook compiles the few that use syntax stripping
+// cannot remove (see TRANSPILE), as `pnpm build` would, so no Node transform flag is needed
+// (--experimental-transform-types is gone in Node 26).
 const BIN = fileURLToPath(new URL('./bin.ts', import.meta.url));
 const SOURCES: Record<string, string> = {
   prismtest: new URL('./index.ts', import.meta.url).href,
   '@prismtest/core': new URL('../../core/src/index.ts', import.meta.url).href,
   '@prismtest/reporter-junit': new URL('../../reporter-junit/src/index.ts', import.meta.url).href,
+  // Imported lazily by `prismtest` when a test launches the `web` or `android` platform.
+  '@prismtest/web': new URL('../../web/src/index.ts', import.meta.url).href,
+  '@prismtest/android': new URL('../../android/src/index.ts', import.meta.url).href,
 };
+/**
+ * Source directories whose .ts files are compiled with TypeScript's transpileModule (with the
+ * repo's emit settings) instead of being stripped by Node: @prismtest/web uses parameter
+ * properties, which strip-only mode rejects.
+ */
+const TRANSPILE: readonly string[] = [new URL('../../web/src/', import.meta.url).href];
+const TYPESCRIPT = pathToFileURL(createRequire(import.meta.url).resolve('typescript')).href;
+const TRANSPILE_HOOK = `(url, source) => {
+  if (!url.endsWith('.ts') || !${JSON.stringify(TRANSPILE)}.some((dir) => url.startsWith(dir))) return undefined;
+  const ts = createRequire(${JSON.stringify(TYPESCRIPT)})(fileURLToPath(${JSON.stringify(TYPESCRIPT)}));
+  const text = typeof source === 'string' ? source : new TextDecoder().decode(source);
+  const { outputText } = ts.transpileModule(text, {
+    fileName: fileURLToPath(url),
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2023,
+      module: ts.ModuleKind.ESNext,
+      verbatimModuleSyntax: true,
+    },
+  });
+  return { format: 'module', source: outputText, shortCircuit: true };
+}`;
 const RETRY_AS_TS = `(error, specifier, parent) =>
   error?.code === 'ERR_MODULE_NOT_FOUND' && /^\\.{1,2}\\//.test(specifier) &&
   /\\.js$/.test(specifier) && /\\.ts$/.test(parent ?? '')`;
 /** For Node without module.registerHooks (before 22.15): async hooks on the loader thread. */
 const ASYNC_HOOKS = `
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 const MAP = ${JSON.stringify(SOURCES)};
 const retryAsTs = ${RETRY_AS_TS};
+const transpile = ${TRANSPILE_HOOK};
+export async function load(url, context, next) {
+  const loaded = await next(url, context);
+  return transpile(url, loaded.source) ?? loaded;
+}
 export async function resolve(specifier, context, next) {
   if (Object.hasOwn(MAP, specifier)) return { url: MAP[specifier], shortCircuit: true };
   try {
@@ -268,10 +306,17 @@ export async function resolve(specifier, context, next) {
  * has it: newer versions deprecate module.register (DEP0205) and would warn on stderr.
  */
 const REGISTER = `import * as nodeModule from 'node:module';
+import { fileURLToPath } from 'node:url';
+const { createRequire } = nodeModule;
 const MAP = ${JSON.stringify(SOURCES)};
 const retryAsTs = ${RETRY_AS_TS};
+const transpile = ${TRANSPILE_HOOK};
 if (typeof nodeModule.registerHooks === 'function') {
   nodeModule.registerHooks({
+    load(url, context, next) {
+      const loaded = next(url, context);
+      return transpile(url, loaded.source) ?? loaded;
+    },
     resolve(specifier, context, next) {
       if (Object.hasOwn(MAP, specifier)) return { url: MAP[specifier], shortCircuit: true };
       try {
@@ -297,6 +342,48 @@ function withoutNodeWarnings(stderr: string): string {
     .split(/(?<=\n)/)
     .filter((line) => !line.startsWith('(node:') && !line.startsWith('(Use `node --trace-'))
     .join('');
+}
+
+/**
+ * Runs the `prism` binary from its source in `cwd`, with the resolve and load hooks in
+ * `register` (inherited by the workers through --import).
+ */
+function runPrism(
+  register: string,
+  cwd: string,
+  args: string[],
+): Promise<{ code: number | null; stdout: string; stderr: string; rawStderr: string }> {
+  // Node 22.12 to 22.17 need the flag for the .ts binary and config; later versions strip by default.
+  const strip = (process.features as { typescript?: unknown }).typescript
+    ? []
+    : ['--experimental-strip-types'];
+  // --import takes a URL: a bare Windows path (C:\…) would read as a URL scheme.
+  const hooks = pathToFileURL(register).href;
+  const quiet =
+    process.env['PRISM_E2E_NODE_WARNINGS'] === '1'
+      ? []
+      : ['--disable-warning=ExperimentalWarning', '--disable-warning=DEP0205'];
+  const child = spawn(process.execPath, [...strip, ...quiet, '--import', hooks, BIN, ...args], {
+    cwd,
+    env: {
+      ...process.env,
+      NO_COLOR: '1',
+      FORCE_COLOR: undefined,
+      CI: undefined,
+      PRISM_DEBUG: undefined,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (t: string) => (stdout += t));
+  child.stderr.setEncoding('utf8').on('data', (t: string) => (stderr += t));
+  return new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (code) =>
+      resolve({ code, stdout, stderr: withoutNodeWarnings(stderr), rawStderr: stderr }),
+    );
+  });
 }
 
 describe('prism binary end to end', () => {
@@ -340,41 +427,7 @@ test('other passes', () => {});
     await rm(dir, { recursive: true, force: true });
   });
 
-  function prism(
-    args: string[],
-  ): Promise<{ code: number | null; stdout: string; stderr: string; rawStderr: string }> {
-    // Node 22.12 to 22.17 need the flag for the .ts binary and config; later versions strip by default.
-    const strip = (process.features as { typescript?: unknown }).typescript
-      ? []
-      : ['--experimental-strip-types'];
-    // --import takes a URL: a bare Windows path (C:\…) would read as a URL scheme.
-    const hooks = pathToFileURL(register).href;
-    const quiet =
-      process.env['PRISM_E2E_NODE_WARNINGS'] === '1'
-        ? []
-        : ['--disable-warning=ExperimentalWarning', '--disable-warning=DEP0205'];
-    const child = spawn(process.execPath, [...strip, ...quiet, '--import', hooks, BIN, ...args], {
-      cwd: join(dir, 'project'),
-      env: {
-        ...process.env,
-        NO_COLOR: '1',
-        FORCE_COLOR: undefined,
-        CI: undefined,
-        PRISM_DEBUG: undefined,
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8').on('data', (t: string) => (stdout += t));
-    child.stderr.setEncoding('utf8').on('data', (t: string) => (stderr += t));
-    return new Promise((resolve, reject) => {
-      child.on('error', reject);
-      child.on('close', (code) =>
-        resolve({ code, stdout, stderr: withoutNodeWarnings(stderr), rawStderr: stderr }),
-      );
-    });
-  }
+  const prism = (args: string[]) => runPrism(register, join(dir, 'project'), args);
 
   it('runs the project with its prism.config.ts, prints the list report, writes JUnit and exits 1 on a failure', async () => {
     const { code, stdout } = await prism(['test']);
@@ -443,3 +496,168 @@ test('other passes', () => {});
     expect(stdout).toBe(`${packageInfo().version}\n`);
   }, 30_000);
 });
+
+// End to end against a real browser (CORE-1): `prism test` runs specs that use the `app` fixture,
+// configured by `use` in prism.config.ts. Skipped without a browser, except in CI or with
+// PRISM_REQUIRE_BROWSER=1, like the @prismtest/web integration tests.
+const browserPath = findChromium().path;
+const browserRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_BROWSER'] === '1';
+if (browserPath === undefined && !browserRequired) {
+  console.warn(
+    '[prismtest] Skipping the app fixture end-to-end test: no Chrome, Chromium or Edge found. ' +
+      'Install one or set PRISM_CHROMIUM_PATH.',
+  );
+}
+
+const SHOP_PAGE = `<!doctype html>
+<html><head><title>Shop</title></head>
+<body>
+  <label for="name">Name</label>
+  <input id="name" data-testid="name">
+  <button onclick="setTimeout(() => { document.getElementById('out').textContent = 'Paid by ' + document.getElementById('name').value }, 150)">Pay</button>
+  <p id="out" data-testid="out">Not paid</p>
+</body></html>`;
+
+describe.skipIf(browserPath === undefined && !browserRequired)(
+  'app fixture end to end (real Chromium)',
+  () => {
+    let dir = '';
+    let register = '';
+    let server: Server | undefined;
+
+    beforeAll(async () => {
+      if (browserPath === undefined) {
+        throw new Error(
+          `No Chrome, Chromium or Edge found, and CI or PRISM_REQUIRE_BROWSER=1 requires one. Looked in: ${findChromium().searched.join(', ')}. Set PRISM_CHROMIUM_PATH.`,
+        );
+      }
+      server = createServer((_, res) => {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end(SHOP_PAGE);
+      });
+      await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address() as AddressInfo;
+      dir = await mkdtemp(join(tmpdir(), 'prism-app-'));
+      register = join(dir, 'hooks', 'register.mjs');
+      await writeFiles(dir, {
+        'hooks/register.mjs': REGISTER,
+        'project/prism.config.ts': `import { defineConfig } from 'prismtest';
+
+export default defineConfig({
+  testDir: 'tests',
+  workers: 2,
+  retries: 0,
+  use: { platform: 'web', headless: true, baseUrl: 'http://127.0.0.1:${port}/' },
+});
+`,
+        // Checks, in the worker and before it exits (whose hook would clean up anyway), that the
+        // browser of every earlier test in the file has exited and its temporary profile is gone.
+        // A Chromium session exposes both as session.browserProcess.
+        'project/tests/browsers.ts': `import { existsSync } from 'node:fs';
+import type { App } from 'prismtest';
+
+interface Started {
+  readonly title: string;
+  readonly pid: number | undefined;
+  readonly userDataDir: string;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === 'EPERM';
+  }
+}
+
+export function browsers() {
+  const started: Started[] = [];
+  return {
+    remember(title: string, app: App): void {
+      const p = (app.session as { browserProcess?: { pid: number | undefined; userDataDir: string } })
+        .browserProcess;
+      if (p === undefined) throw new Error('the session does not expose browserProcess');
+      started.push({ title, pid: p.pid, userDataDir: p.userDataDir });
+    },
+    expectClosed(count: number): void {
+      if (started.length !== count) throw new Error('expected ' + count + ' browsers, saw ' + started.length);
+      for (const b of started) {
+        if (b.pid !== undefined && alive(b.pid)) throw new Error('the browser of "' + b.title + '" still runs (pid ' + b.pid + ')');
+        if (existsSync(b.userDataDir)) throw new Error('the profile of "' + b.title + '" is still there: ' + b.userDataDir);
+      }
+    },
+  };
+}
+`,
+        'project/tests/shop.test.ts': `import { by, expect, launch, test } from 'prismtest';
+import { browsers } from './browsers.ts';
+
+const started = browsers();
+
+test('pays with the app fixture', async ({ app }) => {
+  started.remember('pays', app);
+  if (app.platform !== 'web') throw new Error('expected a web app, got ' + app.platform);
+  await app.navigate('/shop');
+  await app.fill(by.testId('name'), 'Ada');
+  await app.tap(by.role('button', { name: 'Pay' }));
+  await expect(app.find(by.testId('out'))).toHaveText('Paid by Ada');
+  const shot = await app.screenshot();
+  if (shot.format !== 'png' || shot.data.length === 0) throw new Error('no screenshot');
+});
+
+test('launch() takes the config defaults, and call options win', async () => {
+  const second = await launch({ viewport: { width: 400, height: 300 } });
+  started.remember('launch()', second);
+  try {
+    await second.navigate('/');
+    await expect(second.find(by.role('button', { name: 'Pay' }))).toBeVisible();
+    if (second.info.device.screen.width !== 400) throw new Error('viewport not applied');
+  } finally {
+    await second.close();
+  }
+});
+
+test('closed the browsers of the passed tests', () => {
+  started.expectClosed(2);
+});
+`,
+        'project/tests/fail.test.ts': `import { by, expect, test } from 'prismtest';
+import { browsers } from './browsers.ts';
+
+const started = browsers();
+
+test('reports a missing element', async ({ app }) => {
+  started.remember('fails', app);
+  await app.navigate('/');
+  await expect(app.find(by.text('Refund'))).toBeVisible({ timeoutMs: 300 });
+});
+
+test('closed the browser of the failed test', () => {
+  started.expectClosed(1);
+});
+`,
+      });
+    });
+    afterAll(async () => {
+      await new Promise((resolve) => server?.close(resolve));
+      if (dir !== '') await rm(dir, { recursive: true, force: true });
+    });
+
+    it('runs specs with a fresh app per test from prism.config.ts and reports failures', async () => {
+      const { code, stdout, stderr } = await runPrism(register, join(dir, 'project'), ['test']);
+      expect(stderr).toBe('');
+      expect(stdout).toContain('✓ shop.test.ts › pays with the app fixture');
+      expect(stdout).toContain(
+        '✓ shop.test.ts › launch() takes the config defaults, and call options win',
+      );
+      expect(stdout).toContain('✘ fail.test.ts › reports a missing element');
+      expect(stdout).toContain('toBeVisible');
+      // The app fixture closed each browser after a passing and a failing test (launch.md §7).
+      expect(stdout).toContain('✓ shop.test.ts › closed the browsers of the passed tests');
+      expect(stdout).toContain('✓ fail.test.ts › closed the browser of the failed test');
+      expect(stdout).toMatch(/ {2}1 failed, 4 passed \(/);
+      expect(code).toBe(1);
+    }, 120_000);
+  },
+);

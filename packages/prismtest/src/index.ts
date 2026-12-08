@@ -9,18 +9,26 @@
  * @example
  * ```ts
  * // tests/cart.test.ts, run with: npx prism test
- * import { test } from 'prismtest';
+ * // prism.config.ts: export default defineConfig({ use: { platform: 'web', baseUrl: 'http://localhost:3000' } });
+ * import { by, expect, test } from 'prismtest';
  *
  * test.describe('cart @smoke', () => {
- *   test('starts empty', () => {
- *     const cart: string[] = [];
- *     if (cart.length !== 0) throw new Error('cart is not empty');
+ *   test('starts empty', async ({ app }) => {
+ *     await app.navigate('/cart');
+ *     await expect(app.find(by.text('Your cart is empty'))).toBeVisible();
  *   });
  * });
  * ```
  *
+ * Importing `prismtest` registers its bundled drivers (`web`, `chromium`,
+ * `android`) for `launch()`; their packages load only when a test launches.
+ *
  * @packageDocumentation
  */
+
+import { registerBundledDrivers } from './drivers.js';
+
+registerBundledDrivers();
 
 export {
   PrismAssertionError,
@@ -29,11 +37,15 @@ export {
   expect,
   formatTestError,
   isPrismError,
+  launch,
   registerSecret,
   runTests,
   test,
 } from '@prismtest/core';
 export type {
+  App,
+  LaunchConfig,
+  LaunchOptions,
   Locator,
   Reporter,
   RunConfig,

@@ -18,6 +18,11 @@ export interface FixtureDef {
   readonly fn: FixtureFn | undefined;
   readonly value: unknown;
   readonly requested: Requested;
+  /**
+   * Set up only when asked for by name, never through a rest element: the
+   * built-in `app` fixture starts a browser or device (launch.md §4).
+   */
+  readonly byNameOnly?: boolean;
 }
 
 export type FixtureFn = (
@@ -217,13 +222,15 @@ function isPlainObject(value: unknown): boolean {
 
 /**
  * The names a fixture user gets: what it destructures, and with a rest
- * element (`...rest`) every *test* fixture. Worker fixtures are only set up
- * when asked for by name (runner.md §3).
+ * element (`...rest`) every *test* fixture except built-in ones such as
+ * `app`. Worker fixtures are only set up when asked for by name (runner.md §3).
  */
 function namesFor(registry: FixtureRegistry, requested: Requested): string[] {
   if (!requested.all) return [...requested.names];
   const names = new Set(requested.names);
-  for (const def of registry.values()) if (def.scope === 'test') names.add(def.name);
+  for (const def of registry.values()) {
+    if (def.scope === 'test' && def.byNameOnly !== true) names.add(def.name);
+  }
   return [...names];
 }
 
@@ -517,6 +524,13 @@ function guarded(
   return new Proxy(values, {
     get(target, key, receiver) {
       if (typeof key === 'string' && !(key in target) && registry.has(key)) {
+        if (registry.get(key)?.byNameOnly === true) {
+          throw new PrismError({
+            code: 'invalid-request',
+            message: `Fixture "${key}" was not set up for ${user}: it is a built-in fixture that Prism sets up only when a function names it in the destructuring of its first parameter, never through a rest element or by reading it from a parameter object. Write it as async ({ ${key} }) => … (with a rest element too, if you need one: async ({ ${key}, ...rest }) => …).`,
+            details: { fixture: key },
+          });
+        }
         throw new PrismError({
           code: 'invalid-request',
           message: `Fixture "${key}" was not set up for ${user}: Prism sets up only the fixtures a function destructures in its first parameter (a rest element adds every test fixture, but no worker fixture). Write it as async ({ ${key} }) => … instead of reading it from a parameter object.`,

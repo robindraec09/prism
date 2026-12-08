@@ -2,6 +2,7 @@
  * Public types of the Prism test runner (runner.md). Kept in one module so
  * reporters and plugins can import them without pulling in the runner.
  */
+import type { LaunchConfig } from '../launch/options.js';
 
 /**
  * Per-test or per-describe settings. A `describe`'s details apply to
@@ -426,6 +427,12 @@ export interface RunConfig {
   readonly actionTimeoutMs?: number;
   /** Timeout of retrying assertions in the workers (`setAutoWaitDefaults`). */
   readonly expectTimeoutMs?: number;
+  /**
+   * Launch defaults in the workers (`setLaunchDefaults`): what the `app`
+   * fixture launches, and the defaults of every `launch()` call, for example
+   * `{ platform: 'web', headless: true }`. Plain data only (launch.md §5).
+   */
+  readonly use?: LaunchConfig;
   /**
    * Make any `test.only` or `describe.only` a run error, so a forgotten
    * `.only` cannot silently skip tests. Default: `true` when the `CI`

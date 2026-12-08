@@ -114,7 +114,7 @@ Optional methods (not one `execute(cmd, params)` entry point) keep each call typ
 | --- | --- |
 | Locator engine: `by.*` builders, platform branch selection, matching on a snapshot, text normalisation, innermost rule ([`locator-engine.md`](./locator-engine.md)); XPath projection is a follow-up | P0-04 |
 | Auto-wait and retrying `expect`: retry loop, back-off, `stableMs` choice, `scrollIntoView` on `off-screen`, timeouts per action | P0-05 |
-| User-facing `launch()` (CORE-1): config schema, choosing a driver for `browser` / `android` / `ios` / `cloud`, driver registration | Not yet a roadmap task; proposed as a follow-up (it needs P0-04/P0-05 to be useful and the plugin API for driver registration, RUN-6) |
+| User-facing `launch()` (CORE-1): config schema, choosing a driver for `browser` / `android` / `ios` / `cloud`, driver registration | P0-18, see [`launch.md`](./launch.md) (web and Android names registered; iOS and cloud later) |
 | Hybrid contexts: `context.list`, WebView attach, `webview(name)`, automatic context switching (HYB-1..3) | Phase 1. `FindOptions` has no `context` option yet on purpose |
 | App lifecycle (CORE-8), device controls (CORE-7), screen recording (CORE-9), `select` composite, alerts, keyboard state | Phase 1, as optional members in a minor change to this interface |
 | Events (`app.crashed`, `alert.appeared`, …) | Phase 1 |

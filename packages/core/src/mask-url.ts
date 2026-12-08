@@ -56,6 +56,15 @@ function decodeName(name: string): string {
   }
 }
 
+/**
+ * Whether a parameter (or environment variable) name marks its value as
+ * secret, by {@link SECRET_URL_PARAM_WORDS} and {@link SECRET_URL_PARAM_NAMES}.
+ * Internal: not exported from the package.
+ */
+export function isSecretParamName(name: string): boolean {
+  return isSecretName(name);
+}
+
 function isSecretName(name: string): boolean {
   const lower = decodeName(name).toLowerCase();
   return (
