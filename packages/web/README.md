@@ -35,7 +35,7 @@ Linux as root (containers) `--no-sandbox` is added automatically.
 | --- | --- |
 | `tree` | `DOMSnapshot.captureSnapshot` (structure, layout, styles; no DOM rects) joined with `Accessibility.getFullAXTree` (roles, names, states), mapped to the normalised tree of `docs/design/protocol.md` §2. The scroll and client sizes that `scrollable` needs are read in the page for the few elements with a scrolling `overflow` (P0-06c) |
 | `find` | `css` (`querySelectorAll`), `xpath` (`document.evaluate`) and `testId` evaluated in the page, optionally below a `scope` node, without a full snapshot: one walk of the page numbers the nodes, then only the matches and their ancestors get DOM facts, `DOM.describeNode` and `Accessibility.getPartialAXTree`, through the same field rules as `tree()` (see below). Other kinds answer `unsupported` so core's locator engine (P0-04) matches them on `tree()` |
-| `tap` | One-shot checks in the page (§9.2: off-screen, not-visible, zero-size, disabled, obscured via `elementFromPoint` through shadow roots, unstable), retargeting, staleness check (§7.2), then `Input.dispatchMouseEvent` |
+| `tap` | One-shot checks in the page (§9.2: off-screen, not-visible, zero-size, disabled, obscured via `elementFromPoint` through shadow roots, unstable), retargeting, staleness check (§7.2), input readiness (below), then `Input.dispatchMouseEvent` |
 | `type`, `pressKey` | `Input.dispatchKeyEvent` per character (`method: 'keys'`) into text fields (§7.4: text-like `<input>` types, `<textarea>`, contenteditable elements and a contenteditable `body`); `replace` selects the current value first. With a target, editability is checked with the tap's other checks, before the click. Without one, the focused element is found from the top document's `activeElement` through open shadow roots and same-origin frames. The field's window and the field are focused before the first key, so typing works on a page that never had focus |
 | `navigate` | Refuses schemes a page does not load (see below) before sending anything, then `Page.navigate` and a wait for that navigation's `load`. The `Network` domain is on only until `Page.navigate` answers, to see the main document's status (a 204/205 is told apart from a real abort that way). If the call times out or is cancelled before `Page.navigate` answers, the driver sends `Page.stopLoading` first, so the session is usable at once |
 | `screenshot` | `Page.captureScreenshot` (PNG or JPEG, optional DIP region) |
@@ -103,6 +103,7 @@ browser output in a launch error. Snapshots are not masked: `raw.href` (with
 | `navigate` runs out of time, or is cancelled | `timeout` (not retryable), or `cancelled` | A navigation still waiting for the server is stopped (`Page.stopLoading`) |
 | `navigate` gets an HTTP error status (404, 500), including Chrome's own page for one without a body (`ERR_HTTP_RESPONSE_CODE_FAILURE`) | success | The page loaded; `navigate` waits for its `load` |
 | `navigate` to a download, or to a 204/205 response (both `ERR_ABORTED`) | success, at once | The page stays in place. Downloads are refused (`Browser.setDownloadBehavior` `deny`), so nothing is written to disk |
+| `tap` or `type` at a point (or a node's action point) over a cross-origin frame that does not take input yet (P0-27a, protocol.md §7.1) | `not-interactable`, reason `unstable` (retryable) | `details.frame: 'not-taking-input'`, `details.point`. Only after the readiness wait: what `settle.maxWaitMs` left after the idle wait (one probe if nothing is left), else 1 s; also when the page keeps navigating that long. The probe moves the pointer; nothing is pressed |
 | `type` into a target that is not a text field, or with no target while the focused element is not one | `not-interactable`, reason `not-editable` (not retryable) | `details.found`: `{ role, nativeType, name }`. Checked before the click and before the other checks |
 | `type` into a disabled text field | `not-interactable`, reason `disabled` (retryable) | Whatever the requested checks, at its place in the §9.2 order |
 | `type` into a read-only text field (`readonly`, `aria-readonly="true"`) | `not-interactable`, reason `disabled` (retryable) | `details.readOnly: true`; the message says read-only |
@@ -391,6 +392,55 @@ What a sound version needs, found while prototyping in Chrome 153:
 
 A tap costs one or two 16.7 ms frames: input events are delivered on the next frame, so a
 short `find` before it often fits in the same frame.
+
+### Input readiness of out-of-process frames (P0-27a)
+
+A cross-origin iframe runs in its own renderer, and Chromium routes input to it only once it
+has the frame's hit-test data. Until then (often the first frames after `load`) a press over
+the frame reaches the page that holds it, on the `<iframe>` element. Neither the frame's script
+having run nor two of its animation frames guarantee the route (P0-27 measured 1 press in 200
+in the parent after two frames). So before pressing at a point, the driver checks the route
+itself, in the isolated world:
+
+1. `elementFromPoint` at the point (through open shadow roots, and into same-origin frames)
+   finds whether a frame whose document page script cannot read is drawn there. For a node
+   target, the check script already reports this, so a node tap with no such frame pays nothing;
+   a point tap pays one `Runtime.evaluate`.
+2. If one is, a capturing `mousemove` listener goes on the window of the document holding the
+   frame, the mouse moves to the point, and the listener says whether the move reached that
+   document. Readiness is read from the absence of that event, so every probe is a real
+   movement: when the pointer is already on the point (a retry, a second tap at the same point)
+   or its position is unknown, it first steps 1 px off the point, before the listener is armed.
+   A frame that takes input may therefore see one extra `mousemove` 1 px from the point. If it did not, the browser routed it into the frame, and the press follows without
+   another move. If it did, the driver waits two animation frames and checks again, within what
+   `settle.maxWaitMs` left (1 s without `settle`), and then fails as `not-interactable`/`unstable`.
+
+Limits of the probe:
+
+- **False "ready".** A page `mousemove` listener on the holding window, in the capture phase,
+  added before the probe's and calling `stopImmediatePropagation()`, keeps the probe from seeing
+  the move. The driver then presses at once, where the browser routes the press: as before
+  P0-27a, into the parent page if the frame is not taking input yet.
+- **No isolated world.** The probe runs only in the driver's isolated world, where page script
+  cannot fake or hide its events. If `Page.createIsolatedWorld` fails (other than through a
+  navigation), the driver does not probe in the page's main world: readiness is unknown and it
+  presses as before P0-27a. Failing as `unstable` instead would fail every point tap on that
+  page, with or without a frame, since the driver cannot even tell whether a frame is there.
+- **`settle` on a page that never goes idle.** The idle wait then uses all of
+  `settle.maxWaitMs`, and readiness gets a single probe: a frame not taking input at that
+  moment fails the attempt as `unstable`, and core's auto-wait tries again. There is no floor,
+  so the action never waits longer than `settle.maxWaitMs` allows (protocol.md §9.1).
+- **A page that keeps navigating** (a redirect loop) during a point tap's probe fails as
+  `unstable` once the readiness budget is spent; each new document gets a fresh probe until then.
+- **Sandboxed frames** without `allow-same-origin` count as cross-origin even in the same
+  process (page script cannot read them): they cost one probe, which passes at once.
+
+Why not `Target.setAutoAttach` with per-frame sessions and a two-frame wait inside the frame:
+that is the condition P0-27 found necessary but not sufficient, and the move above observes the
+browser's routing decision directly, which the press then gets. It also needs neither frame
+targets nor the DOM agent (`DOM.getNodeForLocation`). Not covered: an out-of-process frame
+inside another out-of-process frame (only the outer one is checked; frame targets come with
+WEB-4), and a frame whose first document has not committed yet.
 
 ## Scripts
 
