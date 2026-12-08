@@ -190,29 +190,34 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
         // The same server under another origin (localhost vs 127.0.0.1) serves the frame.
         const port = (server.address() as AddressInfo).port;
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        const inner = `http://localhost:${port}/xframe/inner`;
+        // /xframe/nested holds the cross-origin frame inside a same-origin (srcdoc) frame.
+        const pressedHere =
+          "document.addEventListener('mousedown', () => { top.document.querySelector('[data-testid=frame-state]').textContent = 'parent-pressed'; })";
+        const frame = (req.url ?? '').startsWith('/xframe/nested')
+          ? `<iframe style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" srcdoc="<body style='margin:0'><iframe style='display:block;border:0;width:400px;height:200px' src='${inner}'></iframe><script>${pressedHere}</script></body>"></iframe>`
+          : `<iframe style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" src="${inner}"></iframe>`;
         res.end(
-          req.url === '/xframe/inner'
+          (req.url ?? '').startsWith('/xframe/inner')
             ? // An out-of-process frame (localhost is another site than 127.0.0.1). It says
-              // 'ready' two animation frames after load, once it has drawn: its script running
-              // does not mean the browser routes input to it yet, and a press before that lands
-              // in the parent (P0-27). After a press on its input it says whether the input is
-              // now the focused element, rather than relying on the focus event, which Blink
-              // fires only while the page itself has focus.
+              // nothing when it has loaded: the driver, not the test, makes sure the browser
+              // routes input to it before pressing (P0-27a). After a press on its input it says
+              // whether the input is now the focused element, rather than relying on the focus
+              // event, which Blink fires only while the page itself has focus.
               `<!doctype html><input id="far-inner" style="width:200px;height:40px">
 <script>
   const input = document.getElementById('far-inner');
-  input.addEventListener('mousedown', () => setTimeout(() => parent.postMessage(document.activeElement === input ? 'focused' : 'pressed, not focused', '*')));
-  addEventListener('load', () => requestAnimationFrame(() => requestAnimationFrame(() => parent.postMessage('ready', '*'))));
+  input.addEventListener('mousedown', () => setTimeout(() => top.postMessage(document.activeElement === input ? 'focused' : 'pressed, not focused', '*')));
 </script>`
-            : // The parent shows the frame's last message, or 'parent-pressed' when a press
-              // meant for the frame reached the parent instead.
+            : // The top page shows the frame's last message, or 'parent-pressed' when a press
+              // meant for the frame reached a document that holds it instead.
               `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
 <script>
   const state = (text) => { document.querySelector('[data-testid=frame-state]').textContent = text; };
   addEventListener('message', (e) => state(String(e.data)));
-  document.addEventListener('mousedown', () => state('parent-pressed'));
+  ${pressedHere};
 </script>
-<iframe style="position:absolute;left:0;top:0;width:400px;height:200px;border:0" src="http://localhost:${port}/xframe/inner"></iframe>`,
+${frame}`,
         );
         return;
       }
@@ -296,24 +301,25 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
     };
   }
 
-  /**
-   * Reads a value until it equals `expected` or `deadline` (a `Date.now()` time) passes, pacing
-   * with the driver's own idle wait (no fixed sleeps). Returns the last value read. Callers pass
-   * a deadline before the test's own timeout, so a value that never comes fails the assertion
-   * with what was seen rather than as a bare timeout. The idle wait is capped by `deadline` too;
-   * `read` should cap its own calls (for example `textOf(id, deadline)`).
-   */
-  async function eventually<T>(read: () => Promise<T>, expected: T, deadline: number): Promise<T> {
-    let value = await read();
-    while (value !== expected && Date.now() < deadline) {
-      await session.waitForIdle?.({ maxWaitMs: 100, quietMs: 50, ...call(deadline) });
-      value = await read();
-    }
-    return value;
-  }
-
   async function textOf(testId: string, deadline?: number): Promise<string | null> {
     return (await ref(testId, deadline)).node.text;
+  }
+
+  /**
+   * The first answer of the cross-origin frame pages after a press: 'focused' (the frame's
+   * input took the press), 'pressed, not focused', or 'parent-pressed' (the press reached a
+   * document holding the frame instead). Reads until the state is no longer 'none' or
+   * `deadline` (a `Date.now()` time) passes, pacing with the driver's own idle wait (no fixed
+   * sleeps), and returns the last value read, so a missing answer fails the assertion with
+   * what was seen rather than as a bare timeout.
+   */
+  async function pressAnswer(deadline: number): Promise<string | null> {
+    let value = await textOf('frame-state', deadline);
+    while (value === 'none' && Date.now() < deadline) {
+      await session.waitForIdle?.({ maxWaitMs: 100, quietMs: 20, ...call(deadline) });
+      value = await textOf('frame-state', deadline);
+    }
+    return value;
   }
 
   const allChecks = {
@@ -586,24 +592,12 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
       const nothing = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
       expect(nothing).toMatchObject({ code: 'element-not-found', details: { focused: null } });
 
-      // A cross-origin frame cannot be read from the page; the driver says so. The frame
-      // reports (by postMessage) that it has drawn and that the press focused its input.
+      // A cross-origin frame cannot be read from the page; the driver says so. A point tap
+      // right after load reaches the frame's input: the driver waits until the browser routes
+      // input to the frame (P0-27a), so no press lands in the parent ('parent-pressed').
       await session.navigate?.(`${url}xframe`, call(end));
-      expect(await eventually(() => textOf('frame-state', end), 'ready', end - 1_000)).toBe(
-        'ready',
-      );
-      // A point tap has no target to wait for, and having drawn does not guarantee that the
-      // browser already routes input to the frame: a press it sends to the parent is tapped
-      // again (the parent has no handler but the one that reports it).
-      let state: string | null = 'parent-pressed';
-      for (let attempt = 0; attempt < 5 && state === 'parent-pressed'; attempt++) {
-        await session.tap({ point: { x: 100, y: 20 } }, call(end));
-        state = await textOf('frame-state', end);
-        if (state !== 'parent-pressed') {
-          state = await eventually(() => textOf('frame-state', end), 'focused', end);
-        }
-      }
-      expect(state).toBe('focused');
+      await session.tap({ point: { x: 100, y: 20 } }, call(end));
+      expect(await pressAnswer(end)).toBe('focused');
       const cross = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
       expect(cross).toMatchObject({
         code: 'unsupported',
@@ -612,6 +606,30 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
       });
     },
     TEST_TIMEOUT_MS,
+  );
+
+  /** Taps into fresh cross-origin frames: PRISM_OOPIF_REPEAT times (default 10), no retries. */
+  const oopifRepeat = Number(process.env['PRISM_OOPIF_REPEAT'] ?? 10);
+  it(
+    'taps into a fresh out-of-process frame right after load, every time (P0-27a)',
+    async () => {
+      const end = Date.now() + oopifRepeat * 600 + TEST_TIMEOUT_MS - 500;
+      const answers: Record<string, number> = {};
+      for (let i = 0; i < oopifRepeat; i++) {
+        // Alternately the frame itself and the frame inside a same-origin frame.
+        const page = i % 2 === 0 ? 'xframe' : 'xframe/nested';
+        await session.navigate?.(`${url}${page}?${i}`, call(end));
+        await session.tap({ point: { x: 100, y: 20 } }, call(end));
+        const answer = `${page}: ${String(await pressAnswer(end))}`;
+        answers[answer] = (answers[answer] ?? 0) + 1;
+      }
+      const runs = Math.ceil(oopifRepeat / 2);
+      expect(answers).toEqual({
+        'xframe: focused': runs,
+        ...(oopifRepeat > 1 ? { 'xframe/nested: focused': oopifRepeat - runs } : {}),
+      });
+    },
+    oopifRepeat * 600 + TEST_TIMEOUT_MS,
   );
 
   it('answers unsupported when focus is inside a closed shadow root', async () => {

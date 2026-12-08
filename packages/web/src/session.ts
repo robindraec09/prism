@@ -52,7 +52,10 @@ import {
   FIND_TEXT_SOURCE,
   FOCUSED_ELEMENT_EXPRESSION,
   IDLE_SOURCE,
+  INPUT_PROBE_ARM_SOURCE,
+  INPUT_PROBE_READ_EXPRESSION,
   INSPECT_SOURCE,
+  NEXT_FRAMES_EXPRESSION,
   PREPARE_TYPING_SOURCE,
   SNAPSHOT_FACTS_SOURCE,
   VIEWPORT_SOURCE,
@@ -86,6 +89,14 @@ import {
 
 /** Default per-call budgets in ms (protocol.md §9.5). */
 const TIMEOUTS = { call: 10_000, navigate: 30_000 } as const;
+
+/**
+ * How long a tap without `settle` waits for the cross-origin frame under its point to take
+ * input before it fails as `not-interactable`/`unstable` (protocol.md §7.1, P0-27a). A fresh
+ * frame normally does within a few animation frames; one that never does (its renderer
+ * crashed) must not stall a tap for the whole call budget.
+ */
+const INPUT_READY_MAX_MS = 1_000;
 
 /** Roles that receive input; retargeting stops at the nearest one (protocol.md §9.2). */
 const ACTIONABLE_ROLES: ReadonlySet<string> = new Set([
@@ -357,6 +368,8 @@ interface Inspection {
   readonly obscured?: boolean;
   readonly obscuredBy?: string | null;
   readonly stable?: boolean;
+  /** A cross-origin frame owner is at the click point (input readiness applies). */
+  readonly remoteFrame?: boolean;
   /** Typing only: `null` when the node is not a text field (protocol.md §7.4). */
   readonly textField?: { readonly readOnly: boolean } | null;
   readonly fingerprint?: {
@@ -1006,11 +1019,25 @@ export class ChromiumSession implements DriverSession {
     return this.cdp.send<T>(method, params, { sessionId: this.sessionId, signal });
   }
 
-  private async evaluate<T>(expression: string, signal: AbortSignal): Promise<T> {
+  /** Evaluates in the page's main world, or in the execution context `contextId`. */
+  private async evaluate<T>(
+    expression: string,
+    signal: AbortSignal,
+    contextId?: number,
+  ): Promise<T> {
     const response = await this.send<{
       result: { value?: unknown };
       exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, signal);
+    }>(
+      'Runtime.evaluate',
+      {
+        expression,
+        returnByValue: true,
+        awaitPromise: true,
+        ...(contextId === undefined ? {} : { contextId }),
+      },
+      signal,
+    );
     if (response.exceptionDetails !== undefined) {
       throw new Error(
         maskUrlsIn(
@@ -1889,7 +1916,15 @@ export class ChromiumSession implements DriverSession {
         settle === undefined
           ? undefined
           : await this.untilDocumentStable(signal, () => this.settle(settle, signal));
-      await this.mouseClick(target.point, signal);
+      // Settle for a point target also covers input readiness of the frame under the point
+      // (protocol.md §7.1); it runs with or without `settle`, within what settle left.
+      const moved = await this.untilFrameTakesInput(
+        target.point,
+        ChromiumSession.readinessBudget(settle, idle),
+        true,
+        signal,
+      );
+      await this.mouseClick(target.point, signal, moved);
       return {
         at: target.point,
         durationMs: Math.round(performance.now() - started),
@@ -2004,7 +2039,15 @@ export class ChromiumSession implements DriverSession {
     }
 
     const at = inspection.point ?? { x: 0, y: 0 };
-    await this.mouseClick(at, signal);
+    const moved =
+      inspection.remoteFrame === true &&
+      (await this.untilFrameTakesInput(
+        at,
+        ChromiumSession.readinessBudget(options?.settle, settled),
+        false,
+        signal,
+      ));
+    await this.mouseClick(at, signal, moved);
     const actedOn: ActedOn | undefined =
       resolved.actedOn === undefined
         ? undefined
@@ -2068,13 +2111,89 @@ export class ChromiumSession implements DriverSession {
     };
   }
 
-  private async mouseClick(point: Point, signal: AbortSignal): Promise<void> {
+  /**
+   * Input readiness (protocol.md §7.1, P0-27a). A cross-origin frame runs out of process, and
+   * the browser routes input to it only once its compositor has submitted hit-test data; until
+   * then a press over the frame reaches the document holding the frame owner, on the owner.
+   * Neither the frame's script having run nor two of its animation frames guarantee this (P0-27
+   * measured 27/100 and 1/200 presses in the parent). So when a cross-origin frame is under the
+   * point, the driver moves the mouse there and checks, in the isolated world, whether the move
+   * reached the document holding the owner: the browser's own routing decision, which the press
+   * that follows gets too. If the move landed there, it waits two animation frames and probes
+   * again, for up to `budgetMs` (at least one probe). A frame that is still not taking input
+   * then fails the action as `not-interactable` with reason `unstable` (retryable, so core's
+   * auto-wait tries again) rather than pressing in the wrong document.
+   *
+   * Answers whether the mouse is already at the point (a probe moved it there), so the click
+   * need not move it again: a ready frame sees the same events as without the probe.
+   *
+   * Costs one `Runtime.evaluate` for a point target with no such frame, and nothing for a node
+   * target with none (`INSPECT_SOURCE` reports `remoteFrame`). Uses neither the DOM agent nor
+   * frame targets. Not covered: an out-of-process frame nested in another one (the probe sees
+   * only the outer frame), and a frame whose first document has not committed yet (its owner
+   * still holds the same-origin initial `about:blank`). With `followNavigation` (point targets),
+   * a navigation during the probe probes the new document; otherwise the context-lost error
+   * propagates, so a node target becomes `stale-node`.
+   */
+  private async untilFrameTakesInput(
+    point: Point,
+    budgetMs: number,
+    followNavigation: boolean,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const deadline = performance.now() + budgetMs;
+    let moved = false;
+    for (;;) {
+      try {
+        const contextId = await this.isolatedWorld(signal);
+        const inWorld = <T>(expression: string): Promise<T> =>
+          this.evaluate<T>(expression, signal, contextId);
+        const armed = await inWorld<boolean>(`(${INPUT_PROBE_ARM_SOURCE})(${point.x}, ${point.y})`);
+        if (armed !== true) return moved;
+        await this.send(
+          'Input.dispatchMouseEvent',
+          { x: point.x, y: point.y, type: 'mouseMoved', button: 'none', modifiers: 0 },
+          signal,
+        );
+        moved = true;
+        const notYet = await inWorld<boolean>(INPUT_PROBE_READ_EXPRESSION);
+        if (notYet !== true) return true;
+        if (performance.now() >= deadline) {
+          throw notInteractable(
+            'unstable',
+            `The cross-origin frame at (${point.x}, ${point.y}) is not taking input yet: the browser still sends input there to the page that holds the frame (waited ${Math.round(budgetMs)} ms). Retrying; if it persists, the frame's renderer may have crashed or the frame may be inert.`,
+            { frame: 'not-taking-input', point },
+          );
+        }
+        await inWorld(NEXT_FRAMES_EXPRESSION);
+      } catch (err) {
+        if (!followNavigation || signal.aborted || !isContextLost(err)) throw err;
+        // The page navigated under the probe: probe the new document, within the same bound.
+        this.worldContext = undefined;
+        moved = false;
+      }
+    }
+  }
+
+  /**
+   * How long input readiness may wait (protocol.md §7.1): what is left of the action's
+   * `settle.maxWaitMs` after its idle wait, else {@link INPUT_READY_MAX_MS}.
+   */
+  private static readinessBudget(settle: Settle | undefined, idle: Idle | undefined): number {
+    if (settle === undefined) return INPUT_READY_MAX_MS;
+    return Math.max(0, settle.maxWaitMs - (idle?.waitedMs ?? 0));
+  }
+
+  /** Moves to the point (unless the mouse is already there), presses and releases. */
+  private async mouseClick(point: Point, signal: AbortSignal, moved = false): Promise<void> {
     const base = { x: point.x, y: point.y, button: 'left', modifiers: 0 };
-    await this.send(
-      'Input.dispatchMouseEvent',
-      { ...base, type: 'mouseMoved', button: 'none' },
-      signal,
-    );
+    if (!moved) {
+      await this.send(
+        'Input.dispatchMouseEvent',
+        { ...base, type: 'mouseMoved', button: 'none' },
+        signal,
+      );
+    }
     await this.send(
       'Input.dispatchMouseEvent',
       { ...base, type: 'mousePressed', clickCount: 1, buttons: 1 },

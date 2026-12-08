@@ -421,6 +421,90 @@ export const IDLE_SOURCE = String.raw`function (quietMs, maxWaitMs) {
 }`;
 
 /**
+ * Defines `hitAt(doc, x, y)`, the topmost element at a viewport point of `doc` through open
+ * shadow roots, and `remoteFrameFrom(hit, x, y)`: the frame owner (`iframe`, `frame`,
+ * `object`) at the point whose document page script cannot read (cross-origin), else `null`.
+ * `hit` is `hitAt(document, x, y)`; same-origin frames on the way are entered, with the point
+ * moved into each frame's content box (a CSS transform on a frame owner is not followed).
+ *
+ * A cross-origin frame may be out of process (P0-27a): the browser routes input to it only
+ * once its compositor has submitted hit-test data, and until then a press over it reaches the
+ * document that holds the owner, on the owner.
+ */
+const REMOTE_FRAME_SOURCE = String.raw`
+  const hitAt = (doc, x, y) => {
+    let hit = doc.elementFromPoint(x, y);
+    while (hit && hit.shadowRoot) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  const remoteFrameFrom = (hit, x, y) => {
+    for (let depth = 0; hit && hit.contentWindow && depth < 16; depth++) {
+      let inner = null;
+      try {
+        inner = hit.contentDocument;
+      } catch (e) {
+        inner = null;
+      }
+      if (!inner) return hit;
+      const r = hit.getBoundingClientRect();
+      const cs = getComputedStyle(hit);
+      x -= r.left + hit.clientLeft + (parseFloat(cs.paddingLeft) || 0);
+      y -= r.top + hit.clientTop + (parseFloat(cs.paddingTop) || 0);
+      hit = hitAt(inner, x, y);
+    }
+    return null;
+  };
+`;
+
+/**
+ * Input readiness of the frame under a point (protocol.md §7.1, P0-27a), first half. Run in the
+ * isolated world as `(${INPUT_PROBE_ARM_SOURCE})(x, y)`. Answers `false` when no cross-origin
+ * frame is under the point (nothing to wait for). Otherwise it arms a capturing `mousemove`
+ * listener on the window of the document that holds the frame owner and answers `true`; the
+ * driver then moves the mouse to the point and reads {@link INPUT_PROBE_READ_EXPRESSION}. A
+ * trusted move that reaches that document went to the frame owner, not into the frame: the
+ * frame does not take input yet.
+ */
+export const INPUT_PROBE_ARM_SOURCE = String.raw`function (x, y) {
+  ${REMOTE_FRAME_SOURCE}
+  const old = globalThis.__prismInputProbe;
+  if (old) old.win.removeEventListener('mousemove', old.listener, true);
+  globalThis.__prismInputProbe = undefined;
+  const owner = remoteFrameFrom(hitAt(document, x, y), x, y);
+  const win = owner && owner.ownerDocument.defaultView;
+  if (!win) return false;
+  const probe = { win, landed: false, listener: (e) => { if (e.isTrusted) probe.landed = true; } };
+  globalThis.__prismInputProbe = probe;
+  win.addEventListener('mousemove', probe.listener, true);
+  return true;
+}`;
+
+/**
+ * Second half of the input-readiness probe: whether the move reached the document holding the
+ * frame owner (the frame does not take input yet). Removes the listener either way.
+ */
+export const INPUT_PROBE_READ_EXPRESSION = String.raw`(() => {
+  const probe = globalThis.__prismInputProbe;
+  globalThis.__prismInputProbe = undefined;
+  if (!probe) return false;
+  probe.win.removeEventListener('mousemove', probe.listener, true);
+  return probe.landed;
+})()`;
+
+/**
+ * Resolves after two animation frames, or after 50 ms when rAF does not run (a hidden page).
+ * Used between input-readiness probes.
+ */
+export const NEXT_FRAMES_EXPRESSION = String.raw`new Promise((resolve) => {
+  const timer = setTimeout(resolve, 50);
+  requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
+})`;
+
+/**
  * Defines `textFieldOf(el)`: what protocol.md §7.4 calls a text field on the web. Returns
  * `null` for anything else (a checkbox, a button, a text node), else `{ readOnly }`, where
  * read-only means the `readonly` attribute or `aria-readonly="true"`. Text fields are `input`s
@@ -493,12 +577,16 @@ export const FOCUSED_ELEMENT_EXPRESSION = String.raw`(() => {
  * precedence order. The original element's tag, test ID and text come back for the staleness
  * fingerprint (§7.2), computed with the same rules as the snapshot (flat-tree text, as
  * {@link FIND_TEXT_SOURCE}).
+ * `remoteFrame` says that a cross-origin frame is at the click point (directly, or inside
+ * same-origin frames), whose input readiness the driver then waits for (see
+ * {@link INPUT_PROBE_ARM_SOURCE}).
  */
 export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   ${NORMALISE_TEXT_SOURCE}
   ${FLAT_TREE_SOURCE}
   ${RENDERED_TEXT_SOURCE}
   ${TEXT_FIELD_SOURCE}
+  ${REMOTE_FRAME_SOURCE}
   const target = this;
   if (!target.isConnected || !original.isConnected) return { connected: false };
   const textField = opts.typing ? textFieldOf(target) : undefined;
@@ -592,6 +680,7 @@ export const INSPECT_SOURCE = String.raw`async function (original, opts) {
   return {
     connected: true,
     rect, point, visible, zeroSize, offScreen, disabled, obscured, obscuredBy, stable,
+    remoteFrame: remoteFrameFrom(hit, point.x, point.y) !== null,
     ...(opts.typing ? { textField } : {}),
     fingerprint: {
       nativeType: tag,

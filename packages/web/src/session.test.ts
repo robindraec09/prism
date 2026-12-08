@@ -9,6 +9,10 @@ import {
   FIND_DONE_SOURCE,
   FIND_SOURCE,
   FOCUSED_ELEMENT_EXPRESSION,
+  IDLE_SOURCE,
+  INPUT_PROBE_ARM_SOURCE,
+  INPUT_PROBE_READ_EXPRESSION,
+  NEXT_FRAMES_EXPRESSION,
   SNAPSHOT_FACTS_SOURCE,
 } from './page-scripts.js';
 import { ChromiumSession, keyForChar, navigationOutcome } from './session.js';
@@ -545,6 +549,158 @@ describe('ChromiumSession.tap', () => {
     const result = await session.tap({ point: { x: 5, y: 6 } });
     expect(result.at).toEqual({ x: 5, y: 6 });
     expect(transport.sent.filter((c) => c.method === 'Input.dispatchMouseEvent')).toHaveLength(3);
+  });
+
+  /**
+   * A page with a cross-origin frame under the point whose first `notTaking` probe moves reach
+   * the top document (the frame does not take input yet), as P0-27a found in Chromium.
+   */
+  function frameUnderPoint(notTaking: number, extra: Record<string, Handler> = {}, idleMs = 0) {
+    let probes = 0;
+    const evaluate: Handler = (params) => {
+      const expression = String(params['expression']);
+      if (expression.startsWith(`(${INPUT_PROBE_ARM_SOURCE})`)) return { result: { value: true } };
+      if (expression.startsWith(`(${IDLE_SOURCE})`)) {
+        return { result: { value: { settled: true, waitedMs: idleMs, animating: false } } };
+      }
+      if (expression === INPUT_PROBE_READ_EXPRESSION) {
+        probes++;
+        return { result: { value: probes <= notTaking } };
+      }
+      return { result: {} };
+    };
+    return setup({
+      handlers: {
+        'Page.createIsolatedWorld': () => ({ executionContextId: 9 }),
+        'Runtime.evaluate': evaluate,
+        ...extra,
+      },
+    });
+  }
+  const mouse = (transport: FakeTransport): string[] =>
+    transport.sent
+      .filter((c) => c.method === 'Input.dispatchMouseEvent')
+      .map((c) => String(c.params['type']));
+
+  it('probes no frame on a point tap when none is under the point', async () => {
+    const { session, transport } = setup();
+    await session.tap({ point: { x: 5, y: 6 } });
+    const arm = transport.sent.find((c) =>
+      String(c.params['expression']).startsWith(`(${INPUT_PROBE_ARM_SOURCE})(5, 6)`),
+    );
+    expect(arm).toBeDefined();
+    expect(mouse(transport)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(transport.methods()).not.toContain('DOM.enable');
+  });
+
+  it('waits until the cross-origin frame under a point takes input, then presses (P0-27a)', async () => {
+    const { session, transport } = frameUnderPoint(2);
+    const result = await session.tap({ point: { x: 100, y: 20 } });
+    expect(result.at).toEqual({ x: 100, y: 20 });
+    // Three probe moves (two reached the top document), then the press without another move.
+    expect(mouse(transport)).toEqual([
+      'mouseMoved',
+      'mouseMoved',
+      'mouseMoved',
+      'mousePressed',
+      'mouseReleased',
+    ]);
+    const waits = transport.sent.filter((c) => c.params['expression'] === NEXT_FRAMES_EXPRESSION);
+    expect(waits).toHaveLength(2);
+    // The probe runs in the isolated world, never on the DOM agent.
+    const probes = transport.sent.filter(
+      (c) => c.method === 'Runtime.evaluate' && c.params['contextId'] === 9,
+    );
+    expect(probes).toHaveLength(8);
+    expect(transport.methods()).not.toContain('DOM.enable');
+  });
+
+  it('fails as unstable, never pressing, when the frame does not take input within 1 s', async () => {
+    const { session, transport } = frameUnderPoint(Number.POSITIVE_INFINITY);
+    const started = performance.now();
+    const err = await session.tap({ point: { x: 100, y: 20 } }).catch((e: unknown) => e);
+    expect(performance.now() - started).toBeGreaterThanOrEqual(1_000);
+    expect(err).toMatchObject({
+      code: 'not-interactable',
+      reason: 'unstable',
+      retryable: true,
+      details: { frame: 'not-taking-input', point: { x: 100, y: 20 } },
+    });
+    expect(mouse(transport)).not.toContain('mousePressed');
+  });
+
+  it('waits for input readiness only as long as the action settle left (§9.1)', async () => {
+    const { session, transport } = frameUnderPoint(Number.POSITIVE_INFINITY, {}, 30);
+    const started = performance.now();
+    const err = await session
+      .tap({ point: { x: 100, y: 20 } }, { settle: { maxWaitMs: 80, quietMs: 10 } })
+      .catch((e: unknown) => e);
+    // The idle wait reported 30 ms of the 80, so readiness had 50 ms (and the fake idle wait
+    // itself took no time).
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(err).toMatchObject({ code: 'not-interactable', reason: 'unstable' });
+    expect(String((err as Error).message)).toContain('waited 50 ms');
+    expect(mouse(transport)).not.toContain('mousePressed');
+  });
+
+  it('probes once even when settle left no time, and presses when the frame is ready', async () => {
+    const { session, transport } = frameUnderPoint(0, {}, 200);
+    const result = await session.tap(
+      { point: { x: 100, y: 20 } },
+      { settle: { maxWaitMs: 200, quietMs: 10 } },
+    );
+    expect(result.idle).toMatchObject({ settled: true, waitedMs: 200 });
+    expect(mouse(transport)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+  });
+
+  it('turns a navigation during the probe of a node tap into stale-node', async () => {
+    let lost = false;
+    const { session, transport, setInspection } = frameUnderPoint(0, {
+      'Input.dispatchMouseEvent': () => {
+        if (!lost) {
+          lost = true;
+          throw new FakeCdpError(-32000, 'Execution context was destroyed.');
+        }
+        return {};
+      },
+    });
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    setInspection({ remoteFrame: true });
+    const err = await session.tap({ node: ref }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'stale-node', retryable: true });
+    expect(mouse(transport)).not.toContain('mousePressed');
+  });
+
+  it('probes the new document when the page navigates during the probe', async () => {
+    let lost = false;
+    const { session, transport } = frameUnderPoint(0, {
+      'Input.dispatchMouseEvent': () => {
+        if (!lost) {
+          lost = true;
+          throw new FakeCdpError(-32000, 'Execution context was destroyed.');
+        }
+        return {};
+      },
+    });
+    await session.tap({ point: { x: 100, y: 20 } });
+    expect(transport.methods().filter((m) => m === 'Page.createIsolatedWorld')).toHaveLength(2);
+    expect(mouse(transport)).toEqual(['mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']);
+  });
+
+  it('checks input readiness on a node tap only when a cross-origin frame is at the click point', async () => {
+    const { session, transport, setInspection } = frameUnderPoint(1);
+    const { pick } = await snapshotWith(session);
+    const { ref } = pick((n) => n.testId === 'email');
+    await session.tap({ node: ref });
+    expect(mouse(transport)).toEqual(['mouseMoved', 'mousePressed', 'mouseReleased']);
+    expect(transport.sent.some((c) => c.params['expression'] === INPUT_PROBE_READ_EXPRESSION)).toBe(
+      false,
+    );
+    setInspection({ remoteFrame: true });
+    transport.sent.length = 0;
+    await session.tap({ node: ref });
+    expect(mouse(transport)).toEqual(['mouseMoved', 'mouseMoved', 'mousePressed', 'mouseReleased']);
   });
 
   it('rejects checks.within, which only hybrid apps use', async () => {
