@@ -33,6 +33,72 @@ describe('validateSchema', () => {
     expect(result.errors[0]?.schemaPath).toBe('#/properties/id/pattern');
   });
 
+  it('keeps false-schema failures next to other errors (unevaluatedProperties, false properties, items)', () => {
+    const lines = (value: unknown, schema: JsonSchema): string[] =>
+      validateSchema(value, schema).errors.map(
+        (e) => `${e.path} ${e.keyword} ${e.schemaPath}: ${e.message}`,
+      );
+    expect(
+      lines(
+        { id: 1, extra: 'x' },
+        { properties: { id: { type: 'string' } }, unevaluatedProperties: false },
+      ),
+    ).toEqual([
+      '$.id type #/properties/id/type: Instance type "number" is invalid. Expected "string".',
+      '$ unevaluatedProperties #/unevaluatedProperties: Property "extra" is not allowed.',
+    ]);
+    expect(
+      lines({ id: 1, secret: 'x' }, { properties: { id: { type: 'string' }, secret: false } }),
+    ).toEqual([
+      '$.id type #/properties/id/type: Instance type "number" is invalid. Expected "string".',
+      '$ properties #/properties/secret: Property "secret" is not allowed.',
+    ]);
+    expect(lines([1, 'a', 'b'], { prefixItems: [{ type: 'string' }], items: false })).toEqual([
+      '$[0] type #/prefixItems/0/type: Instance type "number" is invalid. Expected "string".',
+      '$ items #/items: Item 1 is not allowed.',
+      '$ items #/items: Item 2 is not allowed.',
+    ]);
+  });
+
+  it('names the refused property, item or name for other false schemas', () => {
+    const lines = (value: unknown, schema: JsonSchema): string[] =>
+      validateSchema(value, schema).errors.map((e) => `${e.path} ${e.keyword}: ${e.message}`);
+    expect(
+      lines({ a: { 'b/c': 1 } }, { properties: { a: { properties: { 'b/c': false } } } }),
+    ).toEqual(['$.a properties: Property "b/c" is not allowed.']);
+    expect(lines({ xa: 1 }, { patternProperties: { '^x': false } })).toEqual([
+      '$ patternProperties: Property "xa" is not allowed.',
+    ]);
+    expect(lines({ a: 1 }, { propertyNames: false })).toEqual([
+      '$ propertyNames: Property name "a" is not allowed.',
+    ]);
+    expect(
+      lines([1, 'a'], {
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        items: [{ type: 'string' }],
+        additionalItems: false,
+      }),
+    ).toEqual([
+      '$[0] type: Instance type "number" is invalid. Expected "string".',
+      '$ additionalItems: Item 1 is not allowed.',
+    ]);
+    expect(lines(1, false)).toEqual(['$ false: No value is allowed here (the schema is false).']);
+    expect(
+      lines({ a: 1 }, { properties: { a: { $ref: '#/$defs/no' } }, $defs: { no: false } }),
+    ).toEqual(['$.a false: No value is allowed here (the schema is false).']);
+  });
+
+  it('reports a typed additionalProperties failure once, at the property', () => {
+    const result = validateSchema(
+      { id: 1, extra: 2 },
+      { properties: { id: { type: 'string' } }, additionalProperties: { type: 'string' } },
+    );
+    expect(result.errors.map((e) => `${e.path} ${e.schemaPath}`)).toEqual([
+      '$.id #/properties/id/type',
+      '$.extra #/additionalProperties/type',
+    ]);
+  });
+
   it('reports missing properties and wrong types', () => {
     const result = validateSchema({ qty: 'two' }, order);
     expect(result.errors.map((e) => `${e.path}: ${e.message}`)).toEqual([

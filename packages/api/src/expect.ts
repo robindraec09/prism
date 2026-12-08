@@ -1,13 +1,17 @@
 import { isDeepStrictEqual, inspect } from 'node:util';
 
 import {
-  AUTO_WAIT_BACKOFF_MS,
+  HOST_GRACE_MS,
   PrismAssertionError,
   PrismError,
+  budgetUntil,
+  cancelledError,
   expect as coreExpect,
   formatDuration,
   getAutoWaitDefaults,
   maskSecrets,
+  poll,
+  type Attempt,
   type BoundLocator,
   type DriverSession,
   type ExpectOptions,
@@ -17,7 +21,8 @@ import {
 
 import { HttpRequestError } from './errors.js';
 import { getJsonPath, parseJsonPath } from './json-path.js';
-import { HttpResponse } from './response.js';
+import { MASK, isSensitiveHeader, isSensitiveName, maskHeaderValue } from './mask.js';
+import { HttpResponse, isMaskedResponseHeader } from './response.js';
 import { validateSchema, type JsonSchema } from './schema.js';
 
 /**
@@ -72,12 +77,18 @@ export type ResponseSource = HttpResponse | PromiseLike<HttpResponse> | SendRequ
  * same timeout (`expectTimeoutMs`, default 5 s, or `{ timeoutMs }` per call)
  * as core's locator assertions. A request that fails without a response
  * (refused connection, timeout) counts as a failed check and is retried.
- * With a response or a pending response, the matcher checks once.
+ * With a response or a pending response, the matcher checks once; for a
+ * pending response `timeoutMs` does not apply (the request's own `timeout`
+ * does), and `signal` stops the wait with `cancelled`.
  *
  * Failures reject with `PrismAssertionError` (code `assertion-failed`) with
  * `expected` and `actual` for reporters; registered secrets are masked in
  * the message and values, and response bodies are only quoted where the
- * matcher reads them (a JSON path value, schema errors).
+ * matcher reads them (a JSON path value, schema errors). Values of headers
+ * that request logs mask (`set-cookie`, `authorization`, token and key
+ * headers, the client's `maskHeaders`) are shown masked, keeping cookie
+ * names (`sid=***; HttpOnly`), and so are JSON strings under secret-looking
+ * keys (`access_token`, `password`, `session…`).
  *
  * @example
  * ```ts
@@ -162,11 +173,6 @@ interface Check {
 }
 
 type Checker = (res: HttpResponse) => Check;
-
-/** Extra time a request still running at the deadline gets before it is aborted. */
-const MIN_ATTEMPT_MS = 1_000;
-/** How long after aborting a request expect() still waits for it to settle. */
-const SETTLE_GRACE_MS = 2_000;
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (
@@ -269,33 +275,82 @@ function headerChecker(name: string, expected: string | RegExp | undefined): Che
     const pass =
       value !== undefined &&
       (expected === undefined || (re === undefined ? value === expected : re.test(value)));
+    // Cookies, tokens and keys (the headers request logs mask) are masked in the
+    // message and values too; cookie names, attributes and auth schemes stay readable.
+    const sensitive = isMaskedResponseHeader(res, lower);
+    const shownValue = value === undefined || !sensitive ? value : maskHeaderValue(lower, value);
+    const shownExpected =
+      sensitive && typeof expected === 'string' ? maskHeaderValue(lower, expected) : expected;
     return {
       pass,
       expectedText:
         expected === undefined
           ? `header "${lower}"`
-          : `header "${lower}" ${re === undefined ? '=' : 'matching'} ${show(expected)}`,
-      receivedText: value === undefined ? `no "${lower}" header` : `"${lower}: ${value}"`,
-      expected: expected ?? true,
-      actual: value,
+          : `header "${lower}" ${re === undefined ? '=' : 'matching'} ${show(shownExpected)}`,
+      receivedText:
+        shownValue === undefined
+          ? `no "${lower}" header`
+          : `"${lower}: ${shownValue}"${sensitive ? ' (value masked)' : ''}`,
+      expected: shownExpected ?? true,
+      actual: shownValue,
     };
   };
+}
+
+/**
+ * Masks what looks secret in a value read from a JSON body before it is
+ * quoted: everything under a key such as `access_token`, `password` or
+ * `session` (the rule request logs use for header and query names). Only
+ * strings are masked: numbers and booleans (`sessionCount: 3`) stay readable.
+ * `underSecret` masks the value itself (its path ends in such a key).
+ */
+function redact(value: unknown, underSecret: boolean): unknown {
+  if (typeof value === 'string') return underSecret ? MASK : value;
+  if (value === null || typeof value !== 'object' || value instanceof RegExp) return value;
+  if (Array.isArray(value)) return value.map((item) => redact(item, underSecret));
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [
+      key,
+      redact(item, underSecret || isSensitiveName(key)),
+    ]),
+  );
+}
+
+/** Whether the last property name of a JSON path looks secret (`$.auth.access_token`). */
+function isSecretPath(path: string): boolean {
+  const lastKey = parseJsonPath(path).findLast((s): s is string => typeof s === 'string');
+  return lastKey !== undefined && isSensitiveName(lastKey);
+}
+
+/** The expected value as quoted: a RegExp is the user's pattern, shown as written. */
+function shownJsonExpected(path: string, expected: unknown): unknown {
+  return expected instanceof RegExp ? expected : redact(expected, isSecretPath(path));
+}
+
+/** The expected header value as quoted: masked like the header itself. */
+function shownHeaderExpected(name: string, expected: string | RegExp | undefined): unknown {
+  const lower = name.toLowerCase();
+  return typeof expected === 'string' && isSensitiveHeader(lower, undefined)
+    ? maskHeaderValue(lower, expected)
+    : expected;
 }
 
 function jsonPathChecker(path: string, expected: unknown): Checker {
   const segments = parseJsonPath(path);
   const withValue = expected !== undefined;
   const re = expected instanceof RegExp ? regexpOf(expected) : undefined;
+  const secretPath = isSecretPath(path);
+  const shownExpected = shownJsonExpected(path, expected);
   return (res) => {
     const body = readJson(res);
-    const expectedText = withValue ? `${path} = ${show(expected)}` : `a value at ${path}`;
+    const expectedText = withValue ? `${path} = ${show(shownExpected)}` : `a value at ${path}`;
     if (!body.ok) {
       return {
         pass: false,
         unreadable: body.why,
         expectedText,
         receivedText: body.why,
-        expected,
+        expected: shownExpected,
         actual: undefined,
       };
     }
@@ -305,7 +360,7 @@ function jsonPathChecker(path: string, expected: unknown): Checker {
         pass: false,
         expectedText,
         receivedText: `nothing at ${path} (${found.existing} exists)`,
-        expected,
+        expected: shownExpected,
         actual: undefined,
       };
     }
@@ -314,12 +369,13 @@ function jsonPathChecker(path: string, expected: unknown): Checker {
       : re !== undefined
         ? typeof found.value === 'string' && re.test(found.value)
         : isDeepStrictEqual(found.value, expected);
+    const shown = redact(found.value, secretPath);
     return {
       pass,
       expectedText,
-      receivedText: `${path} = ${show(found.value)}`,
-      expected,
-      actual: found.value,
+      receivedText: `${path} = ${show(shown)}`,
+      expected: shownExpected,
+      actual: shown,
     };
   };
 }
@@ -380,35 +436,42 @@ function passes(check: Check, negated: boolean): boolean {
   return negated ? !check.pass : check.pass;
 }
 
-function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal?.aborted === true) {
-      resolve();
-      return;
-    }
-    const done = (): void => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', done);
-      resolve();
+/**
+ * Awaits a pending response, or rejects with `cancelled` as soon as `signal`
+ * aborts (the request itself is left to its own signal and timeout).
+ */
+function untilCancelled<T>(
+  pending: PromiseLike<T>,
+  what: string,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  const started = Date.now();
+  const promise = Promise.resolve(pending);
+  if (signal === undefined) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      promise.catch(() => undefined);
+      reject(cancelledError(what, 0, Date.now() - started, signal));
     };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener('abort', done, { once: true });
-  });
-}
-
-function cancelled(call: string, elapsedMs: number, attempts: number): PrismError {
-  return new PrismError({
-    code: 'cancelled',
-    message: `${call} was cancelled after ${formatDuration(elapsedMs)} (${attempts} request${attempts === 1 ? '' : 's'}).`,
-    retryable: false,
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
   });
 }
 
 /**
  * Sends one request with a signal that aborts at the deadline (giving a
- * request started just before it at least {@link MIN_ATTEMPT_MS}), or when
- * the caller's signal aborts. A send function that ignores the signal is
- * given up on {@link SETTLE_GRACE_MS} later.
+ * request started just before it at least core's minimum call budget, 1 s),
+ * or when the caller's signal aborts. A send function that ignores the signal
+ * is given up on core's host grace ({@link HOST_GRACE_MS}, 2 s) later.
  */
 async function sendOnce(
   send: SendRequest,
@@ -418,10 +481,10 @@ async function sendOnce(
   const controller = new AbortController();
   const onAbort = (): void => controller.abort(outer?.reason);
   outer?.addEventListener('abort', onAbort, { once: true });
-  const abortAt = Math.max(deadline, Date.now() + MIN_ATTEMPT_MS);
-  const abortTimer = setTimeout(() => controller.abort(), abortAt - Date.now());
+  const budgetMs = budgetUntil(deadline);
+  const abortTimer = setTimeout(() => controller.abort(), budgetMs);
   let giveUp: ReturnType<typeof setTimeout> | undefined;
-  const limitMs = abortAt - Date.now() + SETTLE_GRACE_MS;
+  const limitMs = budgetMs + HOST_GRACE_MS;
   try {
     const sent = Promise.resolve(send(controller.signal));
     const stuck = new Promise<never>((_, reject) => {
@@ -431,7 +494,7 @@ async function sendOnce(
             new PrismError({
               code: 'timeout',
               message:
-                `the request did not settle within ${formatDuration(SETTLE_GRACE_MS)} after expect() aborted it. ` +
+                `the request did not settle within ${formatDuration(HOST_GRACE_MS)} after expect() aborted it. ` +
                 'Pass the signal on to the request: expect((signal) => api.get(url, { signal })).',
               retryable: false,
             }),
@@ -531,11 +594,13 @@ async function run(
   const timeoutMs = checkTimeoutOption(options);
   const signal = options?.signal;
   const call = matcherCall(matcher, negated, args);
-  const started = Date.now();
 
   if (typeof source !== 'function') {
-    if (signal?.aborted === true) throw cancelled(`expect(…)${call}`, 0, 0);
-    const res = isResponse(source) ? source : await source;
+    // One check of a response that exists or is on its way: `timeoutMs` does not
+    // apply (the request's own `timeout` and signal do), but `signal` stops the wait.
+    const what = `expect(request)${call}`;
+    if (aborted(signal)) throw cancelledError(what, 0, 0, signal);
+    const res = isResponse(source) ? source : await untilCancelled(source, what, signal);
     if (!isResponse(res)) {
       throw new PrismError({
         code: 'invalid-request',
@@ -561,41 +626,34 @@ async function run(
     });
   }
 
-  const deadline = started + timeoutMs;
-  let attempts = 0;
+  // Core's auto-wait loop (back-off, a last attempt at the deadline, cancellation).
   let lastRes: HttpResponse | undefined;
   let lastCheck: Check | undefined;
   let lastError: Error | undefined;
-  for (;;) {
-    if (aborted(signal))
-      throw cancelled(`expect(${describeTarget(lastRes)})${call}`, Date.now() - started, attempts);
-    attempts++;
-    try {
-      const res = await sendOnce(source, deadline, signal);
-      const check = checker(res);
-      if (passes(check, negated)) return;
-      lastRes = res;
-      lastCheck = check;
-      lastError = undefined;
-    } catch (error) {
-      if (aborted(signal))
-        throw cancelled(
-          `expect(${describeTarget(lastRes)})${call}`,
-          Date.now() - started,
-          attempts,
-        );
-      const retryable =
-        error instanceof HttpRequestError ||
-        (error instanceof PrismError && error.code === 'timeout');
-      if (!retryable) throw error;
-      lastError = error as Error;
-      lastCheck = undefined;
-    }
-    const now = Date.now();
-    if (now >= deadline) break;
-    await sleep(Math.min(AUTO_WAIT_BACKOFF_MS[attempts - 1] ?? 500, deadline - now), signal);
-  }
-  const elapsedMs = Date.now() - started;
+  const result = await poll<undefined, undefined>(
+    async (_n, deadline): Promise<Attempt<undefined, undefined>> => {
+      try {
+        const res = await sendOnce(source, deadline, signal);
+        const check = checker(res);
+        if (passes(check, negated)) return { ok: true, value: undefined };
+        lastRes = res;
+        lastCheck = check;
+        lastError = undefined;
+      } catch (error) {
+        const retryable =
+          error instanceof HttpRequestError ||
+          (error instanceof PrismError && error.code === 'timeout');
+        // poll() turns any error into `cancelled` when the signal fired.
+        if (!retryable || aborted(signal)) throw error;
+        lastError = error as Error;
+        lastCheck = undefined;
+      }
+      return { ok: false, failure: undefined };
+    },
+    { timeoutMs, signal, what: `expect(request)${call}` },
+  );
+  if (result.ok) return;
+  const { attempts, elapsedMs } = result;
   throw fail({
     target: describeTarget(lastRes),
     call,
@@ -632,28 +690,16 @@ function responseAssertions(source: ResponseSource, negated: boolean): ResponseA
       );
     },
     async toHaveHeader(name, expected, options) {
-      const args = expected === undefined ? show(name) : `${show(name)}, ${show(expected)}`;
-      return run(
-        source,
-        'toHaveHeader',
-        args,
-        negated,
-        headerChecker(name, expected),
-        expected,
-        options,
-      );
+      const checker = headerChecker(name, expected);
+      const shown = shownHeaderExpected(name, expected);
+      const args = expected === undefined ? show(name) : `${show(name)}, ${show(shown)}`;
+      return run(source, 'toHaveHeader', args, negated, checker, shown, options);
     },
     async toHaveJsonPath(path, expected, options) {
-      const args = expected === undefined ? show(path) : `${show(path)}, ${show(expected)}`;
-      return run(
-        source,
-        'toHaveJsonPath',
-        args,
-        negated,
-        jsonPathChecker(path, expected),
-        expected,
-        options,
-      );
+      const checker = jsonPathChecker(path, expected);
+      const shown = shownJsonExpected(path, expected);
+      const args = expected === undefined ? show(path) : `${show(path)}, ${show(shown)}`;
+      return run(source, 'toHaveJsonPath', args, negated, checker, shown, options);
     },
     async toMatchSchema(schema, options) {
       return run(

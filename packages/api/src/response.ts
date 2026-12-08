@@ -1,8 +1,11 @@
 import type { IncomingHttpHeaders } from 'node:http';
 import { inspect } from 'node:util';
 
-import { maskHeaders, maskUrl, serializeRequest } from './mask.js';
+import { isSensitiveHeader, maskHeaders, maskUrl, serializeRequest } from './mask.js';
 import type { HttpTimings, PreparedRequest, SerializedRequest } from './types.js';
+
+// Set by HttpResponse's static block: reads a response's private mask list.
+let maskNamesOf: ((res: HttpResponse) => ReadonlySet<string> | undefined) | undefined;
 
 /** @internal */
 export interface HttpResponseInit {
@@ -234,4 +237,19 @@ export class HttpResponse {
   [inspect.custom](depth: number, options: object, inspectFn: typeof inspect): string {
     return `HttpResponse ${inspectFn(this.toJSON(), { ...options, depth })}`;
   }
+
+  static {
+    maskNamesOf = (res) => (#maskNames in res ? res.#maskNames : undefined);
+  }
+}
+
+/**
+ * Whether logs of `res` mask header `name`: the built-in secret-looking names
+ * plus the client's `maskHeaders`. A response from another copy of this
+ * package only gets the built-in names.
+ *
+ * @internal
+ */
+export function isMaskedResponseHeader(res: HttpResponse, name: string): boolean {
+  return isSensitiveHeader(name.toLowerCase(), maskNamesOf?.(res));
 }

@@ -53,7 +53,8 @@ export interface LaunchOptions extends DriverLaunchOptions {
    * Options of the `api` fixture from `@prismtest/api` (`baseUrl`, `headers`,
    * `timeoutMs`, …; see docs/design/api-testing.md). Core only checks that
    * it is an object; `@prismtest/api` checks the rest. Never passed to the
-   * driver.
+   * driver. Config only (`use.api`): `launch({ api })` is an
+   * `invalid-request` error, because launch() does not read it.
    */
   readonly api?: Readonly<Record<string, unknown>>;
   /**
@@ -253,13 +254,21 @@ export function checkLaunchOptions(value: unknown, name: string, inConfig = fals
         break;
       case 'api':
         // The api fixture's options (@prismtest/api checks them); never sent to a driver.
+        if (!inConfig) {
+          // launch() has no use for them; silently dropping them would hide a mistake.
+          throw invalid(
+            param,
+            `${param} configures the api fixture and is only read from prism.config.ts (use: { api: { … } }); launch() does not use it. ` +
+              "For a client with other options, call createApiClient() or createHttpClient() from 'prismtest/api'.",
+          );
+        }
         if (!isPlainObject(v)) {
           throw invalid(
             param,
             `${param} must be an object, but got ${describe(v)}. For example: api: { baseUrl: 'http://localhost:3000/api' }.`,
           );
         }
-        if (inConfig) checkPlainData(v, param);
+        checkPlainData(v, param);
         break;
       case 'signal':
         if (inConfig) {

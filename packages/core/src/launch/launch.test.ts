@@ -298,6 +298,12 @@ describe('launch options', () => {
     vexpect(() =>
       checkLaunchOptions({ hook: () => 1, signal: AbortSignal.abort() }, 'launch() options'),
     ).not.toThrow();
+    // ...but not `api`, which only the api fixture reads from the config: launch() would drop it.
+    vexpect(() =>
+      checkLaunchOptions({ api: { baseUrl: 'http://x.test' } }, 'launch() options'),
+    ).toThrow(
+      /^launch\(\) options\.api configures the api fixture and is only read from prism\.config\.ts/,
+    );
   });
 
   it('merges call options over the defaults, key by key, ignoring undefined', () => {

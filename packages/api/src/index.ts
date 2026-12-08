@@ -32,7 +32,7 @@ export {
   type HttpErrorCode,
   type TimeoutPhase,
 } from './errors.js';
-export { MASK, maskHeaders, maskUrl, serializeRequest } from './mask.js';
+export { MASK, maskHeaders, maskUrl, registerSecretQueryParam, serializeRequest } from './mask.js';
 export { HttpResponse } from './response.js';
 export type {
   FormFields,

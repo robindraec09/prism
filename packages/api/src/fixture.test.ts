@@ -1,5 +1,5 @@
 import { maskSecrets, setLaunchDefaults, type TestInfo } from '@prismtest/core';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   apiConfigFromUse,
@@ -141,6 +141,20 @@ describe('apiFixture', () => {
       { signal: controller.signal } as TestInfo,
     );
     expect(api?.cookies).toBeDefined();
+  });
+
+  it('closes the client after a passing test (its keep-alive sockets are closed)', async () => {
+    const s = await echo();
+    setLaunchDefaults({ baseUrl: s.url });
+    await apiFixture(
+      {},
+      async (api) => {
+        await api.get('/x');
+        expect(s.openSockets()).toBe(1); // kept alive while the test runs
+      },
+      { signal: new AbortController().signal } as TestInfo,
+    );
+    await vi.waitFor(() => expect(s.openSockets()).toBe(0));
   });
 
   it('passes a failure of the test through after closing the client', async () => {

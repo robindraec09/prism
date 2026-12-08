@@ -145,11 +145,14 @@ export function exportSession(source: HttpClient | CookieJar): ApiSession {
   );
 }
 
+const UNSAFE_IN_COOKIE = /[;\r\n\0]/;
+
 /**
  * Adds a session's cookies to a client's jar, for example cookies read from
  * a browser after a UI login, so API calls run as the same user (API-8).
  * Cookies are stored with the jar's usual rules (RFC 6265); invalid ones are
- * skipped, as are expired ones.
+ * skipped, as are expired ones and ones with `;`, CR, LF or NUL in the name,
+ * value, path or SameSite (or `=` in the name).
  *
  * @param target - A client created with `cookies: true` (or a `CookieJar`).
  * @param session - An {@link ApiSession} or plain {@link SessionCookie}s.
@@ -178,6 +181,19 @@ export function importSession(
     const domain = c.domain.replace(/^\./, '').toLowerCase();
     if (domain === '' || /[\s;,/]/.test(domain)) continue;
     if (c.expires !== undefined && !(c.expires > Date.now())) continue;
+    // The cookie is stored through a built Set-Cookie line: a `;`, CR, LF or NUL in a
+    // field would end it early or add attributes of the caller's choosing (Domain=, Path=).
+    if (
+      c.name === '' ||
+      c.name.includes('=') ||
+      UNSAFE_IN_COOKIE.test(c.name) ||
+      UNSAFE_IN_COOKIE.test(c.value) ||
+      (c.path !== undefined && (typeof c.path !== 'string' || UNSAFE_IN_COOKIE.test(c.path))) ||
+      (c.sameSite !== undefined &&
+        (typeof c.sameSite !== 'string' || UNSAFE_IN_COOKIE.test(c.sameSite)))
+    ) {
+      continue;
+    }
     let header = `${c.name}=${c.value}`;
     if (c.hostOnly === false) header += `; Domain=${domain}`;
     header += `; Path=${c.path ?? '/'}`;

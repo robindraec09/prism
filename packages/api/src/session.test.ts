@@ -91,6 +91,23 @@ describe('exportSession / importSession', () => {
     expect(jar.getCookieHeader('http://shop.test/')).toBeUndefined(); // Secure
   });
 
+  it('skips cookies whose fields would inject attributes into the Set-Cookie line', () => {
+    const jar = new CookieJar();
+    const cookies: SessionCookie[] = [
+      { name: 'a', value: 'x; Domain=evil.test', domain: 'shop.test' },
+      { name: 'b', value: 'x\r\nSet-Cookie: c=1', domain: 'shop.test' },
+      { name: 'c;d', value: 'x', domain: 'shop.test' },
+      { name: 'e\n', value: 'x', domain: 'shop.test' },
+      { name: 'f=g', value: 'x', domain: 'shop.test' },
+      { name: 'h', value: 'x', domain: 'shop.test', path: '/; Domain=evil.test' },
+      { name: 'i', value: 'x\0y', domain: 'shop.test' },
+      { name: 'j', value: 'x', domain: 'shop.test', sameSite: 'Lax; Secure' as never },
+      { name: 'ok', value: 'fine', domain: 'shop.test' },
+    ];
+    expect(importSession(jar, cookies)).toBe(1);
+    expect(jar.all().map((c) => c.name)).toEqual(['ok']);
+  });
+
   it('needs a client with cookies on', () => {
     expect(() => exportSession(createHttpClient())).toThrow(
       'exportSession() needs a client with cookies on, but this client has none.',

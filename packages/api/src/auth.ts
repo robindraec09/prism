@@ -1,9 +1,11 @@
 import { registerSecret } from '@prismtest/core';
 
 import { createHttpClient, type HttpClient } from './client.js';
-import { maskUrl } from './mask.js';
+import { HttpRequestError } from './errors.js';
+import { maskUrl, registerSecretQueryParam, serializeRequest } from './mask.js';
+import { PreparedRequestImpl } from './request.js';
 import type { HttpResponse } from './response.js';
-import type { Middleware, PreparedRequest } from './types.js';
+import type { Middleware, PreparedRequest, SerializedRequest } from './types.js';
 import { appendQuery } from './url.js';
 
 /**
@@ -129,9 +131,11 @@ export interface ApiKeyAuthOptions {
  *
  * Logs mask the built-in secret-looking names (`x-api-key`, `api-key`,
  * anything containing `token`, `secret`, `api_key`, …; query names
- * `key`, `api_key`, `token`, …). For another name, add it to the client's
- * `maskHeaders` (headers); reports mask the key anyway, because it is a
- * registered secret.
+ * `key`, `api_key`, `token`, …). A `query` name is also marked secret with
+ * `registerSecretQueryParam()`, so `?appid=` or `?access_key=` are masked in
+ * request logs, error messages and metrics URLs too. For another header
+ * name, add it to the client's `maskHeaders`; reports mask the key anyway,
+ * because it is a registered secret.
  *
  * @param key - The API key, or a function returning it.
  * @param options - Where to send it.
@@ -160,6 +164,7 @@ export function apiKeyAuth(key: TokenSource, options: ApiKeyAuthOptions = {}): M
     if (typeof query !== 'string' || query === '') {
       throw new TypeError('apiKeyAuth() option `query` must be a non-empty parameter name.');
     }
+    registerSecretQueryParam(query);
     return async (req, next) => {
       if (!new URLSearchParams(req.url.search).has(query)) {
         const url = new URL(req.url.href);
@@ -250,7 +255,11 @@ export interface OAuth2ClientCredentialsOptions {
    * the form).
    */
   readonly clientAuthentication?: 'basic' | 'body';
-  /** Get a new token this long before the current one expires. Default 30 000 ms. */
+  /**
+   * Get a new token this long before the current one expires. Default
+   * 30 000 ms, capped at half the token's lifetime (a token with
+   * `expires_in: 20` is refreshed after 10 s, not on every request).
+   */
   readonly refreshMarginMs?: number;
   /**
    * The client used for token requests. Default: a new client per token
@@ -277,7 +286,11 @@ export interface OAuth2ClientCredentialsOptions {
 export interface OAuth2Middleware extends Middleware {
   /** Returns the cached token, fetching a new one when there is none or it is about to expire. */
   getToken(): Promise<string>;
-  /** Forgets the cached token. */
+  /**
+   * Forgets the cached token. A token request already in flight still
+   * answers the requests waiting for it, but its token is not cached; the
+   * next request gets a new one.
+   */
   invalidate(): void;
 }
 
@@ -310,6 +323,44 @@ function replayable(req: PreparedRequest): boolean {
   return req.body === undefined || Buffer.isBuffer(req.body) || req.body.replayable;
 }
 
+function abortedWhileWaiting(req: PreparedRequest): HttpRequestError {
+  return new HttpRequestError(
+    `${req.method} ${maskUrl(req.url)} was aborted by its signal while waiting for an OAuth 2.0 token.`,
+    'ABORTED',
+    req instanceof PreparedRequestImpl
+      ? (req.toJSON() as SerializedRequest)
+      : serializeRequest(req),
+    { cause: req.signal?.reason },
+  );
+}
+
+/**
+ * Waits for `promise`, or rejects as soon as the request's signal aborts.
+ * The promise itself (a token request shared by concurrent requests) goes on.
+ */
+function untilAborted<T>(promise: Promise<T>, req: PreparedRequest): Promise<T> {
+  const signal = req.signal;
+  if (signal === undefined) return promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    return Promise.reject(abortedWhileWaiting(req));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(abortedWhileWaiting(req));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /**
  * OAuth 2.0 client credentials grant (RFC 6749 §4.4; API-2). Gets an access
  * token from `tokenUrl`, caches it until shortly before `expires_in` runs out,
@@ -321,7 +372,14 @@ function replayable(req: PreparedRequest): boolean {
  *
  * An `authorization` header already on the request wins. A failed token
  * request rejects the API request with {@link OAuth2Error}, and is not
- * cached: the next request tries again.
+ * cached: the next request tries again. A request whose `signal` aborts
+ * while it waits for a token rejects at once with `HttpRequestError`
+ * (`ABORTED`); the shared token request goes on for the others.
+ *
+ * Every token is registered as a secret and stays registered for the life
+ * of the process (core's registry has no removal), so a run that fetches
+ * thousands of short-lived tokens makes masking report text slower. The same
+ * holds for `bearerAuth(() => token)` with a token that changes per request.
  *
  * @param options - Token endpoint, client credentials, scope.
  * @returns Middleware with `getToken()` and `invalidate()`.
@@ -432,21 +490,39 @@ export function oauth2ClientCredentials(options: OAuth2ClientCredentialsOptions)
     const scheme =
       typeof type === 'string' && type !== '' && type.toLowerCase() !== 'bearer' ? type : 'Bearer';
     const expiresIn = Number(body['expires_in']);
-    const expiresAt =
-      Number.isFinite(expiresIn) && expiresIn > 0
-        ? now() + expiresIn * 1000 - margin
-        : Number.POSITIVE_INFINITY;
+    let expiresAt = Number.POSITIVE_INFINITY;
+    if (Number.isFinite(expiresIn) && expiresIn > 0) {
+      const lifetimeMs = expiresIn * 1000;
+      // A margin as long as the token's lifetime would make every request fetch a
+      // new token: refresh at half the lifetime at the latest instead.
+      expiresAt = now() + lifetimeMs - Math.min(margin, lifetimeMs / 2);
+    }
     return { header: `${scheme} ${token}`, token, expiresAt };
   }
 
-  async function current(): Promise<{ entry: CachedToken; fresh: boolean }> {
-    if (cached !== undefined && now() < cached.expiresAt) return { entry: cached, fresh: false };
-    pending ??= fetchToken().finally(() => {
-      pending = undefined;
-    });
-    const entry = await pending;
-    cached = entry;
-    return { entry, fresh: true };
+  // Bumped by invalidate(): a token request started before it must not fill the cache.
+  let generation = 0;
+
+  function current(): Promise<{ entry: CachedToken; fresh: boolean }> {
+    if (cached !== undefined && now() < cached.expiresAt) {
+      return Promise.resolve({ entry: cached, fresh: false });
+    }
+    if (pending === undefined) {
+      const started = generation;
+      const request: Promise<CachedToken> = fetchToken().then(
+        (entry) => {
+          if (pending === request) pending = undefined;
+          if (generation === started) cached = entry;
+          return entry;
+        },
+        (error: unknown) => {
+          if (pending === request) pending = undefined;
+          throw error;
+        },
+      );
+      pending = request;
+    }
+    return pending.then((entry) => ({ entry, fresh: true }));
   }
 
   const middleware = async (
@@ -454,20 +530,26 @@ export function oauth2ClientCredentials(options: OAuth2ClientCredentialsOptions)
     next: (r: PreparedRequest) => Promise<HttpResponse>,
   ): Promise<HttpResponse> => {
     if (hasHeader(req, 'authorization')) return next(req);
-    const { entry, fresh } = await current();
+    // The token request is shared and keeps running for other requests; this
+    // request stops waiting for it when its own signal aborts (a timed-out test).
+    const { entry, fresh } = await untilAborted(current(), req);
     req.headers['authorization'] = entry.header;
     const res = await next(req);
     if (res.status !== 401 || fresh || !replayable(req)) return res;
     // The cached token was revoked or expired early: get a new one and try once more.
+    // Concurrent 401s on the same token drop it once and share one new token request.
     if (cached === entry) cached = undefined;
-    const retry = await current();
+    const retry = await untilAborted(current(), req);
     req.headers['authorization'] = retry.entry.header;
     return next(req);
   };
   return Object.assign(middleware, {
     getToken: async () => (await current()).entry.token,
     invalidate: () => {
+      generation++;
       cached = undefined;
+      // A token request in flight may return the token being invalidated: do not reuse it.
+      pending = undefined;
     },
   });
 }

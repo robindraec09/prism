@@ -24,8 +24,50 @@ const SENSITIVE_NAME = /token|secret|passw(?:or)?d|api[-_]?key|session|signature
 // `?code=` OAuth). Matched exactly so that `keyword=` or `zipcode=` stay readable.
 const SENSITIVE_QUERY_KEY = /^(?:key|sig|code|auth|jwt)$/i;
 
+const QUERY_NAMES_KEY = Symbol.for('prismtest.api.secretQueryParams');
+type GlobalWithQueryNames = typeof globalThis & { [QUERY_NAMES_KEY]?: Set<string> };
+
+// Query names marked secret with registerSecretQueryParam(), lower-cased. One set per
+// process, on globalThis, so a duplicated install of this package masks the same names.
+const secretQueryNames: Set<string> = ((globalThis as GlobalWithQueryNames)[QUERY_NAMES_KEY] ??=
+  new Set());
+
 function isSensitiveQueryKey(key: string): boolean {
-  return SENSITIVE_NAME.test(key) || SENSITIVE_QUERY_KEY.test(key);
+  return (
+    SENSITIVE_NAME.test(key) ||
+    SENSITIVE_QUERY_KEY.test(key) ||
+    (secretQueryNames.size > 0 && secretQueryNames.has(key.toLowerCase()))
+  );
+}
+
+/**
+ * Marks a query parameter name as secret for this process: from now on
+ * {@link maskUrl} (and so request logs, `HttpRequestError` messages,
+ * `res.request.url` and metrics URLs) replaces its value with `***`. Names
+ * are compared case-insensitively. Use it for a key sent in a query
+ * parameter whose name does not look secret (`?appid=`, `?access_key=`);
+ * `apiKeyAuth({ query })` calls it for its parameter.
+ *
+ * @param name - The query parameter name.
+ *
+ * @example
+ * ```ts
+ * import { maskUrl, registerSecretQueryParam } from '@prismtest/api';
+ *
+ * registerSecretQueryParam('appid');
+ * maskUrl('https://weather.test/v1?q=paris&appid=abc123'); // 'https://weather.test/v1?q=paris&appid=***'
+ * ```
+ */
+export function registerSecretQueryParam(name: string): void {
+  if (typeof name !== 'string' || name === '') {
+    throw new TypeError('registerSecretQueryParam() needs a non-empty parameter name.');
+  }
+  secretQueryNames.add(name.toLowerCase());
+}
+
+/** Test helper: forgets the names added with registerSecretQueryParam(). @internal */
+export function clearSecretQueryParamsForTest(): void {
+  secretQueryNames.clear();
 }
 
 // Authorization schemes are kept so logs still show how a request authenticated.
@@ -36,6 +78,11 @@ export function isSensitiveHeader(name: string, extra: ReadonlySet<string> | und
   return SENSITIVE_HEADERS.has(name) || extra?.has(name) === true || SENSITIVE_NAME.test(name);
 }
 
+/** @internal Whether a JSON property name looks like it holds a secret (`access_token`, `password`, …). */
+export function isSensitiveName(name: string): boolean {
+  return SENSITIVE_NAME.test(name);
+}
+
 function maskValue(name: string, value: string): string {
   if (name === 'authorization' || name === 'proxy-authorization') {
     const scheme = AUTH_SCHEME.exec(value);
@@ -44,6 +91,29 @@ function maskValue(name: string, value: string): string {
     }
   }
   return MASK;
+}
+
+/**
+ * The value of a sensitive header in a readable masked form: the scheme of
+ * `authorization` is kept (`Bearer ***`), and so are the cookie names and
+ * attributes of `set-cookie` and `cookie` lines (`sid=***; Path=/; HttpOnly`).
+ *
+ * @internal
+ */
+export function maskHeaderValue(name: string, value: string): string {
+  if (name === 'set-cookie') {
+    return value
+      .split('\n')
+      .map((line) => line.replace(/^([^=;]*)=[^;]*/, `$1=${MASK}`))
+      .join('\n');
+  }
+  if (name === 'cookie') {
+    return value
+      .split(';')
+      .map((pair) => pair.replace(/^(\s*[^=]*)=.*$/, `$1=${MASK}`))
+      .join(';');
+  }
+  return maskValue(name, value);
 }
 
 /**
@@ -86,7 +156,8 @@ export function maskHeaders(
  * (`user:password@`, including a token used as the user name, as in
  * `https://ghp_xxx@github.com`), and the values of query parameters whose
  * names look secret (`token`, `api_key`, `access_token`, `password`,
- * `signature`, ...) or are exactly `key`, `sig`, `code`, `auth` or `jwt`.
+ * `signature`, ...), are exactly `key`, `sig`, `code`, `auth` or `jwt`, or
+ * were marked with {@link registerSecretQueryParam}.
  *
  * @param url - The URL to mask.
  * @returns The masked URL.

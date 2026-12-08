@@ -2,10 +2,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 
 import { maskSecrets } from '@prismtest/core';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { OAuth2Error, apiKeyAuth, basicAuth, bearerAuth, oauth2ClientCredentials } from './auth.js';
 import { createHttpClient, type HttpClient } from './client.js';
+import { HttpRequestError } from './errors.js';
+import { clearSecretQueryParamsForTest, maskUrl } from './mask.js';
 import { readRaw, startHandlerServer, type HandlerServer } from './test-utils/server.js';
 
 let server: HandlerServer | undefined;
@@ -115,6 +117,37 @@ describe('apiKeyAuth', () => {
     expect(res.request.url).toContain('api_key=***');
     // A key already in the URL wins.
     expect((await client.get('/x?api_key=own').json<Seen>()).url).toBe('/x?api_key=own');
+  });
+
+  it('masks a query key whose name does not look secret, in res.request, errors and metrics', async () => {
+    clearSecretQueryParamsForTest();
+    expect(maskUrl('https://x.test/?access_key=abc&appid=def')).toBe(
+      'https://x.test/?access_key=abc&appid=def',
+    );
+    const { url } = await echoServer();
+    const urls: string[] = [];
+    client = createHttpClient({
+      baseURL: url,
+      middleware: [apiKeyAuth('appid-value-1', { query: 'AppId' })],
+      onMetrics: (m) => urls.push(m.url),
+    });
+    const res = await client.get('/x?q=1');
+    expect(res.json<Seen>().url).toBe('/x?q=1&AppId=appid-value-1');
+    expect(res.request.url).toBe(`${url}/x?q=1&AppId=***`);
+    expect(urls).toEqual([`${url}/x?q=1&AppId=***`]);
+    expect(maskUrl('https://x.test/?appid=def&APPID=g&page=2')).toBe(
+      'https://x.test/?appid=***&APPID=***&page=2',
+    );
+    const down = createHttpClient({
+      baseURL: 'http://127.0.0.1:1',
+      middleware: [apiKeyAuth('appid-value-2', { query: 'appid' })],
+    });
+    const error = (await down.get('/x').catch((e: unknown) => e)) as HttpRequestError;
+    await down.close();
+    expect(error.message).toContain('appid=***');
+    expect(error.message).not.toContain('appid-value-2');
+    expect(error.request.url).toBe('http://127.0.0.1:1/x?appid=***');
+    clearSecretQueryParamsForTest();
   });
 
   it('validates its options', () => {
@@ -253,6 +286,118 @@ describe('oauth2ClientCredentials', () => {
     now += 1_000;
     await client.get('/a');
     expect(s.apiAuth).toEqual(['Bearer exp-tok-1', 'Bearer exp-tok-1', 'Bearer exp-tok-2']);
+  });
+
+  it('caps the refresh margin at half the lifetime, so short tokens are still cached', async () => {
+    const s = await oauthServer((n) => ({ access_token: `short-tok-${n}`, expires_in: 20 }));
+    let now = 1_000_000;
+    client = createHttpClient({
+      baseURL: s.url,
+      middleware: [
+        oauth2ClientCredentials({
+          tokenUrl: `${s.url}/token`,
+          clientId: 'id',
+          clientSecret: secret,
+          now: () => now, // default margin 30 s > 20 s lifetime
+        }),
+      ],
+    });
+    await client.get('/a');
+    await client.get('/a');
+    now += 9_999;
+    await client.get('/a');
+    expect(s.tokenRequests).toHaveLength(1);
+    now += 1; // half of 20 s
+    await client.get('/a');
+    expect(s.apiAuth).toEqual([
+      'Bearer short-tok-1',
+      'Bearer short-tok-1',
+      'Bearer short-tok-1',
+      'Bearer short-tok-2',
+    ]);
+  });
+
+  it('two concurrent 401s on the same cached token share one new token request', async () => {
+    const s = await oauthServer((n) => ({ access_token: `conc-tok-${n}` }));
+    client = createHttpClient({
+      baseURL: s.url,
+      middleware: [
+        oauth2ClientCredentials({
+          tokenUrl: `${s.url}/token`,
+          clientId: 'id',
+          clientSecret: secret,
+        }),
+      ],
+    });
+    await client.get('/a');
+    s.valid.clear();
+    const [a, b] = await Promise.all([client.get('/a'), client.get('/b')]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    expect(s.tokenRequests).toHaveLength(2);
+    expect(s.apiAuth.slice(1).sort()).toEqual([
+      'Bearer conc-tok-1',
+      'Bearer conc-tok-1',
+      'Bearer conc-tok-2',
+      'Bearer conc-tok-2',
+    ]);
+  });
+
+  it('stops waiting for a hung token endpoint when the request is aborted, without failing the others', async () => {
+    const s = await oauthServer((n) => ({ access_token: `hung-tok-${n}` }));
+    const held: ServerResponse[] = [];
+    s.nextToken = (r) => held.push(r);
+    client = createHttpClient({
+      baseURL: s.url,
+      middleware: [
+        oauth2ClientCredentials({
+          tokenUrl: `${s.url}/token`,
+          clientId: 'id',
+          clientSecret: secret,
+        }),
+      ],
+    });
+    const controller = new AbortController();
+    const aborted = client.get('/a', { signal: controller.signal }).catch((e: unknown) => e);
+    const other = client.get('/b');
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    controller.abort();
+    const error = await aborted;
+    expect(error).toBeInstanceOf(HttpRequestError);
+    expect((error as HttpRequestError).code).toBe('ABORTED');
+    expect((error as HttpRequestError).message).toBe(
+      `GET ${s.url}/a was aborted by its signal while waiting for an OAuth 2.0 token.`,
+    );
+    // The shared token request goes on and serves the other request.
+    s.valid.add('late-tok-1');
+    held[0]?.writeHead(200, { 'content-type': 'application/json' });
+    held[0]?.end(JSON.stringify({ access_token: 'late-tok-1' }));
+    expect((await other).status).toBe(200);
+    expect(s.tokenRequests).toHaveLength(1);
+    // An already aborted signal does not wait at all.
+    await expect(client.get('/c', { signal: AbortSignal.abort() })).rejects.toThrow(
+      /aborted by its signal/,
+    );
+  });
+
+  it('does not cache a token whose request was in flight when invalidate() was called', async () => {
+    const s = await oauthServer((n) => ({ access_token: `inv-tok-${n}` }));
+    const held: ServerResponse[] = [];
+    s.nextToken = (r) => held.push(r);
+    const auth = oauth2ClientCredentials({
+      tokenUrl: `${s.url}/token`,
+      clientId: 'id',
+      clientSecret: secret,
+    });
+    client = createHttpClient({ baseURL: s.url, middleware: [auth] });
+    const first = auth.getToken();
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    auth.invalidate();
+    held[0]?.writeHead(200, { 'content-type': 'application/json' });
+    held[0]?.end(JSON.stringify({ access_token: 'stale-tok-1' }));
+    expect(await first).toBe('stale-tok-1');
+    s.nextToken = undefined;
+    expect(await auth.getToken()).toBe('inv-tok-2');
+    expect(s.tokenRequests).toHaveLength(2);
   });
 
   it('on 401 with a cached token, gets a new token and sends the request once more', async () => {

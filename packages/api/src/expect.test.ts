@@ -62,6 +62,23 @@ beforeAll(async () => {
         return;
       case '/hang':
         return; // never answers
+      case '/login':
+        res.writeHead(200, [
+          ['content-type', 'application/json'],
+          ['set-cookie', 'sid=s3ss10n-cookie-value; Path=/; HttpOnly'],
+          ['set-cookie', 'theme=dark'],
+          ['x-auth-token', 'tok-header-value'],
+          ['x-acme', 'acme-header-value'],
+          ['x-plain', 'a'],
+        ]);
+        res.end(
+          JSON.stringify({
+            access_token: 'jwt-body-value',
+            user: { name: 'ada', password: 'pw-body-value' },
+            sessionCount: 3,
+          }),
+        );
+        return;
       default:
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ path }));
@@ -383,11 +400,74 @@ describe('expect(send): retries', () => {
     vexpect(error).toBeInstanceOf(PrismError);
     vexpect((error as PrismError).code).toBe('cancelled');
     vexpect((error as PrismError).message).toMatch(
-      /^expect\(request\)\.toHaveStatus\(200\) was cancelled after \d+ms \(1 request\)\.$/,
+      /^expect\(request\)\.toHaveStatus\(200\) was cancelled after \d+ms \(1 attempt\): its AbortSignal fired\. Nothing more was tried\.$/,
     );
     await vexpect(
       expect(await client.get('/order')).toHaveStatus(200, { signal: AbortSignal.abort() }),
     ).rejects.toThrow('was cancelled');
+  });
+
+  it('stops waiting for a pending request when its signal aborts', async () => {
+    const controller = new AbortController();
+    const hanging = client.get('/hang', { timeout: 300 });
+    const pending = expect(hanging).toHaveStatus(200, { signal: controller.signal });
+    controller.abort();
+    const error: unknown = await pending.catch((err: unknown) => err);
+    vexpect((error as PrismError).code).toBe('cancelled');
+    vexpect((error as PrismError).message).toMatch(
+      /^expect\(request\)\.toHaveStatus\(200\) was cancelled after \d+ms/,
+    );
+    // The request itself is left to its own timeout and signal.
+    await vexpect(hanging).rejects.toBeInstanceOf(HttpRequestError);
+  });
+});
+
+describe('masking of cookies, tokens and secret-looking JSON', () => {
+  it('masks sensitive header values in the message, expected and actual, keeping cookie names', async () => {
+    const res = await client.get('/login');
+    const cookie = await failure(expect(res).toHaveHeader('set-cookie', 'sid=other-value'));
+    vexpect(cookie.message).toContain(
+      'toHaveHeader("set-cookie", "sid=***") failed. Expected: header "set-cookie" = "sid=***". ' +
+        'Received: "set-cookie: sid=***; Path=/; HttpOnly\ntheme=***" (value masked).',
+    );
+    vexpect(cookie.actual).toBe('sid=***; Path=/; HttpOnly\ntheme=***');
+    vexpect(cookie.expected).toBe('sid=***');
+    vexpect(JSON.stringify(cookie)).not.toContain('s3ss10n');
+    vexpect(cookie.message).not.toContain('other-value');
+
+    const token = await failure(expect(res).not.toHaveHeader('x-auth-token'));
+    vexpect(token.message).toContain('Received: "x-auth-token: ***" (value masked).');
+    vexpect(token.actual).toBe('***');
+
+    // A name masked through the client's maskHeaders is masked here too.
+    const acme = createHttpClient({ baseURL: url, maskHeaders: ['x-acme'] });
+    const own = await failure(expect(acme.get('/login')).toHaveHeader('x-acme', /nope/));
+    await acme.close();
+    vexpect(own.message).toContain('Received: "x-acme: ***" (value masked).');
+    vexpect(own.message).not.toContain('acme-header-value');
+    // A header that is not sensitive stays readable, and passing checks still compare the real value.
+    await expect(res).toHaveHeader('x-auth-token', 'tok-header-value');
+    vexpect((await failure(expect(res).toHaveHeader('x-plain', 'b'))).actual).toBe('a');
+  });
+
+  it('masks JSON values under secret-looking keys, but keeps numbers', async () => {
+    const res = await client.get('/login');
+    const direct = await failure(expect(res).toHaveJsonPath('$.access_token', 'other-jwt'));
+    vexpect(direct.message).toContain(
+      'toHaveJsonPath("$.access_token", "***") failed. Expected: $.access_token = "***". Received: $.access_token = "***".',
+    );
+    vexpect([direct.expected, direct.actual]).toEqual(['***', '***']);
+    const whole = await failure(expect(res).not.toHaveJsonPath('$.user'));
+    vexpect(whole.actual).toEqual({ name: 'ada', password: '***' });
+    const all = await failure(expect(res).toHaveJsonPath('$', {}));
+    vexpect(all.actual).toEqual({
+      access_token: '***',
+      user: { name: 'ada', password: '***' },
+      sessionCount: 3,
+    });
+    vexpect(JSON.stringify(all)).not.toMatch(/jwt-body-value|pw-body-value/);
+    // The comparison itself uses the real values.
+    await expect(res).toHaveJsonPath('$.access_token', 'jwt-body-value');
   });
 });
 

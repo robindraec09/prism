@@ -153,9 +153,12 @@ function pointerToPath(pointer: string): string {
 }
 
 // Units that only say "a child failed"; the child carries the useful message.
+// When the child is a `false` schema, the wrapper is what names the culprit, so
+// the `false` unit is turned into a "... is not allowed" error (see `falseError`).
 const WRAPPERS: ReadonlySet<string> = new Set([
   'properties',
   'patternProperties',
+  'additionalProperties',
   'items',
   'prefixItems',
   'additionalItems',
@@ -174,6 +177,20 @@ const WRAPPERS: ReadonlySet<string> = new Set([
   'else',
 ]);
 
+// Wrappers whose `false` child sits one step below them: a property or an item.
+const PROPERTY_WRAPPERS: ReadonlySet<string> = new Set([
+  'properties',
+  'patternProperties',
+  'additionalProperties',
+  'unevaluatedProperties',
+]);
+const ITEM_WRAPPERS: ReadonlySet<string> = new Set([
+  'items',
+  'prefixItems',
+  'additionalItems',
+  'unevaluatedItems',
+]);
+
 interface OutputUnit {
   readonly instanceLocation: string;
   readonly keyword: string;
@@ -181,45 +198,110 @@ interface OutputUnit {
   readonly error: string;
 }
 
+function unescapePointer(step: string): string {
+  return step.replace(/~1/g, '/').replace(/~0/g, '~');
+}
+
 /**
- * Keeps the leaf failures. The validator reports a property that failed its
- * own schema once more under `additionalProperties` (it only counts properties
- * that passed as evaluated), followed by a "False boolean schema" unit; both
- * are noise once the property's own failure is listed.
+ * A `false` schema unit says only "False boolean schema." (and the validator
+ * gives it the instance location as its schema location). The wrapper that
+ * applied it, which the validator lists just before it, says which property or
+ * item was refused.
+ */
+function falseError(unit: OutputUnit, wrapper: OutputUnit | undefined): SchemaError {
+  const parent = wrapper?.instanceLocation;
+  const childStep =
+    parent !== undefined && unit.instanceLocation.startsWith(`${parent}/`)
+      ? unit.instanceLocation.slice(parent.length + 1)
+      : undefined;
+  if (wrapper !== undefined && childStep !== undefined && !childStep.includes('/')) {
+    const step = unescapePointer(childStep);
+    const indexed = wrapper.keyword === 'properties' || wrapper.keyword === 'prefixItems';
+    const schemaPath = indexed
+      ? `${wrapper.keywordLocation}/${childStep}`
+      : wrapper.keywordLocation;
+    let message: string | undefined;
+    if (PROPERTY_WRAPPERS.has(wrapper.keyword)) {
+      message = `Property ${JSON.stringify(step)} is not allowed.`;
+    } else if (wrapper.keyword === 'propertyNames') {
+      message = `Property name ${JSON.stringify(step)} is not allowed.`;
+    } else if (ITEM_WRAPPERS.has(wrapper.keyword)) {
+      message = `Item ${step} is not allowed.`;
+    }
+    if (message !== undefined) {
+      return { path: pointerToPath(parent ?? '#'), keyword: wrapper.keyword, schemaPath, message };
+    }
+  }
+  // `false` under allOf, $ref, if/then/else, dependentSchemas, or the root schema.
+  return {
+    path: pointerToPath(unit.instanceLocation),
+    keyword: 'false',
+    schemaPath: wrapper?.keywordLocation ?? '#',
+    message: 'No value is allowed here (the schema is false).',
+  };
+}
+
+const FAILED_PROPERTY =
+  /^Property "(.*)" (?:does not match schema|matches pattern ".*" but does not match associated schema)\.$/;
+const RECHECKED_PROPERTY =
+  /^Property "(.*)" does not match (?:additional|unevaluated) properties schema\.$/;
+
+/**
+ * Keeps the leaf failures. Wrapper units ("a child failed") are dropped, and a
+ * `false` child is reported through its wrapper ("Property "x" is not allowed").
+ * The validator reports a property that failed its own schema once more under
+ * `additionalProperties` / `unevaluatedProperties` (it only counts properties
+ * that passed as evaluated); that second report and everything under it is
+ * noise once the property's own failure is listed, so it is dropped.
  */
 function leafErrors(units: readonly OutputUnit[]): SchemaError[] {
   const failedProperties = new Set<string>();
   for (const u of units) {
-    if (u.keyword === 'properties') {
-      const key = /^Property "(.*)" does not match schema\.$/.exec(u.error)?.[1];
+    if (u.keyword === 'properties' || u.keyword === 'patternProperties') {
+      const key = FAILED_PROPERTY.exec(u.error)?.[1];
       if (key !== undefined) failedProperties.add(`${u.instanceLocation}\0${key}`);
     }
   }
   const out: SchemaError[] = [];
   const seen = new Set<string>();
+  let wrapper: OutputUnit | undefined;
+  // The instance location of a re-checked property whose units are skipped.
+  let skipUnder: string | undefined;
   for (const u of units) {
-    if (WRAPPERS.has(u.keyword) || u.keyword === 'false') continue;
-    if (u.keyword === 'additionalProperties') {
-      const key = /^Property "(.*)" does not match additional properties schema\.$/.exec(
-        u.error,
-      )?.[1];
-      if (key !== undefined && failedProperties.has(`${u.instanceLocation}\0${key}`)) continue;
+    if (skipUnder !== undefined) {
+      if (u.instanceLocation === skipUnder || u.instanceLocation.startsWith(`${skipUnder}/`)) {
+        continue;
+      }
+      skipUnder = undefined;
     }
-    const error: SchemaError = {
-      path: pointerToPath(u.instanceLocation),
-      keyword: u.keyword,
-      schemaPath: u.keywordLocation,
-      message:
-        u.keyword === 'additionalProperties'
-          ? u.error.replace('does not match additional properties schema', 'is not allowed')
-          : u.error,
-    };
+    let error: SchemaError;
+    if (u.keyword === 'false') {
+      error = falseError(u, wrapper);
+    } else if (WRAPPERS.has(u.keyword)) {
+      wrapper = u;
+      if (u.keyword === 'additionalProperties' || u.keyword === 'unevaluatedProperties') {
+        const key = RECHECKED_PROPERTY.exec(u.error)?.[1];
+        if (key !== undefined && failedProperties.has(`${u.instanceLocation}\0${key}`)) {
+          const escaped = key.replace(/~/g, '~0').replace(/\//g, '~1');
+          skipUnder = `${u.instanceLocation}/${escaped}`;
+        }
+      }
+      continue;
+    } else {
+      error = {
+        path: pointerToPath(u.instanceLocation),
+        keyword: u.keyword,
+        schemaPath: u.keywordLocation,
+        message: u.error,
+      };
+    }
     const id = `${error.path}\0${error.schemaPath}\0${error.message}`;
     if (seen.has(id)) continue;
     seen.add(id);
     out.push(error);
   }
-  // Only wrappers (an unusual schema): keep them rather than report nothing.
+  // Only wrappers (for example `contains` with no matching item): keep them
+  // rather than report nothing.
   if (out.length === 0) {
     return units.map((u) => ({
       path: pointerToPath(u.instanceLocation),
