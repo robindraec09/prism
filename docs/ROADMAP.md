@@ -33,8 +33,8 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | P0-06c | Chromium `tree()` speed on large pages (~1.6 s on 8,000 nodes; role/text locators resolve on `tree()`): evaluate `Accessibility.queryAXTree` for role/name (needs core-engineer agreement, protocol §3.2); incremental closed-shadow-root cache so testId find on large pages drops from ~120 ms; `content-visibility: auto` text-only edge case. PR #33 delivers the faster `tree()`, the skipped-content fix and a `queryAXTree` proposal; it proposes moving the closed-root cache to P0-06d | WEB-1 | web-driver-engineer | P0-06b | done |
 | P0-06d | Chromium incremental closed-shadow-root cache so testId find on large pages drops from ~90–110 ms (design and soundness requirements in PR #33). **Split proposed in PR #33, awaiting human approval** | WEB-1 | web-driver-engineer | P0-06c | todo |
 | P0-07 | Runner skeleton: `test()`, fixtures, hooks, retries, parallel workers; HTML + JUnit reporters. Split into P0-07a/P0-07b proposed in PR #31 | RUN-1, RUN-3 | core-engineer | P0-01 | done |
-| P0-07a | Runner skeleton (`test()`, hooks, fixtures, retries, workers, sharding, reporter API, secret masking) + `@prismtest/reporter-junit` (PR #31). **Split awaiting human approval** | RUN-1, RUN-3 | core-engineer | P0-01 | done |
-| P0-07b | HTML reporter on the P0-07a reporter API. **Split awaiting human approval** | RUN-3 | core-engineer | P0-07a | done |
+| P0-07a | Runner skeleton (`test()`, hooks, fixtures, retries, workers, sharding, reporter API, secret masking) + `@prismtest/reporter-junit` (PR #31, merged) | RUN-1, RUN-3 | core-engineer | P0-01 | done |
+| P0-07b | HTML reporter on the P0-07a reporter API (PR #38, merged) | RUN-3 | core-engineer | P0-07a | done |
 | P0-08 | CLI skeleton: `prism test`, `prism doctor` | EMU-5 | core-engineer | P0-07 | done |
 | P0-09 | Spike: Android agent — instrumentation APK that dumps the UI tree and taps by coordinates over ADB | AND-1, AND-2 | android-engineer | P0-02 | done |
 | P0-10 | Spike: iOS runner — start from an open-source XCTest agent, run on a simulator, dump tree and tap; verify the snapshot z-order assumptions of the provisional iOS hit test (`protocol.md` §9.2: navigation/tab bars incl. translucent ones, modal sheets, `accessibilityElements` reordering). **Needs a human with macOS + Xcode** | IOS-1, IOS-2 | ios-engineer | P0-02 | todo |
@@ -45,7 +45,7 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | P0-15 | Contributor guide, code of conduct, issue and PR templates polished | — | docs-writer | — | todo |
 | P0-16 | CommonJS build alongside ESM for published packages (`require` export condition). Blocks the first npm publish | PRD runtime | core-engineer | P0-01 | todo |
 | P0-17 | Enforce ≥ 85% unit-test coverage on `core` in CI | PRD quality | core-engineer | P0-01 | todo |
-| P0-18 | User-facing `launch()` from config and a driver registry (CORE-1 entry point) | CORE-1, RUN-6 | core-engineer | P0-03, P0-04, P0-05 | todo |
+| P0-18 | User-facing `launch()` from config and a driver registry (CORE-1 entry point) | CORE-1, RUN-6 | core-engineer | P0-03, P0-04, P0-05 | review (PR #44) |
 | P0-19 | CI job for the Gradle project (`testDebugUnitTest`, `lintDebug`, assemble) and Gradle wrapper validation + `distributionSha256Sum` | AND-1 | android-engineer | P0-09 | done |
 | P0-19a | Add the official `distributionSha256Sum` for `gradle-8.14.3-bin.zip` (gradle.org/release-checksums) and make `android-agent (gradle)` a required check. **Needs a human** | AND-1 | human | P0-19 | todo |
 | P0-19b | Android agent lint warnings from the first real CI run: `SwitchIntDef` (UiAutomationDevice.kt:44), `DataExtractionRules`/`MissingApplicationIcon` (manifest); then `warningsAsErrors`. Dependency/targetSdk bumps after P0-20/P0-21; Gradle 9 deprecation (`kotlinOptions` → `compilerOptions`) | AND-1 | android-engineer | P0-19 | done |
@@ -54,18 +54,26 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | P0-21 | Run the P0-09 device procedure on an emulator (API 34 and 29) and record results in `docs/design/android-agent.md` §5. **Needs a human** | AND-1, AND-2, AND-3 | human | P0-09 | todo |
 | P0-22 | Re-run the load benchmark on an 8-core machine with the target on a separate host; decide the < 1 ms overhead target. **Needs a human** | PERF-5 | human | P0-12 | todo |
 | P0-23 | Cloud experiment E1: short AWS Device Farm and Google DDP trial running the P0-09 agent (`am instrument`, `adb forward`, hello/tree.get, latency). **Needs a human** for accounts and secrets | CLD-1 | android-engineer | P0-09, P0-11 | todo |
-| P0-24 | HTTP engine follow-ups: form/multipart bodies, cookies, decompression, max body size / discard mode, `query` option must not re-encode a path query | API-1, PERF-5 | api-engineer | P0-13 | todo |
+| P0-24 | HTTP engine follow-ups: form/multipart bodies, cookies, decompression, max body size / discard mode, `query` option must not re-encode a path query | API-1, PERF-5 | api-engineer | P0-13 | review (PR #45) |
 | P0-25 | API testing layer: auth helpers, retrying assertions, schema validation, `api` fixture and session sharing with UI tests | API-2, API-3, API-4, API-8 | api-engineer | P0-13, P0-03 | todo |
 | P0-26 | `packages/perf` skeleton: move the benchmark histogram in, worker-based engine on `@prismtest/api`, saturation warnings per `docs/design/load-engine.md` | PERF-1, PERF-3, PERF-5 | perf-engineer | P0-12, P0-13 | todo |
 | P0-27 | Fix the flaky Chromium integration tests from P0-06a that turn CI red: `follows focus into same-origin frames and refuses cross-origin ones honestly` times out at 5 s on macOS (`main` run #78, PR #31); `leaves the Network domain off after navigate` counted 1 network event on Windows (PR #32); `navigates and captures a normalised tree` and `finds with css, xpath and testId` timed out at 5 s on Windows (docs-only PR #34), which points at cold browser start-up counting against the first tests. Find the race; do not raise timeouts or skip the tests to hide it | WEB-1 | web-driver-engineer | P0-06a | done |
-| P0-27a | Chromium driver: a point tap into a cross-origin (out-of-process) iframe that is not yet taking input lands in the parent page. Guarantee input readiness for point targets (e.g. `Target.setAutoAttach` flatten, two-rAF wait per attached frame, hit-test check) and define in protocol what `settle` covers for point targets. The P0-27 test retry (on a detected `parent-pressed`) depends on this task | WEB-1, HYB-2 | web-driver-engineer | P0-27 | todo |
+| P0-27a | Chromium driver: a point tap into a cross-origin (out-of-process) iframe that is not yet taking input lands in the parent page. Guarantee input readiness for point targets (e.g. `Target.setAutoAttach` flatten, two-rAF wait per attached frame, hit-test check) and define in protocol what `settle` covers for point targets. The P0-27 test retry (on a detected `parent-pressed`) depends on this task | WEB-1, HYB-2 | web-driver-engineer | P0-27 | review (PR #43) |
 | P0-27b | Chromium launcher: `kill()` sends SIGKILL to the process group and returns without waiting, so `close()` can resolve while a Chrome child is alive. Poll until the group is empty (bounded). Also from the P0-27 review: pass the per-test abort signal and a step budget on every shared-session call in `chromium.integration.test.ts`, and note that aborting frees the session queue, not Chrome | WEB-1 | web-driver-engineer | P0-27 | done |
+| P0-28 | Driver option schemas for `use` / `launch()`: each registered driver declares its option keys and types, so a typo in `use` (e.g. `headles`) fails with a "did you mean" instead of being ignored. From the P0-18 review | CORE-1, RUN-6 | core-engineer | P0-18 | todo (proposed, awaiting approval) |
 
 ## Backlog for later phases
 
 | ID | Task | Requirements | Agent | Phase | Status |
 | --- | --- | --- | --- | --- | --- |
 | B-01 | WebKit Inspector Protocol backend for iOS WKWebViews on the simulator (protocol risk R3); real-device webinspector path is separate (IOS-3) | HYB-1, HYB-2 | web-driver-engineer | 2 | proposed |
+| B-02 | Android host driver on the shared driver interface (`@prismtest/android` export `android`), so `launch({ platform: 'android' })` works; P0-18 already registers the name and fails with "no driver yet" | AND-1, AND-2, CORE-1 | android-engineer | 1 | proposed |
+| B-03 | Chromium frame targets: cross-origin frames inside cross-origin frames (gap left by P0-27a), frame-scoped find and actions | WEB-4, HYB-2 | web-driver-engineer | 1 | proposed |
+| B-04 | `App` and protocol actions not in phase 0: swipe, scroll / scroll into view, keys, back/home, drag, select | CORE-4 | core-engineer | 1 | proposed |
+| B-05 | Screenshot and UI tree dump on failure, attached to reports; trace viewer | CORE-9, RUN-3 | core-engineer | 1 | proposed |
+| B-06 | Reuse one browser per worker with a fresh context per test (today the `app` fixture launches Chrome per test) | RUN-1, WEB-1 | core-engineer + web-driver-engineer | 1 | proposed |
+| B-07 | Cookie jar public-suffix rules (`Domain=co.uk` is accepted today). The Mozilla list is MPL 2.0, not on the CLAUDE.md licence list: needs a licence decision or an opt-in user-supplied list | API-1 | api-engineer | 1 | proposed |
+| B-08 | Plugin API beyond the driver registry: locators, actions, reporters, exporters, cloud providers, healing strategies | RUN-6 | core-engineer | 1 | proposed |
 
 ## Needs a human
 
@@ -88,15 +96,21 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 - [ ] P0-06a (PR #27): decide whether snapshot `raw.href` (with `include.raw`) is masked under §11 rule 9.
 - [x] Merge P0-05 (PR #26), P0-06a (PR #27) and P0-20 (PR #28).
 - [ ] Run P0-21 on a device (it now also verifies the plain-Instrumentation agent) and uninstall `io.prismtest.agent.test` from old spike devices.
-- [ ] Re-run or merge PRs #31 (P0-07a), #32 (P0-19b) and #33 (P0-06c) once CI is green and the reviewer has approved. #31 and #32 are red only from the P0-27 flakes.
-- [ ] P0-07a (PR #31): confirm the 30 s default test timeout, `only` per file, retries in the same worker, substring secret masking and the `.js`→`.ts` resolve hook in workers; approve the P0-07a/P0-07b split.
+- [x] Re-run or merge PRs #31 (P0-07a), #32 (P0-19b) and #33 (P0-06c) once CI is green and the reviewer has approved.
+- [ ] P0-07a (PR #31): confirm the 30 s default test timeout, `only` per file, retries in the same worker, substring secret masking and the `.js`→`.ts` resolve hook in workers. (The P0-07a/P0-07b split was merged.)
 - [ ] P0-06c (PR #33): decide on the `queryAXTree` proposal (protocol §3.2 + exporting core's matcher); approve the P0-06d split; accept the intended `tree()` output change (skipped `<details>`, `content-visibility: hidden`, `hidden=until-found` content now reports as hidden).
 - [ ] P0-19a: required status checks need GitHub Pro or a public repository (branch protection API returns 403 on this private free repo). Decide which, or drop the "required check" part.
-- [ ] Approve new task P0-27 (flaky web tests on `main`).
+- [x] Approve new task P0-27 (flaky web tests on `main`) (merged in PR #35).
 - [ ] Claim the npm organisation `prismtest`.
 - [ ] Register the domain prism.dev (or a fallback such as prismtest.dev).
 - [ ] Provide a macOS machine with Xcode for iOS work (P0-10).
 - [ ] Provide an Android device or emulator setup for agent testing (needed for P0-21).
+- [ ] P0-27a (PR #43): sign off protocol revision 7 (§7.1 settle for point targets and frames); confirm that a frame which never takes input fails as retryable `unstable` instead of pressing anyway.
+- [ ] P0-18 (PR #44): confirm the config key name `use`.
+- [ ] P0-24 (PR #45): confirm defaults: `maxBodySize` 0 (no limit), `accept-encoding` sent by default, discarded bodies not decompressed, SameSite stored but not enforced, no public-suffix list.
+- [ ] Approve or decline proposed rows P0-28 and B-02 to B-08.
+- [ ] Delete stale remote branches (agents may not): all branches already merged into `main`, plus `ci-frozen-lockfile`, `wip/P0-08-cli-stale` and `wip/P0-27a-oopif-tap` (superseded by `P0-27a-oopif-tap`).
+- [ ] Plan phase 1 (agents can draft it with `plan-phase`) and re-estimate the phases (line 16): after the three PRs in review, the agent-only phase 0 work left is P0-06d, P0-14 to P0-17, P0-25, P0-26 and P0-28; the gate (P0-10, P0-21, P0-22, P0-23) needs humans.
 
 ## Log
 
@@ -117,3 +131,4 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 | 2026-12-07 | Added P0-19c (targetSdk/AGP after P0-21; referenced by the P0-19b lint suppression), P0-27a (OOPIF input readiness, required by the P0-27 test retry) and P0-27b (launcher `kill()` wait, test call budgets) from the reviews of PRs #32 and #35. |
 | 2026-12-07 | Merged: P0-27 flaky Chromium tests (PR #35), P0-19b Android lint (PR #32), P0-06c faster `tree()` (PR #33), P0-07a runner + JUnit reporter (PR #31), weekly status #34 (via #36) and follow-up rows (PR #36). P0-07 stays in progress until P0-07b (HTML reporter). CI green on all five jobs after #35. |
 | 2026-12-08 | Merged: P0-07b HTML reporter (PR #38), P0-27b Chrome shutdown wait (PR #40) and its macOS follow-up (PR #41, fork race in group kill), P0-08 `prism` CLI with `prism test` / `prism doctor` and the `prismtest` package (PR #39, also depends on reporter-html). P0-07 done with P0-07a/P0-07b. Agent sessions can now run `pnpm install`, so reviewers ran the real lint/test/build. Unreviewed WIP kept on `wip/P0-27a-oopif-tap` for P0-27a. |
+| 2026-12-08 | Roadmap review. P0-27a (PR #43), P0-18 (PR #44) and P0-24 (PR #45) in review. Proposed P0-28 (driver option schemas) and backlog B-02 to B-08 from the P0-18, P0-24 and P0-27a hand-backs. Ticked stale "Needs a human" items; added decisions for the new PRs, branch cleanup and phase 1 planning. Every remaining phase 0 gate task needs a human. |
