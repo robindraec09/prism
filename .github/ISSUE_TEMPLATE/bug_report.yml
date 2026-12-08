@@ -29,9 +29,11 @@ body:
       description: |
         The smallest test, config and commands that show the bug.
         Link a public repository if the reproduction does not fit here.
+        Prism is not on npm yet: to run `prism` from a checkout, see
+        https://github.com/robindraec09/prism/blob/main/CONTRIBUTING.md#run-the-prism-cli-from-a-checkout
       placeholder: |
-        1. Save this test as `repro.test.ts`: ...
-        2. Run `prism test repro.test.ts`
+        1. Save this test as `packages/prismtest/repro/repro.test.ts`: ...
+        2. In that folder, run `node ../dist/bin.js test repro.test.ts`
         3. See the error
     validations:
       required: true
@@ -87,6 +89,7 @@ body:
     id: prism-version
     attributes:
       label: Prism version or commit
+      # Update at the first npm release: ask for the prismtest version from npm and drop "Nothing is on npm yet".
       description: Nothing is on npm yet, so give the commit SHA you built from.
       placeholder: e.g. 8a3b7ef
     validations:
@@ -122,7 +125,9 @@ body:
     id: doctor
     attributes:
       label: prism doctor output
-      description: If you can, run `prism doctor` and paste the output.
+      description: |
+        If you can, run `prism doctor` and paste the output. From a checkout (after `pnpm install --frozen-lockfile && pnpm build`),
+        that is `node packages/prismtest/dist/bin.js doctor`.
       render: text
   - type: textarea
     id: logs

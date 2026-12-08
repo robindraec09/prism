@@ -18,6 +18,28 @@ pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm build
 
 If all five commands pass, your setup matches CI.
 
+## Run the `prism` CLI from a checkout
+
+Prism is not on npm yet, so there is no global `prism` command. `prism` is the bin of the private `prismtest` package. Build it, then run its entry point with Node:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build
+node packages/prismtest/dist/bin.js doctor      # checks Node.js, Chrome, Java, Android SDK, adb
+node packages/prismtest/dist/bin.js help test   # options of `prism test`
+```
+
+Wherever an issue form or a doc says `prism <command>`, run `node <checkout>/packages/prismtest/dist/bin.js <command>`.
+
+To run a test file, put it in a folder inside `packages/prismtest/` (for example `packages/prismtest/repro/`). That way `import { test } from 'prismtest'` resolves to the package. Then run it from that folder:
+
+```sh
+cd packages/prismtest/repro
+node ../dist/bin.js test repro.test.ts
+```
+
+Do not commit that folder.
+
 ## Setup
 
 | Tool    | Version                                                                     | Notes                                                                                                                             |
@@ -25,7 +47,7 @@ If all five commands pass, your setup matches CI.
 | Node.js | `>=22.12.0` (`engines` in `package.json`)                                   | CI tests the current LTS (`lts/*`) on Linux, macOS and Windows, and the `22.12.0` floor on Linux. Use either.                     |
 | pnpm    | `pnpm@9.15.9`, from the `packageManager` field                              | Run `corepack enable`, or install that exact version. Do not use npm or Yarn: the lockfile is `pnpm-lock.yaml`.                   |
 | Chrome  | Any current Chrome, Chromium or Edge                                        | Only for the real-browser tests. See [Real-browser tests](#real-browser-tests).                                                   |
-| JDK     | 17 (the Android agent targets JVM 17)                                       | Only for `packages/android-agent`. See [Android agent](#android-agent-gradle).                                                    |
+| JDK     | 17 (what CI uses; the agent targets JVM 17). 21 also works.                 | Only for `packages/android-agent`. See [Android agent](#android-agent-gradle).                                                    |
 
 Always install with `pnpm install --frozen-lockfile`. It fails if `package.json` and `pnpm-lock.yaml` disagree, as it does in CI. If you add or change a dependency, run `pnpm install` once to update the lockfile and commit both files.
 
@@ -78,7 +100,7 @@ All work comes from [docs/ROADMAP.md](docs/ROADMAP.md). Each task has an ID (`P0
 1. **Pick a task.** Choose a `todo` task whose dependencies are `done`. Comment on its issue, or open one, so nobody duplicates work. Want something not on the roadmap? Open a [feature request](https://github.com/robindraec09/prism/issues/new/choose) first.
 2. **Branch.** Name the branch `<task-id>-short-name`, for example `P0-06-cdp-driver`.
 3. **Read the rules.** [CLAUDE.md](CLAUDE.md) holds the conventions and hard rules. It applies to humans too.
-4. **Design first if it is public.** A new public API or wire format gets a design note in `docs/design/` before the code.
+4. **Consider a design note.** For a new public API or wire format, we suggest a short design note in `docs/design/` before the code. This is a recommendation, not yet a rule in [CLAUDE.md](CLAUDE.md).
 5. **Keep it small.** One task per PR. Implement the smallest change that meets the task's acceptance criteria. Stay inside the packages the task names; if you must touch another, say why in the PR. A task too big for one PR is split into sub-tasks (`P0-06a`, `P0-06b`) in the roadmap first.
 6. **Check.** Run `pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm build`.
 7. **Open a PR** with the [template](.github/pull_request_template.md): task ID, requirement IDs, what changed, how it was tested, and anything a human must do.
@@ -100,7 +122,7 @@ If the PRD and a task disagree, the PRD wins. Raise the conflict in the PR; do n
 
 Some tests in `packages/web` and `packages/prismtest` drive a real Chromium-family browser (for example `packages/web/src/chromium.integration.test.ts`).
 
-- Locally, they look for Chrome, Chromium or Edge in standard install locations, or at `PRISM_CHROMIUM_PATH`. Without a browser they are **skipped** with a message.
+- Locally, they look for Chrome, Chromium or Edge in standard install locations, or at `PRISM_CHROMIUM_PATH`. Without a browser they are **skipped**. Some files print a warning when they skip; others (for example `find-partial.integration.test.ts` and `tree-speed.integration.test.ts`) only show up as skipped in the Vitest summary.
 - In CI (`CI` is set) a missing browser **fails** the run. GitHub-hosted runners have Chrome installed.
 - Set `PRISM_REQUIRE_BROWSER=1` to get the CI behaviour locally, so a missing browser cannot pass silently.
 
@@ -112,7 +134,7 @@ If you change `packages/web`, run its tests with a browser before opening the PR
 
 ### Android agent (Gradle)
 
-`packages/android-agent` is a Kotlin Gradle project. pnpm, ESLint, Prettier and Vitest ignore it. It needs JDK 17 and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in `local.properties`). CI runs this from `packages/android-agent`:
+`packages/android-agent` is a Kotlin Gradle project. pnpm, ESLint, Prettier and Vitest ignore it. It needs JDK 17 (what CI uses; 21 also works) and the Android SDK (`ANDROID_HOME`, or `sdk.dir` in `local.properties`). CI runs this from `packages/android-agent`:
 
 ```sh
 ./gradlew --continue --warning-mode all testDebugUnitTest lintDebug assembleDebug
@@ -125,7 +147,7 @@ CI also fails if anything other than the Kotlin standard library and `org.jetbra
 Host and on-device agents talk versioned JSON over HTTP and WebSocket, specified in [docs/design/protocol.md](docs/design/protocol.md) (schema: `docs/design/protocol.schema.json`).
 
 - Never break the protocol without bumping its version. §5.1 of the spec says which change needs a major, minor or patch bump.
-- Change the spec and the schema in the same PR as the code, and log the change in the spec's change table.
+- Change the spec and the schema in the same PR as the code, and log the change in §15 Changelog of the spec.
 - Keep the Kotlin agent, the future Swift runner and the host drivers in sync with the spec.
 
 ### Dependencies and licences

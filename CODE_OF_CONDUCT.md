@@ -63,10 +63,14 @@ reported to the community leaders responsible for enforcement at
 **[ENFORCEMENT CONTACT — TO BE FILLED IN BY A MAINTAINER]**.
 All complaints will be reviewed and investigated promptly and fairly.
 
+> **Until a contact is set up:** report privately to a repository maintainer, using a
+> contact method listed on their GitHub profile. Do not report incidents in public
+> issues, pull requests or discussions.
+
 <!--
   MAINTAINERS: replace the placeholder above with a monitored contact (for example a
-  project email address) before this code of conduct is announced. Until then, report
-  privately to a maintainer listed on the repository. Do not post reports in public issues.
+  project email address) before this code of conduct is announced, then remove the
+  "Until a contact is set up" note.
 -->
 
 All community leaders are obligated to respect the privacy and security of the
