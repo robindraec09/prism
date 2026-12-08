@@ -30,6 +30,10 @@ test('order shows in the app', async ({ api, app }) => {
 - [Roadmap and tasks](docs/ROADMAP.md)
 - [Contributing](CONTRIBUTING.md)
 
+## Contributing
+
+Contributions are welcome. Start with the [contributor guide](CONTRIBUTING.md): setup, commands, and how roadmap tasks and PRs work. Report bugs and request features through the [issue forms](https://github.com/robindraec09/prism/issues/new/choose). Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
+
 ## Licence
 
 [MIT](LICENSE)

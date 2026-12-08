@@ -1,0 +1,140 @@
+name: Bug report
+description: Something in Prism does not work as expected.
+title: '[Bug]: '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. A maintainer or the `project-manager` agent sets the priority
+        (`P0`/`P1`/`P2`) and the `area:*` label from your answers.
+        **Do not paste secrets, tokens, cookies or private URLs.** Mask them as `***`.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What went wrong? Include the error message.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How to reproduce
+      description: |
+        The smallest test, config and commands that show the bug.
+        Link a public repository if the reproduction does not fit here.
+      placeholder: |
+        1. Save this test as `repro.test.ts`: ...
+        2. Run `prism test repro.test.ts`
+        3. See the error
+    validations:
+      required: true
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: How often does it happen?
+      options:
+        - Every time
+        - Sometimes (flaky)
+        - Once, could not reproduce
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Where you see the problem. Pick all that apply.
+      multiple: true
+      options:
+        - 'area:core (API, locators, auto-wait, assertions)'
+        - 'area:runner (runner, CLI, config, prism doctor)'
+        - 'area:web (browser driver)'
+        - 'area:android (Android driver or agent)'
+        - 'area:ios (iOS driver or runner)'
+        - 'area:hybrid (WebViews)'
+        - 'area:api (HTTP engine, API testing)'
+        - 'area:perf (load engine, metrics)'
+        - 'area:reporters (HTML, JUnit)'
+        - 'area:docs'
+        - 'area:tooling (build, CI, monorepo)'
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: impact
+    attributes:
+      label: Impact
+      description: Helps triage pick a priority. A maintainer makes the final call.
+      options:
+        - Blocks me, no workaround
+        - Has a workaround
+        - Minor or cosmetic
+    validations:
+      required: true
+  - type: input
+    id: requirement
+    attributes:
+      label: Related requirement ID
+      description: The PRD requirement this breaks, if you know it (see docs/PRD.md).
+      placeholder: e.g. WEB-1, CORE-4, API-6
+  - type: input
+    id: prism-version
+    attributes:
+      label: Prism version or commit
+      description: Nothing is on npm yet, so give the commit SHA you built from.
+      placeholder: e.g. 8a3b7ef
+    validations:
+      required: true
+  - type: input
+    id: node-version
+    attributes:
+      label: Node.js version
+      description: Output of `node --version`.
+      placeholder: e.g. v22.12.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: e.g. macOS 15.2 (arm64), Ubuntu 24.04, Windows 11
+    validations:
+      required: true
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and version
+      description: For web and hybrid bugs.
+      placeholder: e.g. Chrome 131.0.6778.85
+  - type: input
+    id: device
+    attributes:
+      label: Device, emulator or simulator
+      description: For Android, iOS and hybrid bugs. OS version, device model, emulator or physical.
+      placeholder: e.g. Android 14 emulator (Pixel 8, API 34)
+  - type: textarea
+    id: doctor
+    attributes:
+      label: prism doctor output
+      description: If you can, run `prism doctor` and paste the output.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, traces or screenshots
+      description: Mask secrets first. Drag files here to attach them.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched existing issues and this is not a duplicate.
+          required: true
+        - label: I removed secrets, tokens and private data from this report.
+          required: true
