@@ -273,8 +273,12 @@ describe('maxBodySize', () => {
     handler = (req, res) => {
       trackClose(req.socket);
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
-      const writeMore = (): void => {
-        if (!res.destroyed) res.write(Buffer.alloc(16 * 1024), writeMore);
+      // Stop on the first write error. Once the client resets the connection, Node 26
+      // calls each write callback with ECONNRESET while `res.destroyed` stays false, so
+      // checking `destroyed` alone would loop forever on next ticks and starve the event
+      // loop (Node 22 drops the callbacks instead).
+      const writeMore = (err?: Error | null): void => {
+        if (err == null && !res.destroyed) res.write(Buffer.alloc(16 * 1024), writeMore);
       };
       writeMore();
     };
