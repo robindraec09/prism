@@ -4,7 +4,7 @@
 | --- | --- |
 | Task | P0-13; P0-24 (bodies, cookies, decompression, body limits, discard mode, query fix, `PreparedRequest` change: §4.1 to §4.6) |
 | Requirements | API-1 (partly, see §8), groundwork for API-2, API-3, API-8, PERF-1, PERF-3, PERF-5 |
-| Package | `@prismtest/api` (`packages/api`, private, MIT, no runtime dependencies) |
+| Package | `@prismtest/api` (`packages/api`, private, MIT). The engine itself uses only Node built-ins; since P0-25 the package depends on `@prismtest/core` and `@cfworker/json-schema` for the testing layer ([api-testing.md](./api-testing.md)) |
 | Status | Draft for review. The metrics hook interface (§5) needs sign-off from `perf-engineer` (P0-12) |
 
 ## 1. Goal
@@ -83,7 +83,7 @@ client.post(url, options)
 - **Storing.** `Set-Cookie` from every exchange, redirect hops included, is stored before the redirect is followed (a login that sets the session on its 302 works).
 - **Not enforced:** `SameSite` (an API client has no initiating site; it is stored for API-8, where cookies go to a browser) and the public-suffix list (none is bundled, to stay dependency-free; single-label domains such as `Domain=com` are refused, but `Domain=co.uk` is accepted). Limits: 180 cookies per domain and 3000 per jar.
 - **Masking.** Cookie values never appear in logs: the request `cookie` and response `set-cookie` headers are masked as before, jar cookies are added only to the wire headers (not to `res.request` or metrics), and `JSON.stringify` / `console.log` of a jar or of a `Cookie` show `value: '***'`. Invalid cookies are dropped silently, never logged. `cookie.value` stays readable for test code.
-- **API-8.** P0-25 can hand a session to a browser with `jar.all()` (name, value, domain, host-only, path, expiry, Secure, HttpOnly, SameSite are all kept for that) and import one with `setCookie()`.
+- **API-8.** P0-25 hands a session to a browser with `jar.all()` (`exportSession`, api-testing.md §6) (name, value, domain, host-only, path, expiry, Secure, HttpOnly, SameSite are all kept for that) and import one with `setCookie()`.
 
 ### 4.3 Decompression (P0-24)
 
@@ -213,11 +213,11 @@ API-1 reads "REST client: all methods, headers, query, JSON/form/multipart, cook
 | ~~Form and multipart bodies~~ (done in P0-24, §4.1) | API-1 |
 | ~~Cookie jar, per client / per session~~ (done in P0-24, §4.2); handing the jar to UI tests stays with the `api` fixture | API-1, API-8 |
 | ~~`accept-encoding` and gzip/br/deflate/zstd decompression~~ (done in P0-24, §4.3) | API-1 |
-| Auth helpers as middleware: basic, bearer, API key, OAuth 2.0 client credentials, auth code with PKCE | API-2 |
+| ~~Auth helpers as middleware: basic, bearer, API key, OAuth 2.0 client credentials~~ (P0-25, api-testing.md §2); auth code with PKCE (P0-25b) | API-2 |
 | Retry middleware (idempotent methods, `Retry-After`, backoff) | PRD architecture |
-| `expect(res).toHaveStatus()`, header, JSON-path and response-time matchers with retry | API-3 |
-| `toMatchSchema()` (JSON Schema, OpenAPI 3.x) | API-4 |
-| `api` fixture and `api.session` export for UI tests, with `core-engineer` | API-8 |
+| ~~`expect(res).toHaveStatus()`, header, JSON-path and response-time matchers with retry~~ (P0-25, api-testing.md §3) | API-3 |
+| ~~`toMatchSchema()` (JSON Schema)~~ (P0-25, api-testing.md §4); OpenAPI 3.x (P0-25b) | API-4 |
+| ~~`api` fixture and `api.session` export~~ (P0-25, api-testing.md §5, §6); driver cookie support for UI tests (follow-up) | API-8 |
 | Streaming responses (a max body size and a body-discard mode are done in P0-24, §4.4); HTTP/2 transport; proxy support (`HTTPS_PROXY`) | API-1, API-6, PERF-5 |
 | Public-suffix list for the cookie jar (today only single-label domains are refused), if users need browser-equal cookie scoping | API-1 |
 | HTTPS test in CI with a generated self-signed certificate (v0 verified HTTPS manually; CI tests use plain HTTP only) | API-1 |

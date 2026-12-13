@@ -111,6 +111,14 @@ export {
 } from './wait/config.js';
 export type { AutoWaitDefaults } from './wait/config.js';
 export { AUTO_WAIT_BACKOFF_MS } from './wait/retry.js';
+/**
+ * @internal The auto-wait retry loop and its budgets, shared with
+ * `@prismtest/api`'s response assertions so both retry the same way. Not a
+ * stable API: they may change in any release.
+ */
+export { HOST_GRACE_MS, budgetUntil, cancelledError, poll } from './wait/retry.js';
+/** @internal */
+export type { Attempt, PollResult } from './wait/retry.js';
 export { act } from './wait/act.js';
 export type {
   ActOutcome,
