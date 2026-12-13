@@ -15,7 +15,7 @@
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createClient, type ClientKind } from './clients.ts';
-import { Histogram, type HistogramSnapshot } from './histogram.ts';
+import { Histogram, type HistogramSnapshot } from '../../packages/perf/src/histogram.ts';
 
 const ELD_RESOLUTION_MS = 10;
 

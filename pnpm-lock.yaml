@@ -76,6 +76,22 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.7)
 
+  packages/perf:
+    dependencies:
+      '@prismtest/api':
+        specifier: workspace:*
+        version: link:../api
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.0
+        version: 22.20.7
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.7)
+
   packages/prismtest:
     dependencies:
       '@prismtest/android':

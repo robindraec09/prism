@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    // Typecheck against the api package's sources, so `pnpm typecheck` works before `pnpm build`.
+    // tsconfig.build.json drops this (and narrows rootDir) and uses the built package instead.
+    "rootDir": "..",
+    "paths": {
+      "@prismtest/api": ["../api/src/index.ts"]
+    }
+    // In the repository's own tests, load-engine workers run these sources with Node's type
+    // stripping, which cannot erase enums, namespaces or parameter properties: do not use them.
+    // (`erasableSyntaxOnly` cannot be set here: through `paths` it would also check the api
+    // package's sources, which use parameter properties.)
+  },
+  "include": ["src"]
+}
