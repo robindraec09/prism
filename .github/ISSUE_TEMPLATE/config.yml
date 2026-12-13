@@ -1,0 +1,9 @@
+# Blank issues stay enabled for questions; the triage label for them is `question`.
+blank_issues_enabled: true
+contact_links:
+  - name: Roadmap and planned features
+    url: https://github.com/robindraec09/prism/blob/main/docs/ROADMAP.md
+    about: Check whether a feature is already planned before you request it.
+  - name: Contributing guide
+    url: https://github.com/robindraec09/prism/blob/main/CONTRIBUTING.md
+    about: Setup, commands and how tasks, branches and PRs work.
