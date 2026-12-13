@@ -18,7 +18,7 @@
 
 ## CommonJS build (P0-16)
 
-The PRD asks for "ESM + CommonJS". Every package that will be published (`prismtest`, `@prismtest/core`, `api`, `web`, `android`, `reporter-html`, `reporter-junit`) has both. The only ESM-only package is `tests/cjs-smoke`: private, never published, a test of the others. Packages added later (for example `@prismtest/perf`) follow the same recipe before they publish: the `exports` shape and `build` script below, and an entry in the smoke test.
+The PRD asks for "ESM + CommonJS". Every package that will be published (`prismtest`, `@prismtest/core`, `api`, `web`, `android`, `perf`, `reporter-html`, `reporter-junit`) has both, and so does the `prismtest/api` subpath export. The only ESM-only package is `tests/cjs-smoke`: private, never published, a test of the others. Packages and subpath exports added later follow the same recipe: the `exports` shape and `build` script below, and an entry in the smoke test.
 
 **One implementation, two entries.** The code is compiled once, as ES modules. `dist/index.cjs` is a generated CommonJS entry that does `module.exports = require('./index.js')`, which relies on Node's `require(esm)`. That is unflagged from Node 22.12, which is exactly our `engines` floor. We chose this over a second `tsc` pass to CommonJS because:
 

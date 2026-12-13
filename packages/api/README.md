@@ -1,8 +1,12 @@
 # @prismtest/api
 
 Prism's HTTP engine: one request pipeline (defaults, middleware, transport, metrics hooks) shared
-by API tests and load tests. Built on `node:http`, `node:https` and `node:zlib`; no runtime
-dependencies. Design: [`docs/design/http-engine.md`](../../docs/design/http-engine.md).
+by API tests and load tests, built on `node:http`, `node:https` and `node:zlib`. On top of it, the
+API testing layer: auth middleware, retrying response assertions, JSON Schema validation, the
+`api` test fixture and session sharing with UI tests. Design:
+[`docs/design/http-engine.md`](../../docs/design/http-engine.md) and
+[`docs/design/api-testing.md`](../../docs/design/api-testing.md). Users of `prismtest` import
+these helpers from `prismtest/api`.
 
 ```ts
 import { createHttpClient } from '@prismtest/api';
@@ -11,6 +15,27 @@ const api = createHttpClient({ baseURL: 'http://localhost:3000/api', timeout: 5_
 const order = await api.post('/orders', { json: { sku: 'TSHIRT-M', qty: 2 } }).json();
 await api.close();
 ```
+
+## API tests
+
+```ts
+// prism.config.ts: use: { api: { baseUrl: 'http://localhost:3000/api' } }
+import { expect, test } from 'prismtest';
+import { bearerAuth } from 'prismtest/api';
+
+test('creates an order', async ({ api }) => {
+  const admin = api.extend({ middleware: [bearerAuth(process.env.API_TOKEN ?? '')] });
+  await expect(admin.post('/orders', { json: { sku: 'TSHIRT-M' } })).toHaveStatus(201);
+  // A function is sent again until the assertion passes (expect timeout, default 5 s).
+  await expect((signal) => admin.get('/orders/1', { signal })).toHaveJsonPath('$.state', 'paid');
+  await expect(admin.get('/orders/1')).toMatchSchema({ type: 'object', required: ['id'] });
+});
+```
+
+Auth: `bearerAuth`, `basicAuth`, `apiKeyAuth`, `oauth2ClientCredentials` (all middleware; secrets
+are registered for masking). Matchers: `toHaveStatus`, `toHaveHeader`, `toHaveJsonPath`,
+`toMatchSchema`, `toRespondWithin`, each with `.not`. Sessions: `api.session`, `exportSession`,
+`importSession`, `applySession(app, session)` (needs driver cookie support, a follow-up).
 
 ## Request bodies
 

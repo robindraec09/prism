@@ -16,6 +16,16 @@
         "default": "./dist/index.cjs"
       }
     },
+    "./api": {
+      "import": {
+        "types": "./dist/api.d.ts",
+        "default": "./dist/api.js"
+      },
+      "require": {
+        "types": "./dist/api.d.cts",
+        "default": "./dist/api.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.js",
@@ -40,6 +50,7 @@
   },
   "dependencies": {
     "@prismtest/android": "workspace:*",
+    "@prismtest/api": "workspace:*",
     "@prismtest/core": "workspace:*",
     "@prismtest/reporter-html": "workspace:*",
     "@prismtest/reporter-junit": "workspace:*",

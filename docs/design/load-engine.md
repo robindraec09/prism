@@ -4,8 +4,10 @@ Requirement: PERF-5 (high-concurrency single-machine engine on worker threads). 
 targets from the PRD: **≥ 5,000 req/s and 5,000 virtual users from one 8-core machine (simple
 HTTP)**, **< 1 ms engine overhead on reported p95**, and **warn when the load machine saturates**.
 
-Status: spike result, input to the phase 0 go/no-go. Harness: [`benchmarks/load-engine/`](../../benchmarks/load-engine/README.md).
-Raw results: `benchmarks/load-engine/results/*.json` (file names carry the UTC date and host).
+Status: spike result (P0-12), input to the phase 0 go/no-go, plus the first engine built from it
+in `packages/perf` (P0-26, see [Engine skeleton](#engine-skeleton-p0-26)). Harness:
+[`benchmarks/load-engine/`](../../benchmarks/load-engine/README.md). Raw results:
+`benchmarks/load-engine/results/*.json` (file names carry the UTC date and host).
 
 ## TL;DR
 
@@ -30,7 +32,7 @@ Raw results: `benchmarks/load-engine/results/*.json` (file names carry the UTC d
   a share of VUs/arrival rate. Size workers by busy request rate and requests in flight, not by
   open sockets (provisional limits below).
 - **Histogram:** log-linear (HDR-style), integer µs, 3 significant digits, fixed 184 KiB, O(1)
-  record, mergeable. Implemented and tested; move it to `packages/perf`.
+  record, mergeable. Implemented and tested; moved to `packages/perf`.
 - **Saturation warning:** generator saturated when, for 3 consecutive seconds in any worker,
   ELU > 0.85 **or** event-loop delay p99 > 20 ms **or** schedule lag p99 > 20 ms. Separately,
   arrivals queued at the in-flight cap mean "the target is slower than the arrival rate allows".
@@ -97,7 +99,7 @@ Log-linear layout, the same idea as HdrHistogram with 3 significant digits:
   `ceil(p/100 × n)`, so a percentile is never under-reported. p ≤ 0 returns min, p ≥ 100 max,
   NaN throws.
 
-`histogram.test.ts` (Vitest, picked up by the root config) checks:
+`packages/perf/src/histogram.test.ts` (Vitest; moved there from the harness in P0-26) checks:
 
 - bucket contiguity and width over the full range;
 - p50–p99.9 against an exact sort of 100k log-spread samples (within one bucket, never below);
@@ -389,6 +391,125 @@ merely in flight when the window closes are normal (3–12 in every healthy run 
 `unfinished` alone warns only above about 0.1 % of arrivals. Report warnings in the console, the HTML report and as a flag in
 exported metrics. The one 10k/s run that crossed the lag threshold on host 2 (lag p99 36.7 ms,
 corrected p99 102 ms) is a run that should warn.
+
+## Engine skeleton (P0-26)
+
+`packages/perf` (`@prismtest/perf`, private, ESM) implements the architecture above for one load
+model. Public API: `loadTest(options)` defines a test, `runLoadTest(module, options)` runs it.
+
+| Part | What was built |
+| --- | --- |
+| Definition | `loadTest({ scenario, model, http?, data?, workers?, name? })` returns a frozen, branded value (`Symbol.for`, so a duplicated install still matches). The scenario gets `{ api, vu: { id, iterations, state }, data, signal, sleep }`. `data` row = `data[(vu.id - 1) % length]` (PERF-1). |
+| Loading | The coordinator and each worker **import the module** (default export or `exportName`), so scenarios, data and imported API flows are never serialised. Workers register the same `./x.js` → `./x.ts` resolve hook as the test runner and get `--experimental-strip-types` on Node 22.12–22.17. The coordinator's import is cached for the process: its model is what every worker runs. |
+| Load model | `constant-arrival-rate` first, because arrival-rate models are the default for latency (finding 6, group E): `{ rate, duration, vus, gracefulStop = 30 s }`. Arrival `j` is due at `t0 + j / rate`; worker `i` of `W` takes arrivals `i, i + W, …`, so the total is exact and each worker runs `rate / W`. At most `vus` iterations run at once (split across workers); an arrival that finds every user busy waits in a FIFO queue. Users are created lazily and reused LIFO. |
+| Scheduler | Timer-driven, one per worker: wakes at the next due arrival (Node timers: ≥ 1 ms) and starts everything due. Queued arrivals start from `setImmediate`, never from the finishing iteration's promise callback: a chain of synchronous iterations started from microtasks starved the end timer and the health samples (found by the saturation test). No adaptive spinning yet. |
+| Stop | At `duration` (or `signal` abort), arrivals already due are still started; queued ones are **dropped**. Running iterations get `gracefulStop`; then they are **interrupted** (their `signal` aborts, and with it their requests in flight). Node timers have whole-ms resolution and fire up to ~1 ms early against `performance.now()` (a 20 ms timer measured 19.18 ms), so the end timer re-arms for the rest and generation ends at `max(now, t0 + duration)`: **every planned arrival is due** when the duration ends the run, and none starts before its time. Each worker reports how many arrivals were due (`arrivalsDue`, computed from the plan and the cutoff, independently of the scheduler loop); the coordinator uses the **whole plan** as `scheduled` unless the run was stopped through `signal`, so any shortfall counts as dropped, is reported as `missed` and warns (`dropped-iterations`, "never generated"). Invariant, tested (including 10,000/s × 30 ms and 2,000/s × 50 ms, 20–30 runs each): `started + dropped` = due arrivals, and each started iteration ends once as completed, failed or interrupted. A `signal` aborted before every worker is ready (or already aborted) terminates the workers and resolves at once as stopped with nothing scheduled (`elapsedMs` 0); a worker hanging on its module import cannot hold the run. `duration` and `gracefulStop` are capped at 2^31 − 1 ms (the longest Node timer). |
+| HTTP | Each worker builds one root client with `createHttpClient({ ...http, responseBody: 'discard', agents, onMetrics })`; its own keep-alive `http`/`https` agents (`lifo`, `maxFreeSockets = max(256, vus)`, 4 s idle) unless the test passes `agents`. Each user gets `root.extend({ cookies: true })`, wrapped so that every request (also through `extend()`) carries the **current iteration's** `signal` (combined with `AbortSignal.any` when the scenario passes its own): one `AbortController` per iteration, so listeners a scenario adds die with the iteration, and an interrupt aborts its requests in flight (they report status 0). No second HTTP client. Workers get the host's Node flags only when flags must be added; then host flags Node rejects in workers (`ERR_WORKER_INVALID_EXEC_ARGV`: V8 and per-process flags such as `--max-old-space-size`, `--title`) are left out, and a worker that still cannot start rejects the run. |
+| Metrics | Per worker, per interval (default 1 s): per request key (`name`, else method + URL without query; 100 keys, then `(other)`) a µs histogram of `timings.total`, count, failed (`error` or status ≥ 400 or no response), status counts; followed redirect hops are not counted. Per iteration: service time (actual start → end), **corrected time** (intended start → end; dropped/interrupted censored at the stop, flagged `correctedIsLowerBound`), **schedule lag** (actual − intended start, only for arrivals that found a free user, so it is generator lag, not queueing), counters and error messages (50 distinct). Deltas ship as sparse histograms (`Histogram.encode()`, non-zero counters only) and merge on the coordinator. Each histogram tracks the counters that became non-zero since its last reset, so `encode()` and `reset()` visit only those instead of all 23,552: a flush with 100 keys at 5,000 requests/interval went from **16.9 ms p50 (21–26 ms p95, 49 ms max) to 0.7 ms p50 (1.2–2.4 ms p95, 3.9 ms max)**, time the worker's event loop was blocked every interval (`node packages/perf/bench/flush.mjs`, same host as below, 2 runs each). With 1 key: 0.8–1.7 ms → 0.6 ms. |
+| Result | `LoadResult`: `planned` (arrivals in the whole plan), `iterations` (with `scheduled`, `dropped` and `missed`), `http` (all requests), `requests` (per key), `errors`, `warnings`, per-worker `health`, `elapsedMs` (throughputs use it). Latencies in ms. |
+| Saturation | Per worker per interval: ELU, event-loop delay p99 − 10 ms resolution (`monitorEventLoopDelay`, enabled before start and reset at start), schedule lag p99; process CPU over `W` cores on the coordinator. Process CPU is the **whole host process** (workers, coordinator and anything else running in it, such as a test runner or an in-process target server), so it can warn about load that is not the engine's. Thresholds and the 3-in-a-row rule as in the table above; each kind warns once per worker. **Added:** a run-wide schedule lag p99 above 20 ms warns `generator-saturated` at the end if nothing else did, because bursty saturation (10k/s on 1 worker below: lag p99 184 ms, max ELU 1) never held 3 intervals in a row. `vus-exhausted` = queued arrivals for 3 intervals while the generator was healthy. End of run: `dropped-iterations`, `interrupted-iterations`. Warnings do not fail the run (PERF-4). |
+
+The design's "unfinished > 0.1 %" rule is not needed: the engine waits for in-flight iterations
+(graceful stop) instead of censoring them at the window end, so only dropped or interrupted
+iterations are censored, and any of them warns.
+
+### Engine benchmark (P0-26, this repository's 2-vCPU agent container)
+
+`node packages/perf/bench/engine.mjs` (built package): the scenario is one `GET /` named `get`,
+`vus` 2,000, 10 s per run, target = the harness's `raw` server in its own process. Host: 2 vCPUs
+(Intel Xeon @ 2.10 GHz, KVM guest), 8 GiB, Linux 6.18, Node v22.23.5, **not pinned** (generator
+and target share both vCPUs), shared with other agents' jobs. Gen CPU = whole generator process
+(coordinator + workers, user + system) per iteration, **including worker start-up**
+(about 0.16 s CPU per run, measured with an idle run). Ranges span runs from three invocations;
+the earlier runs predate the last two changes (due arrivals started at the stop instead of
+dropped, schedule lag without queue waits), which removed false `dropped-iterations` warnings
+(1–6 arrivals at the very end) and did not change the costs.
+
+| Rate × workers | Iter/s | Gen CPU µs/iter | Service p50 / p95 / p99 | Corrected p50 / p95 / p99 | Lag p99 | Max ELU | Warnings |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1,000 × 1 | 999 | 299 | 0.30 / 0.87 / 4.7 | 0.98 / 2.27 / 7.6 | 3.2 | 0.37 | — |
+| 5,000 × 1 (6 runs) | 4,997–4,999 | 78–94 | 0.32–0.46 / 1.67–9.4 / 10–117 | 1.19–1.36 / 3.3–13.4 / 18–146 | 8.7–56 | 0.53–0.73 | final code, 2 runs: 1 `generator-saturated` (run-wide lag 56 ms) |
+| 5,000 × 2 (2 runs) | 4,997–4,998 | 123–142 | 0.30–0.34 / 1.37–3.4 / 8–59 | 1.17–1.24 / 3.7–6.9 / 17–107 | 8.4–43 | 0.67–1.0 | final code: `generator-saturated` (lag 43 ms) |
+| 10,000 × 1 (2 runs) | 9,997 | 72–80 | 0.56–0.68 / 93–147 / 223–304 | 1.8–2.1 / 244–478 / 325–556 | 182–184 | 1.0 | `generator-saturated` (with the end-of-run rule) |
+| 20,000 × 2 (2 runs) | 19,328–19,969 | 68–84 | 2.0–36 / 87–128 / 188–197 | 4.3–193 / 476 / 523–561 | 74–478 | 1.0 | `generator-saturated` on both workers |
+
+Same box, same hour, P0-12 harness (bare `node:http`, open model, 1 worker, 5,000/s, 2,000 max
+in flight, unpinned): 52.9 µs/req, service p95 0.54 ms.
+
+Reading:
+
+- **Throughput:** the engine holds 5,000 iterations/s on one worker of a 2-vCPU VM while sharing
+  it with the target, and reaches ~20k/s on two workers, saturated. Nothing here is an 8-core
+  number; PERF-5 sign-off stays with P0-22.
+- **Cost:** ~80–90 µs per iteration at 5,000/s against ~53 µs for the bare harness today, i.e.
+  **~1.5–1.7×** (`@prismtest/api` pipeline, per-user cookie jars, metrics hook, scenario
+  context, start-up), at the limit of the "within ~1.5× raw `node:http`" risk budget above. At
+  1,000/s the per-iteration cost is dominated by per-wake-up costs: a worker CPU profile showed
+  ~0.5 s of JavaScript for 8,000 iterations while the process used ~2.3 s; the rest is kernel and
+  thread wake-ups (a scenario without HTTP alone cost ~55 µs/iteration at 1,000/s).
+- **Tail / overhead:** service p95 1.4–9 ms at 5,000/s against the harness's 0.54 ms on the same
+  box. **The < 1 ms p95 target is not met by the engine on this host**, and the engine's tail is
+  worse than the harness's. Part is host noise (the first run after the build is usually the worst;
+  2 of 5 runs had bursts the end-of-run rule flagged), part is engine work on the hot path. Not yet
+  profiled under load; follow-up below.
+- **Warnings** fired on every clearly saturated run and on the noisy 5,000/s runs whose lag p99
+  exceeded 20 ms; without the end-of-run rule the 10,000 × 1 run would not have warned.
+
+#### Re-run after the P0-26 review fixes (2026-12-09)
+
+Same host and command (`--runs 5000x1`, 10 s, 2,000 VUs, unpinned, Node v22.23.5). The PR head
+before the fixes (`before`, 6740ac6, built to a separate directory) and after (`after`) ran
+**interleaved**, 18 pairs over about 25 minutes, alternating which went first. The host was busier
+than on the first pass (load average 1.5–2.7 from other agents' jobs), so every number is noisier
+than in the table above; medians and ranges over the 18 runs of each build:
+
+| Build | Iter/s | Dropped | Gen CPU µs/iter | Service p95 ms | Corrected p95 ms | Lag p99 ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| before | 4,995–4,999 | 0 | 97 (78–115) | 8.6 (1.4–124) | 14.5 (2.8–221) | 54 (15–152) |
+| after | 4,991–5,000 | 0 | 113 (96–125) | 24 (4.4–140) | 55 (7.5–277) | 86 (36–158) |
+
+`after` was worse than the `before` run next to it in 15 of 18 pairs on CPU and 14 of 18 on
+service p95, corrected p95 and lag p99: **a real regression of roughly 15 µs CPU per iteration
+and a worse tail on this host**, not noise. What it comes from, as far as this host can tell:
+
+- **Not the engine's JavaScript.** Worker and coordinator CPU profiles (`--cpu-prof`, 2 pairs)
+  show the same non-idle JavaScript time before and after (1.80 / 1.30 s against 1.88 / 1.27 s
+  per run) and no new hot function; the flush's `encode` (25 ms per run) is gone. Engine-only,
+  with a fake client and no network (`ArrivalExecutor` + metrics, 20,000/s × 3 s, 4 interleaved
+  pairs), the fixes cost **+0.9 µs/iteration** (5.9–6.3 → 6.8–7.2 µs).
+- **Mostly the abortable request path (finding 5).** With the per-iteration `AbortController` kept
+  but no signal passed to the requests (switched off in the built code), the gap mostly closed:
+  passing the signal was worse in 7 of 9 interleaved pairs, by 1–15 µs. With a signal, the
+  `@prismtest/api` transport adds and removes an abort listener per request whose closure holds
+  the exchange's state. The worker's main-thread GC time rose by about 50 ms per run (~1 µs per
+  iteration); the rest of the process CPU is not in the JavaScript profile, which points to V8's
+  background GC threads competing with the target for the 2 vCPUs. That is a hypothesis, not
+  measured.
+- **Options**, for P0-29 (profiling, proposed in PR #52) to decide with 8-core numbers: one
+  request signal per virtual user (the user is retired after an interrupt anyway) and a lazily
+  created per-iteration signal for the scenario, which removes the per-iteration allocation; a
+  cheaper abort hook in the transport (one listener per user that destroys that user's in-flight
+  requests); or making in-flight aborts opt-in. Keep the current behaviour until then: without
+  it, an interrupted iteration's requests keep their sockets and keep the target busy until the
+  worker exits.
+- The metrics flush no longer blocks the worker for ~17 ms per interval with 100 request keys
+  (Metrics row above); with one key, as here, it took about 1 ms before and after, so it does not
+  explain either build's tail.
+
+### Follow-ups from P0-26
+
+1. Profile the engine at 5,000/s (CPU and tail against the harness); candidates: per-request
+   cookie-jar lookups for users that never got a cookie, the metrics record the api engine builds
+   per exchange (§5 of `http-engine.md` left pooling open), scenario context allocation.
+2. Adaptive spinning scheduler and think-time jitter (Reducing engine overhead, above).
+3. Remaining load models (constant VUs, ramps, stages; stress, spike and soak presets; PERF-2).
+4. Thresholds with exit codes (PERF-4), live console summary and HTML report with time series
+   (PERF-6): the per-interval deltas are already there to build them on.
+5. `prism load` CLI; `ulimit -n` and ephemeral-port checks at start-up; a ready timeout for
+   workers whose module never finishes importing (an abort already ends such a run at once).
+6. A 2-significant-digit histogram for per-key / per-second series (100 keys × 184 KiB per
+   worker today), and re-calibrating the thresholds and worker-sizing constants on 8 cores (P0-22).
+7. CommonJS build once P0-16 lands.
 
 ## Risks
 

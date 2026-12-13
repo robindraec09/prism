@@ -7,6 +7,8 @@ import { chromium } from '@prismtest/web';
 import { DEFAULT_DEVICE_PORT } from '@prismtest/android';
 import { htmlReporter } from '@prismtest/reporter-html';
 import { junitReporter } from '@prismtest/reporter-junit';
+import { runLoadTest } from '@prismtest/perf';
+import { createHttpClient as createApiClient } from 'prismtest/api';
 
 export const config: PrismConfig = defineConfig({ testDir: 'tests', workers: 2 });
 export const run: RunConfig = { testDir: 'tests', retries: 1 };
@@ -15,3 +17,5 @@ export const reporters: Reporter[] = [htmlReporter(), junitReporter()];
 export const client: HttpClient = createHttpClient({ baseURL: 'http://localhost:3000' });
 export const port: number = DEFAULT_DEVICE_PORT;
 export const driverName: string = chromium.name;
+export const loadTest: typeof runLoadTest = runLoadTest;
+export const apiClient: HttpClient = createApiClient({ baseURL: 'http://localhost:3000' });

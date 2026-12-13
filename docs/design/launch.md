@@ -105,6 +105,8 @@ Checks: `platform`, `device` non-empty strings; `baseUrl` an absolute `http:`, `
 
 **Reports and secrets.** `use` itself is not written to reports. Its values can still reach one through free text: an error message, a URL the browser was sent to, a test's own output. The runner (host and workers) and `launch()` therefore register these as secrets, masked as `***` wherever reports mask secrets: the user name and password of `baseUrl` (raw and percent-decoded), and the `app.env` values whose name looks secret by the rule `maskUrl` uses for query parameters (contains `token`, `key`, `secret`, `pass`, `auth`, `sess`, …: `API_TOKEN`, `DB_PASSWORD`). **Other `app.env` values are not masked**: registering every value would mask words such as `true` or a URL in every report. Mark them with the config's `secrets` or `registerSecret()`.
 
+**`use.api`** (P0-25) configures the `api` fixture of `@prismtest/api` (api-testing.md §5). Core only checks that it is a plain-data object, and `launch()` never passes it to the driver.
+
 **Name.** The PRD does not name this key. `use` follows Playwright, which most users will know, and leaves room for non-launch defaults later (for example the API base URL). The alternative was `launch: { … }`, which mirrors the function but reads oddly once non-launch keys arrive.
 
 ## 6. `App`

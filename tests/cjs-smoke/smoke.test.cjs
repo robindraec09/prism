@@ -14,6 +14,7 @@ const { describe, it } = require('node:test');
 const PACKAGES = {
   '@prismtest/core': 'launch',
   '@prismtest/api': 'createHttpClient',
+  '@prismtest/perf': 'runLoadTest',
   '@prismtest/web': 'chromium',
   '@prismtest/android': 'Adb',
   '@prismtest/reporter-html': 'htmlReporter',
@@ -53,6 +54,20 @@ for (const [name, exportName] of Object.entries(PACKAGES)) {
     });
   });
 }
+
+describe('prismtest/api (subpath export)', () => {
+  it('resolves require() to the CommonJS entry and shares one module with import()', async () => {
+    assert.ok(require.resolve('prismtest/api').endsWith(distFile('api.cjs')));
+    const required = require('prismtest/api');
+    const imported = await import('prismtest/api');
+    assert.equal(required.createHttpClient, imported.createHttpClient);
+    // It re-exports @prismtest/api, so both names reach the same function.
+    assert.equal(required.createHttpClient, require('@prismtest/api').createHttpClient);
+    const pkg = require('prismtest/package.json');
+    assert.equal(pkg.exports['./api'].require.default, './dist/api.cjs');
+    assert.equal(pkg.exports['./api'].require.types, './dist/api.d.cts');
+  });
+});
 
 describe('module-level state (dual-package hazard)', () => {
   it('shares the driver registry between require() and import() of @prismtest/core', async () => {

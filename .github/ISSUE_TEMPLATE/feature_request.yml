@@ -1,0 +1,88 @@
+name: Feature request
+description: Suggest something Prism should do.
+title: '[Feature]: '
+labels: ['feature']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. Planned work lives in
+        [docs/ROADMAP.md](https://github.com/robindraec09/prism/blob/main/docs/ROADMAP.md) and the
+        requirements in [docs/PRD.md](https://github.com/robindraec09/prism/blob/main/docs/PRD.md).
+        Check them first: your feature may already be planned.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem you want to solve
+      description: What are you trying to test, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like Prism to do
+      description: Show the test code you would like to write, if you can.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and workarounds
+      description: What you do today, or how other tools solve it.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: Pick all that apply.
+      multiple: true
+      options:
+        - 'area:core (API, locators, auto-wait, assertions)'
+        - 'area:runner (runner, CLI, config, plugins)'
+        - 'area:web (browser driver)'
+        - 'area:android (Android driver or agent)'
+        - 'area:ios (iOS driver or runner)'
+        - 'area:hybrid (WebViews)'
+        - 'area:api (HTTP engine, API testing)'
+        - 'area:perf (load engine, metrics)'
+        - 'area:heal (self-healing locators)'
+        - 'area:visual (visual snapshots)'
+        - 'area:bdd (Gherkin)'
+        - 'area:cloud (device farms)'
+        - 'area:reporters (HTML, JUnit, Allure)'
+        - 'area:docs'
+        - 'area:tooling (build, CI, monorepo)'
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: importance
+    attributes:
+      label: How important is it to you?
+      description: Helps triage pick a priority. A maintainer makes the final call.
+      options:
+        - I cannot adopt Prism without it
+        - Important, I would use it often
+        - Nice to have
+    validations:
+      required: true
+  - type: input
+    id: requirement
+    attributes:
+      label: Related requirement ID
+      description: The PRD requirement this belongs to, if one fits.
+      placeholder: e.g. API-6, PERF-3, HEAL-1
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to work on it?
+      options:
+        - 'No'
+        - Yes, with some guidance
+        - Yes, I can open a PR
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched existing issues and the roadmap, and this is not a duplicate.
+          required: true

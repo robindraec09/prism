@@ -5,7 +5,7 @@ import {
   highestEquivalent,
   indexOf,
   lowestEquivalent,
-} from './histogram.ts';
+} from './histogram.js';
 
 describe('bucket layout', () => {
   test('values below 2048 µs are exact', () => {
@@ -107,5 +107,80 @@ describe('Histogram', () => {
     const m = new Histogram();
     m.merge(h.snapshot());
     expect(m.invalid).toBe(3);
+  });
+});
+
+describe('encode / mergeEncoded', () => {
+  test('round-trips the counters and totals', () => {
+    const h = new Histogram();
+    for (const v of [0, 5, 5, 2047, 2048, 1_000_000, 2 ** 40]) h.record(v);
+    h.record(Number.NaN);
+    const e = h.encode();
+    expect(e.index.length).toBe(6);
+    const m = new Histogram();
+    m.mergeEncoded(e);
+    expect([...m.counts]).toEqual([...h.counts]);
+    expect([m.total, m.min, m.max, m.sum, m.clamped, m.invalid]).toEqual([
+      h.total,
+      h.min,
+      h.max,
+      h.sum,
+      h.clamped,
+      h.invalid,
+    ]);
+  });
+
+  test('an empty encoding leaves the target unchanged', () => {
+    const m = new Histogram();
+    m.record(10);
+    m.mergeEncoded(new Histogram().encode());
+    expect([m.total, m.min, m.max]).toEqual([1, 10, 10]);
+  });
+
+  test('encode and reset visit only touched counters, with the same result as a full scan', () => {
+    let seed = 7;
+    const rnd = (): number => (seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31;
+    const sparse = new Histogram();
+    const merged = new Histogram();
+    for (let round = 0; round < 3; round++) {
+      for (let i = 0; i < 2000; i++) sparse.record(Math.exp(rnd() * 16));
+      const dense = Histogram.from(sparse.snapshot()); // counters given: always scans
+      const e = sparse.encode();
+      expect([...e.index]).toEqual([...dense.encode().index]);
+      expect([...e.count]).toEqual([...dense.encode().count]);
+      expect([...e.index]).toEqual([...e.index].sort((a, b) => a - b));
+      merged.mergeEncoded(e);
+      merged.merge(dense.snapshot());
+      sparse.reset();
+      expect(sparse.counts.every((c) => c === 0)).toBe(true);
+      expect(sparse.encode().index.length).toBe(0);
+    }
+    // Counters touched through merge/mergeEncoded are tracked too.
+    const fromMerged = Histogram.from(merged.snapshot()).encode();
+    expect([...merged.encode().index]).toEqual([...fromMerged.index]);
+    merged.reset();
+    expect(merged.counts.every((c) => c === 0)).toBe(true);
+  });
+
+  test('falls back to a full scan after direct writes marked with markDense()', () => {
+    const h = new Histogram();
+    h.record(10);
+    h.counts[5000] = 3;
+    h.markDense();
+    expect([...h.encode().index]).toEqual([10, 5000]);
+    h.reset();
+    expect(h.counts.every((c) => c === 0)).toBe(true);
+    // Back to tracking after the reset.
+    h.record(20);
+    expect([...h.encode().index]).toEqual([20]);
+  });
+
+  test('is a copy: resetting the source does not change it', () => {
+    const h = new Histogram();
+    h.record(42);
+    const e = h.encode();
+    h.reset();
+    expect([...e.count]).toEqual([1]);
+    expect(e.total).toBe(1);
   });
 });

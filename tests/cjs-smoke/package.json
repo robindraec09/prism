@@ -15,6 +15,7 @@
     "@prismtest/android": "workspace:*",
     "@prismtest/api": "workspace:*",
     "@prismtest/core": "workspace:*",
+    "@prismtest/perf": "workspace:*",
     "@prismtest/reporter-html": "workspace:*",
     "@prismtest/reporter-junit": "workspace:*",
     "@prismtest/web": "workspace:*",

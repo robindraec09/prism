@@ -76,7 +76,8 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
     (await resolvesTo(defaults.platform, driver));
   const merged = mergeLaunchOptions(defaults, call, keepDefaults);
   registerLaunchSecrets(merged);
-  const { platform: _platform, baseUrl, ...driverOptions } = merged;
+  // `api` holds the api fixture's options (@prismtest/api), not the driver's.
+  const { platform: _platform, baseUrl, api: _api, ...driverOptions } = merged;
   // The registry keeps drivers as Driver<never>: their own option types are not known here.
   const start = driver.launch as unknown as (o: object) => Promise<DriverSession>;
   let session: DriverSession;

@@ -8,6 +8,7 @@
     "rootDir": "..",
     "paths": {
       "@prismtest/android": ["../android/src/index.ts"],
+      "@prismtest/api": ["../api/src/index.ts"],
       "@prismtest/core": ["../core/src/index.ts"],
       "@prismtest/reporter-junit": ["../reporter-junit/src/index.ts"],
       "@prismtest/web": ["../web/src/index.ts"]

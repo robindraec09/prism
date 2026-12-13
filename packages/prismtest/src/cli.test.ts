@@ -250,7 +250,9 @@ describe('toFileFilters', () => {
 const BIN = fileURLToPath(new URL('./bin.ts', import.meta.url));
 const SOURCES: Record<string, string> = {
   prismtest: new URL('./index.ts', import.meta.url).href,
+  'prismtest/api': new URL('./api.ts', import.meta.url).href,
   '@prismtest/core': new URL('../../core/src/index.ts', import.meta.url).href,
+  '@prismtest/api': new URL('../../api/src/index.ts', import.meta.url).href,
   '@prismtest/reporter-junit': new URL('../../reporter-junit/src/index.ts', import.meta.url).href,
   // Imported lazily by `prismtest` when a test launches the `web` or `android` platform.
   '@prismtest/web': new URL('../../web/src/index.ts', import.meta.url).href,
@@ -259,9 +261,12 @@ const SOURCES: Record<string, string> = {
 /**
  * Source directories whose .ts files are compiled with TypeScript's transpileModule (with the
  * repo's emit settings) instead of being stripped by Node: @prismtest/web uses parameter
- * properties, which strip-only mode rejects.
+ * properties, which strip-only mode rejects; so does @prismtest/api (its cookie jar).
  */
-const TRANSPILE: readonly string[] = [new URL('../../web/src/', import.meta.url).href];
+const TRANSPILE: readonly string[] = [
+  new URL('../../web/src/', import.meta.url).href,
+  new URL('../../api/src/', import.meta.url).href,
+];
 const TYPESCRIPT = pathToFileURL(createRequire(import.meta.url).resolve('typescript')).href;
 const TRANSPILE_HOOK = `(url, source) => {
   if (!url.endsWith('.ts') || !${JSON.stringify(TRANSPILE)}.some((dir) => url.startsWith(dir))) return undefined;
@@ -495,6 +500,81 @@ test('other passes', () => {});
     expect(code).toBe(0);
     expect(stdout).toBe(`${packageInfo().version}\n`);
   }, 30_000);
+});
+
+// End to end for the api fixture (P0-25): `prism test` with use.api against a local server.
+describe('api fixture end to end', () => {
+  let dir = '';
+  let register = '';
+  let server: Server | undefined;
+  let orderReads = 0;
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      if (req.headers.authorization !== 'Bearer e2e-token-4711') {
+        res.writeHead(401).end();
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/login') {
+        res.writeHead(204, { 'set-cookie': 'sid=e2e-sid; HttpOnly' }).end();
+      } else if (req.url === '/api/orders/1') {
+        orderReads++;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'ord_1', state: orderReads >= 2 ? 'paid' : 'pending' }));
+      } else {
+        res.writeHead(404, { 'content-type': 'application/json' }).end('{}');
+      }
+    });
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    dir = await mkdtemp(join(tmpdir(), 'prism-api-e2e-'));
+    register = join(dir, 'hooks', 'register.mjs');
+    await writeFiles(dir, {
+      'hooks/register.mjs': REGISTER,
+      'project/prism.config.ts': `import { defineConfig } from 'prismtest';
+export default defineConfig({
+  testDir: 'tests',
+  workers: 1,
+  use: {
+    baseUrl: 'http://127.0.0.1:${port}',
+    api: { baseUrl: 'http://127.0.0.1:${port}/api', headers: { authorization: 'Bearer e2e-token-4711' } },
+  },
+});
+`,
+      'project/tests/orders.test.ts': `import { expect, test } from 'prismtest';
+import { validateSchema } from 'prismtest/api';
+
+test('logs in and waits for the order to be paid', async ({ api }) => {
+  await expect(api.post('/login')).toHaveStatus(204);
+  if (api.session.cookies[0]?.name !== 'sid') throw new Error('no session cookie');
+  await expect((signal) => api.get('/orders/1', { signal })).toHaveJsonPath('$.state', 'paid');
+  const order = await api.get('/orders/1').json();
+  if (!validateSchema(order, { type: 'object', required: ['id'] }).valid) throw new Error('schema');
+});
+
+test('reports a failed API assertion without the token', async ({ api }) => {
+  console.log('sending Bearer e2e-token-4711');
+  await expect(api.get('/orders/404')).toHaveStatus(200);
+});
+`,
+    });
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+    await new Promise((resolve) => server?.close(resolve));
+  });
+
+  it('runs tests with the api fixture configured by use.api, and masks its token', async () => {
+    const { code, stdout } = await runPrism(register, join(dir, 'project'), ['test']);
+    expect(stdout).toContain('✓ orders.test.ts › logs in and waits for the order to be paid');
+    expect(stdout).toContain('✘ orders.test.ts › reports a failed API assertion without the token');
+    expect(stdout).toMatch(
+      /expect\(GET http:\/\/127\.0\.0\.1:\d+\/api\/orders\/404\)\.toHaveStatus\(200\) failed\. Expected: status 200\. Received: status 404 \(Not Found\)\./,
+    );
+    expect(stdout).toContain('sending ***');
+    expect(stdout).not.toContain('e2e-token-4711');
+    expect(code).toBe(1);
+  }, 60_000);
 });
 
 // End to end against a real browser (CORE-1): `prism test` runs specs that use the `app` fixture,
