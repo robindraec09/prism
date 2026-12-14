@@ -13,6 +13,7 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p benchmarks/load-engine && pnpm -r --if-present typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:dist": "pnpm --filter @prismtest/cjs-smoke test",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

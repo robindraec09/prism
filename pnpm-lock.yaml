@@ -171,6 +171,40 @@ importers:
         specifier: ^3.0.0
         version: 3.2.7(@types/node@22.20.7)
 
+  tests/cjs-smoke:
+    dependencies:
+      '@prismtest/android':
+        specifier: workspace:*
+        version: link:../../packages/android
+      '@prismtest/api':
+        specifier: workspace:*
+        version: link:../../packages/api
+      '@prismtest/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@prismtest/perf':
+        specifier: workspace:*
+        version: link:../../packages/perf
+      '@prismtest/reporter-html':
+        specifier: workspace:*
+        version: link:../../packages/reporter-html
+      '@prismtest/reporter-junit':
+        specifier: workspace:*
+        version: link:../../packages/reporter-junit
+      '@prismtest/web':
+        specifier: workspace:*
+        version: link:../../packages/web
+      prismtest:
+        specifier: workspace:*
+        version: link:../../packages/prismtest
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.0
+        version: 22.20.7
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+
 packages:
 
   '@cfworker/json-schema@4.1.1':

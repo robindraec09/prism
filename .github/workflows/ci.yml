@@ -40,6 +40,9 @@ jobs:
       - run: pnpm format:check
       - run: pnpm test
       - run: pnpm build
+      # Needs the build: loads every published package from dist/ through its `exports`, with
+      # require() and import() from CommonJS, and typechecks CommonJS and ESM consumers (P0-16).
+      - run: pnpm test:dist
 
   # Gradle project for the on-device agent (packages/android-agent, AND-1).
   # Runs on every push and PR, without a path filter: a job skipped by a

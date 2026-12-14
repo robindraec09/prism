@@ -1,0 +1,17 @@
+{
+  // Typechecks consumers of the built packages: consumer.cts as CommonJS (resolves the
+  // `require` condition, so the generated .d.cts files) and consumer.mts as ESM (the
+  // `import` condition). `node16` is the strictest Node resolution mode; skipLibCheck is off
+  // so every published declaration file is checked too.
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "Node16",
+    "moduleResolution": "Node16",
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": false,
+    "noEmit": true
+  },
+  "files": ["consumer.cts", "consumer.mts"]
+}

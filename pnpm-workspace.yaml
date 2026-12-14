@@ -1,2 +1,4 @@
 packages:
   - 'packages/*'
+  # Private, never published: smoke tests of the built packages (tests/cjs-smoke, P0-16).
+  - 'tests/*'

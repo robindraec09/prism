@@ -1,7 +1,10 @@
 {
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "noEmit": true
+    "noEmit": true,
+    // scripts/*.mjs are plain JavaScript run by Node; check them through their JSDoc types.
+    "allowJs": true,
+    "checkJs": true
   },
-  "include": ["vitest.config.ts"]
+  "include": ["vitest.config.ts", "scripts"]
 }

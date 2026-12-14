@@ -29,6 +29,16 @@ export default defineConfig(
       ],
     },
   },
+  // CommonJS files get require, module and exports as globals.
+  {
+    files: ['**/*.cjs'],
+    languageOptions: { sourceType: 'commonjs' },
+  },
+  // The CommonJS smoke test (P0-16) must use require(): that is what it tests.
+  {
+    files: ['tests/cjs-smoke/**/*.cjs', 'tests/cjs-smoke/**/*.cts'],
+    rules: { '@typescript-eslint/no-require-imports': 'off' },
+  },
   // Must stay last: turns off every rule that would conflict with Prettier.
   prettier,
 );
