@@ -60,23 +60,35 @@ ESRCH, or when every member left is a zombie, read from `/proc` on Linux and fro
 `ps -A -o pid= -o pgid= -o stat=` elsewhere, run without blocking and only once the browser
 process itself has exited (in a container whose PID 1 does not reap orphans,
 exited renderers stay zombies). If the members cannot be listed, the group existing counts as
-alive. On Windows there are no process groups. If the browser exits on its own within the
-grace (the usual case after `Browser.close`), `close()` resolves once Node has seen it exit and
-lists nothing. If it has to be killed, `close()` ends it through its handle at once, then reads
-the process table with Windows PowerShell (`Get-CimInstance Win32_Process`) and ends every
-other process naming the temporary profile folder (Chrome passes `--user-data-dir` to every
-child), plus their children, by PID; `taskkill /T` is not used, since it walks the tree from
-the browser and cannot reach children once the browser is gone (exit 128 or 255). It polls
-until Node has seen the browser exit and those PIDs are free, and if it ended anything besides
-the browser, lists once more to catch a child started meanwhile and to tell a PID that Windows
-reused apart from ours (P0-27e). Set `PRISM_DEBUG_WINDOWS_CLOSE=1` to list after a clean exit
-too and get a warning with code `PRISM_WINDOWS_CLOSE_DEBUG` naming what still named the profile.
-The wait is bounded (3 s, internal) on a clock that does not count time the event loop was
-blocked, at most 5 s of it, so a blocked event loop cannot use up the bound before Node sees
-the browser exit; on Windows a process listing may take up to 5 s, and none runs past the
-bound + 5 s, so `close()` takes at most about 8 s after the grace. If the bound expires, or
-(Windows, after a kill) the process table cannot be read, `close()` still resolves, so it
-never hangs, and emits a Node
+alive. The wait is bounded (3 s, internal; a plain monotonic bound on POSIX).
+
+On Windows there are no process groups. If the browser exits on its own within the grace (the
+usual case after `Browser.close`), `close()` resolves once Node has seen it exit and checks
+nothing else: listing the other processes would start PowerShell on every close. In the one
+Windows CI run that checked, no process was left after a clean close. Set
+`PRISM_DEBUG_WINDOWS_CLOSE=1` to list after a clean exit too and get a warning with code
+`PRISM_WINDOWS_CLOSE_DEBUG` naming (and ending) what still named the profile. If the browser
+has to be killed, `close()`, while Node still holds the browser's process handle (so its PID
+cannot have been reused), runs `taskkill /PID <browser> /T /F`, which reaches the children
+through their parent PID, then ends the browser through its handle. It then reads the process
+table with Windows PowerShell (`Get-CimInstance Win32_Process`). Anything besides the browser
+that still names the temporary profile folder (Chrome passes `--user-data-dir` to every child),
+or was started by such a process, is ended by a second PowerShell run, which opens each process,
+checks that its creation time matches the listing and ends it through that same handle, so a
+PID that Windows gave to another program meanwhile is never ended. That run then waits for the
+processes to exit and lists again; at most two such runs (P0-27e). Then `close()` waits until
+Node has seen the browser exit, on a clock that does not count time the event loop was blocked
+(at most 5 s of it).
+
+Cost and bounds on Windows: a clean close starts nothing. A forced close runs `taskkill` (it
+blocks the event loop, usually about 0.1 s, at most 5 s) and one to three PowerShell runs;
+the first may be a cold start (14.4 s seen on a busy CI runner, under 1 s warm) and gets up
+to 20 s, later ones 5 s plus their wait, and none starts after the 3 s bound + 20 s, so a
+forced close takes at most about 28 s after the grace. Sessions closed at once start one
+PowerShell each.
+
+If the bound expires, or (Windows, after a kill) the process table cannot be read so the
+children were not checked, `close()` still resolves, so it never hangs, and emits a Node
 process warning with code `PRISM_BROWSER_SHUTDOWN` (exported as `SHUTDOWN_WARNING_CODE`)
 naming what was left (PIDs).
 Warnings print to stderr by default and can be observed with `process.on('warning')`.
@@ -91,7 +103,8 @@ added, so that flag is not added.
 On Linux its database is outside the profile (`~/.config/<channel>/Crash Reports`). On macOS
 Chrome keeps it in `<profile>/Crashpad`, so a late write can race the profile's removal
 and leave that folder behind; such a profile is removed again by the process-exit hook. On
-Windows the handler names the profile on its command line, so `close()` ends it with the rest.
+Windows the handler names the profile on its command line, so a forced `close()` ends it with
+the rest (after a clean exit it is not checked, see above).
 
 **The driver owns the CDP `Network` domain** of its page session. It turns the domain on and
 off around each `navigate` and assumes nothing else does: code that enables `Network` on the
