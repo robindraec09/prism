@@ -289,6 +289,50 @@ export function navigationOutcome(
   return 'navigation-failed';
 }
 
+/**
+ * Code of the Node process warning emitted when `navigate` loaded the page again because the
+ * browser's network service restarted under its first attempt. The value,
+ * `'PRISM_NETWORK_SERVICE_RESTART'`, is stable.
+ *
+ * @example
+ * ```ts
+ * import { NETWORK_SERVICE_RESTART_WARNING_CODE } from '@prismtest/web';
+ *
+ * process.on('warning', (w) => {
+ *   if ((w as NodeJS.ErrnoException).code === NETWORK_SERVICE_RESTART_WARNING_CODE) {
+ *     console.log(w.message);
+ *   }
+ * });
+ * ```
+ */
+export const NETWORK_SERVICE_RESTART_WARNING_CODE = 'PRISM_NETWORK_SERVICE_RESTART';
+
+/** The `SystemInfo.getProcessInfo` type of Chromium's network service process. */
+const NETWORK_SERVICE_TYPE = 'network.mojom.NetworkService';
+
+/**
+ * The process ID of the browser's out-of-process network service, from a
+ * `SystemInfo.getProcessInfo` answer.
+ *
+ * @param answer - The `SystemInfo.getProcessInfo` result.
+ * @returns The process ID; `null` when the answer lists processes but no network service (it
+ *   runs inside the browser process, or it died and its successor has not started yet);
+ *   `undefined` when the answer lists no processes at all.
+ *
+ * @example
+ * ```ts
+ * networkServicePid({ processInfo: [{ type: 'network.mojom.NetworkService', id: 4242 }] }); // 4242
+ * ```
+ */
+export function networkServicePid(answer: unknown): number | null | undefined {
+  const processes = (answer as { processInfo?: unknown } | undefined)?.processInfo;
+  if (!Array.isArray(processes)) return undefined;
+  for (const entry of processes as { type?: unknown; id?: unknown }[]) {
+    if (entry?.type === NETWORK_SERVICE_TYPE && typeof entry.id === 'number') return entry.id;
+  }
+  return null;
+}
+
 /** Capabilities of a Chromium session (protocol.md §5.4). */
 export const CHROMIUM_CAPABILITIES: readonly Capability[] = [
   // Browsers have no implicit waits to switch off.
@@ -693,6 +737,12 @@ export class ChromiumSession implements DriverSession {
    * budget runs out while waiting for that answer, the call rejects with `timeout` even
    * though the page may already have loaded.
    *
+   * When Chrome's network service process dies while the page loads, Chrome aborts the load
+   * (`net::ERR_ABORTED`) and starts a new service. `navigate` tells that from other aborts by
+   * the service's process ID (`SystemInfo.getProcessInfo` before and after), requests the page
+   * once more within the same budget, and emits a Node process warning
+   * ({@link NETWORK_SERVICE_RESTART_WARNING_CODE}). Other aborts fail at once.
+   *
    * @param url - An absolute http, https, file, data or about URL.
    * @param options - The call's `timeoutMs` (default 30 s) and `signal`.
    * @returns Once the page loaded, or at once for a download, a 204/205 response or a
@@ -764,62 +814,93 @@ export class ChromiumSession implements DriverSession {
             details: { url: masked, scheme },
           });
         }
-        networkOn = true;
-        await this.send('Network.enable', {}, signal);
-        let result: { loaderId?: string; errorText?: string; isDownload?: boolean };
-        try {
-          navigating = true;
-          result = await this.send('Page.navigate', { url }, signal);
-          navigating = false;
-          networkOff();
-        } catch (err) {
-          if (err instanceof CdpError && err.code !== -1) {
-            // Page.navigate answered, with an error (code -1 means the connection closed
-            // instead): nothing is loading, so the domain is turned off and its answer
-            // awaited as on the other paths.
+        // At most two attempts: the second only when the browser's network service restarted
+        // under the first (P0-27d).
+        for (let attempt = 1; ; attempt++) {
+          networkOn = true;
+          // The network service's process, to tell a load the browser cancelled because that
+          // process died from other aborts. Asked alongside Network.enable, which navigate
+          // waits for anyway.
+          const [, serviceBefore] = await Promise.all([
+            this.send('Network.enable', {}, signal),
+            this.networkServiceProcess(signal),
+          ]);
+          let result: { loaderId?: string; errorText?: string; isDownload?: boolean };
+          try {
+            navigating = true;
+            result = await this.send('Page.navigate', { url }, signal);
             navigating = false;
             networkOff();
-            await untilNetworkOff();
+          } catch (err) {
+            if (err instanceof CdpError && err.code !== -1) {
+              // Page.navigate answered, with an error (code -1 means the connection closed
+              // instead): nothing is loading, so the domain is turned off and its answer
+              // awaited as on the other paths.
+              navigating = false;
+              networkOff();
+              await untilNetworkOff();
+            }
+            if (err instanceof CdpError && /invalid URL/i.test(err.detail)) {
+              throw new PrismError({
+                code: 'invalid-request',
+                message: `Cannot open ${JSON.stringify(masked)}: it is not a valid URL.`,
+                details: { url: masked, errorText: err.detail },
+                cause: err,
+              });
+            }
+            throw err;
           }
-          if (err instanceof CdpError && /invalid URL/i.test(err.detail)) {
+          const outcome = navigationOutcome(url, result, documentStatus);
+          if (outcome === 'stays') {
+            // A download or a 204/205: the page stays in place.
+            await untilNetworkOff();
+            return;
+          }
+          if (outcome === 'invalid-request' || outcome === 'navigation-failed') {
+            const errorText = result.errorText ?? '';
+            // A load the browser cancelled itself (not a download, not a 204/205). When its
+            // network service process died meanwhile, Chromium aborts every request in flight
+            // with this error and starts a new service; the page and the server are fine.
+            const aborted = outcome === 'navigation-failed' && errorText === 'net::ERR_ABORTED';
+            const known = typeof serviceBefore === 'number';
+            const serviceAfter =
+              aborted && known ? await this.networkServiceProcess(signal) : undefined;
+            // Gone (its successor not started yet) or replaced by another process.
+            const serviceRestarted = serviceAfter !== undefined && serviceAfter !== serviceBefore;
+            await untilNetworkOff();
+            if (serviceRestarted && attempt === 1) {
+              process.emitWarning(
+                `navigate: the browser's network service restarted while ${masked} was loading (Page.navigate answered net::ERR_ABORTED), so the page was requested again. Browsers short of CPU or memory do this; if it repeats, give the browser more resources.`,
+                { code: NETWORK_SERVICE_RESTART_WARNING_CODE },
+              );
+              continue;
+            }
             throw new PrismError({
-              code: 'invalid-request',
-              message: `Cannot open ${JSON.stringify(masked)}: it is not a valid URL.`,
-              details: { url: masked, errorText: err.detail },
-              cause: err,
+              code: outcome,
+              message:
+                outcome === 'invalid-request'
+                  ? `Cannot open ${JSON.stringify(masked)}: ${errorText}. Check the URL and its scheme; the browser opens http, https, file, data and about URLs on unblocked ports.`
+                  : serviceRestarted
+                    ? `Could not load ${masked}: ${errorText}. The browser's network service restarted during the navigation, and again when the page was requested a second time; the browser is not healthy (often a machine short of CPU or memory). Launch a new session.`
+                    : aborted
+                      ? `Could not load ${masked}: ${errorText}. The browser cancelled the load itself: the response was not a download or a 204/205${known ? ', and its network service did not restart' : ''}. Another navigation of the page, or a redirect to a scheme the browser hands to another app, cancels a load this way.`
+                      : `Could not load ${masked}: ${errorText}. Check that the server is running and that the base URL is right; start the server before the tests (a readiness check in the runner configuration), auto-wait does not wait for servers.`,
+              details: { url: masked, errorText },
             });
           }
-          throw err;
-        }
-        const outcome = navigationOutcome(url, result, documentStatus);
-        if (outcome === 'stays') {
-          // A download or a 204/205: the page stays in place.
+          const loaderId = result.loaderId;
+          // Without a loader ID it was a same-document navigation (fragment or history API).
+          if (loaderId !== undefined && !loaded.has(loaderId)) {
+            await new Promise<void>((resolve, reject) => {
+              onLoad = () => {
+                if (loaded.has(loaderId)) resolve();
+              };
+              signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+          }
           await untilNetworkOff();
           return;
         }
-        if (outcome === 'invalid-request' || outcome === 'navigation-failed') {
-          await untilNetworkOff();
-          const errorText = result.errorText ?? '';
-          throw new PrismError({
-            code: outcome,
-            message:
-              outcome === 'invalid-request'
-                ? `Cannot open ${JSON.stringify(masked)}: ${errorText}. Check the URL and its scheme; the browser opens http, https, file, data and about URLs on unblocked ports.`
-                : `Could not load ${masked}: ${errorText}. Check that the server is running and that the base URL is right; start the server before the tests (a readiness check in the runner configuration), auto-wait does not wait for servers.`,
-            details: { url: masked, errorText },
-          });
-        }
-        const loaderId = result.loaderId;
-        // Without a loader ID it was a same-document navigation (fragment or history API).
-        if (loaderId !== undefined && !loaded.has(loaderId)) {
-          await new Promise<void>((resolve, reject) => {
-            onLoad = () => {
-              if (loaded.has(loaderId)) resolve();
-            };
-            signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-          });
-        }
-        await untilNetworkOff();
       } finally {
         offLoad();
         offResponse();
@@ -1031,6 +1112,19 @@ export class ChromiumSession implements DriverSession {
 
   private send<T>(method: string, params: object, signal: AbortSignal): Promise<T> {
     return this.cdp.send<T>(method, params, { sessionId: this.sessionId, signal });
+  }
+
+  /**
+   * The process ID of the browser's network service, as {@link networkServicePid} reads it, or
+   * `undefined` when the browser does not answer (`SystemInfo` is not available).
+   */
+  private async networkServiceProcess(signal: AbortSignal): Promise<number | null | undefined> {
+    try {
+      return networkServicePid(await this.cdp.send('SystemInfo.getProcessInfo', {}, { signal }));
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return undefined;
+    }
   }
 
   /** Evaluates in the page's main world, or in the execution context `contextId`. */

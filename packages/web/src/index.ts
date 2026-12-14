@@ -18,4 +18,4 @@ export {
   type ChromiumDiscovery,
   type DiscoveryEnv,
 } from './launcher.js';
-export { ChromiumSession } from './session.js';
+export { ChromiumSession, NETWORK_SERVICE_RESTART_WARNING_CODE } from './session.js';
