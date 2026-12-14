@@ -120,6 +120,12 @@ const TEST_DEADLINE_MS = TEST_TIMEOUT_MS - 500;
  * Core would wait up to its 10 s action timeout.
  */
 const FRAME_TAP_ALLOWANCE_MS = 4_000;
+/**
+ * The deadline for one fresh cross-origin frame step: navigate, tap and read the answer
+ * (normally well under 600 ms), plus {@link FRAME_TAP_ALLOWANCE_MS} for refused taps. Each step
+ * starts its own, so a slow tap does not eat the time of the steps around it.
+ */
+const FRAME_STEP_MS = 600 + FRAME_TAP_ALLOWANCE_MS;
 
 /** Flags for every session these tests launch. */
 const LAUNCH_ARGS = ['--no-proxy-server'];
@@ -331,8 +337,9 @@ ${frame}`,
   }
 
   /**
-   * Taps `point` over a fresh cross-origin frame the way core drives the driver, and answers how
-   * many times the driver refused because the frame was not taking input yet.
+   * Taps `point` over a fresh cross-origin frame, retrying as core's `act` retries the same
+   * refusal for node targets, and answers how many times the driver refused because the frame
+   * was not taking input yet.
    *
    * Without `settle` the driver waits at most 1 s for the frame to take input, then refuses
    * before pressing with a retryable `not-interactable`/`unstable` (`details.frame`
@@ -343,10 +350,11 @@ ${frame}`,
    * with the idle wait, so on a page that is not idle readiness would get less time, not more.
    * So this retries that one refusal, and only it, until `deadline`; the driver's own readiness
    * wait paces the retries (no sleeps). Every other error, and a refusal once `deadline` has
-   * passed, fails the test. Each refusal must have pressed nothing: the page still says 'none'
-   * (and 'parent-pressed' sticks, so a press that reached the parent is never hidden by the
-   * frame's later answer). The answer to the press is still checked by the caller; a press in
-   * the parent is never retried.
+   * passed, fails the test. After each refusal the page must still say 'none': no press reached
+   * the parent, which answers synchronously. That does not prove the frame got no press (the
+   * frame answers later, via setTimeout and postMessage); a stray press there would show up as
+   * the frame's answer, which the caller checks. 'parent-pressed' sticks, so a press that
+   * reached the parent is never hidden by a later answer, and it is never retried.
    */
   async function tapFrame(point: { x: number; y: number }, deadline: number): Promise<number> {
     for (let refused = 0; ; refused++) {
@@ -360,7 +368,17 @@ ${frame}`,
           error.reason === 'unstable' &&
           error.details['frame'] === 'not-taking-input';
         if (!notTakingInput || Date.now() >= deadline) throw error;
-        expect(await textOf('frame-state', deadline)).toBe('none');
+        let state: string | null;
+        try {
+          state = await textOf('frame-state', deadline);
+        } catch {
+          // Out of time reading the page: report the refusal, not the read's timeout.
+          throw new Error(
+            `frame tap refused ${refused + 1}x (not taking input yet), last: ${String(error)}`,
+            { cause: error },
+          );
+        }
+        expect(state).toBe('none');
       }
     }
   }
@@ -622,24 +640,24 @@ ${frame}`,
   it(
     'follows focus into same-origin frames and refuses cross-origin ones honestly',
     async () => {
-      // Every call and wait below ends by `end`, before the test's timeout, so a hang fails at
-      // the step that hung (a `timeout` error, or the last value seen) rather than as a bare
-      // test timeout.
-      const end = testDeadline + FRAME_TAP_ALLOWANCE_MS;
-      await session.navigate?.(`${url}frames`, call(end));
-      await session.tap({ locator: { kind: 'testId', value: 'focus-inner' } }, call(end));
-      await session.type?.(undefined, 'in frame', call(end));
-      expect(await textOf('mirror', end)).toBe('in frame');
+      // The same-origin steps run under the test's usual deadline.
+      await session.navigate?.(`${url}frames`, call());
+      await session.tap({ locator: { kind: 'testId', value: 'focus-inner' } }, call());
+      await session.type?.(undefined, 'in frame', call());
+      expect(await textOf('mirror')).toBe('in frame');
       // Focus in the frame's document, but on its body: nothing focused.
-      await session.tap({ locator: { kind: 'testId', value: 'focus-frame' } }, call(end));
-      const nothing = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
+      await session.tap({ locator: { kind: 'testId', value: 'focus-frame' } }, call());
+      const nothing = await session.type?.(undefined, 'x', call()).catch((e: unknown) => e);
       expect(nothing).toMatchObject({ code: 'element-not-found', details: { focused: null } });
 
       // A cross-origin frame cannot be read from the page; the driver says so. A point tap
       // right after load reaches the frame's input: the driver waits until the browser routes
       // input to the frame (P0-27a), so no press lands in the parent ('parent-pressed'). If the
       // frame is not taking input within the driver's 1 s, the tap is refused and retried, as
-      // core's auto-wait would (see `tapFrame`).
+      // core's auto-wait would (see `tapFrame`). This step gets a deadline of its own, started
+      // here, with room for those retries; every call and wait in it ends by `end`, before the
+      // test's timeout, so a hang fails at the step that hung rather than as a bare timeout.
+      const end = Date.now() + FRAME_STEP_MS;
       await session.navigate?.(`${url}xframe`, call(end));
       const refused = await tapFrame({ x: 100, y: 20 }, end);
       if (refused > 0)
@@ -652,46 +670,53 @@ ${frame}`,
         details: { feature: 'cross-origin-frame' },
       });
     },
-    TEST_TIMEOUT_MS + FRAME_TAP_ALLOWANCE_MS,
+    // The same-origin steps end by the usual deadline (TEST_DEADLINE_MS), the frame step by
+    // FRAME_STEP_MS after that.
+    TEST_TIMEOUT_MS + FRAME_STEP_MS,
   );
 
   /**
    * Taps into fresh cross-origin frames: PRISM_OOPIF_REPEAT times (default 10). A press that
    * reaches the parent is never retried; only the driver's refusal before pressing is (see
-   * `tapFrame`), and every tap must end up pressing inside the frame.
+   * `tapFrame`), and every tap must end up pressing inside the frame. Most first taps must also
+   * go through unrefused (see the guard at the end).
    */
   const oopifRepeat = Number(process.env['PRISM_OOPIF_REPEAT'] ?? 10);
-  /**
-   * Each iteration's own deadline: navigate, tap and read the answer (normally well under
-   * 600 ms), plus room for refused taps. Per iteration, so a slow tap early on does not eat the
-   * time of the later ones.
-   */
-  const OOPIF_ITERATION_MS = 600 + FRAME_TAP_ALLOWANCE_MS;
   it(
     'taps into a fresh out-of-process frame right after load, every time (P0-27a)',
     async () => {
       const answers: Record<string, number> = {};
+      // Refused taps in all, and iterations whose first tap was refused.
       let refusals = 0;
+      let refusedFirst = 0;
       for (let i = 0; i < oopifRepeat; i++) {
-        const end = Date.now() + OOPIF_ITERATION_MS;
+        const end = Date.now() + FRAME_STEP_MS;
         // Alternately the frame itself and the frame inside a same-origin frame.
         const page = i % 2 === 0 ? 'xframe' : 'xframe/nested';
         await session.navigate?.(`${url}${page}?${i}`, call(end));
-        refusals += await tapFrame({ x: 100, y: 20 }, end);
+        const refused = await tapFrame({ x: 100, y: 20 }, end);
+        refusals += refused;
+        if (refused > 0) refusedFirst++;
         const answer = `${page}: ${String(await pressAnswer(end))}`;
         answers[answer] = (answers[answer] ?? 0) + 1;
       }
       // Logged, so CI shows how often a fresh frame was not taking input within the driver's 1 s.
       console.info(
-        `[chromium.integration] ${oopifRepeat} fresh-frame taps, ${refusals} refused (not taking input yet) and retried`,
+        `[chromium.integration] ${oopifRepeat} fresh-frame taps, ${refusedFirst} refused at first (${refusals} refusals in all) and retried`,
       );
       const runs = Math.ceil(oopifRepeat / 2);
       expect(answers).toEqual({
         'xframe: focused': runs,
         ...(oopifRepeat > 1 ? { 'xframe/nested: focused': oopifRepeat - runs } : {}),
       });
+      // A refusal is tolerated on a busy runner, but a fresh frame normally takes input well
+      // within the driver's 1 s, so if every first tap was refused the readiness wait has
+      // regressed (it never sees the frame ready, or gives up too early) and retries are hiding
+      // it. Loose on purpose: one tap going through is enough. With one iteration there is no
+      // second tap to compare, so the guard needs at least two.
+      if (oopifRepeat > 1) expect(refusedFirst).toBeLessThan(oopifRepeat);
     },
-    oopifRepeat * OOPIF_ITERATION_MS + 500,
+    oopifRepeat * FRAME_STEP_MS + 500,
   );
 
   it('answers unsupported when focus is inside a closed shadow root', async () => {
