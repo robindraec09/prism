@@ -3,6 +3,7 @@ import { PrismError } from '../driver/errors.js';
 import { isSecretParamName, maskUrl } from '../mask-url.js';
 import { globalSecrets } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
+import { closestName } from './schema.js';
 
 /** URL schemes `baseUrl` may use: the ones a browser page can be opened from. */
 const BASE_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'file:']);
@@ -133,12 +134,24 @@ function checkPlainData(value: unknown, param: string): void {
   );
 }
 
+/** The keys of `app` (`AppSpec`), in the order errors list them. */
+const APP_KEYS: readonly string[] = ['id', 'activity', 'args', 'env'];
+
 function checkApp(value: unknown, param: string): void {
   const example = `${param}: { id: 'com.example.shop' }`;
   if (!isPlainObject(value)) {
     throw invalid(
       param,
       `${param} must be an object, but got ${describe(value)}. For example: ${example}.`,
+    );
+  }
+  // Before the values: `{ ID: 'x' }` is a typo of id, not a missing id.
+  for (const [key, item] of Object.entries(value)) {
+    if (item === undefined || APP_KEYS.includes(key)) continue;
+    const guess = closestName(key, APP_KEYS);
+    throw invalid(
+      `${param}.${key}`,
+      `${param}.${key} is not a key of app.${guess === undefined ? '' : ` Did you mean "${guess}"?`} Keys of app: ${APP_KEYS.join(', ')}. For example: ${param}: { id: 'com.example.shop', activity: '.MainActivity' }.`,
     );
   }
   expectString(value['id'], `${param}.id`, example);

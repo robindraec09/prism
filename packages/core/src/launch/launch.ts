@@ -11,7 +11,7 @@ import {
   type LaunchOptions,
 } from './options.js';
 import { declaredOptionNames, registeredDrivers, resolveDriver } from './registry.js';
-import { checkDriverOptions } from './schema.js';
+import { checkDriverOptions, checkDriverOptionsWith } from './schema.js';
 
 /**
  * Starts a browser page, app or device session and returns it as an
@@ -91,7 +91,7 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
   // Driver option schemas (launch.md §9): checked once the driver is known, before it starts.
   checkDriverOptions(call, driver, { name: 'launch() options', platform, context: 'launch' });
   const base = keepDefaults
-    ? checkDriverOptions(defaults, driver, {
+    ? checkDriverOptionsWith(defaults, driver, {
         name: 'use',
         platform,
         context: 'config',
@@ -157,7 +157,7 @@ export async function checkLaunchConfig(use: LaunchConfig, name = 'use'): Promis
     if (isPrismError(error, 'invalid-request') && error.details?.['param'] === 'platform') return;
     throw error;
   }
-  checkDriverOptions(use, driver, {
+  checkDriverOptionsWith(use, driver, {
     name,
     platform: use.platform,
     context: 'config',

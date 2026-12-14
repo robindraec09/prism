@@ -251,6 +251,13 @@ describe('launch options', () => {
         `use.app.id must be a non-empty string, but got 1. For example: use.app: { id: 'com.example.shop' }.`,
       ],
       [
+        { app: { id: 'x', actvity: '.Main' } },
+        `use.app.actvity is not a key of app. Did you mean "activity"? Keys of app: id, activity, args, env. For example: use.app: { id: 'com.example.shop', activity: '.MainActivity' }.`,
+      ],
+      // A typo of id is reported as a typo, not as a missing id; a far-off key gets no guess.
+      [{ app: { ID: 'x' } }, 'use.app.ID is not a key of app. Did you mean "id"?'],
+      [{ app: { id: 'x', bundle: 'y' } }, 'use.app.bundle is not a key of app. Keys of app:'],
+      [
         { app: { id: 'a', args: [1] } },
         "use.app.args must be an array of strings, but got an array. For example: args: ['--demo'].",
       ],
@@ -544,6 +551,24 @@ function schemaDriver(name = '@acme/web'): ReturnType<typeof fakeDriver> {
 }
 
 describe('driver option schemas (launch.md §9)', () => {
+  it('rejects an unknown key of app in launch() and in the defaults, for every driver', async () => {
+    // A driver with a schema, and one without: app is core's shared option either way.
+    for (const driver of [schemaDriver(), fakeDriver()]) {
+      registerDriver('web', driver);
+      await vexpect(
+        launch({ platform: 'web', app: { id: 'x', actvity: '.Main' } as never }),
+      ).rejects.toThrow(
+        'launch() options.app.actvity is not a key of app. Did you mean "activity"?',
+      );
+      vexpect(() =>
+        setLaunchDefaults({ platform: 'web', app: { id: 'x', argz: [] } as never }),
+      ).toThrow('launch defaults.app.argz is not a key of app. Did you mean "args"?');
+      // undefined is not a key, as elsewhere in the options.
+      await launch({ platform: 'web', app: { id: 'x', activity: undefined } as never });
+      vexpect(driver.calls).toHaveLength(1);
+    }
+  });
+
   it('rejects a typo in launch() options with a "did you mean", before the driver starts', async () => {
     const web = schemaDriver();
     registerDriver('web', web);
@@ -569,7 +594,7 @@ describe('driver option schemas (launch.md §9)', () => {
     setLaunchDefaults({ platform: 'web', executablepath: '/usr/bin/chromium' });
     const error = await rejection(launch());
     vexpect(error.message).toMatch(
-      /^use\.executablepath is not an option of platform "web" \(@acme\/web\)\. Did you mean "executablePath"\? It comes from the launch defaults: use in prism\.config\.ts, or setLaunchDefaults\(\)\. Options of/,
+      /^use\.executablepath is not an option of platform "web" \(@acme\/web\)\. Did you mean "executablePath"\? Options of @acme\/web: .*timeoutMs\. It comes from the launch defaults: use in prism\.config\.ts, or setLaunchDefaults\(\)\.$/,
     );
     // The same with a call that overrides other keys, and through another name of the same driver.
     registerDriver('chromium', web);
@@ -606,7 +631,7 @@ describe('driver option schemas (launch.md §9)', () => {
 
     setLaunchDefaults({ headles: true });
     await vexpect(launch({ platform: 'web' })).rejects.toThrow(
-      /^use\.headles is not an option of platform "web" \(@acme\/web\)\. Did you mean "headless"\? Launch defaults without a platform may hold options of other drivers/,
+      /^use\.headles is not an option of platform "web" \(@acme\/web\)\. Did you mean "headless"\? Options of @acme\/web: .*\. Launch defaults without a platform may hold options of other drivers, .* It comes from the launch defaults/,
     );
     setLaunchDefaults({ viewport: { width: 'wide', height: 1 } });
     await vexpect(launch({ platform: 'web' })).rejects.toThrow(

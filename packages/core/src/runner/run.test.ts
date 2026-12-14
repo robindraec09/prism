@@ -793,6 +793,10 @@ test('kept @smoke', () => {});
     ],
     [{ use: { headless: 'yes' } }, 'use.headless must be true or false, but got "yes".'],
     [{ use: { hook: () => 1 } }, 'use.hook must be plain data'],
+    [
+      { use: { app: { id: 'x', envs: {} } } },
+      'use.app.envs is not a key of app. Did you mean "env"?',
+    ],
   ] as const)('rejects invalid options %o', async (options, message) => {
     // Cast: some cases are invalid on purpose, as from a JavaScript config.
     await expect(runTests({ testDir: dir, ...(options as RunConfig) })).rejects.toThrow(message);

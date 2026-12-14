@@ -68,7 +68,9 @@ export interface DriverOptionSpec {
  * ({@link SHARED_LAUNCH_OPTIONS}: `platform`, `baseUrl`, `app`, `device`,
  * `headless`, `timeoutMs`, `signal`, `api`), which core checks for every
  * driver and which a schema must not declare. Set it as `Driver.options`.
- * A driver without a schema accepts any key, as before P0-28.
+ * A driver without a schema accepts any key, as before P0-28. Core freezes
+ * a schema (deeply) the first time it checks it, so it cannot be changed
+ * after that; build a new schema instead of editing one.
  *
  * @example
  * ```ts
@@ -200,13 +202,25 @@ function spec(entry: DriverOptionType | DriverOptionSpec): DriverOptionSpec {
   return typeof entry === 'object' && 'type' in entry ? entry : { type: entry };
 }
 
-/** Schemas already checked, so a driver's schema is walked once per process. */
+/**
+ * Schemas already checked, so a driver's schema is walked once per process.
+ * They are frozen when added, so a schema changed after its first check
+ * cannot skip the check.
+ */
 const checkedSchemas = new WeakSet<object>();
+
+/** Freezes `value` and every object and array in it. */
+function deepFreeze(value: unknown): void {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) return;
+  Object.freeze(value);
+  for (const item of Object.values(value)) deepFreeze(item);
+}
 
 /**
  * Checks the shape of a driver's schema and throws `invalid-request` naming
  * the driver and the bad entry. Called by `registerDriver` for driver objects
- * and before the first use of a driver loaded from a package. Internal.
+ * and before the first use of a driver loaded from a package. A valid schema
+ * is then frozen, deeply: it is checked once, so it must not change. Internal.
  */
 export function checkDriverSchema(driver: Pick<Driver<never>, 'name' | 'options'>): void {
   const schema = driver.options;
@@ -274,6 +288,7 @@ export function checkDriverSchema(driver: Pick<Driver<never>, 'name' | 'options'
     }
   };
   walk(schema, '', true);
+  deepFreeze(schema);
   checkedSchemas.add(schema);
 }
 
@@ -285,6 +300,7 @@ function kind(value: unknown): string {
     case 'string':
       return 'a string';
     case 'number':
+      if (!Number.isFinite(value)) return 'a number that is not finite';
       return Number.isInteger(value) ? 'a whole number' : 'a number';
     case 'boolean':
       return 'a boolean';
@@ -411,12 +427,39 @@ function checkValue(
   }
 }
 
-/** How {@link checkDriverOptions} reports and treats the options it checks. */
+/**
+ * How {@link checkDriverOptions} names the options in its errors.
+ *
+ * @example
+ * ```ts
+ * import { checkDriverOptions, type CheckDriverOptionsSettings } from '@prismtest/core';
+ * import { chromium } from '@prismtest/web';
+ *
+ * const settings: CheckDriverOptionsSettings = { name: 'launch() options', platform: 'web', context: 'launch' };
+ * checkDriverOptions({ headles: true }, chromium, settings);
+ * // PrismError: launch() options.headles is not an option of platform "web" (@prismtest/web). Did you mean "headless"? …
+ * ```
+ */
 export interface CheckDriverOptionsSettings {
   /** How errors name the options, for example `launch() options` or `use`. Default `options`. */
   readonly name?: string;
   /** The platform name the driver was resolved from, for messages. */
   readonly platform?: string;
+  /**
+   * Where the options come from, which decides the shared options errors
+   * list and suggest: `'config'` (`use`, no `signal`) or `'launch'`
+   * (`launch()` options, no `api`). Default: all of them.
+   */
+  readonly context?: 'config' | 'launch';
+  /** Appended to errors, to say where the options came from. */
+  readonly source?: string;
+}
+
+/**
+ * The runner's settings on top of {@link CheckDriverOptionsSettings}, for
+ * launch defaults (launch.md §9.3, §9.4). Not exported from the package.
+ */
+export interface DriverOptionsCheck extends CheckDriverOptionsSettings {
   /**
    * For launch defaults that name no platform, which may hold options of
    * other drivers: a key this driver does not declare is left out instead of
@@ -441,14 +484,6 @@ export interface CheckDriverOptionsSettings {
    * Nothing is traced. Default `false`.
    */
   readonly keepUnknown?: boolean;
-  /**
-   * Where the options come from, which decides the shared options errors
-   * list and suggest: `'config'` (`use`, no `signal`) or `'launch'`
-   * (`launch()` options, no `api`). Default: all of them.
-   */
-  readonly context?: 'config' | 'launch';
-  /** Appended to errors, to say where the options came from. */
-  readonly source?: string;
 }
 
 /** The shared options that are valid in `context`, for errors and suggestions. */
@@ -471,9 +506,8 @@ function sharedFor(context: 'config' | 'launch' | undefined): readonly string[] 
  *
  * @param options - The launch options.
  * @param driver - The driver whose `options` schema applies.
- * @param settings - How to name the options in errors, and lenient mode.
- * @returns The options to pass on: `options` itself, or in lenient mode a
- *   copy without the keys this driver does not declare.
+ * @param settings - How to name the options in errors.
+ * @returns `options` itself.
  * @throws PrismError `invalid-request` for an unknown key or a wrong type,
  *   or when the driver's schema itself is invalid.
  *
@@ -491,6 +525,22 @@ export function checkDriverOptions<T extends object>(
   options: T,
   driver: Pick<Driver<never>, 'name' | 'options'>,
   settings: CheckDriverOptionsSettings = {},
+): T {
+  // Only the public settings: lenient mode is the runner's (DriverOptionsCheck).
+  const { name, platform, context, source } = settings;
+  return checkDriverOptionsWith(options, driver, { name, platform, context, source });
+}
+
+/**
+ * {@link checkDriverOptions} with the runner's settings (lenient mode for
+ * launch defaults, §9.3; the host check, §9.4). Returns `options` itself, or
+ * in lenient mode without `keepUnknown` a copy without the keys this driver
+ * does not declare when there were any. Internal.
+ */
+export function checkDriverOptionsWith<T extends object>(
+  options: T,
+  driver: Pick<Driver<never>, 'name' | 'options'>,
+  settings: DriverOptionsCheck = {},
 ): T {
   const schema = driver.options;
   if (schema === undefined) return options;
@@ -530,14 +580,14 @@ export function checkDriverOptions<T extends object>(
         dropped = true;
         continue;
       }
-      const why = keepUnknown
-        ? ` "${key}" is so close to "${guess ?? ''}" that it looks like a typo.`
-        : lenient
-          ? ` Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but "${key}" is so close to "${guess ?? ''}" that it looks like a typo. Fix it, or name the platform in the defaults.`
+      // The did-you-mean says it is a typo; lenient mode adds why it is not left out.
+      const why =
+        lenient && !keepUnknown
+          ? ' Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but this key looks like a typo, so it is not left out. Fix it, or name the platform in the defaults.'
           : '';
       throw invalid(
         param,
-        `${param} is not an option of ${target}.${guess === undefined ? '' : ` Did you mean "${guess}"?`}${why}${from} Options of ${driver.name}: ${declared.join(', ') || '(none)'}; options of every platform: ${[...shared].sort().join(', ')}.`,
+        `${param} is not an option of ${target}.${guess === undefined ? '' : ` Did you mean "${guess}"?`} Options of ${driver.name}: ${declared.join(', ') || '(none)'}; options of every platform: ${[...shared].sort().join(', ')}.${why}${from}`,
         { option: key, driver: driver.name, ...(platform === undefined ? {} : { platform }) },
       );
     }

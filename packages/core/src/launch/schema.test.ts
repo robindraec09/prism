@@ -7,7 +7,7 @@ import {
   type Driver,
   type DriverOptionsSchema,
 } from '../index.js';
-import { checkDriverSchema, closestName } from './schema.js';
+import { checkDriverOptionsWith, checkDriverSchema, closestName } from './schema.js';
 
 const schema: DriverOptionsSchema = {
   executablePath: { type: 'string', example: "executablePath: '/usr/bin/chromium'" },
@@ -114,6 +114,14 @@ describe('checkDriverOptions', () => {
     ]);
   });
 
+  it("takes only the public settings: lenient mode is the runner's", () => {
+    // A JavaScript caller passing the runner's settings still gets a strict check.
+    const settings = { name: 'use', lenient: true, keepUnknown: true } as object;
+    expect(() => checkDriverOptions({ avd: 'x' }, fake, settings)).toThrow(
+      'use.avd is not an option of @acme/fake.',
+    );
+  });
+
   it('passes every key through for a driver without a schema (third-party drivers keep working)', () => {
     const options = { headles: true, anything: { goes: 1 } };
     expect(checkDriverOptions(options, driverWith(undefined), { name: 'use' })).toBe(options);
@@ -172,7 +180,18 @@ describe('checkDriverOptions', () => {
         { env: { N: null } },
         "options.env.N must be a string, but got null. For example: env: { NAME: 'value' }.",
       ],
-      [{ scale: Number.NaN }, 'options.scale must be a finite number, but got a number.'],
+      [
+        { scale: Number.NaN },
+        'options.scale must be a finite number, but got a number that is not finite.',
+      ],
+      [
+        { scale: Number.NEGATIVE_INFINITY },
+        'options.scale must be a finite number, but got a number that is not finite.',
+      ],
+      [
+        { retain: Number.POSITIVE_INFINITY },
+        'options.retain must be a whole number, but got a number that is not finite.',
+      ],
       [{ retain: 1.5 }, 'options.retain must be a whole number, but got a number.'],
       [
         { sandbox: 'yes' },
@@ -209,8 +228,9 @@ describe('checkDriverOptions', () => {
 
   it('adds where the options came from to every error', () => {
     const source = 'It comes from the launch defaults.';
-    expect(error(() => checkDriverOptions({ headles: 1 }, fake, { source })).message).toContain(
-      `Did you mean "headless"? ${source} Options of`,
+    // The options list comes first, the (long) source last.
+    expect(error(() => checkDriverOptions({ headles: 1 }, fake, { source })).message).toMatch(
+      /^options\.headles is not an option of @acme\/fake\. Did you mean "headless"\? Options of @acme\/fake: .*; options of every platform: .*timeoutMs\. It comes from the launch defaults\.$/,
     );
     expect(error(() => checkDriverOptions({ sandbox: 1 }, fake, { source })).message).toBe(
       `options.sandbox must be true or false, but got a whole number. For example: sandbox: true. ${source}`,
@@ -224,20 +244,20 @@ describe('checkDriverOptions', () => {
       deviceName: 'Pixel 8',
       orientation: 'portrait',
     };
-    const kept = checkDriverOptions(options, fake, { name: 'use', lenient: true });
+    const kept = checkDriverOptionsWith(options, fake, { name: 'use', lenient: true });
     expect(kept).toEqual({ headless: true, sandbox: true });
     expect(options).toHaveProperty('deviceName'); // the input is not changed
     // Nothing left out: the same object.
     const all = { headless: true };
-    expect(checkDriverOptions(all, fake, { lenient: true })).toBe(all);
+    expect(checkDriverOptionsWith(all, fake, { lenient: true })).toBe(all);
 
     expect(
-      error(() => checkDriverOptions({ headles: true }, fake, { name: 'use', lenient: true }))
+      error(() => checkDriverOptionsWith({ headles: true }, fake, { name: 'use', lenient: true }))
         .message,
     ).toMatch(
-      /^use\.headles is not an option of @acme\/fake\. Did you mean "headless"\? Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but "headles" is so close to "headless" that it looks like a typo\. Fix it, or name the platform in the defaults\./,
+      /^use\.headles is not an option of @acme\/fake\. Did you mean "headless"\? Options of @acme\/fake: .*timeoutMs\. Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but this key looks like a typo, so it is not left out\. Fix it, or name the platform in the defaults\.$/,
     );
-    expect(() => checkDriverOptions({ sandbox: 'no' }, fake, { lenient: true })).toThrow(
+    expect(() => checkDriverOptionsWith({ sandbox: 'no' }, fake, { lenient: true })).toThrow(
       /must be true or false/,
     );
   });
@@ -256,13 +276,13 @@ describe('checkDriverOptions', () => {
       udid: 'X',
     };
     const options = { headless: true, args: ['--lang=de'], ...others };
-    expect(checkDriverOptions(options, fake, { name: 'use', lenient: true })).toEqual({
+    expect(checkDriverOptionsWith(options, fake, { name: 'use', lenient: true })).toEqual({
       headless: true,
       args: ['--lang=de'],
     });
     // The same keys are rejected outside lenient mode (call keys, use with a platform).
     for (const key of Object.keys(others)) {
-      expect(() => checkDriverOptions({ [key]: 1 }, fake)).toThrow(
+      expect(() => checkDriverOptionsWith({ [key]: 1 }, fake)).toThrow(
         `options.${key} is not an option of @acme/fake.`,
       );
     }
@@ -283,9 +303,9 @@ describe('checkDriverOptions', () => {
       ['executablepath', 'executablePath'],
     ];
     for (const [key, guess] of typos) {
-      expect(() => checkDriverOptions({ [key]: 1 }, fake, { name: 'use', lenient: true })).toThrow(
-        `use.${key} is not an option of @acme/fake. Did you mean "${guess}"?`,
-      );
+      expect(() =>
+        checkDriverOptionsWith({ [key]: 1 }, fake, { name: 'use', lenient: true }),
+      ).toThrow(`use.${key} is not an option of @acme/fake. Did you mean "${guess}"?`);
     }
   });
 
@@ -293,25 +313,29 @@ describe('checkDriverOptions', () => {
     // `viewPort` would be a typo of viewport, unless a loaded driver declares it.
     const options = { viewPort: { w: 1 } };
     expect(
-      checkDriverOptions(options, fake, { lenient: true, declaredElsewhere: ['viewPort'] }),
+      checkDriverOptionsWith(options, fake, { lenient: true, declaredElsewhere: ['viewPort'] }),
     ).toEqual({});
     // Strict mode ignores declaredElsewhere.
-    expect(() => checkDriverOptions(options, fake, { declaredElsewhere: ['viewPort'] })).toThrow(
-      'Did you mean "viewport"?',
-    );
+    expect(() =>
+      checkDriverOptionsWith(options, fake, { declaredElsewhere: ['viewPort'] }),
+    ).toThrow('Did you mean "viewport"?');
   });
 
   it('keepUnknown (host check): rejects near misses only, keeps other unknown keys unchecked', () => {
     const settings = { name: 'use', platform: 'web', lenient: true, keepUnknown: true } as const;
     // A key another driver for the platform may take (a Firefox plugin) is kept, not dropped.
     const options = { firefoxPrefs: { a: 1 }, avd: 'Pixel_7', headless: true };
-    expect(checkDriverOptions(options, fake, settings)).toBe(options);
-    // A near miss is still a typo.
-    expect(error(() => checkDriverOptions({ headles: true }, fake, settings)).message).toMatch(
-      /^use\.headles is not an option of platform "web" \(@acme\/fake\)\. Did you mean "headless"\? "headles" is so close to "headless" that it looks like a typo\./,
+    expect(checkDriverOptionsWith(options, fake, settings)).toBe(options);
+    // A near miss is still a typo; the did-you-mean says so, once, before the source.
+    const nearMiss = error(() =>
+      checkDriverOptionsWith({ headles: true }, fake, { ...settings, source: 'Checked early.' }),
+    ).message;
+    expect(nearMiss).toMatch(
+      /^use\.headles is not an option of platform "web" \(@acme\/fake\)\. Did you mean "headless"\? Options of @acme\/fake: .*timeoutMs\. Checked early\.$/,
     );
+    expect(nearMiss).not.toContain('typo');
     // Declared keys are still type-checked.
-    expect(() => checkDriverOptions({ sandbox: 'no' }, fake, settings)).toThrow(
+    expect(() => checkDriverOptionsWith({ sandbox: 'no' }, fake, settings)).toThrow(
       'use.sandbox must be true or false, but got a string.',
     );
     // Nothing is traced: the key is not left out.
@@ -319,7 +343,7 @@ describe('checkDriverOptions', () => {
     const before = process.env['PRISM_DEBUG'];
     try {
       process.env['PRISM_DEBUG'] = '1';
-      checkDriverOptions({ avd: 'x' }, fake, settings);
+      checkDriverOptionsWith({ avd: 'x' }, fake, settings);
       expect(write).not.toHaveBeenCalled();
     } finally {
       write.mockRestore();
@@ -327,18 +351,18 @@ describe('checkDriverOptions', () => {
       else process.env['PRISM_DEBUG'] = before;
     }
     // Without lenient, keepUnknown does nothing: strict as usual.
-    expect(() => checkDriverOptions({ avd: 'x' }, fake, { keepUnknown: true })).toThrow(
+    expect(() => checkDriverOptionsWith({ avd: 'x' }, fake, { keepUnknown: true })).toThrow(
       'options.avd is not an option of @acme/fake.',
     );
   });
 
   it('context: lists and suggests only the shared options valid where the options come from', () => {
-    const config = error(() => checkDriverOptions({ signl: 1 }, fake, { context: 'config' }));
+    const config = error(() => checkDriverOptionsWith({ signl: 1 }, fake, { context: 'config' }));
     expect(config.message).toContain(
       'options of every platform: api, app, baseUrl, device, headless, platform, timeoutMs.',
     );
     expect(config.message).not.toContain('Did you mean "signal"');
-    const call = error(() => checkDriverOptions({ apii: 1 }, fake, { context: 'launch' }));
+    const call = error(() => checkDriverOptionsWith({ apii: 1 }, fake, { context: 'launch' }));
     expect(call.message).toContain(
       'options of every platform: app, baseUrl, device, headless, platform, signal, timeoutMs.',
     );
@@ -350,10 +374,10 @@ describe('checkDriverOptions', () => {
     const before = process.env['PRISM_DEBUG'];
     try {
       delete process.env['PRISM_DEBUG'];
-      checkDriverOptions({ avd: 's3cret' }, fake, { name: 'use', lenient: true });
+      checkDriverOptionsWith({ avd: 's3cret' }, fake, { name: 'use', lenient: true });
       expect(write).not.toHaveBeenCalled();
       process.env['PRISM_DEBUG'] = '1';
-      checkDriverOptions({ avd: 's3cret' }, fake, { name: 'use', lenient: true });
+      checkDriverOptionsWith({ avd: 's3cret' }, fake, { name: 'use', lenient: true });
       expect(write).toHaveBeenCalledTimes(1);
       const text = String(write.mock.calls[0]?.[0]);
       expect(text).toBe(
@@ -412,5 +436,26 @@ describe('checkDriverSchema', () => {
     expect(() =>
       checkDriverSchema({ name: 'ok', options: { proxy: { object: { headless: 'boolean' } } } }),
     ).not.toThrow();
+  });
+
+  it('freezes a valid schema, so a change after the first check cannot skip it', () => {
+    const options: Record<string, unknown> = {
+      size: { type: { object: { w: 'integer' } } },
+      mode: { enum: ['a', 'b'] },
+    };
+    const driver = { name: '@acme/frozen', options: options as DriverOptionsSchema };
+    checkDriverSchema(driver);
+    expect(Object.isFrozen(options)).toBe(true);
+    expect(() => {
+      options['headless'] = 'boolean';
+    }).toThrow(TypeError);
+    const mode = options['mode'] as { enum: string[] };
+    expect(() => mode.enum.push('c')).toThrow(TypeError);
+    // An invalid schema is not frozen: the driver author fixes it.
+    const bad: Record<string, unknown> = { size: 'float' };
+    expect(() =>
+      checkDriverSchema({ name: '@acme/bad', options: bad as DriverOptionsSchema }),
+    ).toThrow();
+    expect(Object.isFrozen(bad)).toBe(false);
   });
 });
