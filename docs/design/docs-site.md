@@ -18,6 +18,8 @@
 
 VitePress fits a small, Markdown-only site whose samples must compile. The pinned version is the current stable release (published 2025-08-05). We pin it exactly so the lockfile and the site do not move under us.
 
+VitePress 1.6.4 asks for `vite@^5.4.14`, and every Vite 5 release has open dev-server advisories (§6). The root `package.json` therefore overrides it: `"pnpm": { "overrides": { "vitepress>vite": "^6.4.6" } }`. Vite 6 is inside the range of VitePress's Vue plugin (`@vitejs/plugin-vue@5`: `^5.0.0 || ^6.0.0`); `docs:build`, `docs:dev` and `docs:preview` work with it. Remove the override when VitePress itself moves to a patched Vite.
+
 ## 2. Package and scripts
 
 `docs/site` is a workspace package (`pnpm-workspace.yaml`), private and never published. It depends on `prismtest` and `@prismtest/perf` (workspace) so its samples resolve like a user's would, and on `vitepress`, `typescript`, `vitest` and `@types/node` for development.
@@ -45,7 +47,19 @@ The package has no `build` script, so `pnpm build` (`pnpm -r --if-present build`
 - VitePress and Vite collect no telemetry and have no setting for it (checked in the 1.6.4 sources: no telemetry code or endpoint).
 - Fonts: the default theme ships Inter as local `.woff2` files. Its `fonts.css` also has a Google Fonts `@import` that VitePress strips unless `useWebFonts` is on; the default is off except in StackBlitz, and `config.mts` sets `useWebFonts: false` explicitly.
 - Search: `provider: 'local'` (MiniSearch, MIT). The index is built at build time and searched in the browser. Algolia DocSearch is a dependency of VitePress but is only loaded when configured, and it is not.
-- `scripts/check-dist.mjs` runs after every `docs:build` and fails when a built HTML, CSS or JS file loads a script, stylesheet, font, image or frame from another host, or names a known tracker or search host (Google Fonts, Google Analytics, Tag Manager, Algolia). Plain links (`<a href>`, for example to GitHub) are allowed.
+- Social icon: the GitHub link in the nav uses an inline SVG (`icon: { svg }`, the Octicons `mark-github` path, MIT). A string icon (`icon: 'github'`) would put the CC0 simple-icons SVG into `vp-icons.css`, and when that CSS does not load, VitePress's `VPSocialLink` sets the icon to `url('https://api.iconify.design/simple-icons/<name>.svg')`, a call to a third party. That fallback only runs on the `<span class="vpi-social-…">` VitePress renders for string icons. `test/site.test.ts` fails on a string icon in `config.mts`, and `check-dist.mjs` fails on any built page with that span.
+- `scripts/check-dist.mjs` runs after every `docs:build` and fails when the built site would load something from another host. Plain links (`<a href>`, for example to GitHub) are allowed. Per file type:
+
+| Files | What fails the check |
+| --- | --- |
+| HTML, SVG | An external URL in `src`, `srcset`, `poster`, `<object data>`, `href` on elements that load it (`<link>`, `<image>`, `<use>`, `<feImage>`, `<script>`), CSS `url()` or `@import`; a blocked host in an inline `<script>` |
+| CSS | An external `url()` or `@import`; a blocked host |
+| JavaScript | **Any** absolute `http(s)://` URL, except a short, commented list of strings that are never requested (XML namespaces, the `http://a.com` base VitePress uses to parse links, Vue error-reference and focus-trap licence links, and the social-icon fallback above); the HTML and CSS rules for markup in strings; a blocked host |
+| Page chunks (`*.md.*.js`) | The HTML rules. They hold the page and its code samples as strings, so a sample's `http://localhost:3000` or a link to GitHub is content, not a request |
+| JSON | Any absolute URL |
+| Search index (`@localSearchIndex*.js`) | Not checked: it is the pages' text, searched in the browser and never fetched, and the pages themselves are checked. A page may name a blocked host in prose |
+
+The blocked hosts are Google Fonts, Google Analytics, Tag Manager, Algolia and api.iconify.design. The JavaScript rule is strict on purpose: a new URL in a VitePress update fails the build until a person reads the code that uses it and either removes it or adds it to the list with a reason. It reads strings, not code paths, so a URL built at runtime from parts would pass; the theme has none today.
 
 ## 5. Base URL and hosting
 
@@ -58,9 +72,9 @@ The domain is not registered (a human item), so nothing in the config names it.
 
 Hosting is not chosen. Any static host works (the output is plain files). GitHub Pages is the obvious free option: a workflow would run `PRISM_DOCS_BASE=/prism/ pnpm docs:build` and upload `docs/site/.vitepress/dist`. That workflow is **not** added: enabling Pages and choosing a domain are human decisions. Links between pages are generated with the base, so they work under any base; `editLink` and repository links are absolute GitHub URLs.
 
-**CI.** One step, `pnpm docs:build`, after `pnpm test:dist` in the `test` job, only on `ubuntu-latest` with `lts/*`. The site does not depend on the OS, so building it in all four matrix jobs would only cost minutes. It catches broken page links (`ignoreDeadLinks: false`), broken includes, VitePress config errors and external resources.
+**CI.** One step, `pnpm docs:build`, after `pnpm test:dist` in the `test` job, only on `ubuntu-latest` with `lts/*`. The site does not depend on the OS, so building it in all four matrix jobs would only cost minutes. It catches broken page links (`ignoreDeadLinks: false`), broken includes, VitePress config errors and external resources. All four matrix jobs still install the site's packages (VitePress, Vite, Vue, Shiki and their dependencies), because `pnpm install --frozen-lockfile` installs the whole workspace; the `pnpm typecheck` and `pnpm test` steps of every job also check the samples and the site tests. Filtering the install per job would save some seconds but make the jobs differ; not worth it today.
 
-## 6. Dependency licences
+## 6. Dependency licences and advisories
 
 `pnpm --filter @prismtest/docs-site licenses list` on the installed tree (development dependencies; nothing here ships to users):
 
@@ -69,12 +83,15 @@ Hosting is not chosen. Any static host works (the output is plain files). GitHub
 | MIT | all others (157 packages, Vitest's tree included), among them vitepress, vite, vue, shiki, minisearch, @docsearch/js, esbuild, rollup, postcss |
 | ISC | picocolors, @ungap/structured-clone, siginfo |
 | BSD-2-Clause | entities |
-| BSD-3-Clause | source-map-js, speakingurl (its `package.json` says "BSD"; its LICENSE file is BSD 3-Clause) |
+| BSD-3-Clause | source-map-js; speakingurl 14.0.1 (pnpm lists it as "BSD" from the old `licenses` array in its `package.json`, whose `license` field says `BSD-3-Clause`; its LICENSE file is "The BSD 3-Clause License (BSD3)", Copyright (c) 2013-2017 Sascha Droste) |
 | Apache-2.0 | typescript, expect-type |
-| **CC0-1.0** | @iconify-json/simple-icons (icon data, used for the GitHub link in the nav) |
+| CC0-1.0 | @iconify-json/simple-icons |
 
-CC0-1.0 is a public-domain dedication, more permissive than MIT, but it is not on the CLAUDE.md list (MIT, BSD, Apache 2.0, ISC). It is a required dependency of VitePress and only reaches the built site as the GitHub icon's SVG. **A human should confirm it is acceptable.**
+`@iconify-json/simple-icons` is a hard dependency of VitePress 1.6.4 (its build loads the icon set to generate `vp-icons.css`), so it stays in the install, but **nothing from it reaches the built site**: the only icon is the inline Octicons SVG (§4), and `vp-icons.css` is empty. CC0-1.0 is a public-domain dedication, more permissive than MIT, but not on the CLAUDE.md list; a human should still confirm it is fine as a build-time-only dependency.
 
+The GitHub mark is the Octicons `mark-github-16.svg` path (@primer/octicons 19.15.0, MIT, Copyright (c) 2025 GitHub Inc.); `config.mts` carries the notice.
+
+**Advisories.** VitePress 1.6.4's own range resolves to vite 5.4.21 with esbuild 0.21.5, which `pnpm audit` flags (1 high, 7 moderate, 1 low): launch-editor on Windows (GHSA-587h-7wmj-h5pm, GHSA-698v-4r3x-3vcv, GHSA-r825-w8mm-5pxw, GHSA-v6wh-96g9-6wx3), `server.fs.allow`/`server.fs.deny` bypasses (GHSA-rq7h-c2jc-7f22, GHSA-fx2h-pf6j-xcff), optimized-deps `.map` path traversal (GHSA-4w7w-66w2-5vf9), cross-origin script execution through custom middleware (GHSA-9jrq-w75r-8gcw), and esbuild's dev server answering any website (GHSA-67mh-4wv8-2f99). All affect only the dev and preview servers (`docs:dev`, `docs:preview`); the built site ships none of this code. The override in §1 moves VitePress to vite 6.4.6 with esbuild 0.25, and `pnpm audit` no longer reports any of them. Keep the dev server bound to localhost anyway (the default; do not pass `--host` on a shared network).
 ## 7. Follow-ups
 
 - Choose hosting and register prism.dev; then add a deploy workflow with the chosen `PRISM_DOCS_BASE` and `PRISM_DOCS_SITE_URL`.

@@ -17,7 +17,7 @@ Run them from the repository root.
 | `index.md`, `guide/`, `quick-start/`, `reference/`, `project/` | Pages. The URL is the path without `.md` |
 | `examples/` | Code samples, included in pages with `<<< @/examples/…` |
 | `.vitepress/config.mts` | Title, nav, sidebar, search, base URL |
-| `scripts/check-dist.mjs` | Fails the build when the site loads anything from another host |
+| `scripts/check-dist.mjs` | Fails the build when the built site would load something from another host (rules: `docs/design/docs-site.md` §4) |
 | `test/site.test.ts` | Page checks, run by `pnpm test` |
 
 ## Rules

@@ -3,7 +3,7 @@
 Test an HTTP API with the `api` fixture. It runs in the same runner and report as your UI tests.
 
 ::: info Status
-**Works today:** REST over HTTP and HTTPS, auth helpers, retrying response assertions, JSON Schema checks, cookies per test. **Planned:** OpenAPI validation, OAuth2 authorization code with PKCE, and moving a signed-in session between `api` and `app` (`app.signInWith`, `applySession` on a browser) come next. GraphQL and WebSocket follow in phase 1.
+**Works today:** REST over HTTP and HTTPS, auth helpers, retrying response assertions, JSON Schema checks, cookies per test. **Planned:** OpenAPI validation, OAuth2 authorization code with PKCE, and `app.signInWith` come next. `applySession` and `readSession` exist, but no bundled driver can set or read cookies yet, so on a browser they fail with `unsupported` until P0-25b lands. GraphQL and WebSocket follow in phase 1.
 :::
 
 ## 1. Configure the base URL
@@ -37,6 +37,7 @@ Import helpers from `prismtest/api`:
 | `bearerAuth`, `basicAuth`, `apiKeyAuth`, `oauth2ClientCredentials` | Auth middleware. Credentials are masked in reports |
 | `validateSchema` | Check a value against a JSON Schema |
 | `exportSession`, `importSession` | Save the cookies of a client, and load them into another |
+| `applySession`, `readSession` | Move a signed-in session from `api` to `app` and back. Need a target with `setCookies()`/`getCookies()`; browser support is planned (P0-25b) |
 | `createHttpClient` | A client outside the `api` fixture |
 
 ## Assertions
