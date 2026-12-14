@@ -17,7 +17,9 @@ import {
   type Driver,
   type DriverLaunchOptions,
   type DriverSession,
+  type CallOptions,
   type Screenshot,
+  type SessionCookie,
 } from '../index.js';
 import {
   fakeSession,
@@ -663,6 +665,62 @@ describe('App', () => {
     vexpect(native.code).toBe('unsupported');
     vexpect(native.message).toBe(
       "navigate() opens web pages, but this session runs on android, whose driver cannot navigate. Use it with platform: 'web', or open a screen of the app with taps.",
+    );
+  });
+
+  it('signInWith() sets the cookies, then opens baseUrl or the given page', async () => {
+    const { session, navigations } = webSession(fakeSession({ platform: 'web' }));
+    const set: { cookies: readonly SessionCookie[]; options: CallOptions | undefined }[] = [];
+    const withCookies: DriverSession = {
+      ...session,
+      setCookies: async (cookies, options) => {
+        set.push({ cookies, options });
+      },
+    };
+    const launchSignal = new AbortController();
+    const cookies: SessionCookie[] = [{ name: 'sid', value: 'abc', domain: 'shop.test' }];
+    const app = createApp(withCookies, {
+      baseUrl: 'http://shop.test/app/',
+      signal: launchSignal.signal,
+    });
+    await app.signInWith({ cookies });
+    await app.signInWith(cookies, { navigate: 'orders', timeoutMs: 2_000 });
+    await app.signInWith({ cookies }, { navigate: false });
+    vexpect(set.map((s) => s.cookies)).toEqual([cookies, cookies, cookies]);
+    vexpect(set[1]?.options).toEqual({ timeoutMs: 2_000, signal: launchSignal.signal });
+    vexpect(navigations).toEqual([
+      { url: 'http://shop.test/app/', options: { signal: launchSignal.signal } },
+      {
+        url: 'http://shop.test/app/orders',
+        options: { timeoutMs: 2_000, signal: launchSignal.signal },
+      },
+    ]);
+    // Without baseUrl nothing is opened unless asked.
+    navigations.length = 0;
+    await createApp(withCookies).signInWith({ cookies });
+    vexpect(navigations).toEqual([]);
+  });
+
+  it('signInWith() explains an empty or missing session and a driver without cookies', async () => {
+    const { session } = webSession(fakeSession({ platform: 'web' }));
+    const setCookies = vi.fn(async () => undefined);
+    const app = createApp({ ...session, setCookies } as DriverSession);
+    const empty = await rejection(app.signInWith({ cookies: [] }));
+    vexpect(empty.code).toBe('invalid-request');
+    vexpect(empty.message).toMatch(/^signInWith\(\) got a session with no cookies/);
+    const missing = await rejection(app.signInWith(undefined as unknown as SessionCookie[]));
+    vexpect(missing.message).toBe(
+      'signInWith() needs an API session, for example app.signInWith(api.session), or an array of cookies.',
+    );
+    vexpect(setCookies).not.toHaveBeenCalled();
+    const native = await rejection(
+      createApp(fakeSession().session).signInWith({
+        cookies: [{ name: 'sid', value: 'abc', domain: 'shop.test' }],
+      }),
+    );
+    vexpect(native.code).toBe('unsupported');
+    vexpect(native.message).toBe(
+      "signInWith() sets cookies in the browser, but this session runs on android, whose driver cannot set cookies. Use it with platform: 'web', or sign in through the app's UI.",
     );
   });
 

@@ -1,4 +1,5 @@
 import type { ActionResult, CallOptions, TypeResult } from '../driver/actions.js';
+import type { SessionCookie } from '../driver/cookies.js';
 import type { DriverSession, SessionInfo } from '../driver/driver.js';
 import { PrismError } from '../driver/errors.js';
 import type { Locator } from '../driver/locator.js';
@@ -39,6 +40,42 @@ export interface TypeTextOptions extends AutoWaitOptions {
  */
 export interface LongPressActionOptions extends AutoWaitOptions {
   readonly durationMs?: number;
+}
+
+/**
+ * An auth session to sign an app in with: `api.session` from `@prismtest/api`
+ * (an `ApiSession`), or anything else that holds cookies as plain data.
+ *
+ * @example
+ * ```ts
+ * import type { SignInSession } from '@prismtest/core';
+ *
+ * const session: SignInSession = { cookies: [{ name: 'sid', value: 'abc', domain: 'localhost' }] };
+ * ```
+ */
+export interface SignInSession {
+  readonly cookies: readonly SessionCookie[];
+}
+
+/**
+ * Options of `app.signInWith()`. `timeoutMs` and `signal` apply to each
+ * driver call (setting the cookies, then the navigation).
+ *
+ * @example
+ * ```ts
+ * import type { SignInOptions } from '@prismtest/core';
+ *
+ * const opts: SignInOptions = { navigate: '/orders' };
+ * const stayPut: SignInOptions = { navigate: false };
+ * ```
+ */
+export interface SignInOptions extends CallOptions {
+  /**
+   * Page to open once the cookies are set, so it loads signed in: an
+   * absolute URL, or one relative to `baseUrl`. Default: `baseUrl` when one is
+   * set, else nothing is opened. `false` opens nothing (navigate yourself).
+   */
+  readonly navigate?: string | false;
 }
 
 /**
@@ -186,6 +223,30 @@ export interface App {
   navigate(url: string, options?: CallOptions): Promise<void>;
 
   /**
+   * Signs the app in with an API session (API-8): sets its cookies in the
+   * browser, then opens `options.navigate`, by default `baseUrl`, so the
+   * page loads signed in. Rejects with `invalid-request` for a session
+   * without cookies (an API that signs in with a bearer token has no
+   * cookie session to share), with `invalid-request` when the browser
+   * refuses a cookie, and with `unsupported` when the driver cannot set
+   * cookies (native apps, until WebView cookies are supported).
+   *
+   * @example
+   * ```ts
+   * test('order shows in the app', async ({ api, app }) => {
+   *   await api.post('/login', { form: { user: 'ada', password: process.env.PASSWORD } });
+   *   const order = await api.post('/orders', { json: { sku: 'TSHIRT-M', qty: 2 } }).json<{ id: string }>();
+   *   await app.signInWith(api.session, { navigate: '/orders' });
+   *   await expect(app.find(by.text(order.id))).toBeVisible();
+   * });
+   * ```
+   */
+  signInWith(
+    session: SignInSession | readonly SessionCookie[],
+    options?: SignInOptions,
+  ): Promise<void>;
+
+  /**
    * Captures the screen (native) or the viewport (web), PNG by default.
    *
    * @example
@@ -310,6 +371,19 @@ export function createApp(session: DriverSession, settings: AppSettings = {}): A
     );
   }
 
+  async function navigate(url: string, o?: CallOptions): Promise<void> {
+    const target = resolveUrl(url, baseUrl);
+    if (session.navigate === undefined) {
+      throw new PrismError({
+        code: 'unsupported',
+        message: `navigate() opens web pages, but this session runs on ${session.info.platform}, whose driver cannot navigate. Use it with platform: 'web', or open a screen of the app with taps.`,
+        retryable: false,
+        details: { feature: 'navigate', platform: session.info.platform },
+      });
+    }
+    await session.navigate(target, withSignal(o, signal));
+  }
+
   return {
     session,
     info: session.info,
@@ -348,17 +422,48 @@ export function createApp(session: DriverSession, settings: AppSettings = {}): A
     clear: (locator, o) => act(session, locator, { kind: 'clear' }, autoWait(opts(o))),
     setValue: (locator, value, o) =>
       act(session, locator, { kind: 'setValue', value }, autoWait(opts(o))),
-    navigate: async (url, o) => {
-      const target = resolveUrl(url, baseUrl);
-      if (session.navigate === undefined) {
+    navigate,
+    signInWith: async (from, o) => {
+      const cookies: unknown = Array.isArray(from)
+        ? from
+        : (from as SignInSession | undefined)?.cookies;
+      if (!Array.isArray(cookies)) {
         throw new PrismError({
-          code: 'unsupported',
-          message: `navigate() opens web pages, but this session runs on ${session.info.platform}, whose driver cannot navigate. Use it with platform: 'web', or open a screen of the app with taps.`,
+          code: 'invalid-request',
+          message:
+            'signInWith() needs an API session, for example app.signInWith(api.session), or an array of cookies.',
           retryable: false,
-          details: { feature: 'navigate', platform: session.info.platform },
+          details: { param: 'session' },
         });
       }
-      await session.navigate(target, withSignal(o, signal));
+      if (cookies.length === 0) {
+        throw new PrismError({
+          code: 'invalid-request',
+          message:
+            'signInWith() got a session with no cookies, so there is nothing to sign the app in with. Check that the login request succeeded and that the api client keeps cookies (use.api.cookies is not false). An API that signs in with a bearer token has no cookie session to share: sign the app in through its UI, or set the cookie your web app expects.',
+          retryable: false,
+          details: { param: 'session' },
+        });
+      }
+      if (session.setCookies === undefined) {
+        throw new PrismError({
+          code: 'unsupported',
+          message: `signInWith() sets cookies in the browser, but this session runs on ${session.info.platform}, whose driver cannot set cookies. Use it with platform: 'web', or sign in through the app's UI.`,
+          retryable: false,
+          details: { feature: 'setCookies', platform: session.info.platform },
+        });
+      }
+      const call: CallOptions = withSignal(
+        {
+          ...(o?.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs }),
+          ...(o?.signal === undefined ? {} : { signal: o.signal }),
+        },
+        signal,
+      );
+      await session.setCookies(cookies as readonly SessionCookie[], call);
+      // The default page needs a driver that navigates; an explicit one fails clearly without.
+      const next = o?.navigate ?? (session.navigate === undefined ? undefined : baseUrl);
+      if (next !== undefined && next !== false) await navigate(next, call);
     },
     screenshot: (o) => session.screenshot(withSignal(o, signal)),
     close: () => session.close(),

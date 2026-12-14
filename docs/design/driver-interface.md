@@ -35,6 +35,7 @@ await session.close();
 | `locator.ts` | Locator AST (`Locator`, `ResolvedLocator`, one type per kind), `TextMatch`, `LocatorFilter` |
 | `actions.ts` | `CallOptions`, `Target`, `Checks`, `ActionOptions`, `ActionResult`, `ActedOn`, typing, swipe, scroll, drag, pinch, keys, hit test |
 | `screenshot.ts` | `ScreenshotOptions`, `Screenshot` |
+| `cookies.ts` | `SessionCookie`, `CookieSameSite`, `CookieFilter`, `compileCookieFilter` (P0-25b) |
 | `errors.ts` | Error codes, `not-interactable` reasons, `PrismError`, `WireError`, `defaultRetryable` |
 | `capabilities.ts` | Capability names |
 | `driver.ts` | `Driver`, `DriverSession`, `DriverLaunchOptions`, `SessionInfo`, `DeviceInfo`, `AppSpec`, `TreeOptions`, `FindOptions`, `WaitForIdleOptions` |
@@ -70,6 +71,7 @@ await session.close();
 | `waitForIdle?(options)` → `Idle` | `idle.wait` | |
 | `screenshot(options)` → `Screenshot` | `screen.screenshot` → `Screenshot` (wire) | `data` is decoded bytes (`Uint8Array`), never base64 or an artifact ID; `WireScreenshot` is the wire form |
 | `navigate?(url)` | — | Web only (CDP `Page.navigate`, BiDi `browsingContext.navigate`); no agent command |
+| `getCookies?(filter)`, `setCookies?(cookies)`, `clearCookies?(filter)` | — | Web only for now (CDP `Storage.getCookies`/`setCookies`/`clearCookies`, BiDi `storage.*` later); no agent command. Native WebView cookies would need new agent commands, a protocol minor version; not part of protocol 1.0 (P0-25b) |
 | `close()` | `session.stop`, then agent shutdown / forward removal | Idempotent |
 | Rejection `PrismError` | Response `error` | `PrismError.fromWire(error)`; transport failures become host-synthesised codes (`agent-crashed`, `timeout`) |
 | `CallOptions.timeoutMs` | Envelope `timeoutMs` | Per-call budget, not the auto-wait timeout. Moved to the envelope; never sent in `params` |
@@ -96,6 +98,7 @@ Required members are what phase 0 needs from every driver: `info`, `capabilities
 | `navigate` | Optional. A network or load failure rejects with `navigation-failed` (URL masked with `maskUrl`), a malformed URL with `invalid-request`; downloads and 204/205 responses succeed (protocol.md §6.3) | Not applicable in the native context; same rules in hybrid web contexts if offered | Fails with `unsupported` |
 | `type` | Optional. Not a text field: `not-interactable` reason `not-editable`; read-only or disabled field: reason `disabled` (`details.readOnly: true` when read-only); no target and nothing focused: `element-not-found` with `details.focused: null` (protocol.md §7.4) | Optional (phase 1); same rules | Fails with `unsupported` |
 | `hover` | Optional | Not applicable | Fails with `unsupported` |
+| `getCookies`, `setCookies`, `clearCookies` | Optional; the Chromium driver has them (§4, Cookies) | Not yet: WebView cookie stores need agent commands (a protocol change, not planned for 1.0) | `app.signInWith` and `@prismtest/api`'s `applySession`/`readSession` fail with `unsupported` |
 | `doubleTap`, `longPress`, `clear`, `setValue`, `swipe`, `scroll`, `scrollIntoView`, `drag`, `pinch`, `pressKey`, `back`, `home`, `hitTest`, `waitForIdle` | Optional | Optional (phase 1, or a platform limit such as `back` on iOS, `pinch` without `action.pinch`) | `scroll { until }`: host loop. Otherwise fails with `unsupported` naming the feature and the driver |
 
 Core's rule:
@@ -107,6 +110,17 @@ Core's rule:
 - **No match:** a driver's `find` rejects with `element-not-found` as the wire does; `findElements` turns that into an empty result (protocol.md §3.3, locator-engine.md L4).
 
 Optional methods (not one `execute(cmd, params)` entry point) keep each call typed and let a driver declare exactly what it implements.
+
+### Cookies (P0-25b, API-8)
+
+Session sharing between API and UI tests moves cookies (api-testing.md §6). Three optional members, all on plain `SessionCookie` data (the shape `@prismtest/api`'s `ApiSession` holds, which now re-exports the type from core):
+
+- `getCookies?(filter?)` returns the cookies of the browser or WebView store; `setCookies?(cookies, options?)` adds or replaces them, all or nothing (a refused cookie is `invalid-request` and none is set; messages name cookies, never values); `clearCookies?(filter?)` removes the selected ones, or all without a filter.
+- `CookieFilter` (`urls`, `domain`, `name`, plus `CallOptions`) is checked and matched by core's `compileCookieFilter`, so every driver filters by the same rules: RFC 6265 domain and path matching and `Secure` (https/wss and loopback hosts) for `urls`; `domain` also selects subdomains. `SameSite` is not applied (it depends on the requesting page). Partitioned (CHIPS) cookies are not read.
+- `expires` is epoch milliseconds; a host-only cookie has `hostOnly: true` (CDP: domain without a leading dot).
+- Optional and web only, so **no protocol change**: native drivers leave the members out and core answers `unsupported`. Cookies of a hybrid app's WebView would need agent commands (a protocol minor version) and are not planned for 1.0.
+
+The Chromium driver uses the browser-level `Storage` domain (its page lives in the browser's default context), never `Network`, so the driver's rule that the `Network` domain is on only during `navigate` holds; a real-browser test checks that no `Network` event arrives during cookie calls. A filtered clear sets each selected cookie again with an expiry in the past (CDP has no filtered `Storage` delete).
 
 ## 5. Deliberately not in this task
 

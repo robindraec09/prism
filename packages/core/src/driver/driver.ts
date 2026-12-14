@@ -18,6 +18,7 @@ import type {
   TypeResult,
 } from './actions.js';
 import type { Capability } from './capabilities.js';
+import type { CookieFilter, SessionCookie } from './cookies.js';
 import type { Point, ScreenInfo } from './geometry.js';
 import type { ResolvedLocator } from './locator.js';
 import type { Screenshot, ScreenshotOptions } from './screenshot.js';
@@ -499,6 +500,50 @@ export interface DriverSession {
    * ```
    */
   readonly waitForIdle?: (options: WaitForIdleOptions) => Promise<Idle>;
+
+  /**
+   * Reads the cookies of the browser (web) or WebView cookie store, for
+   * example to hand a UI login to API calls (API-8). Partitioned (CHIPS)
+   * cookies are left out. Web only for now: there is no agent command, so
+   * native drivers leave it out until WebView cookies get one (a protocol
+   * change). Core fails with `unsupported` when it is missing.
+   *
+   * @param filter - Which cookies to return (see {@link CookieFilter}); every cookie when absent.
+   *   An invalid filter rejects with `invalid-request` (drivers check it with `compileCookieFilter`).
+   *
+   * @example
+   * ```ts
+   * const cookies = await session.getCookies?.({ urls: ['http://localhost:3000/'] });
+   * ```
+   */
+  readonly getCookies?: (filter?: CookieFilter) => Promise<readonly SessionCookie[]>;
+
+  /**
+   * Adds cookies to the browser (web) or WebView cookie store, replacing
+   * cookies with the same name, domain, host-only flag and path, for example
+   * to sign the UI in with an API session (API-8). All or nothing: a cookie
+   * the browser refuses rejects the call with `invalid-request` and none is
+   * set. Pages see them on their next request; navigate or reload afterwards.
+   * Web only for now, like {@link DriverSession.getCookies}.
+   *
+   * @example
+   * ```ts
+   * await session.setCookies?.([{ name: 'sid', value: token, domain: 'localhost', httpOnly: true }]);
+   * ```
+   */
+  readonly setCookies?: (cookies: readonly SessionCookie[], options?: CallOptions) => Promise<void>;
+
+  /**
+   * Removes cookies from the browser (web) or WebView cookie store: the ones
+   * the filter selects, or every cookie (partitioned ones included) when
+   * there is no filter. Web only for now, like {@link DriverSession.getCookies}.
+   *
+   * @example
+   * ```ts
+   * await session.clearCookies?.({ domain: 'example.com' });
+   * ```
+   */
+  readonly clearCookies?: (filter?: CookieFilter) => Promise<void>;
 }
 
 /**
