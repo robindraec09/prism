@@ -1,0 +1,439 @@
+/**
+ * Driver option schemas (P0-28, launch.md §9): a driver declares the launch
+ * options it accepts, so `launch()` and the config's `use` reject a typo
+ * (`headles`) with a "did you mean" instead of passing it on to be ignored.
+ * Dependency-free on purpose: a schema is plain data, checked by core.
+ */
+import type { Driver } from '../driver/driver.js';
+import { PrismError } from '../driver/errors.js';
+import { levenshtein } from '../wait/nearest.js';
+
+/**
+ * The type of one driver option:
+ *
+ * - `'string'`, `'number'` (finite), `'integer'`, `'boolean'`;
+ * - `'string[]'`: an array of strings;
+ * - `'string-record'`: an object whose values are strings (environment variables, headers);
+ * - `'any'`: anything (config values must still be plain data);
+ * - `{ enum: [...] }`: one of the listed strings, numbers or booleans;
+ * - `{ object: schema }`: an object whose keys are checked by a nested schema.
+ *
+ * @example
+ * ```ts
+ * import type { DriverOptionType } from '@prismtest/core';
+ *
+ * const colorScheme: DriverOptionType = { enum: ['light', 'dark'] };
+ * const viewport: DriverOptionType = { object: { width: 'integer', height: 'integer' } };
+ * ```
+ */
+export type DriverOptionType =
+  | 'string'
+  | 'number'
+  | 'integer'
+  | 'boolean'
+  | 'string[]'
+  | 'string-record'
+  | 'any'
+  | { readonly enum: readonly (string | number | boolean)[] }
+  | { readonly object: DriverOptionsSchema };
+
+/**
+ * A driver option with more than its type: whether `null` is allowed, whether
+ * it is required (inside an `object` type; a top-level option is always
+ * optional), and an example shown in errors.
+ *
+ * @example
+ * ```ts
+ * import type { DriverOptionSpec } from '@prismtest/core';
+ *
+ * const viewport: DriverOptionSpec = {
+ *   type: { object: { width: { type: 'integer', required: true }, height: { type: 'integer', required: true } } },
+ *   nullable: true,
+ *   example: 'viewport: { width: 1280, height: 720 }',
+ * };
+ * ```
+ */
+export interface DriverOptionSpec {
+  readonly type: DriverOptionType;
+  /** `null` is a valid value. Default `false`. */
+  readonly nullable?: boolean;
+  /** Inside an `object` type: the key must be present. Ignored at the top level. */
+  readonly required?: boolean;
+  /** Shown after "For example:" in errors, such as `executablePath: '/usr/bin/chromium'`. */
+  readonly example?: string;
+}
+
+/**
+ * The launch options a driver accepts besides the shared ones
+ * ({@link SHARED_LAUNCH_OPTIONS}: `platform`, `baseUrl`, `app`, `device`,
+ * `headless`, `timeoutMs`, `signal`, `api`), which core checks for every
+ * driver and which a schema must not declare. Set it as `Driver.options`.
+ * A driver without a schema accepts any key, as before P0-28.
+ *
+ * @example
+ * ```ts
+ * import type { Driver, DriverOptionsSchema } from '@prismtest/core';
+ *
+ * const options: DriverOptionsSchema = {
+ *   executablePath: { type: 'string', example: "executablePath: '/usr/bin/firefox'" },
+ *   args: 'string[]',
+ *   colorScheme: { enum: ['light', 'dark'] },
+ * };
+ * declare const launchFirefox: Driver['launch'];
+ * const firefox: Driver = { name: '@acme/prism-firefox', platforms: ['web'], options, launch: launchFirefox };
+ * ```
+ */
+export type DriverOptionsSchema = Readonly<Record<string, DriverOptionType | DriverOptionSpec>>;
+
+/**
+ * Launch options every driver gets, checked by core (`checkLaunchOptions`)
+ * rather than by a driver's schema. `signal` is `launch()` only and `api` is
+ * config only, but both are core's.
+ *
+ * @example
+ * ```ts
+ * import { SHARED_LAUNCH_OPTIONS } from '@prismtest/core';
+ *
+ * SHARED_LAUNCH_OPTIONS.includes('headless'); // true
+ * ```
+ */
+export const SHARED_LAUNCH_OPTIONS: readonly string[] = Object.freeze([
+  'api',
+  'app',
+  'baseUrl',
+  'device',
+  'headless',
+  'platform',
+  'signal',
+  'timeoutMs',
+]);
+
+const SHARED: ReadonlySet<string> = new Set(SHARED_LAUNCH_OPTIONS);
+
+const SIMPLE: ReadonlySet<string> = new Set([
+  'string',
+  'number',
+  'integer',
+  'boolean',
+  'string[]',
+  'string-record',
+  'any',
+]);
+
+/**
+ * The closest of `known` to `input`, compared without case: a typo (edit
+ * distance <= `maxDistance`) or, with `prefix`, the same first four letters.
+ * `undefined` when none is close, or the closest is `input` itself. Internal;
+ * the registry suggests platform names with it too.
+ */
+export function closestName(
+  input: string,
+  known: Iterable<string>,
+  { maxDistance = 2, prefix = true }: { maxDistance?: number; prefix?: boolean } = {},
+): string | undefined {
+  const lower = input.toLowerCase();
+  let best: { name: string; distance: number } | undefined;
+  for (const name of known) {
+    const other = name.toLowerCase();
+    const distance = levenshtein(lower, other);
+    const close =
+      distance <= maxDistance ||
+      (prefix && lower.length >= 4 && other.startsWith(lower.slice(0, 4)));
+    if (close && (best === undefined || distance < best.distance)) best = { name, distance };
+  }
+  return best === undefined || best.name === input ? undefined : best.name;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function spec(entry: DriverOptionType | DriverOptionSpec): DriverOptionSpec {
+  return typeof entry === 'object' && 'type' in entry ? entry : { type: entry };
+}
+
+/** Schemas already checked, so a driver's schema is walked once per process. */
+const checkedSchemas = new WeakSet<object>();
+
+/**
+ * Checks the shape of a driver's schema and throws `invalid-request` naming
+ * the driver and the bad entry. Called by `registerDriver` for driver objects
+ * and before the first use of a driver loaded from a package. Internal.
+ */
+export function checkDriverSchema(driver: Pick<Driver<never>, 'name' | 'options'>): void {
+  const schema = driver.options;
+  if (schema === undefined || checkedSchemas.has(schema)) return;
+  const fail: (where: string, problem: string) => never = (where, problem) => {
+    throw new PrismError({
+      code: 'invalid-request',
+      message: `The driver ${driver.name} declares invalid launch options: ${where} ${problem}. Fix the driver's options schema (see DriverOptionsSchema), or remove it to accept any option.`,
+      retryable: false,
+      details: { param: 'options', driver: driver.name },
+    });
+  };
+  const walk = (s: unknown, path: string, top: boolean): void => {
+    if (!isPlainObject(s)) fail(path || 'options', 'must be an object of option types');
+    for (const [key, entry] of Object.entries(s)) {
+      const where = path === '' ? `"${key}"` : `"${path}.${key}"`;
+      if (top && SHARED.has(key)) {
+        fail(
+          where,
+          `is a shared option that core checks for every driver (${SHARED_LAUNCH_OPTIONS.join(', ')}), so it must not be declared`,
+        );
+      }
+      const full =
+        typeof entry === 'object' && entry !== null && 'type' in entry
+          ? (entry as { type: unknown })
+          : { type: entry };
+      const type = full.type;
+      if (typeof type === 'string') {
+        if (!SIMPLE.has(type)) fail(where, `has an unknown type ${JSON.stringify(type)}`);
+      } else if (isPlainObject(type) && Array.isArray(type['enum'])) {
+        const values = type['enum'] as unknown[];
+        if (
+          values.length === 0 ||
+          values.some((v) => !['string', 'number', 'boolean'].includes(typeof v))
+        ) {
+          fail(where, 'must list at least one string, number or boolean in enum');
+        }
+      } else if (isPlainObject(type) && 'object' in type) {
+        walk(type['object'], path === '' ? key : `${path}.${key}`, false);
+      } else {
+        fail(where, 'must be a type name, { enum: [...] }, { object: {...} } or { type, ... }');
+      }
+    }
+  };
+  walk(schema, '', true);
+  checkedSchemas.add(schema);
+}
+
+/** The kind of a value, never the value itself: options may hold secrets. */
+function kind(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'an array';
+  switch (typeof value) {
+    case 'string':
+      return 'a string';
+    case 'number':
+      return Number.isInteger(value) ? 'a whole number' : 'a number';
+    case 'boolean':
+      return 'a boolean';
+    case 'function':
+      return 'a function';
+    case 'object':
+      return 'an object';
+    default:
+      return typeof value;
+  }
+}
+
+function expected(type: DriverOptionType): string {
+  if (typeof type === 'string') {
+    return {
+      string: 'a string',
+      number: 'a finite number',
+      integer: 'a whole number',
+      boolean: 'true or false',
+      'string[]': 'an array of strings',
+      'string-record': 'an object of strings',
+      any: 'any value',
+    }[type];
+  }
+  if ('enum' in type) return `one of ${type.enum.map((v) => JSON.stringify(v)).join(', ')}`;
+  return 'an object';
+}
+
+function example(key: string, s: DriverOptionSpec): string {
+  if (s.example !== undefined) return ` For example: ${s.example}.`;
+  const type = s.type;
+  if (typeof type === 'object' && 'enum' in type) {
+    return ` For example: ${key}: ${JSON.stringify(type.enum[0])}.`;
+  }
+  const simple: Partial<Record<string, string>> = {
+    boolean: 'true',
+    'string[]': "['…']",
+    'string-record': "{ NAME: 'value' }",
+  };
+  const sample = typeof type === 'string' ? simple[type] : undefined;
+  return sample === undefined ? '' : ` For example: ${key}: ${sample}.`;
+}
+
+function matches(value: unknown, type: DriverOptionType): boolean {
+  switch (type) {
+    case 'string':
+      return typeof value === 'string';
+    case 'number':
+      return typeof value === 'number' && Number.isFinite(value);
+    case 'integer':
+      return typeof value === 'number' && Number.isInteger(value);
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'string[]':
+      return Array.isArray(value) && value.every((v) => typeof v === 'string');
+    case 'string-record':
+      return isPlainObject(value) && Object.values(value).every((v) => typeof v === 'string');
+    case 'any':
+      return true;
+    default:
+      return 'enum' in type ? type.enum.includes(value as never) : isPlainObject(value);
+  }
+}
+
+function invalid(param: string, message: string, extra: Record<string, unknown> = {}): PrismError {
+  return new PrismError({
+    code: 'invalid-request',
+    message,
+    retryable: false,
+    details: { param, ...extra },
+  });
+}
+
+/** Checks one value against its spec, nested objects included. */
+function checkValue(
+  value: unknown,
+  entry: DriverOptionSpec,
+  key: string,
+  param: string,
+  parentHint = '',
+): void {
+  if (value === null && entry.nullable === true) return;
+  // A nested key without its own example shows the top-level option's.
+  const hint = entry.example === undefined && parentHint !== '' ? parentHint : example(key, entry);
+  if (!matches(value, entry.type)) {
+    const nullable = entry.nullable === true ? ' or null' : '';
+    const got =
+      entry.type === 'string[]' && Array.isArray(value)
+        ? 'an array with an item that is not a string'
+        : entry.type === 'string-record' && isPlainObject(value)
+          ? 'an object with a value that is not a string'
+          : kind(value);
+    throw invalid(
+      param,
+      `${param} must be ${expected(entry.type)}${nullable}, but got ${got}.${hint}`,
+    );
+  }
+  const type = entry.type;
+  if (typeof type !== 'object' || !('object' in type)) return;
+  const object = value as Record<string, unknown>;
+  const nested = type.object;
+  for (const [name, item] of Object.entries(object)) {
+    if (item === undefined) continue;
+    const child = nested[name];
+    if (child === undefined || !Object.hasOwn(nested, name)) {
+      const guess = closestName(name, Object.keys(nested));
+      throw invalid(
+        `${param}.${name}`,
+        `${param}.${name} is not a known key of ${key}.${guess === undefined ? '' : ` Did you mean "${guess}"?`} Its keys: ${Object.keys(nested).join(', ')}.${hint}`,
+      );
+    }
+    checkValue(item, spec(child), name, `${param}.${name}`, hint);
+  }
+  for (const [name, child] of Object.entries(nested)) {
+    if (spec(child).required === true && object[name] === undefined) {
+      throw invalid(`${param}.${name}`, `${param}.${name} is required.${hint}`);
+    }
+  }
+}
+
+/** How {@link checkDriverOptions} reports and treats the options it checks. */
+export interface CheckDriverOptionsSettings {
+  /** How errors name the options, for example `launch() options` or `use`. Default `options`. */
+  readonly name?: string;
+  /** The platform name the driver was resolved from, for messages. */
+  readonly platform?: string;
+  /**
+   * For launch defaults that name no platform, which may hold options of
+   * other drivers: a key this driver does not declare is left out instead of
+   * rejected, unless it looks like a typo of one it accepts (edit distance
+   * <= 2), which is rejected (launch.md §9.3). Default `false`.
+   */
+  readonly lenient?: boolean;
+  /** Appended to errors, to say where the options came from. */
+  readonly source?: string;
+}
+
+/**
+ * Checks driver-specific launch options against the driver's schema
+ * (`Driver.options`): every key must be a shared option
+ * ({@link SHARED_LAUNCH_OPTIONS}, checked separately by `checkLaunchOptions`)
+ * or one the driver declares, with a value of the declared type. An unknown
+ * key is an `invalid-request` with the closest known name; a wrong type
+ * names the expected type and an example. Values are never shown, since
+ * options may hold secrets. A driver without a schema accepts every key.
+ * `launch()` and `runTests` call it; drivers can call it when they are
+ * launched directly.
+ *
+ * @param options - The launch options.
+ * @param driver - The driver whose `options` schema applies.
+ * @param settings - How to name the options in errors, and lenient mode.
+ * @returns The options to pass on: `options` itself, or in lenient mode a
+ *   copy without the keys this driver does not declare.
+ * @throws PrismError `invalid-request` for an unknown key or a wrong type,
+ *   or when the driver's schema itself is invalid.
+ *
+ * @example
+ * ```ts
+ * import { checkDriverOptions } from '@prismtest/core';
+ * import { chromium } from '@prismtest/web';
+ *
+ * checkDriverOptions({ headless: true, viewport: { width: 390, height: 844 } }, chromium); // ok
+ * checkDriverOptions({ executablepath: '/usr/bin/chromium' }, chromium, { name: 'use', platform: 'web' });
+ * // PrismError: use.executablepath is not an option of platform "web" (@prismtest/web). Did you mean "executablePath"? …
+ * ```
+ */
+export function checkDriverOptions<T extends object>(
+  options: T,
+  driver: Pick<Driver<never>, 'name' | 'options'>,
+  settings: CheckDriverOptionsSettings = {},
+): T {
+  const schema = driver.options;
+  if (schema === undefined) return options;
+  checkDriverSchema(driver);
+  const { name = 'options', platform, lenient = false, source } = settings;
+  const declared = Object.keys(schema);
+  const known = [...declared, ...SHARED_LAUNCH_OPTIONS];
+  const target = platform === undefined ? driver.name : `platform "${platform}" (${driver.name})`;
+  const from = source === undefined ? '' : ` ${source}`;
+  let dropped = false;
+  const kept: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(options)) {
+    if (SHARED.has(key) || value === undefined) {
+      kept[key] = value;
+      continue;
+    }
+    const param = `${name}.${key}`;
+    if (!Object.hasOwn(schema, key)) {
+      const guess = closestName(key, known, lenient ? { prefix: false } : {});
+      if (lenient && guess === undefined) {
+        dropped = true;
+        continue;
+      }
+      const why = lenient
+        ? ` Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but "${key}" is so close to "${guess ?? ''}" that it looks like a typo. Fix it, or name the platform in the defaults.`
+        : '';
+      throw invalid(
+        param,
+        `${param} is not an option of ${target}.${guess === undefined ? '' : ` Did you mean "${guess}"?`}${why}${from} Options of ${driver.name}: ${declared.join(', ') || '(none)'}; options of every platform: ${SHARED_LAUNCH_OPTIONS.join(', ')}.`,
+        { option: key, driver: driver.name, ...(platform === undefined ? {} : { platform }) },
+      );
+    }
+    const entry = schema[key];
+    if (entry !== undefined) {
+      try {
+        checkValue(value, spec(entry), key, param);
+      } catch (error) {
+        if (from === '' || !(error instanceof PrismError)) throw error;
+        throw new PrismError({
+          code: error.code,
+          message: `${error.message}${from}`,
+          retryable: false,
+          ...(error.details === undefined ? {} : { details: error.details }),
+        });
+      }
+    }
+    kept[key] = value;
+  }
+  return dropped ? (kept as T) : options;
+}

@@ -10,7 +10,8 @@ const BASE_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'fil
 /**
  * Options of a driver that core does not know, for example `executablePath`
  * or `viewport` of the Chromium driver. They are passed to the driver as they
- * are.
+ * are, after `launch()` checked them against the driver's options schema
+ * when it declares one (`Driver.options`, launch.md §9).
  *
  * @example
  * ```ts
@@ -201,7 +202,9 @@ function checkBaseUrl(value: string, param: string): void {
  * Checks launch options (from a `launch()` call, or the config's `use` when
  * `inConfig` is true) and throws a `PrismError` `invalid-request` that names
  * the option, what it got and an example. Driver-specific options are not
- * checked here, except that config values must be plain data.
+ * checked here, except that config values must be plain data: their names
+ * and types are checked against the driver's schema once the driver is known
+ * (`checkDriverOptions`, called by `launch()` and `runTests`).
  *
  * @param value - The options.
  * @param name - How errors name them, for example `use` or `launch() options`.

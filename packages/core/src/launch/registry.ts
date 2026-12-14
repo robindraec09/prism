@@ -6,7 +6,7 @@
  */
 import type { Driver } from '../driver/driver.js';
 import { PrismError } from '../driver/errors.js';
-import { levenshtein } from '../wait/nearest.js';
+import { checkDriverSchema, closestName } from './schema.js';
 
 /**
  * A driver that lives in a package and is imported on first use.
@@ -141,6 +141,8 @@ export function registerDriver(name: string, source: DriverSource): () => void {
       details: { param: 'source' },
     });
   }
+  // A plugin author learns about a bad options schema here, not at the first launch.
+  if (isDriver(source)) checkDriverSchema(source);
   return register(name, source);
 }
 
@@ -235,6 +237,7 @@ async function load(name: string, source: DriverPackage): Promise<Driver<never>>
       details: { feature: 'driver', platform: name, package: source.packageName },
     });
   }
+  checkDriverSchema(driver);
   return driver;
 }
 
@@ -282,14 +285,8 @@ export function replaceBuiltinDriver(name: string, source: DriverSource): boolea
 
 /** The closest registered name: a typo (edit distance <= 2) or the same first four letters. */
 function suggest(name: string): string {
-  const lower = name.toLowerCase();
-  let best: { name: string; distance: number } | undefined;
-  for (const known of registeredDrivers()) {
-    const distance = levenshtein(lower, known);
-    const close = distance <= 2 || (lower.length >= 4 && known.startsWith(lower.slice(0, 4)));
-    if (close && (best === undefined || distance < best.distance)) best = { name: known, distance };
-  }
-  return best === undefined || best.name === name ? '' : ` Did you mean "${best.name}"?`;
+  const best = closestName(name, registeredDrivers());
+  return best === undefined ? '' : ` Did you mean "${best}"?`;
 }
 
 /** Test helper: back to the built-in registrations. */

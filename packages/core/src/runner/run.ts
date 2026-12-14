@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import { PrismError } from '../driver/errors.js';
 import { formatDuration } from '../format-duration.js';
+import { checkLaunchConfig } from '../launch/launch.js';
 import { checkLaunchOptions, launchSecrets } from '../launch/options.js';
 import { SecretRegistry } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
@@ -355,6 +356,8 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   const grep = config.grep === undefined ? undefined : compileGrep(config.grep);
   const fileFilters = config.fileFilters === undefined ? [] : checkFileFilters(config.fileFilters);
   const forbidOnly = config.forbidOnly ?? isCI();
+  // Driver option schemas, when use names a platform this process can resolve (launch.md §9.4).
+  if (config.use !== undefined) await checkLaunchConfig(config.use);
   // Secrets of this run only: config.secrets plus what workers register while running.
   const secrets = new SecretRegistry();
   for (const secret of config.secrets ?? []) secrets.add(secret);

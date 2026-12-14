@@ -346,7 +346,7 @@ describe('launch options', () => {
     vexpect(android.calls[1]).toEqual({});
   });
 
-  it('applies defaults without a platform to every launch, driver keys included', async () => {
+  it('applies defaults without a platform to every launch, driver keys included, for a driver without an options schema', async () => {
     const android = fakeDriver(() => fakeSession(), '@acme/android');
     registerDriver('android', android);
     setLaunchDefaults({ headless: true, viewport: { width: 1, height: 1 } });
@@ -513,6 +513,120 @@ function webSession(fake: Fake): {
   } as DriverSession;
   return { session, navigations };
 }
+
+/** A fake driver that declares an options schema, like the Chromium driver. */
+function schemaDriver(name = '@acme/web'): ReturnType<typeof fakeDriver> {
+  return Object.assign(
+    fakeDriver(() => fakeSession({ platform: 'web' }), name),
+    {
+      options: {
+        executablePath: { type: 'string', example: "executablePath: '/usr/bin/chromium'" },
+        viewport: {
+          type: {
+            object: {
+              width: { type: 'integer', required: true },
+              height: { type: 'integer', required: true },
+            },
+          },
+          nullable: true,
+        },
+      },
+    } satisfies Pick<Driver, 'options'>,
+  );
+}
+
+describe('driver option schemas (launch.md §9)', () => {
+  it('rejects a typo in launch() options with a "did you mean", before the driver starts', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    const error = await rejection(launch({ platform: 'web', headles: true }));
+    vexpect(error.code).toBe('invalid-request');
+    vexpect(error.message).toBe(
+      'launch() options.headles is not an option of platform "web" (@acme/web). Did you mean "headless"? ' +
+        'Options of @acme/web: executablePath, viewport; options of every platform: api, app, baseUrl, device, headless, platform, signal, timeoutMs.',
+    );
+    vexpect(error.details).toMatchObject({ option: 'headles', platform: 'web' });
+    await vexpect(
+      launch({ platform: 'web', viewport: { width: '390px', height: 844 } }),
+    ).rejects.toThrow('launch() options.viewport.width must be a whole number, but got a string.');
+    vexpect(web.calls).toEqual([]);
+    // Valid options reach the driver unchanged.
+    await launch({ platform: 'web', executablePath: '/usr/bin/chromium', viewport: null });
+    vexpect(web.calls).toEqual([{ executablePath: '/usr/bin/chromium', viewport: null }]);
+  });
+
+  it('rejects a typo in defaults that name the platform, saying where it comes from', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    setLaunchDefaults({ platform: 'web', executablepath: '/usr/bin/chromium' });
+    const error = await rejection(launch());
+    vexpect(error.message).toMatch(
+      /^use\.executablepath is not an option of platform "web" \(@acme\/web\)\. Did you mean "executablePath"\? It comes from the launch defaults: use in prism\.config\.ts, or setLaunchDefaults\(\)\. Options of/,
+    );
+    // The same with a call that overrides other keys, and through another name of the same driver.
+    registerDriver('chromium', web);
+    await vexpect(launch({ platform: 'chromium', headless: false })).rejects.toThrow(
+      /^use\.executablepath is not an option of platform "chromium"/,
+    );
+    setLaunchDefaults({ platform: 'web', viewport: { width: 1 } });
+    await vexpect(launch()).rejects.toThrow(
+      'use.viewport.height is required. It comes from the launch defaults',
+    );
+    vexpect(web.calls).toEqual([]);
+  });
+
+  it('does not check defaults it drops: a call on another driver ignores the defaults of web', async () => {
+    registerDriver('web', schemaDriver());
+    const android = schemaDriver('@acme/android');
+    registerDriver('android', android);
+    setLaunchDefaults({ platform: 'web', headles: true });
+    await launch({ platform: 'android', device: 'emulator-5554' });
+    vexpect(android.calls).toEqual([{ device: 'emulator-5554' }]);
+  });
+
+  it('defaults without a platform: leaves out keys this driver does not declare, rejects typos and wrong types', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    // `orientation` belongs to another driver; `viewport` is checked because this driver declares it.
+    setLaunchDefaults({
+      headless: true,
+      orientation: 'portrait',
+      viewport: { width: 1, height: 1 },
+    });
+    await launch({ platform: 'web' });
+    vexpect(web.calls).toEqual([{ headless: true, viewport: { width: 1, height: 1 } }]);
+
+    setLaunchDefaults({ headles: true });
+    await vexpect(launch({ platform: 'web' })).rejects.toThrow(
+      /^use\.headles is not an option of platform "web" \(@acme\/web\)\. Did you mean "headless"\? Launch defaults without a platform may hold options of other drivers/,
+    );
+    setLaunchDefaults({ viewport: { width: 'wide', height: 1 } });
+    await vexpect(launch({ platform: 'web' })).rejects.toThrow(
+      'use.viewport.width must be a whole number, but got a string.',
+    );
+    // The call's own keys are always checked strictly.
+    setLaunchDefaults({});
+    await vexpect(launch({ platform: 'web', orientation: 'portrait' })).rejects.toThrow(
+      'launch() options.orientation is not an option of platform "web"',
+    );
+    vexpect(web.calls).toHaveLength(1);
+  });
+
+  it('registerDriver rejects a driver with an invalid schema; a package driver fails on load', async () => {
+    const bad = Object.assign(fakeDriver(), { options: { headless: 'boolean' } });
+    vexpect(() => registerDriver('bad', bad)).toThrow(
+      'The driver @acme/fake declares invalid launch options: "headless" is a shared option',
+    );
+    registerDriver('lazy', {
+      packageName: '@acme/lazy',
+      exportName: 'lazy',
+      importModule: async () => ({ lazy: { ...fakeDriver(), options: { size: 'float' } } }),
+    });
+    await vexpect(resolveDriver('lazy')).rejects.toThrow(
+      'The driver @acme/fake declares invalid launch options: "size" has an unknown type "float"',
+    );
+  });
+});
 
 describe('App', () => {
   it('find() binds a locator to the session for the retrying expect()', async () => {

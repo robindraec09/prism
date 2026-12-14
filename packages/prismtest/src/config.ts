@@ -84,7 +84,9 @@ export interface PrismConfig {
    * What the `app` fixture launches, and the defaults of every `launch()`
    * call: `platform` (`web`, `chromium`, `android`), `headless`, `baseUrl`,
    * `device`, `app`, `timeoutMs`, plus driver options such as
-   * `executablePath` or `viewport`. Plain data only. Options passed to
+   * `executablePath` or `viewport`, checked against the options the
+   * platform's driver declares (a typo such as `headles` stops the run with
+   * a "did you mean"). Plain data only. Options passed to
    * `launch()` win. `api` configures the `api` fixture (`baseUrl`, which
    * defaults to `use.baseUrl`, `headers`, `timeoutMs`, `cookies`,
    * `maskHeaders`); it is never passed to a driver.

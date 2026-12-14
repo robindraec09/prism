@@ -426,6 +426,8 @@ test('divides', () => {
 test('other passes', () => {});
 `,
       'project/bad.config.mjs': 'export default { testDir: "tests", retry: 1 };\n',
+      'project/typo.config.mjs':
+        'export default { testDir: "tests", use: { platform: "web", headles: true } };\n',
     });
   });
   afterAll(async () => {
@@ -487,6 +489,14 @@ test('other passes', () => {});
       /^prism: Unknown option "retry" in bad\.config\.mjs\. Did you mean "retries"\?/,
     );
     expect(config.stderr).not.toContain('    at ');
+
+    // A typo in a driver option of use (launch.md §9.4): caught in the host, before any worker or browser starts.
+    const typo = await prism(['test', '--config', 'typo.config.mjs']);
+    expect(typo.code).toBe(2);
+    expect(typo.stderr).toMatch(
+      /^prism: use\.headles is not an option of platform "web" \(@prismtest\/web\)\. Did you mean "headless"\? Options of @prismtest\/web: executablePath, args, /,
+    );
+    expect(typo.stdout).toBe('');
 
     const reporter = await prism(['test', '--reporter', 'prism-reporter-does-not-exist']);
     expect(reporter.code).toBe(2);

@@ -6,6 +6,7 @@ import { basename, join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { registerDriver } from '../launch/registry.js';
 import { runTests, workerExecArgv } from './run.js';
 import type { Reporter, RunConfig, RunResult, TestCaseResult } from './types.js';
 
@@ -795,6 +796,34 @@ test('kept @smoke', () => {});
   ] as const)('rejects invalid options %o', async (options, message) => {
     // Cast: some cases are invalid on purpose, as from a JavaScript config.
     await expect(runTests({ testDir: dir, ...(options as RunConfig) })).rejects.toThrow(message);
+  });
+
+  it('checks use against the options schema of its platform before starting workers (launch.md §9.4)', async () => {
+    const restore = registerDriver('schema-web', {
+      name: '@acme/schema-web',
+      platforms: ['web'],
+      options: { executablePath: 'string' },
+      launch: () => Promise.reject(new Error('the host never launches')),
+    });
+    try {
+      await expect(
+        runTests({ testDir: dir, use: { platform: 'schema-web', headles: true } }),
+      ).rejects.toThrow(
+        'use.headles is not an option of platform "schema-web" (@acme/schema-web). Did you mean "headless"?',
+      );
+      await expect(
+        runTests({ testDir: dir, use: { platform: 'schema-web', executablePath: 1 } }),
+      ).rejects.toThrow('use.executablePath must be a string, but got a whole number.');
+    } finally {
+      restore();
+    }
+    // A platform the host cannot resolve (registered only in test files) is left to launch() in the worker.
+    const result = await runTests({
+      testDir: dir,
+      testMatch: '**/*.nothing.ts',
+      use: { platform: 'only-in-tests', anything: 1 },
+    });
+    expect(result.errors[0]?.error.message).toMatch(/^No test files found/);
   });
 });
 
