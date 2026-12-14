@@ -15,6 +15,8 @@ export default defineConfig(
       // Gradle project: its build output contains generated JavaScript (lint reports).
       'packages/android-agent/**',
       'packages/android/.spike-out/',
+      // VitePress dev cache of the docs site (its build output is under dist/, above).
+      'docs/site/.vitepress/cache/',
     ],
   },
   eslint.configs.recommended,

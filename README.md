@@ -29,6 +29,7 @@ test('order shows in the app', async ({ api, app }) => {
 - [Product requirements](docs/PRD.md)
 - [Roadmap and tasks](docs/ROADMAP.md)
 - [Contributing](CONTRIBUTING.md)
+- [Docs site source](docs/site/) (planned at prism.dev; preview it with `pnpm docs:dev`)
 
 ## Contributing
 

@@ -3,8 +3,11 @@ dist/
 coverage/
 test-results/
 prism-report/
+docs/site/.vitepress/cache/
 pnpm-lock.yaml
 LICENSE
 # Markdown is not auto-formatted: docs/PRD.md and CLAUDE.md are human-owned,
-# and roadmap/agent files are edited by agents. Revisit with the docs site (P0-14).
+# and roadmap/agent files are edited by agents. The docs site (P0-14) keeps this: its pages use
+# VitePress syntax (`::: tip`, `<<< @/examples/…`), and its code samples are .ts files in
+# docs/site/examples/, which Prettier does check.
 *.md

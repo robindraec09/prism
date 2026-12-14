@@ -16,7 +16,10 @@
     "test:dist": "pnpm --filter @prismtest/cjs-smoke test",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "docs:dev": "pnpm --filter @prismtest/docs-site docs:dev",
+    "docs:build": "pnpm --filter @prismtest/docs-site docs:build",
+    "docs:preview": "pnpm --filter @prismtest/docs-site docs:preview"
   },
   "devDependencies": {
     "@eslint/js": "^9.22.0",

@@ -1,0 +1,28 @@
+{
+  "name": "@prismtest/docs-site",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Source of the Prism docs site (prism.dev), built with VitePress (P0-14). Never published",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "docs:dev": "vitepress dev",
+    "docs:build": "vitepress build && node scripts/check-dist.mjs",
+    "docs:preview": "vitepress preview",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run --root ../.. docs/site/"
+  },
+  "dependencies": {
+    "@prismtest/perf": "workspace:*",
+    "prismtest": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.6.0",
+    "vitepress": "1.6.4",
+    "vitest": "^3.0.0"
+  }
+}

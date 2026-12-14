@@ -26,7 +26,13 @@ export default defineConfig({
     },
   },
   test: {
-    include: ['packages/*/src/**/*.test.ts', 'benchmarks/**/*.test.ts', 'scripts/**/*.test.ts'],
+    include: [
+      'packages/*/src/**/*.test.ts',
+      'benchmarks/**/*.test.ts',
+      'scripts/**/*.test.ts',
+      // Docs site (P0-14): page and snippet checks, base URL handling.
+      'docs/site/test/**/*.test.ts',
+    ],
     environment: 'node',
     restoreMocks: true,
     unstubEnvs: true,
