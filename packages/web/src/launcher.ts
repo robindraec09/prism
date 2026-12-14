@@ -1625,11 +1625,7 @@ export async function launchBrowserProcess(
         // blocked event loop does not use up (stallTolerantClock).
         const started = monotonicNow();
         const clock = stallTolerantClock();
-        let cleared = await waitUntilGone(treeAlive, { timeoutMs: killWaitMs, now: clock.now });
-        if (!cleared && !hasExited()) {
-          await yieldToIo();
-          cleared = !(await treeAlive());
-        }
+        const cleared = await waitUntilGone(treeAlive, { timeoutMs: killWaitMs, now: clock.now });
         const leftover = cleared ? '' : await leftoverDescription(pid);
         await removeProfile();
         if (cleared && partial === undefined) return { cleared: true };
