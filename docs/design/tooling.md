@@ -12,7 +12,7 @@
 
 ## Root scripts
 
-`build` runs each package's script (`pnpm -r`). `typecheck` checks the root `tsconfig.json` (`vitest.config.ts`), then each package. `test`, `lint`, `format` and `format:check` run once from the root. Each package also has a `test` script that runs the root Vitest config filtered to that package (`pnpm --filter @prismtest/core test`), and declares the dev dependencies it imports (`vitest`, `@types/node`, `typescript`). CI runs install, typecheck, lint, format check, test and build on Linux, macOS and Windows.
+`build` runs each package's script (`pnpm -r`). `typecheck` checks the root `tsconfig.json` (`vitest.config.ts`), then each package. `test`, `lint`, `format` and `format:check` run once from the root. Each package also has a `test` script that runs the root Vitest config filtered to that package (`pnpm --filter @prismtest/core test`), and declares the dev dependencies it imports (`vitest`, `@types/node`, `typescript`). CI runs install, typecheck, lint, format check, test and build on Linux, macOS and Windows. `test:coverage` runs core's tests with coverage and the 85% threshold (see "Coverage" below).
 
 `test:dist` runs the smoke test of the built packages (`tests/cjs-smoke`, below). It needs `pnpm build` first, so it is not part of `pnpm test`; CI runs it right after `pnpm build` on every OS and Node version in the matrix.
 
@@ -48,8 +48,31 @@ The cost is that the CommonJS entry needs a real `require(esm)`: Node 22.12 or l
 
 **Smoke test** (`tests/cjs-smoke`, `pnpm test:dist`). A private CommonJS workspace package that depends on every published package, so it resolves them like a consumer does: through `node_modules` and `exports`. With `node --test` it checks, per package, that `require()` resolves to `index.cjs`, that `require()` and `import()` (from the CommonJS file) return the same objects, and that the dual entries ship; that core's driver and secret registries are shared between `require` and `import`, and that `prismtest` loaded with `require` uses the same core; and that the `prism` bin runs. Before that, `tsc` typechecks a CommonJS consumer (`consumer.cts`) and an ESM one (`consumer.mts`) under `node16` with `skipLibCheck: false`, which checks every published declaration file too. `scripts/build-cjs.test.ts` (part of `pnpm test`) unit-tests the generator, including the error the CommonJS entry throws.
 
+## Coverage (P0-17)
+
+The PRD asks for "≥ 85% unit coverage on core". `pnpm test:coverage` measures it and CI enforces it.
+
+**Tool.** `@vitest/coverage-v8` (MIT), pinned to exactly the installed Vitest version (`3.2.7`): the package declares an exact peer dependency on `vitest`, and Vitest warns that running mixed versions is not supported. Bump the two together. V8 coverage needs no instrumentation step and maps results back to the TypeScript sources through source maps. Its new transitive dependencies are MIT, ISC, BSD-3-Clause, Apache-2.0 and BlueOak-1.0.0 (isaacs' `glob` helpers; the lockfile already had a BlueOak package, `minimatch@11`, through typescript-eslint); all are dev-only and never ship.
+
+**Config.** `vitest.coverage.config.ts` takes the root `vitest.config.ts` and changes two things:
+
+- `test.include` is only `packages/core/src/**/*.test.ts`. Other packages' tests import core's sources too (through the `@prismtest/core` alias), and would otherwise count core code as covered by, say, a web driver or perf test. Core's own tests are what count. Real-browser and other slow integration tests live in other packages, so they neither slow nor distort the measurement.
+- `test.coverage` measures every `.ts` file under `packages/core/src`, including files no test imports (they count as uncovered). Excluded, and nothing else:
+  - `**/*.test.ts`: the tests themselves.
+  - `**/*.test-helper.ts`: test utilities (for example `wait/fake-session.test-helper.ts`), only imported by tests and never built.
+
+  Type-only modules (`driver/driver.ts`, `driver/open-string.ts`, `runner/types.ts`, `runner/messages.ts`) stay in: they compile to no statements, so they do not change the totals (the table shows them as 0%), and if one ever gains runtime code it is measured without anyone remembering to update a list. There is no generated code in core's sources; `dist/` is outside the `include`.
+
+**Thresholds.** The PRD does not name a metric. Lines and statements must each be at least 85%; branches and functions are printed but do not fail the run. *A human to confirm*: whether branches (currently about 91%) should be enforced too.
+
+**Known gap.** `runner/worker-entry.ts` and `runner/worker-main.ts` run in the runner's worker processes, which `runner/run.test.ts` starts for real. The V8 provider only sees the Vitest worker, not child processes, so these files show 0% although the tests exercise them end to end. They stay in the measurement (about 250 lines, roughly 5 points of the total), which makes the reported number conservative. Collecting child-process coverage (`NODE_V8_COVERAGE` and a merge step) is a possible follow-up.
+
+**Reports.** `text` (the table in the terminal and CI log), `json-summary` and `html`, in `coverage/core/` (git-ignored, Prettier- and ESLint-ignored).
+
+**CI.** The `test` job on Ubuntu with Node `lts/*` is the coverage job (a matrix `include` adds `coverage: true` to that combination; the job name, and so the required check, does not change). There, `pnpm test` is replaced by two steps that together run each test exactly once: `pnpm test:coverage` (core's tests, with coverage and thresholds), then `vitest run --exclude 'packages/core/**'` (every other test, with the root config, without coverage). The second step also runs when the first fails, so one run shows every failure. Then `coverage/core/` is uploaded as the `core-coverage` artifact, kept 7 days. The other three jobs run `pnpm test` as before. No external coverage service is used: no tokens, nothing leaves CI.
+
 ## Follow-ups
 
 - Commit `pnpm-lock.yaml` (needs a working registry), then use `pnpm install --frozen-lockfile` and pnpm caching in CI.
-- Coverage with `@vitest/coverage-v8` and the ≥ 85 % core threshold from the PRD. To be tracked as a roadmap task.
+- Coverage of core's worker processes (see "Coverage", known gap).
 - Type-aware lint rules (`recommendedTypeChecked` with `projectService`), and typechecking `eslint.config.js`, once there is more code.
