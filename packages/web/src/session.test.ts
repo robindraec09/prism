@@ -1477,7 +1477,7 @@ describe('ChromiumSession.navigate', () => {
       });
       const message = (err as Error).message;
       expect(message).toContain(
-        "Chrome's network service restarted during the load (pid 100 → 200)",
+        "Chrome's network service was replaced around this navigation (pid 100 → 200)",
       );
       // The §6.3 hint stays: the note is appended to it.
       expect(message).toContain('Check that the server is running and that the base URL is right');

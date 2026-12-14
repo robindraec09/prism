@@ -324,6 +324,21 @@ export function networkServicePid(answer: unknown): number | null | undefined {
  *   can still list a process that has just died.
  * - `unknown`: the browser does not report it (no `SystemInfo` domain, or the service runs
  *   inside the browser process).
+ *
+ * This `details` key is specific to the Chromium driver and is not listed in `protocol.md`
+ * §6.3; receivers that do not know it ignore it (§5.2).
+ *
+ * @example
+ * ```ts
+ * try {
+ *   await session.navigate?.('http://127.0.0.1:3000/');
+ * } catch (error) {
+ *   if (isPrismError(error, 'navigation-failed')) {
+ *     const seen = error.details?.['networkService'] as NetworkServiceSeen | undefined;
+ *     if (seen === 'restarted') console.warn('Chrome replaced its network service mid-load');
+ *   }
+ * }
+ * ```
  */
 export type NetworkServiceSeen = 'restarted' | 'unchanged' | 'unknown';
 
@@ -896,7 +911,7 @@ export class ChromiumSession implements DriverSession {
           const networkService = networkServiceSeen(serviceBefore, serviceAfter);
           const note =
             networkService === 'restarted'
-              ? ` Chrome's network service restarted during the load (pid ${String(serviceBefore)} → ${serviceAfter === null ? 'none yet' : String(serviceAfter)}), which aborts every request in flight; if this repeats, the browser may be short of CPU or memory.`
+              ? ` Chrome's network service was replaced around this navigation (pid ${String(serviceBefore)} → ${serviceAfter === null ? 'none yet' : String(serviceAfter)}): it crashed or was killed, which aborts every request in flight.`
               : networkService === 'unchanged'
                 ? ` No network service restart was seen (pid ${String(serviceBefore)}); another navigation of the page, or a redirect to a scheme the browser hands to another app, also cancels a load this way.`
                 : '';

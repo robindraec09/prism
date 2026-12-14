@@ -77,7 +77,9 @@ describe.skipIf(browserPath === undefined)('navigate across a network service re
       details: { errorText: 'net::ERR_ABORTED', networkService: 'restarted' },
     });
     const message = (err as Error).message;
-    expect(message).toMatch(/Chrome's network service restarted during the load \(pid \d+ → /);
+    expect(message).toMatch(
+      /Chrome's network service was replaced around this navigation \(pid \d+ → /,
+    );
     expect(message).toContain('server is running');
 
     // The tab stays usable: the next navigate loads, through the new service.
