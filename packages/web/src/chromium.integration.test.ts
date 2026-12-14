@@ -215,12 +215,31 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
             ? // An out-of-process frame (localhost is another site than 127.0.0.1). It says
               // nothing when it has loaded: the driver, not the test, makes sure the browser
               // routes input to it before pressing (P0-27a). After a press on its input it says
-              // whether the input is now the focused element, rather than relying on the focus
-              // event, which Blink fires only while the page itself has focus.
+              // once whether the press focused the input.
+              //
+              // Blink focuses the input within the mousedown's own task (its default action),
+              // so the first sign of that answers 'focused': the input's focus event, or, as
+              // Blink fires focus events only while the page itself has focus, the input being
+              // the focused element one task later. Neither check alone is enough. A focus
+              // change the browser relays from another frame (another process) can arrive in
+              // that task gap and take focus away again, so one task later the input is no
+              // longer focused although the press focused it (P0-27f: seen on macOS CI,
+              // reproduced by moving focus between other frames while this one was busy). Only
+              // when neither sign comes within 1 s of the press does it answer
+              // 'pressed, not focused'; the passing case answers at once.
               `<!doctype html><input id="far-inner" style="width:200px;height:40px">
 <script>
   const input = document.getElementById('far-inner');
-  input.addEventListener('mousedown', () => setTimeout(() => top.postMessage(document.activeElement === input ? 'focused' : 'pressed, not focused', '*')));
+  let pressed = false;
+  let answered = false;
+  const answer = (text) => { if (!answered) { answered = true; top.postMessage(text, '*'); } };
+  const focusedNow = () => { if (document.activeElement === input) answer('focused'); };
+  input.addEventListener('focus', () => { if (pressed) answer('focused'); });
+  input.addEventListener('mousedown', () => {
+    pressed = true;
+    setTimeout(focusedNow);
+    setTimeout(() => { focusedNow(); answer('pressed, not focused'); }, 1000);
+  });
 </script>`
             : // The top page shows the frame's last message, or 'parent-pressed' when a press
               // meant for the frame reached a document that holds it instead. 'parent-pressed'
@@ -352,7 +371,7 @@ ${frame}`,
    * wait paces the retries (no sleeps). Every other error, and a refusal once `deadline` has
    * passed, fails the test. After each refusal the page must still say 'none': no press reached
    * the parent, which answers synchronously. That does not prove the frame got no press (the
-   * frame answers later, via setTimeout and postMessage); a stray press there would show up as
+   * frame answers later, via postMessage); a stray press there would show up as
    * the frame's answer, which the caller checks. 'parent-pressed' sticks, so a press that
    * reached the parent is never hidden by a later answer, and it is never retried.
    */
