@@ -19,6 +19,8 @@ export default defineConfig({
     coverage: {
       enabled: true,
       provider: 'v8',
+      // Write the report even when a test fails, so CI's artifact exists in the run that needs it.
+      reportOnFailure: true,
       // Every source file of core, also files no test imports (they count as uncovered).
       include: ['packages/core/src/**/*.ts'],
       exclude: [
