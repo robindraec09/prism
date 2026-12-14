@@ -35,7 +35,28 @@ test('creates an order', async ({ api }) => {
 Auth: `bearerAuth`, `basicAuth`, `apiKeyAuth`, `oauth2ClientCredentials` (all middleware; secrets
 are registered for masking). Matchers: `toHaveStatus`, `toHaveHeader`, `toHaveJsonPath`,
 `toMatchSchema`, `toRespondWithin`, each with `.not`. Sessions: `api.session`, `exportSession`,
-`importSession`, `applySession(app, session)` (needs driver cookie support, a follow-up).
+`importSession`, `applySession(app, session)`, `readSession(app)` (web apps; native apps cannot
+share cookies yet).
+
+## Sharing sessions with UI tests
+
+```ts
+import { by, expect, test } from 'prismtest';
+import { importSession, readSession } from 'prismtest/api';
+
+test('order shows in the app', async ({ api, app }) => {
+  await api.post('/login', { form: { user: 'ada', password: process.env.PASSWORD } });
+  // Sets the API session's cookies in the browser, then opens baseUrl (or `navigate`).
+  await app.signInWith(api.session, { navigate: '/orders' });
+  await expect(app.find(by.text('Order #1041'))).toBeVisible();
+});
+
+test('a UI login drives API calls', async ({ api, app }) => {
+  await app.navigate('/login'); // … sign in through the page
+  importSession(api, await readSession(app));
+  await expect(api.get('/me')).toHaveStatus(200);
+});
+```
 
 ## Request bodies
 

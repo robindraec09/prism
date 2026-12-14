@@ -140,7 +140,13 @@ describe('applySession / readSession', () => {
     await expect(applySession(app, session)).rejects.toMatchObject({
       code: 'unsupported',
       message: expect.stringContaining(
-        'applySession() needs an app whose driver can read and set cookies, and this one cannot yet.',
+        'applySession() needs an app whose driver can set cookies, and this one cannot. The web driver can; native apps cannot yet',
+      ) as unknown,
+    });
+    await expect(readSession(app)).rejects.toMatchObject({
+      code: 'unsupported',
+      message: expect.stringContaining(
+        'readSession() needs an app whose driver can read cookies',
       ) as unknown,
     });
     await expect(readSession({ setCookies: () => Promise.resolve() })).rejects.toThrow(

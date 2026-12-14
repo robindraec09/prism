@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Task | P0-25, proposed as **P0-25a** (this PR) and **P0-25b** (§8) |
+| Task | P0-25, split into **P0-25a** and **P0-25b** (§8); P0-25b's first PR adds driver cookies and `app.signInWith` (§6) |
 | Requirements | API-2, API-3, API-4 (JSON Schema part), API-8 (host side) |
 | Status | Draft, for review. Config key name (§5) and the P0-25b split need human confirmation |
 | Code | `packages/api/src/{auth,expect,json-path,schema,session,fixture}.ts`; `prismtest`'s `test`, `expect` and `prismtest/api`; one key in core's launch options |
@@ -31,7 +31,7 @@ test('order shows in the app', async ({ api, app }) => {
   await expect((signal) => api.get(`/orders/${order.id}`, { signal })).toHaveJsonPath('$.state', 'paid');
   await expect(api.get(`/orders/${order.id}`)).toMatchSchema(orderSchema);
   const admin = api.extend({ middleware: [bearerAuth(process.env.ADMIN_TOKEN ?? '')] });
-  await applySession(app, api.session); // needs driver cookie support (§6)
+  await app.signInWith(api.session); // or applySession(app, api.session) (§6)
 });
 ```
 
@@ -121,11 +121,24 @@ API-created data is shared as values (the test holds `order.id`). Auth sessions 
 - `importSession(client, session | cookies)` → stores them through `CookieJar.setCookie()` (built `Set-Cookie` lines against `https://<domain><path>`, so `Secure` cookies are accepted), with the jar's RFC 6265 rules; expired and invalid cookies are skipped, including any with `;`, CR, LF or NUL in the name, value, path or SameSite, or `=` in the name, which would otherwise inject attributes into the built line.
 - `applySession(target, session)` / `readSession(source)` move cookies into or out of a UI session through a structural `SessionCookieStore` (`setCookies(cookies)`, `getCookies()`), found on the target or on its `session` (an `App`).
 
-**No driver has a cookie API yet**, so with a real `app` both reject with `unsupported` and a message naming this follow-up. This PR does not touch `packages/web`. Proposed follow-up work:
+**Driver support (P0-25b).** `DriverSession` has optional `getCookies`, `setCookies` and `clearCookies` (driver-interface.md §4, Cookies), and `SessionCookie` moved to core (`@prismtest/api` re-exports it), so `applySession`/`readSession` work with an `App` on the web driver as they are; native drivers have no cookie members yet and still get `unsupported`. The Chromium driver implements them over CDP `Storage.*` (browser-wide, the `Network` domain stays off). `app.signInWith(api.session, { navigate? })` (core, launch.md §6) is the PRD sketch's form: it sets the cookies and opens `baseUrl` (or `navigate`), so the next step sees a signed-in page.
 
-1. core-engineer: optional `DriverSession.setCookies?(cookies, options?)` and `getCookies?(options?)` in the driver interface, with `SessionCookie` moved to core (api re-exports it), and `app.signInWith(api.session)` from the PRD sketch as a wrapper over `applySession`.
-2. web-driver-engineer: CDP `Network.setCookies` / `Storage.getCookies` (host-only cookie → `url`, domain cookie → `domain: '.' + domain`, `expires` ms → s) and BiDi `storage.setCookie` / `getCookies` later.
-3. Native/hybrid: WebView cookie stores through the agents (protocol change, version bump).
+```ts
+test('order shows in the app', async ({ api, app }) => {
+  await api.post('/login', { form: { user: 'ada', password: process.env.PASSWORD } });
+  const order = await api.post('/orders', { json: { sku: 'TSHIRT-M', qty: 2 } }).json<{ id: string }>();
+  await app.signInWith(api.session, { navigate: '/orders' });
+  await expect(app.find(by.text(order.id))).toBeVisible();
+});
+
+test('a UI login drives API calls', async ({ api, app }) => {
+  await app.navigate('/login'); // … sign in through the page
+  importSession(api, await readSession(app));
+  await expect(api.get('/me')).toHaveStatus(200);
+});
+```
+
+Token sessions (an `authorization` header) are not cookies and do not move this way; `signInWith` fails with a message saying so when the session has no cookies. Native/hybrid WebView cookies need agent commands (a protocol minor version) and are not planned for 1.0.
 
 ## 7. Testing
 
@@ -135,6 +148,7 @@ Vitest next to the code; every server is a local `node:http` server on 127.0.0.1
 - `expect.test.ts`: every matcher with and without `.not`, exact messages, `expected`/`actual`/details, invalid arguments, unreadable bodies, secrets masked, retry until a resource changes state (3 requests), timeout with request count, the auto-wait default timeout, network errors retried then reported, other errors rethrown, a hanging request aborted through its signal, a function that ignores the signal (fake timers), cancellation (also of a pending request), masked `set-cookie`/token/`maskHeaders` values and secret-looking JSON values, delegation to core.
 - `schema.test.ts`, `json-path.test.ts`: leaf errors and paths, refs, boolean schemas, draft detection, formats, schema not mutated, unusable schemas; path grammar and lookups.
 - `session.test.ts`: login on one client, session moved to another, masking, import rules (Secure, domain cookies, expired, invalid), `applySession`/`readSession` with a fake store and an `App`-like target, `unsupported` without driver support.
+- P0-25b: `prismtest`'s `session-sharing.test.ts` against real Chromium and a local server with a session store: an API login signs the app in through `app.signInWith(api.session)` (with `navigate` and with the `baseUrl` default), and a UI login read with `readSession(app)` authenticates API calls after `importSession`. Core's `cookies.test.ts` (filter rules) and `launch.test.ts` (`signInWith` options and errors); web's `cookies.test.ts` (CDP mapping, field errors without values) and a real-browser test in `chromium.integration.test.ts` (host-only, domain, Secure, path-scoped and server-set cookies; filters; all-or-nothing refusal; filtered clears; no `Network` events during cookie calls).
 - `fixture.test.ts`: config checks and messages, `use.baseUrl` fallback, headers and secrets, `api.session`, cookies off, signal abort, the fixture with `setLaunchDefaults` and a test signal.
 - Core `launch.test.ts`: `use.api` validation; `api` never reaches the driver. `prismtest` `config.test.ts`: invalid `use.api` is a usage error. `cli.test.ts`: `prism test` end to end with `use.api` (base URL, bearer header) against a local server: a passing test (204 login, session cookie, retried JSON path, `validateSchema` from `prismtest/api`) and a failing `toHaveStatus` whose report masks the token.
 
@@ -144,7 +158,7 @@ P0-25 as written covers more than one reviewable PR. Left for **P0-25b** (api-en
 
 1. **OpenAPI 3.x validation** (rest of API-4): `toMatchOpenApi(spec)` / `validateResponse(res, spec)`: find the operation by method and path template, the response by status (`200`, `2XX`, `default`) and content type, resolve `$ref`s across the document (`Validator.addSchema` on the whole spec), convert OpenAPI 3.0 `nullable`/`exclusiveMinimum` booleans to JSON Schema; 3.1 is 2020-12 already.
 2. **OAuth 2.0 authorization code with PKCE** (rest of API-2): `pkce()` (S256 verifier/challenge), an authorize step that follows the IdP with `redirect: 'manual'` (or through the `app` for a real login page) and reads `code` from the redirect, the token exchange, and refresh tokens.
-3. **Driver cookie support** for API-8 (§6), then `app.signInWith(api.session)`.
+3. **Driver cookie support** for API-8 (§6), then `app.signInWith(api.session)`. **Done in P0-25b (first PR)**; items 1 and 2 follow in a second P0-25b PR.
 
 ## 9. Open points for review
 
