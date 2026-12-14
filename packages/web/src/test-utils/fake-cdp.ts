@@ -35,6 +35,9 @@ export class FakeTransport implements CdpTransport {
   /** Commands whose answer is held back (to test ordering, timeouts and cancellation). */
   readonly held = new Set<string>();
   closed = false;
+  /** Commands the fake browser has answered, in order. */
+  readonly answered: SentCommand[] = [];
+  private readonly waiters = new Set<() => void>();
 
   constructor(readonly handlers: Record<string, Handler> = {}) {}
 
@@ -62,6 +65,24 @@ export class FakeTransport implements CdpTransport {
     );
   }
 
+  /**
+   * Resolves once the fake browser has answered `count` commands that match (answers given
+   * earlier count too). For a command the driver sends in the background: a test awaits this
+   * rather than a timer, since the fake answers on a later turn of the event loop.
+   */
+  untilAnswered(match: (command: SentCommand) => boolean, count = 1): Promise<void> {
+    const done = (): boolean => this.answered.filter(match).length >= count;
+    if (done()) return Promise.resolve();
+    return new Promise((resolve) => {
+      const check = (): void => {
+        if (!done()) return;
+        this.waiters.delete(check);
+        resolve();
+      };
+      this.waiters.add(check);
+    });
+  }
+
   /** Methods sent so far, in order. */
   methods(): string[] {
     return this.sent.map((c) => c.method);
@@ -83,5 +104,7 @@ export class FakeTransport implements CdpTransport {
           : { code: -32000, message: String(err) };
       this.onMessage?.(JSON.stringify({ id: command.id, error, sessionId: command.sessionId }));
     }
+    this.answered.push(command);
+    for (const check of [...this.waiters]) check();
   }
 }

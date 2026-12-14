@@ -675,7 +675,8 @@ describe('ChromiumSession.tap', () => {
     });
     const err = await session.tap({ point: { x: 100, y: 20 } }).catch((e: unknown) => e);
     expect(String((err as Error).message)).toContain('Input dispatch failed');
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The cleanup runs in the background: wait until the fake browser has answered it.
+    await transport.untilAnswered((c) => c.params['expression'] === INPUT_PROBE_READ_EXPRESSION);
     const log = probeLog(transport);
     expect(log.slice(-2)).toEqual(['moved 100,20', 'read']);
     const cleanup = transport.sent.filter(
@@ -701,7 +702,9 @@ describe('ChromiumSession.tap', () => {
     });
     const err = await session.tap({ point: { x: 100, y: 20 } }).catch((e: unknown) => e);
     expect(String((err as Error).message)).toContain('Probe read failed');
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The cleanup (the second read) runs in the background: wait until the fake browser has
+    // answered it, not for a timer, which can fire before the fake answers.
+    await transport.untilAnswered((c) => c.params['expression'] === INPUT_PROBE_READ_EXPRESSION, 2);
     expect(reads).toBe(2);
     expect(probeLog(transport).slice(-2)).toEqual(['read', 'read']);
     expect(mouse(transport)).not.toContain('mousePressed');
