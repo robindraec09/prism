@@ -60,24 +60,33 @@ ESRCH, or when every member left is a zombie, read from `/proc` on Linux and fro
 `ps -A -o pid= -o pgid= -o stat=` elsewhere, run without blocking and only once the browser
 process itself has exited (in a container whose PID 1 does not reap orphans,
 exited renderers stay zombies). If the members cannot be listed, the group existing counts as
-alive. On Windows there are no process groups:
-`taskkill /T /F` ends the tree, and `close()` waits for the browser process itself to exit,
-which is as far as Node can see the tree. The wait is bounded (3 s, internal). If the bound
-expires, or `taskkill` fails, `close()` still resolves, so it never hangs, and emits a Node
+alive. On Windows there are no process groups, and `taskkill /T` cannot be trusted:
+it walks the tree from the browser, so once the browser has exited (Chrome is usually
+shutting down after `Browser.close` when the grace ends) its children are out of reach, and
+`taskkill` fails (exit 128 or 255) while they keep running (P0-27e). So `close()` reads the
+process table with Windows PowerShell (`Get-CimInstance Win32_Process`) and finds the tree by
+the temporary profile folder, which Chrome passes to every child process (`--user-data-dir`),
+plus their children; it ends the browser through its handle and the rest by PID, polls until
+those PIDs are free and Node has seen the browser exit, then lists again, which catches a
+child started meanwhile and tells a PID Windows reused for another program apart from ours.
+A clean `Browser.close` costs one listing. The wait is bounded (3 s, internal); a listing can
+overrun it by its own run time. If the bound expires, or (Windows) the process table cannot be
+read, `close()` still resolves, so it never hangs, and emits a Node
 process warning with code `PRISM_BROWSER_SHUTDOWN` (exported as `SHUTDOWN_WARNING_CODE`)
-naming what was left (PIDs on Linux and macOS).
+naming what was left (PIDs).
 Warnings print to stderr by default and can be observed with `process.on('warning')`.
 The process-exit hook that kills browsers a test run forgot to close cannot wait (only
 synchronous work runs at exit), so it only sends the kill.
 
-**Limit: Chrome's crash handler.** `chrome_crashpad_handler` runs in a process group of its own,
+**Limit: Chrome's crash handler (Linux, macOS).** `chrome_crashpad_handler` runs in a process group of its own,
 so `close()` neither kills nor waits for it; it exits by itself within about 2 s of the
 browser. No launch flag stopped it on Chrome for Testing 153 (Linux): it starts with
 `--disable-breakpad` (already among Prism's flags) and also with `--disable-crash-reporter`
 added, so that flag is not added.
-On Linux its database is outside the profile (`~/.config/<channel>/Crash Reports`). On macOS and
-Windows Chrome keeps it in `<profile>/Crashpad`, so a late write can race the profile's removal
-and leave that folder behind; such a profile is removed again by the process-exit hook.
+On Linux its database is outside the profile (`~/.config/<channel>/Crash Reports`). On macOS
+Chrome keeps it in `<profile>/Crashpad`, so a late write can race the profile's removal
+and leave that folder behind; such a profile is removed again by the process-exit hook. On
+Windows the handler names the profile on its command line, so `close()` ends it with the rest.
 
 **The driver owns the CDP `Network` domain** of its page session. It turns the domain on and
 off around each `navigate` and assumes nothing else does: code that enables `Network` on the

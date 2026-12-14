@@ -274,7 +274,8 @@ export interface BrowserProcess {
   stderrTail(): string;
   /**
    * Waits up to `graceMs` for the process to exit on its own (after `Browser.close`), then
-   * kills it and its process group, waits (bounded) until no process of the group is alive,
+   * kills it and its process tree (POSIX: its process group; Windows: every process naming its
+   * profile, see {@link killWindowsBrowserTree}), waits (bounded) until none of them is alive,
    * and removes the temporary profile. Never hangs: when the bound expires it resolves anyway,
    * with `cleared: false` and a warning. Idempotent: later calls return the first outcome.
    */
@@ -294,22 +295,23 @@ export interface BrowserProcess {
 export interface KillOutcome {
   /**
    * `true` when the browser's process tree was seen gone within the wait bound. On POSIX that
-   * is the whole process group (zombies do not count); on Windows it is the browser process
-   * itself after `taskkill /T /F` succeeded, which is as far as Node can see the tree. `false`
-   * when something was still alive at the bound, or when `taskkill` failed and the tree could
-   * not be killed as a whole.
+   * is the whole process group (zombies do not count). On Windows it is every process whose
+   * command line names the browser's profile folder, and their children, found in the process
+   * table (`Get-CimInstance Win32_Process`) even after the browser itself exited, plus the
+   * browser process as Node sees it; see {@link killWindowsBrowserTree}. `false` when something
+   * was still alive at the bound, or (Windows) when the process table could not be read.
    *
-   * Not covered: Chrome's `chrome_crashpad_handler` runs in a process group of its own, so
-   * neither the group kill nor this check reaches it. It exits by itself within about 2 s of
+   * Not covered on POSIX: Chrome's `chrome_crashpad_handler` runs in a process group of its own,
+   * so neither the group kill nor this check reaches it. It exits by itself within about 2 s of
    * the browser. No flag we found stops it from starting: with `--disable-crash-reporter` and
    * `--disable-breakpad`, Chrome for Testing 153 on Linux still started two handlers. On Linux
-   * its database is outside the profile (`~/.config/<channel>/Crash Reports`); on macOS and
-   * Windows Chrome keeps it in `<userDataDir>/Crashpad` (not checked on those systems), where a
-   * late write can race the profile's removal. A profile that survives removal is retried by
-   * the exit hook.
+   * its database is outside the profile (`~/.config/<channel>/Crash Reports`); on macOS Chrome
+   * keeps it in `<userDataDir>/Crashpad` (not checked there), where a late write can race the
+   * profile's removal. On Windows the handler names the profile on its command line, so it is
+   * part of the tree. A profile that survives removal is retried by the exit hook.
    */
   readonly cleared: boolean;
-  /** Set when `cleared` is `false`: what was still alive (PIDs on POSIX, when they can be listed) and for how long. */
+  /** Set when `cleared` is `false`: what was still alive (PIDs, when they can be listed) and for how long. */
   readonly warning?: string;
 }
 
@@ -694,6 +696,406 @@ function anyLive(live: number[] | undefined): boolean {
 }
 
 /**
+ * One row of the Windows process table, as {@link listWindowsProcesses} reads it.
+ *
+ * @example
+ * ```ts
+ * import type { WindowsProcess } from './launcher.js'; // internal module
+ *
+ * const row: WindowsProcess = { pid: 812, ppid: 4, createdUs: 1_765_000_000_000_000, commandLine: 'chrome.exe' };
+ * ```
+ */
+export interface WindowsProcess {
+  readonly pid: number;
+  /** The PID of the process that started it, at the time it started; never updated. */
+  readonly ppid: number;
+  /** Creation time in microseconds since the Unix epoch (0 when Windows does not say). */
+  readonly createdUs: number;
+  /** `undefined` when Windows does not show it (protected processes). */
+  readonly commandLine: string | undefined;
+}
+
+/**
+ * Prints every process as compact JSON: PID, parent PID, creation time (µs since the epoch,
+ * which fits a double exactly) and command line. Windows PowerShell 5.1 ships with every
+ * supported Windows; `Get-CimInstance Win32_Process` is its documented replacement for the
+ * deprecated (and on recent Windows removed) `wmic`.
+ */
+const WINDOWS_PROCESS_LIST_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+  'Get-CimInstance -ClassName Win32_Process | ForEach-Object {',
+  '  $c = $_.CreationDate',
+  '  [pscustomobject]@{ p = $_.ProcessId; pp = $_.ParentProcessId;',
+  '    t = $(if ($c) { [math]::Floor(($c.ToFileTimeUtc() - 116444736000000000) / 10) } else { 0 });',
+  '    c = $_.CommandLine }',
+  '} | ConvertTo-Json -Compress',
+].join('\n');
+
+/**
+ * Parses what {@link WINDOWS_PROCESS_LIST_SCRIPT} printed: a JSON array of `{p, pp, t, c}`, or
+ * a single object when only one process matched (`ConvertTo-Json` unwraps one-element arrays).
+ * Rows without a numeric PID are skipped.
+ *
+ * @param output - What PowerShell printed.
+ * @returns The processes, or `undefined` when the output is not that JSON.
+ *
+ * @example
+ * ```ts
+ * import { parseWindowsProcessList } from './launcher.js'; // internal module
+ *
+ * parseWindowsProcessList('[{"p":812,"pp":4,"t":0,"c":"chrome.exe"}]');
+ * // [{ pid: 812, ppid: 4, createdUs: 0, commandLine: 'chrome.exe' }]
+ * ```
+ */
+export function parseWindowsProcessList(output: string): WindowsProcess[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(output.replace(/^\uFEFF/, '').trim());
+  } catch {
+    return undefined;
+  }
+  const rows: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+  if (rows.some((row) => typeof row !== 'object' || row === null)) return undefined;
+  const processes: WindowsProcess[] = [];
+  for (const row of rows as Record<string, unknown>[]) {
+    const { p, pp, t, c } = row;
+    if (typeof p !== 'number' || !Number.isInteger(p)) continue;
+    processes.push({
+      pid: p,
+      ppid: typeof pp === 'number' ? pp : -1,
+      createdUs: typeof t === 'number' ? t : 0,
+      commandLine: typeof c === 'string' ? c : undefined,
+    });
+  }
+  return processes;
+}
+
+/**
+ * Runs a command without blocking and resolves to its stdout, or `undefined` if it could not
+ * be run, failed or timed out. Injectable so the Windows teardown can be tested anywhere.
+ *
+ * @example
+ * ```ts
+ * import type { RunCommandAsync } from './launcher.js'; // internal module
+ *
+ * const fake: RunCommandAsync = () => Promise.resolve('[]');
+ * ```
+ */
+export type RunCommandAsync = (
+  file: string,
+  args: readonly string[],
+) => Promise<string | undefined>;
+
+/** How long one process listing may take (PowerShell starts in 0.3–2 s on a busy runner). */
+const WINDOWS_LIST_TIMEOUT_MS = 10_000;
+
+const runCommandAsync: RunCommandAsync = (file, args) =>
+  new Promise((resolve) => {
+    execFile(
+      file,
+      [...args],
+      {
+        encoding: 'utf8',
+        timeout: WINDOWS_LIST_TIMEOUT_MS,
+        maxBuffer: 32 * 1024 * 1024,
+        windowsHide: true,
+      },
+      (err, stdout) => resolve(err === null ? stdout : undefined),
+    );
+  });
+
+/** Windows PowerShell by its full path, so a `powershell.exe` earlier on PATH is not run. */
+function windowsPowerShell(env: Readonly<Record<string, string | undefined>>): string {
+  const root = env['SystemRoot'] ?? env['SYSTEMROOT'] ?? 'C:\\Windows';
+  return `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+}
+
+/**
+ * Every process on this Windows machine with its parent and command line, from
+ * `Get-CimInstance Win32_Process` (Windows PowerShell). Node has no API for this.
+ *
+ * @param run - Runs PowerShell; tests pass fakes.
+ * @param env - Environment, for `SystemRoot`.
+ * @returns The process table, or `undefined` when PowerShell could not be run, failed, timed out
+ *   or printed something else.
+ *
+ * @example
+ * ```ts
+ * import { listWindowsProcesses } from './launcher.js'; // internal module
+ *
+ * const table = await listWindowsProcesses();
+ * ```
+ */
+export async function listWindowsProcesses(
+  run: RunCommandAsync = runCommandAsync,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<WindowsProcess[] | undefined> {
+  const output = await run(windowsPowerShell(env), [
+    '-NoLogo',
+    '-NoProfile',
+    '-NonInteractive',
+    '-Command',
+    WINDOWS_PROCESS_LIST_SCRIPT,
+  ]);
+  return output === undefined ? undefined : parseWindowsProcessList(output);
+}
+
+/**
+ * The PIDs of a launched browser's process tree in a Windows process table: every process whose
+ * command line names the browser's temporary profile folder, and every process started by one
+ * of those (transitively). Ordered as in the table.
+ *
+ * Why the profile folder: Windows has no process groups, and a child's parent PID is never
+ * updated, so once the browser has exited its children are no longer reachable from it
+ * (`taskkill /T` then finds nothing). Chrome passes `--user-data-dir` to every child process it
+ * starts (renderers, GPU, utility, the crash handler), so the folder, whose name `mkdtemp` made
+ * unique, finds them with or without their parent. The folder is matched by its last segment
+ * (`prism-chromium-XXXXXX`), case-insensitively and between path separators, quotes, spaces or
+ * the end, because Chrome may pass the long form of a path given in 8.3 form (`RUNNER~1`).
+ *
+ * A child found through its parent PID must have started no earlier than that parent, so a
+ * process whose parent PID was reused by one of ours is not taken for its child.
+ *
+ * @param table - The process table ({@link listWindowsProcesses}).
+ * @param userDataDir - The browser's profile folder.
+ * @returns PIDs of the tree, the browser included while it runs.
+ *
+ * @example
+ * ```ts
+ * import { windowsBrowserTree } from './launcher.js'; // internal module
+ *
+ * windowsBrowserTree(table, 'C:\\Temp\\prism-chromium-abc123'); // [9400, 9412, 9420]
+ * ```
+ */
+export function windowsBrowserTree(
+  table: readonly WindowsProcess[],
+  userDataDir: string,
+): number[] {
+  const name = userDataDir
+    .replace(/[\\/]+$/, '')
+    .split(/[\\/]/)
+    .pop()
+    ?.toLowerCase();
+  if (name === undefined || name === '') return [];
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`[\\\\/]${escaped}(?=$|[\\\\/"'\\s])`, 'i');
+  const created = new Map<number, number>();
+  for (const row of table) {
+    if (row.commandLine !== undefined && pattern.test(row.commandLine)) {
+      created.set(row.pid, row.createdUs);
+    }
+  }
+  // Add children until nothing changes; a table holds a few hundred rows.
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const row of table) {
+      if (created.has(row.pid)) continue;
+      const parentCreated = created.get(row.ppid);
+      if (parentCreated !== undefined && row.createdUs >= parentCreated) {
+        created.set(row.pid, row.createdUs);
+        grew = true;
+      }
+    }
+  }
+  return table.filter((row) => created.has(row.pid)).map((row) => row.pid);
+}
+
+/**
+ * Whether a Windows PID is in use: `process.kill(pid, 0)` opens the process and checks its exit
+ * code. EPERM (a process we may not open) counts as alive. A PID that Windows has given to a
+ * new process also counts as alive, so this is only used between process listings, which tell
+ * our processes apart by their command line.
+ */
+function windowsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+/** Ends a Windows process (`TerminateProcess`); one that is already gone is ignored. */
+function windowsTerminate(pid: number): void {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // Exited since it was listed.
+  }
+}
+
+/**
+ * Inputs of {@link killWindowsBrowserTree}. Everything that touches the system is injected, so
+ * the Windows teardown runs in unit tests on any host.
+ *
+ * @example
+ * ```ts
+ * import type { WindowsTreeKillOptions } from './launcher.js'; // internal module
+ *
+ * const opts: Partial<WindowsTreeKillOptions> = { timeoutMs: 3_000 };
+ * ```
+ */
+export interface WindowsTreeKillOptions {
+  /** The browser's PID. */
+  readonly browserPid: number;
+  /** The browser's profile folder, which every process of its tree names. */
+  readonly userDataDir: string;
+  /** Whether Node has seen the browser process exit (its handle, so PID reuse cannot fool it). */
+  readonly browserExited: () => boolean;
+  /** Ends the browser process through its handle (`child.kill()`). */
+  readonly killBrowser: () => void;
+  /** Reads the process table; `undefined` when it cannot. Default {@link listWindowsProcesses}. */
+  readonly list?: () => Promise<WindowsProcess[] | undefined>;
+  /** Ends a process by PID. Default `process.kill(pid, 'SIGKILL')` (`TerminateProcess`). */
+  readonly terminate?: (pid: number) => void;
+  /** Whether a PID is in use. Default `process.kill(pid, 0)`. */
+  readonly pidAlive?: (pid: number) => boolean;
+  /** How long to wait for the tree to go, counted from the call. */
+  readonly timeoutMs: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * What {@link killWindowsBrowserTree} saw.
+ *
+ * @example
+ * ```ts
+ * import type { WindowsTreeKillResult } from './launcher.js'; // internal module
+ *
+ * const r: WindowsTreeKillResult = { listed: true, remaining: [] };
+ * ```
+ */
+export interface WindowsTreeKillResult {
+  /** `false` when the process table could not be read at all; only the browser was killed. */
+  readonly listed: boolean;
+  /**
+   * PIDs of the tree alive at the last look (the browser's while Node has not seen it exit);
+   * empty once the tree is gone.
+   */
+  readonly remaining: readonly number[];
+}
+
+/**
+ * Kills a launched browser and every process of its tree on Windows, and resolves once the
+ * process table shows none of them (bounded). Steps, repeated until a listing finds nothing:
+ *
+ * 1. Read the process table and find the tree ({@link windowsBrowserTree}): by profile folder,
+ *    so children whose browser already exited are still found.
+ * 2. End the browser through its handle and every other process of the tree by PID
+ *    (`TerminateProcess`). A PID is ended only right after a listing showed it naming our
+ *    profile, the same window `taskkill /T` itself has between its snapshot and its kills.
+ * 3. Poll, without spawning anything, until those PIDs are free and Node has seen the browser
+ *    exit; then list again, which catches a child started between the listing and the kill and
+ *    tells a PID that Windows reused for another program apart from ours.
+ *
+ * The listing right after a clean `Browser.close` usually finds nothing, so a clean close costs
+ * one listing. Once `timeoutMs` has passed, one last listing decides; a listing may overrun the
+ * bound by its own duration (at most 10 s, its timeout), so this never hangs.
+ *
+ * @param options - Browser, bound and injectable system calls.
+ * @returns Whether the table could be read, and what was still alive at the end.
+ *
+ * @example
+ * ```ts
+ * import { killWindowsBrowserTree } from './launcher.js'; // internal module
+ *
+ * const { remaining } = await killWindowsBrowserTree({
+ *   browserPid: child.pid,
+ *   userDataDir: browser.userDataDir,
+ *   browserExited: () => child.exitCode !== null || child.signalCode !== null,
+ *   killBrowser: () => child.kill(),
+ *   timeoutMs: 3_000,
+ * });
+ * ```
+ */
+export async function killWindowsBrowserTree(
+  options: WindowsTreeKillOptions,
+): Promise<WindowsTreeKillResult> {
+  const now = options.now ?? monotonicNow;
+  const list = options.list ?? (() => listWindowsProcesses());
+  const terminate = options.terminate ?? windowsTerminate;
+  const pidAlive = options.pidAlive ?? windowsPidAlive;
+  const deadline = now() + options.timeoutMs;
+  const wait = (alive: () => boolean): Promise<boolean> =>
+    waitUntilGone(alive, {
+      timeoutMs: Math.max(0, deadline - now()),
+      ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
+      now,
+    });
+  /** What is alive: the tree's PIDs, plus the browser while Node has not seen it exit. */
+  const alive = (tree: readonly number[]): number[] => {
+    const left = tree.filter((pid) => pid !== options.browserPid || !options.browserExited());
+    return options.browserExited() || left.includes(options.browserPid)
+      ? left
+      : [options.browserPid, ...left];
+  };
+  let tree: number[] | undefined;
+  for (;;) {
+    const table = await list();
+    if (table === undefined) {
+      if (tree !== undefined) {
+        // Readable a moment ago: report what the PIDs of the last listing say.
+        return { listed: true, remaining: alive(tree.filter(pidAlive)) };
+      }
+      // Nothing to find the children with: end the browser, wait for it, and say so.
+      if (!options.browserExited()) options.killBrowser();
+      await wait(() => !options.browserExited());
+      return { listed: false, remaining: alive([]) };
+    }
+    const first = tree === undefined;
+    tree = windowsBrowserTree(table, options.userDataDir);
+    if (alive(tree).length === 0) return { listed: true, remaining: [] };
+    if (!first && now() >= deadline) return { listed: true, remaining: alive(tree) };
+    // The browser first, so it starts no new children, and only through its handle: its PID
+    // may already belong to another program once Node has seen it exit.
+    if (!options.browserExited()) options.killBrowser();
+    for (const pid of tree) if (pid !== options.browserPid) terminate(pid);
+    const killed = tree;
+    await wait(() => !options.browserExited() || killed.some(pidAlive));
+  }
+}
+
+/**
+ * Turns what {@link killWindowsBrowserTree} saw into the result of `kill()`.
+ *
+ * @param pid - The browser's PID.
+ * @param result - What the teardown saw.
+ * @param elapsedMs - How long the teardown took.
+ * @returns `cleared: true` only when the process table was read and showed none of the tree.
+ *
+ * @example
+ * ```ts
+ * import { windowsKillOutcome } from './launcher.js'; // internal module
+ *
+ * windowsKillOutcome(9400, { listed: true, remaining: [] }, 120); // { cleared: true }
+ * ```
+ */
+export function windowsKillOutcome(
+  pid: number,
+  result: WindowsTreeKillResult,
+  elapsedMs: number,
+): KillOutcome {
+  const prefix = `Browser ${String(pid)} did not shut down cleanly: `;
+  if (!result.listed) {
+    const browser =
+      result.remaining.length === 0
+        ? 'the browser process itself exited'
+        : `the browser process itself was still alive ${Math.round(elapsedMs)} ms after the kill`;
+    return {
+      cleared: false,
+      warning: `${prefix}its child processes could not be listed (Windows PowerShell Get-CimInstance Win32_Process failed), so only the browser process was killed and waited for; ${browser}.`,
+    };
+  }
+  if (result.remaining.length === 0) return { cleared: true };
+  return {
+    cleared: false,
+    warning: `${prefix}browser processes were still alive ${Math.round(elapsedMs)} ms after the kill (PIDs ${result.remaining.join(', ')}).`,
+  };
+}
+
+/**
  * Options for {@link launchBrowserProcess}.
  *
  * @example
@@ -720,8 +1122,11 @@ const liveProfiles = new Set<string>();
 let exitHookInstalled = false;
 
 /**
- * Kills the browser and everything it started. Returns why the tree may survive (Windows,
- * `taskkill` failed), or `undefined`.
+ * Kills the browser and everything it started, without waiting: the POSIX path of `kill()` and
+ * the process-exit hook, where only synchronous work runs. On Windows only the hook uses it
+ * (`kill()` uses {@link killWindowsBrowserTree}); `taskkill /T` there reaches only children
+ * whose browser still runs. Returns why the tree may survive (Windows, `taskkill` failed), or
+ * `undefined`.
  */
 function killTree(child: ChildProcess): string | undefined {
   if (child.pid === undefined) return undefined;
@@ -848,15 +1253,13 @@ export async function launchBrowserProcess(
   const killWaitMs = options.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
   const pid = child.pid;
   const hasExited = (): boolean => child.exitCode !== null || child.signalCode !== null;
-  // What "the tree is still alive" means: on POSIX any live member of the browser's process
-  // group (it leads one, spawned detached); on Windows the browser process itself, since Node
-  // cannot list the children that taskkill /T ended. On POSIX each probe sends the group a
-  // fresh SIGKILL, which also kills a child forked while the first kill was being delivered
+  // What "the tree is still alive" means on POSIX: any live member of the browser's process
+  // group (it leads one, spawned detached). Windows has its own teardown (killWindowsBrowserTree).
+  // Each probe sends the group a fresh SIGKILL, which also kills a child forked while the first kill was being delivered
   // (see posixGroupAlive). Members are listed only once Node has reaped the browser: until
   // then the tree counts as alive anyway, so a listing (a `ps` run off Linux) would be wasted.
   const treeAlive = async (): Promise<boolean> => {
     if (pid === undefined) return false;
-    if (process.platform === 'win32') return !hasExited();
     if (!hasExited()) {
       signalGroup(pid, { signal: 'SIGKILL' });
       return true;
@@ -880,11 +1283,24 @@ export async function launchBrowserProcess(
         await Promise.race([exited, grace]);
         clearTimeout(timer);
         transport.close();
+        if (process.platform === 'win32' && pid !== undefined) {
+          const started = monotonicNow();
+          const result = await killWindowsBrowserTree({
+            browserPid: pid,
+            userDataDir,
+            browserExited: hasExited,
+            killBrowser: () => child.kill(),
+            timeoutMs: killWaitMs,
+          });
+          const elapsedMs = monotonicNow() - started;
+          await removeProfile();
+          return windowsKillOutcome(pid, result, elapsedMs);
+        }
         const partial = killTree(child);
-        // SIGKILL (and TerminateProcess) only start the teardown: renderers, the GPU process
-        // and the zygote may still be running when the call returns, so wait for the group to
-        // empty. `!hasExited()` also keeps the wait going until Node has reaped the browser,
-        // so `exited` has resolved by the time this returns.
+        // SIGKILL only starts the teardown: renderers, the GPU process and the zygote may
+        // still be running when the call returns, so wait for the group to empty.
+        // `!hasExited()` also keeps the wait going until Node has reaped the browser, so
+        // `exited` has resolved by the time this returns.
         const started = monotonicNow();
         const cleared = await waitUntilGone(treeAlive, { timeoutMs: killWaitMs });
         const leftover = cleared ? '' : await leftoverDescription(pid);
