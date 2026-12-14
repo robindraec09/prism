@@ -301,6 +301,50 @@ describe('checkDriverOptions', () => {
     );
   });
 
+  it('keepUnknown (host check): rejects near misses only, keeps other unknown keys unchecked', () => {
+    const settings = { name: 'use', platform: 'web', lenient: true, keepUnknown: true } as const;
+    // A key another driver for the platform may take (a Firefox plugin) is kept, not dropped.
+    const options = { firefoxPrefs: { a: 1 }, avd: 'Pixel_7', headless: true };
+    expect(checkDriverOptions(options, fake, settings)).toBe(options);
+    // A near miss is still a typo.
+    expect(error(() => checkDriverOptions({ headles: true }, fake, settings)).message).toMatch(
+      /^use\.headles is not an option of platform "web" \(@acme\/fake\)\. Did you mean "headless"\? "headles" is so close to "headless" that it looks like a typo\./,
+    );
+    // Declared keys are still type-checked.
+    expect(() => checkDriverOptions({ sandbox: 'no' }, fake, settings)).toThrow(
+      'use.sandbox must be true or false, but got a string.',
+    );
+    // Nothing is traced: the key is not left out.
+    const write = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const before = process.env['PRISM_DEBUG'];
+    try {
+      process.env['PRISM_DEBUG'] = '1';
+      checkDriverOptions({ avd: 'x' }, fake, settings);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      write.mockRestore();
+      if (before === undefined) delete process.env['PRISM_DEBUG'];
+      else process.env['PRISM_DEBUG'] = before;
+    }
+    // Without lenient, keepUnknown does nothing: strict as usual.
+    expect(() => checkDriverOptions({ avd: 'x' }, fake, { keepUnknown: true })).toThrow(
+      'options.avd is not an option of @acme/fake.',
+    );
+  });
+
+  it('context: lists and suggests only the shared options valid where the options come from', () => {
+    const config = error(() => checkDriverOptions({ signl: 1 }, fake, { context: 'config' }));
+    expect(config.message).toContain(
+      'options of every platform: api, app, baseUrl, device, headless, platform, timeoutMs.',
+    );
+    expect(config.message).not.toContain('Did you mean "signal"');
+    const call = error(() => checkDriverOptions({ apii: 1 }, fake, { context: 'launch' }));
+    expect(call.message).toContain(
+      'options of every platform: app, baseUrl, device, headless, platform, signal, timeoutMs.',
+    );
+    expect(call.message).not.toContain('Did you mean "api"');
+  });
+
   it('lenient: traces a left-out key under PRISM_DEBUG=1 only, without its value', () => {
     const write = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
     const before = process.env['PRISM_DEBUG'];

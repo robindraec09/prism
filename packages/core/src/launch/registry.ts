@@ -294,6 +294,8 @@ export function replaceBuiltinDriver(name: string, source: DriverSource): boolea
       details: { param: 'source' },
     });
   }
+  // Like registerDriver: a bad options schema fails here, not at the first launch.
+  if (isDriver(source)) checkDriverSchema(source);
   register(name, source);
   // Still core's default: a later replaceBuiltinDriver (a second copy of prismtest) may update it.
   const replaced = registry.get(name);

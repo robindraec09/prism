@@ -112,6 +112,14 @@ describe('driver registry', () => {
     vexpect(await resolveDriver('chromium')).toBe(again);
     vexpect(() => replaceBuiltinDriver('android', {} as never)).toThrow(
       'replaceBuiltinDriver("android") needs a Driver',
+    ); // Like registerDriver, a driver object's options schema is checked here.
+    vexpect(() =>
+      replaceBuiltinDriver('android', {
+        ...fakeDriver(undefined, '@acme/bad'),
+        options: { size: 'float' },
+      } as never),
+    ).toThrow(
+      'The driver @acme/bad declares invalid launch options: "size" has an unknown type "float"',
     );
   });
 
@@ -543,7 +551,7 @@ describe('driver option schemas (launch.md §9)', () => {
     vexpect(error.code).toBe('invalid-request');
     vexpect(error.message).toBe(
       'launch() options.headles is not an option of platform "web" (@acme/web). Did you mean "headless"? ' +
-        'Options of @acme/web: executablePath, viewport; options of every platform: api, app, baseUrl, device, headless, platform, signal, timeoutMs.',
+        'Options of @acme/web: executablePath, viewport; options of every platform: app, baseUrl, device, headless, platform, signal, timeoutMs.',
     );
     vexpect(error.details).toMatchObject({ option: 'headles', platform: 'web' });
     await vexpect(

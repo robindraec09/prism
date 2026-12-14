@@ -432,8 +432,30 @@ export interface CheckDriverOptionsSettings {
    * process has loaded): such a key is left out, never taken for a typo.
    */
   readonly declaredElsewhere?: Iterable<string>;
+  /**
+   * With `lenient`: keep the keys that are not typos, unchecked, instead of
+   * leaving them out. For a check made before the driver that will run is
+   * known for sure, such as the host check of `runTests` (a plugin in the
+   * test files may register another driver for the platform): it rejects
+   * only near misses and leaves the rest to `launch()` (launch.md §9.4).
+   * Nothing is traced. Default `false`.
+   */
+  readonly keepUnknown?: boolean;
+  /**
+   * Where the options come from, which decides the shared options errors
+   * list and suggest: `'config'` (`use`, no `signal`) or `'launch'`
+   * (`launch()` options, no `api`). Default: all of them.
+   */
+  readonly context?: 'config' | 'launch';
   /** Appended to errors, to say where the options came from. */
   readonly source?: string;
+}
+
+/** The shared options that are valid in `context`, for errors and suggestions. */
+function sharedFor(context: 'config' | 'launch' | undefined): readonly string[] {
+  if (context === 'config') return SHARED_LAUNCH_OPTIONS.filter((k) => k !== 'signal');
+  if (context === 'launch') return SHARED_LAUNCH_OPTIONS.filter((k) => k !== 'api');
+  return SHARED_LAUNCH_OPTIONS;
 }
 
 /**
@@ -473,9 +495,11 @@ export function checkDriverOptions<T extends object>(
   const schema = driver.options;
   if (schema === undefined) return options;
   checkDriverSchema(driver);
-  const { name = 'options', platform, lenient = false, source } = settings;
+  const { name = 'options', platform, lenient = false, source, context } = settings;
+  const keepUnknown = lenient && settings.keepUnknown === true;
   const declared = Object.keys(schema);
-  const known = [...declared, ...SHARED_LAUNCH_OPTIONS];
+  const shared = sharedFor(context);
+  const known = [...declared, ...shared];
   const elsewhere = new Set(lenient ? (settings.declaredElsewhere ?? []) : []);
   const target = platform === undefined ? driver.name : `platform "${platform}" (${driver.name})`;
   const from = source === undefined ? '' : ` ${source}`;
@@ -496,17 +520,24 @@ export function checkDriverOptions<T extends object>(
               prefix: false,
             })
         : closestName(key, known);
+      if (keepUnknown && guess === undefined) {
+        // Not a near miss: launch() checks it against the driver that runs.
+        kept[key] = value;
+        continue;
+      }
       if (lenient && guess === undefined) {
         traceDropped(param, driver.name);
         dropped = true;
         continue;
       }
-      const why = lenient
-        ? ` Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but "${key}" is so close to "${guess ?? ''}" that it looks like a typo. Fix it, or name the platform in the defaults.`
-        : '';
+      const why = keepUnknown
+        ? ` "${key}" is so close to "${guess ?? ''}" that it looks like a typo.`
+        : lenient
+          ? ` Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but "${key}" is so close to "${guess ?? ''}" that it looks like a typo. Fix it, or name the platform in the defaults.`
+          : '';
       throw invalid(
         param,
-        `${param} is not an option of ${target}.${guess === undefined ? '' : ` Did you mean "${guess}"?`}${why}${from} Options of ${driver.name}: ${declared.join(', ') || '(none)'}; options of every platform: ${SHARED_LAUNCH_OPTIONS.join(', ')}.`,
+        `${param} is not an option of ${target}.${guess === undefined ? '' : ` Did you mean "${guess}"?`}${why}${from} Options of ${driver.name}: ${declared.join(', ') || '(none)'}; options of every platform: ${[...shared].sort().join(', ')}.`,
         { option: key, driver: driver.name, ...(platform === undefined ? {} : { platform }) },
       );
     }
