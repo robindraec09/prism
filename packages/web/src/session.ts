@@ -289,6 +289,64 @@ export function navigationOutcome(
   return 'navigation-failed';
 }
 
+/** The `SystemInfo.getProcessInfo` type of Chromium's network service process. */
+const NETWORK_SERVICE_TYPE = 'network.mojom.NetworkService';
+
+/**
+ * The process ID of the browser's out-of-process network service, from a
+ * `SystemInfo.getProcessInfo` answer.
+ *
+ * @param answer - The `SystemInfo.getProcessInfo` result.
+ * @returns The process ID; `null` when the answer lists processes but no network service (it
+ *   runs inside the browser process, or it died and its successor has not started yet);
+ *   `undefined` when the answer lists no processes at all.
+ *
+ * @example
+ * ```ts
+ * networkServicePid({ processInfo: [{ type: 'network.mojom.NetworkService', id: 4242 }] }); // 4242
+ * ```
+ */
+export function networkServicePid(answer: unknown): number | null | undefined {
+  const processes = (answer as { processInfo?: unknown } | undefined)?.processInfo;
+  if (!Array.isArray(processes)) return undefined;
+  for (const entry of processes as { type?: unknown; id?: unknown }[]) {
+    if (entry?.type === NETWORK_SERVICE_TYPE && typeof entry.id === 'number') return entry.id;
+  }
+  return null;
+}
+
+/**
+ * What `navigate` saw of the browser's network service across a load that ended in
+ * `net::ERR_ABORTED` (`details.networkService` of `navigation-failed`):
+ *
+ * - `restarted`: the process that ran it before the load is gone or replaced.
+ * - `unchanged`: the same process was listed after the load. Not proof that it lived: Chrome
+ *   can still list a process that has just died.
+ * - `unknown`: the browser does not report it (no `SystemInfo` domain, or the service runs
+ *   inside the browser process).
+ */
+export type NetworkServiceSeen = 'restarted' | 'unchanged' | 'unknown';
+
+/**
+ * Compares the network service before and after a load (values of {@link networkServicePid}).
+ *
+ * @param before - The process ID before the load.
+ * @param after - The process ID after the load, or `undefined` when it was not read.
+ * @returns What was seen.
+ *
+ * @example
+ * ```ts
+ * networkServiceSeen(4242, 4300); // 'restarted'
+ * ```
+ */
+export function networkServiceSeen(
+  before: number | null | undefined,
+  after: number | null | undefined,
+): NetworkServiceSeen {
+  if (typeof before !== 'number' || after === undefined) return 'unknown';
+  return after === before ? 'unchanged' : 'restarted';
+}
+
 /** Capabilities of a Chromium session (protocol.md §5.4). */
 export const CHROMIUM_CAPABILITIES: readonly Capability[] = [
   // Browsers have no implicit waits to switch off.
@@ -693,6 +751,16 @@ export class ChromiumSession implements DriverSession {
    * budget runs out while waiting for that answer, the call rejects with `timeout` even
    * though the page may already have loaded.
    *
+   * When Chrome's network service process dies while the page loads, Chrome aborts the load
+   * (`net::ERR_ABORTED`) and starts a new service. `navigate` still fails at once with
+   * `navigation-failed`, but for an `ERR_ABORTED` that is not a download, a 204/205 or a
+   * same-document navigation it reads the service's process ID (`SystemInfo.getProcessInfo`)
+   * before and after the load and reports what it saw in the message and in
+   * `details.networkService` (`restarted`, `unchanged` or `unknown`, see
+   * {@link NetworkServiceSeen}). `unchanged` means no restart was seen, not that none
+   * happened. A network service that dies can also leave the load pending, so `navigate`
+   * hangs until its budget and fails with `timeout`; that case is not detected.
+   *
    * @param url - An absolute http, https, file, data or about URL.
    * @param options - The call's `timeoutMs` (default 30 s) and `signal`.
    * @returns Once the page loaded, or at once for a download, a 204/205 response or a
@@ -765,7 +833,13 @@ export class ChromiumSession implements DriverSession {
           });
         }
         networkOn = true;
-        await this.send('Network.enable', {}, signal);
+        // The network service's process, to tell whether it restarted under a load that ends
+        // in net::ERR_ABORTED (P0-27d). Asked alongside Network.enable, which navigate waits
+        // for anyway.
+        const [, serviceBefore] = await Promise.all([
+          this.send('Network.enable', {}, signal),
+          this.networkServiceProcess(signal),
+        ]);
         let result: { loaderId?: string; errorText?: string; isDownload?: boolean };
         try {
           navigating = true;
@@ -800,13 +874,36 @@ export class ChromiumSession implements DriverSession {
         if (outcome === 'invalid-request' || outcome === 'navigation-failed') {
           await untilNetworkOff();
           const errorText = result.errorText ?? '';
+          if (outcome === 'invalid-request') {
+            throw new PrismError({
+              code: outcome,
+              message: `Cannot open ${JSON.stringify(masked)}: ${errorText}. Check the URL and its scheme; the browser opens http, https, file, data and about URLs on unblocked ports.`,
+              details: { url: masked, errorText },
+            });
+          }
+          const message = `Could not load ${masked}: ${errorText}. Check that the server is running and that the base URL is right; start the server before the tests (a readiness check in the runner configuration), auto-wait does not wait for servers.`;
+          if (errorText !== 'net::ERR_ABORTED') {
+            throw new PrismError({ code: outcome, message, details: { url: masked, errorText } });
+          }
+          // A load the browser cancelled (not a download or a 204/205, which `stays`). When
+          // its network service process dies, Chromium aborts every request in flight this way
+          // and starts a new service (the one reproduction of the PR #55 CI failure). Diagnosis
+          // only: the call still fails at once, nothing is requested again.
+          const serviceAfter =
+            typeof serviceBefore === 'number'
+              ? await this.networkServiceProcess(signal)
+              : undefined;
+          const networkService = networkServiceSeen(serviceBefore, serviceAfter);
+          const note =
+            networkService === 'restarted'
+              ? ` Chrome's network service restarted during the load (pid ${String(serviceBefore)} → ${serviceAfter === null ? 'none yet' : String(serviceAfter)}), which aborts every request in flight; if this repeats, the browser may be short of CPU or memory.`
+              : networkService === 'unchanged'
+                ? ` No network service restart was seen (pid ${String(serviceBefore)}); another navigation of the page, or a redirect to a scheme the browser hands to another app, also cancels a load this way.`
+                : '';
           throw new PrismError({
             code: outcome,
-            message:
-              outcome === 'invalid-request'
-                ? `Cannot open ${JSON.stringify(masked)}: ${errorText}. Check the URL and its scheme; the browser opens http, https, file, data and about URLs on unblocked ports.`
-                : `Could not load ${masked}: ${errorText}. Check that the server is running and that the base URL is right; start the server before the tests (a readiness check in the runner configuration), auto-wait does not wait for servers.`,
-            details: { url: masked, errorText },
+            message: message + note,
+            details: { url: masked, errorText, networkService },
           });
         }
         const loaderId = result.loaderId;
@@ -1031,6 +1128,19 @@ export class ChromiumSession implements DriverSession {
 
   private send<T>(method: string, params: object, signal: AbortSignal): Promise<T> {
     return this.cdp.send<T>(method, params, { sessionId: this.sessionId, signal });
+  }
+
+  /**
+   * The process ID of the browser's network service, as {@link networkServicePid} reads it, or
+   * `undefined` when the browser does not answer (`SystemInfo` is not available).
+   */
+  private async networkServiceProcess(signal: AbortSignal): Promise<number | null | undefined> {
+    try {
+      return networkServicePid(await this.cdp.send('SystemInfo.getProcessInfo', {}, { signal }));
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return undefined;
+    }
   }
 
   /** Evaluates in the page's main world, or in the execution context `contextId`. */

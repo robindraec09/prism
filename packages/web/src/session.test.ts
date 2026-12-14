@@ -15,7 +15,13 @@ import {
   NEXT_FRAMES_EXPRESSION,
   SNAPSHOT_FACTS_SOURCE,
 } from './page-scripts.js';
-import { ChromiumSession, keyForChar, navigationOutcome } from './session.js';
+import {
+  ChromiumSession,
+  keyForChar,
+  navigationOutcome,
+  networkServicePid,
+  networkServiceSeen,
+} from './session.js';
 import { FakeCdpError, FakeTransport, type Handler } from './test-utils/fake-cdp.js';
 import { FakePage } from './test-utils/fake-page.js';
 import {
@@ -1419,6 +1425,209 @@ describe('ChromiumSession.navigate', () => {
     await expect(session.navigate?.('https://shop.test/')).rejects.toMatchObject({
       code: 'navigation-failed',
       details: { errorText: 'net::ERR_ABORTED' },
+    });
+  });
+
+  describe('diagnoses net::ERR_ABORTED by the browser’s network service (P0-27d)', () => {
+    /** Answers SystemInfo.getProcessInfo with a network service of the PIDs given, in turn. */
+    function serviceProcesses(transport: FakeTransport, pids: (number | undefined)[]): void {
+      let call = 0;
+      transport.handlers['SystemInfo.getProcessInfo'] = (_params, sessionId) => {
+        // A browser-level command, not one of the page's session.
+        expect(sessionId).toBeUndefined();
+        const pid = pids[Math.min(call++, pids.length - 1)];
+        return {
+          processInfo: [
+            { type: 'browser', id: 1, cpuTime: 0 },
+            { type: 'renderer', id: 2, cpuTime: 0 },
+            ...(pid === undefined
+              ? []
+              : [{ type: 'network.mojom.NetworkService', id: pid, cpuTime: 0 }]),
+          ],
+        };
+      };
+    }
+
+    const aborted = () => ({
+      frameId: 'F',
+      loaderId: 'L1',
+      errorText: 'net::ERR_ABORTED',
+      isDownload: false,
+    });
+
+    /** The commands navigate sent to the network, the page and SystemInfo, in order. */
+    const navigateMethods = (transport: FakeTransport): string[] =>
+      transport.methods().filter((m) => /^(Network\.|Page\.navigate|SystemInfo\.)/.test(m));
+
+    it('fails at once, naming the restart, when the service was replaced', async () => {
+      const { session, transport } = setup();
+      serviceProcesses(transport, [100, 200]);
+      transport.handlers['Page.navigate'] = aborted;
+      const err = await session
+        .navigate?.('https://ada:pw@shop.test/?token=t1')
+        .catch((e: unknown) => e);
+      expect(err).toMatchObject({
+        code: 'navigation-failed',
+        retryable: false,
+        details: {
+          url: 'https://***@shop.test/?token=***',
+          errorText: 'net::ERR_ABORTED',
+          networkService: 'restarted',
+        },
+      });
+      const message = (err as Error).message;
+      expect(message).toContain(
+        "Chrome's network service restarted during the load (pid 100 → 200)",
+      );
+      // The §6.3 hint stays: the note is appended to it.
+      expect(message).toContain('Check that the server is running and that the base URL is right');
+      expect(message).not.toMatch(/pw|t1/);
+      // One request only, and the service read before (alongside Network.enable) and after.
+      expect(navigateMethods(transport)).toEqual([
+        'Network.enable',
+        'SystemInfo.getProcessInfo',
+        'Page.navigate',
+        'Network.disable',
+        'SystemInfo.getProcessInfo',
+      ]);
+    });
+
+    it('counts a service that is gone, its successor not started yet, as restarted', async () => {
+      const { session, transport } = setup();
+      serviceProcesses(transport, [100, undefined]);
+      transport.handlers['Page.navigate'] = aborted;
+      const err = await session.navigate?.('https://shop.test/').catch((e: unknown) => e);
+      expect(err).toMatchObject({
+        code: 'navigation-failed',
+        details: { networkService: 'restarted' },
+      });
+      expect((err as Error).message).toContain('(pid 100 → none yet)');
+      expect(transport.methods().filter((m) => m === 'Page.navigate')).toHaveLength(1);
+    });
+
+    it('says no restart was seen, not that none happened, when the pid is unchanged', async () => {
+      const { session, transport } = setup();
+      serviceProcesses(transport, [100]);
+      transport.handlers['Page.navigate'] = aborted;
+      const err = await session.navigate?.('https://shop.test/').catch((e: unknown) => e);
+      expect(err).toMatchObject({
+        code: 'navigation-failed',
+        retryable: false,
+        details: { networkService: 'unchanged' },
+      });
+      const message = (err as Error).message;
+      expect(message).toContain('No network service restart was seen (pid 100)');
+      expect(message).toContain('server is running');
+      expect(message).not.toMatch(/did not restart|restarted/);
+      expect(transport.methods().filter((m) => m === 'Page.navigate')).toHaveLength(1);
+    });
+
+    it('reports unknown when the browser does not report its network service', async () => {
+      for (const report of [
+        // In-process network service: processes listed, none of them the service.
+        () => ({ processInfo: [{ type: 'browser', id: 1, cpuTime: 0 }] }),
+        // No SystemInfo domain.
+        () => {
+          throw new FakeCdpError(-32601, "'SystemInfo.getProcessInfo' wasn't found");
+        },
+      ]) {
+        const { session, transport } = setup();
+        transport.handlers['SystemInfo.getProcessInfo'] = report;
+        transport.handlers['Page.navigate'] = aborted;
+        const err = await session.navigate?.('https://shop.test/').catch((e: unknown) => e);
+        expect(err).toMatchObject({
+          code: 'navigation-failed',
+          retryable: false,
+          details: { errorText: 'net::ERR_ABORTED', networkService: 'unknown' },
+        });
+        const message = (err as Error).message;
+        expect(message).toContain('server is running');
+        expect(message).not.toContain('network service');
+        expect(transport.methods().filter((m) => m === 'Page.navigate')).toHaveLength(1);
+        // Asked once, before the load; an unknown service is not asked about again.
+        expect(transport.methods().filter((m) => m === 'SystemInfo.getProcessInfo')).toHaveLength(
+          1,
+        );
+      }
+    });
+
+    it('does not diagnose other failures, whatever the service did', async () => {
+      const { session, transport } = setup();
+      serviceProcesses(transport, [100, 200]);
+      transport.handlers['Page.navigate'] = () => ({
+        frameId: 'F',
+        loaderId: 'L1',
+        errorText: 'net::ERR_CONNECTION_REFUSED',
+      });
+      const err = await session.navigate?.('https://shop.test/').catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: 'navigation-failed' });
+      expect((err as PrismError).details).not.toHaveProperty('networkService');
+      expect((err as Error).message).not.toContain('network service');
+      expect(transport.methods().filter((m) => m === 'SystemInfo.getProcessInfo')).toHaveLength(1);
+    });
+
+    it('does not diagnose a download, a 204/205 or a same-document navigation', async () => {
+      const download = setup();
+      serviceProcesses(download.transport, [100, 200]);
+      download.transport.handlers['Page.navigate'] = () => ({ ...aborted(), isDownload: true });
+      await expect(download.session.navigate?.('https://shop.test/report.csv')).resolves.toBe(
+        undefined,
+      );
+      for (const status of [204, 205]) {
+        const noContent = setup();
+        serviceProcesses(noContent.transport, [100, 200]);
+        noContent.transport.handlers['Page.navigate'] = () => {
+          noContent.transport.emit(
+            'Network.responseReceived',
+            { type: 'Document', loaderId: 'L1', frameId: 'F', response: { status } },
+            'S1',
+          );
+          return aborted();
+        };
+        await expect(noContent.session.navigate?.('https://shop.test/ping')).resolves.toBe(
+          undefined,
+        );
+        expect(
+          noContent.transport.methods().filter((m) => m === 'SystemInfo.getProcessInfo'),
+        ).toHaveLength(1);
+      }
+      const sameDocument = setup();
+      serviceProcesses(sameDocument.transport, [100, 200]);
+      sameDocument.transport.handlers['Page.navigate'] = () => ({ frameId: 'F' });
+      await expect(sameDocument.session.navigate?.('#top')).resolves.toBeUndefined();
+      for (const { transport } of [download, sameDocument]) {
+        expect(transport.methods().filter((m) => m === 'SystemInfo.getProcessInfo')).toHaveLength(
+          1,
+        );
+        expect(transport.methods().filter((m) => m === 'Page.navigate')).toHaveLength(1);
+      }
+    });
+
+    it('compares the service before and after', () => {
+      expect(networkServiceSeen(100, 200)).toBe('restarted');
+      expect(networkServiceSeen(100, null)).toBe('restarted');
+      expect(networkServiceSeen(100, 100)).toBe('unchanged');
+      expect(networkServiceSeen(100, undefined)).toBe('unknown');
+      expect(networkServiceSeen(null, 200)).toBe('unknown');
+      expect(networkServiceSeen(undefined, undefined)).toBe('unknown');
+    });
+
+    it('reads the network service process from SystemInfo.getProcessInfo', () => {
+      expect(
+        networkServicePid({
+          processInfo: [
+            { type: 'browser', id: 1, cpuTime: 0 },
+            { type: 'network.mojom.NetworkService', id: 42, cpuTime: 0 },
+          ],
+        }),
+      ).toBe(42);
+      expect(networkServicePid({ processInfo: [{ type: 'utility', id: 7 }] })).toBeNull();
+      expect(networkServicePid({ processInfo: [] })).toBeNull();
+      expect(networkServicePid({})).toBeUndefined();
+      expect(networkServicePid(undefined)).toBeUndefined();
+      expect(
+        networkServicePid({ processInfo: [{ type: 'network.mojom.NetworkService', id: '42' }] }),
+      ).toBeNull();
     });
   });
 
