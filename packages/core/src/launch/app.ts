@@ -1,5 +1,9 @@
 import type { ActionResult, CallOptions, TypeResult } from '../driver/actions.js';
-import type { SessionCookie } from '../driver/cookies.js';
+import {
+  checkSessionCookie,
+  registerCookieSecrets,
+  type SessionCookie,
+} from '../driver/cookies.js';
 import type { DriverSession, SessionInfo } from '../driver/driver.js';
 import { PrismError } from '../driver/errors.js';
 import type { Locator } from '../driver/locator.js';
@@ -233,7 +237,10 @@ export interface App {
    * that signs in with a bearer token has no cookie session to share) and
    * when a cookie cannot be stored as given (`SameSite=None` or a
    * `__Secure-`/`__Host-` name without `secure`, for example); then no
-   * cookie of the session is set. Rejects with `unsupported`, before setting
+   * cookie of the session is set. Errors never show cookie values, and the
+   * values of `httpOnly` cookies and of other cookies of 16 characters or
+   * more are registered as secrets (core's `registerCookieSecrets`), so a
+   * later failure or report shows them as `***`. Rejects with `unsupported`, before setting
    * anything, when the driver cannot set cookies (native apps, until WebView
    * cookies are supported) or when `navigate` is a URL and the driver cannot
    * navigate.
@@ -452,6 +459,11 @@ export function createApp(session: DriverSession, settings: AppSettings = {}): A
           details: { param: 'session' },
         });
       }
+      // Checked here too, so errors name signInWith() and nothing is set for a bad cookie.
+      (cookies as unknown[]).forEach((c, i) => {
+        checkSessionCookie(c, i, 'signInWith');
+      });
+      registerCookieSecrets(cookies as readonly SessionCookie[]);
       if (session.setCookies === undefined) {
         throw new PrismError({
           code: 'unsupported',

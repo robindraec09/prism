@@ -1,12 +1,59 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import { checkSessionCookie, compileCookieFilter, type SessionCookie } from '../index.js';
+import {
+  checkSessionCookie,
+  compileCookieFilter,
+  isHostOnlyCookie,
+  maskSecrets,
+  registerCookieSecrets,
+  type SessionCookie,
+} from '../index.js';
+import { clearSecretsForTest } from '../secrets.js';
 
 const cookie = (over: Partial<SessionCookie>): SessionCookie => ({
   name: 'sid',
   value: 'v',
   domain: 'example.com',
   ...over,
+});
+
+describe('isHostOnlyCookie', () => {
+  it('follows hostOnly when given, else a leading dot means a domain cookie', () => {
+    expect(isHostOnlyCookie({ domain: 'example.com' })).toBe(true);
+    expect(isHostOnlyCookie({ domain: '.example.com' })).toBe(false);
+    expect(isHostOnlyCookie({ domain: '.example.com', hostOnly: true })).toBe(true);
+    expect(isHostOnlyCookie({ domain: 'example.com', hostOnly: false })).toBe(false);
+  });
+
+  it('is the rule the URL filter and checkSessionCookie apply to a dotted domain', () => {
+    const sub = compileCookieFilter({ urls: ['https://shop.example.com/'] });
+    // A dotted domain without hostOnly is a domain cookie, so a subdomain gets it.
+    expect(sub?.(cookie({ domain: '.example.com' }))).toBe(true);
+    expect(sub?.(cookie({ domain: '.example.com', hostOnly: true }))).toBe(false);
+    // ...and so it is refused for a __Host- cookie, like hostOnly: false.
+    expect(() =>
+      checkSessionCookie(cookie({ name: '__Host-sid', secure: true, domain: '.example.com' }), 0),
+    ).toThrow('.hostOnly must be true for a __Host- cookie');
+  });
+});
+
+describe('registerCookieSecrets', () => {
+  afterEach(() => {
+    clearSecretsForTest();
+  });
+
+  it('registers httpOnly values and other values of 16 characters or more', () => {
+    registerCookieSecrets([
+      cookie({ name: 'sid', value: 'abcd1234', httpOnly: true }),
+      cookie({ name: 'jwt', value: 'eyJhbGciOi.payload.sig' }),
+      cookie({ name: 'theme', value: 'dark' }),
+      cookie({ name: 'short', value: 'abc', httpOnly: true }),
+      null as never,
+    ]);
+    expect(maskSecrets('sid abcd1234 jwt eyJhbGciOi.payload.sig theme dark short abc')).toBe(
+      'sid *** jwt *** theme dark short abc',
+    );
+  });
 });
 
 describe('compileCookieFilter', () => {
@@ -66,6 +113,7 @@ describe('compileCookieFilter', () => {
       [{ urls: ['file:///tmp/x'] }, 'urls'],
       [{ urls: ['/relative'] }, 'urls'],
       [{ urls: 'http://x.test/' }, 'urls'],
+      [{ urls: [] }, 'urls'],
       [{ domain: '' }, 'domain'],
       [{ domain: '.' }, 'domain'],
       [{ name: '' }, 'name'],
@@ -76,6 +124,9 @@ describe('compileCookieFilter', () => {
     }
     expect(() => compileCookieFilter({ urls: ['/login?token=abcdefgh'] })).toThrow(
       'but one is "/login?token=***"',
+    );
+    expect(() => compileCookieFilter({ urls: [] })).toThrow(
+      'Cookie filter urls is empty, so it would select no cookie. Leave urls out',
     );
   });
 });
@@ -133,6 +184,9 @@ describe('checkSessionCookie', () => {
         '__Host-',
       ],
       [cookie({ name: '__Host-sid', secure: true, path: '/app' }), '.path', '"/" for a __Host-'],
+      [cookie({ domain: 'localhost:3000' }), '.domain', 'without a port'],
+      [cookie({ domain: '.example.com:443' }), '.domain', 'without a port'],
+      [cookie({ domain: '[::1]:8080' }), '.domain', 'without a port'],
     ];
     for (const [c, where, problem] of cases) {
       const error = check(
@@ -146,5 +200,14 @@ describe('checkSessionCookie', () => {
       expect(error.message).not.toContain('secret-value');
       expect(error.details?.param).toMatch(/^cookies\[3\]\./);
     }
+  });
+
+  it('explains a port in the domain and names the calling function', () => {
+    expect(() => checkSessionCookie(cookie({ domain: 'localhost:3000' }), 0)).toThrow(
+      `setCookies() got an invalid cookie: cookies[0] ("sid").domain must be a host name without a port, but got "localhost:3000": cookies are not tied to a port, so use the host alone (for example 'localhost').`,
+    );
+    expect(() => checkSessionCookie(cookie({ path: 'x' }), 1, 'signInWith')).toThrow(
+      /^signInWith\(\) got an invalid cookie: cookies\[1\] \("sid"\)\.path/,
+    );
   });
 });

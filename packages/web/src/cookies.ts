@@ -4,7 +4,12 @@
  */
 import { domainToASCII } from 'node:url';
 
-import { checkSessionCookie, type CookieSameSite, type SessionCookie } from '@prismtest/core';
+import {
+  checkSessionCookie,
+  isHostOnlyCookie,
+  type CookieSameSite,
+  type SessionCookie,
+} from '@prismtest/core';
 
 /** A cookie as `Storage.getCookies` returns it (the fields the driver reads). */
 export interface CdpCookie {
@@ -75,7 +80,8 @@ export function fromCdpCookie(cookie: CdpCookie): SessionCookie {
 /**
  * A `SessionCookie` as a CDP cookie parameter, after core's `checkSessionCookie` (field types
  * and the store rules Chrome would apply silently): host-only cookies get their domain without
- * a dot, domain cookies with one (a leading dot on `domain` alone also means a domain cookie);
+ * a dot, domain cookies with one (core's `isHostOnlyCookie`: a leading dot on `domain` alone
+ * also means a domain cookie);
  * `expires` goes from milliseconds to seconds. A cookie that has already expired (`expires` at
  * or before `now`) gets `expires: 1`, which Chrome reads as "remove the matching cookie, store
  * nothing" (an exact `0` would make it a session cookie). Values never appear in errors.
@@ -100,7 +106,10 @@ export function toCdpCookie(
   checkSessionCookie(cookie, index);
   const { name, value, domain, hostOnly, path, expires, secure, httpOnly, sameSite } = cookie;
   const bare = domain.replace(/^\./, '').toLowerCase();
-  const isDomainCookie = hostOnly === undefined ? domain.startsWith('.') : !hostOnly;
+  const isDomainCookie = !isHostOnlyCookie({
+    domain,
+    ...(hostOnly === undefined ? {} : { hostOnly }),
+  });
   return {
     name,
     value,
@@ -201,6 +210,12 @@ export function sameStoredCookie(a: CdpCookie, b: CdpCookie): boolean {
 /**
  * The CDP parameter that puts a stored cookie back as it was (its expiry kept), to undo a
  * replacement when a `setCookies` batch is rolled back.
+ *
+ * Fields dropped on restore: CDP's `priority`, `sourceScheme` and `sourcePort` are not sent
+ * back (the driver does not read them), so Chrome gives the restored cookie its defaults
+ * (`Medium` priority, the scheme it infers, any port). They change no cookie a test can see
+ * through `getCookies` or a request, and leaving them out keeps the restore valid on Chrome
+ * versions that reject some combinations of them.
  *
  * @param cookie - From `Storage.getCookies`, before the batch.
  * @returns The parameter for `Storage.setCookies`.

@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs';
 
-import { isPrismError, type PrismError, type UiNode } from '@prismtest/core';
+import { isPrismError, maskSecrets, type PrismError, type UiNode } from '@prismtest/core';
 import { describe, expect, it } from 'vitest';
 
 import { CdpConnection } from './cdp/connection.js';
+import type { CdpCookie, CdpCookieParam } from './cookies.js';
 import { BROWSER_QUERY_SOURCE } from './find.js';
 import {
   FIND_DONE_SOURCE,
@@ -1842,6 +1843,97 @@ describe('ChromiumSession.screenshot', () => {
       .screenshot({ region: { x: 0, y: 0, width: 0, height: 10 } })
       .catch((e: unknown) => e);
     expect(err).toMatchObject({ code: 'invalid-request' });
+  });
+});
+
+describe('ChromiumSession cookies', () => {
+  /** A cookie store like Chrome's: keyed by name, domain and path; `dropped` is never stored. */
+  function cookieStore(initial: CdpCookie[], duringBatch?: (store: CdpCookie[]) => void) {
+    let store = [...initial];
+    let batches = 0;
+    const same = (a: CdpCookie | CdpCookieParam, b: CdpCookie | CdpCookieParam) =>
+      a.name === b.name && a.domain === b.domain && a.path === b.path;
+    const handlers: Record<string, Handler> = {
+      'Storage.getCookies': () => ({ cookies: store.map((c) => ({ ...c })) }),
+      'Storage.setCookies': (params) => {
+        for (const p of params['cookies'] as CdpCookieParam[]) {
+          store = store.filter((c) => !same(c, p));
+          if (p.name === 'dropped' || p.expires === 1) continue;
+          store.push({ ...p, expires: p.expires ?? -1, session: p.expires === undefined });
+        }
+        if (batches++ === 0) duringBatch?.(store);
+      },
+    };
+    return { handlers, store: () => store };
+  }
+  const stored = (name: string, value: string, domain = 'shop.test'): CdpCookie => ({
+    name,
+    value,
+    domain,
+    path: '/',
+    expires: -1,
+    session: true,
+    httpOnly: false,
+    secure: false,
+  });
+
+  it('undoes only what a refused batch changed, not cookies the page set or removed meanwhile', async () => {
+    const { handlers, store } = cookieStore(
+      [
+        stored('sid', 'old-sid'),
+        stored('csrf', 'csrf-1'),
+        stored('evictable', 'e'),
+        stored('logout', 'l', 'other.test'),
+      ],
+      (s) => {
+        // Between the driver's two reads: the server renews csrf, adds lastSeen and deletes a
+        // cookie on another site; the store evicts a cookie of the batch's domain.
+        const csrf = s.findIndex((c) => c.name === 'csrf');
+        s[csrf] = { ...stored('csrf', 'csrf-2') };
+        s.push(stored('lastSeen', '12345'));
+        s.splice(
+          s.findIndex((c) => c.name === 'logout'),
+          1,
+        );
+        s.splice(
+          s.findIndex((c) => c.name === 'evictable'),
+          1,
+        );
+      },
+    );
+    const { session } = setup({ handlers });
+    const error = await session
+      .setCookies([
+        { name: 'sid', value: 'new-sid', domain: 'shop.test' },
+        { name: 'dropped', value: 'x', domain: 'shop.test' },
+      ])
+      .catch((e: unknown) => e as PrismError);
+    expect(error).toMatchObject({ code: 'invalid-request' });
+    expect(error?.message).toContain('did not store cookies[1] ("dropped")');
+    const byName = Object.fromEntries(store().map((c) => [c.name, c.value]));
+    // The batch's sid is put back, the evicted cookie restored; the page's changes stay.
+    expect(byName).toEqual({ sid: 'old-sid', csrf: 'csrf-2', lastSeen: '12345', evictable: 'e' });
+  });
+
+  it('registers the values of auth cookies it reads or sets, so reports mask them', async () => {
+    const { handlers } = cookieStore([
+      { ...stored('sid', 'read-sid-77'), httpOnly: true },
+      stored('jwt', 'eyJ0eXAiOiJKV1QifQ.read.sig'),
+      stored('lang', 'en-US'),
+    ]);
+    const { session } = setup({ handlers });
+    const cookies = await session.getCookies();
+    expect(cookies.map((c) => c.value)).toEqual([
+      'read-sid-77',
+      'eyJ0eXAiOiJKV1QifQ.read.sig',
+      'en-US',
+    ]);
+    await session.setCookies([
+      { name: 'auth', value: 'set-auth-88', domain: 'shop.test', httpOnly: true },
+    ]);
+    expect(maskSecrets('read-sid-77 eyJ0eXAiOiJKV1QifQ.read.sig en-US set-auth-88')).toBe(
+      '*** *** en-US ***',
+    );
   });
 });
 

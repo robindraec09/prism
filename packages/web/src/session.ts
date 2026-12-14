@@ -1,6 +1,7 @@
 import {
   PrismError,
   compileCookieFilter,
+  registerCookieSecrets,
   isLocatorTarget,
   isNodeTarget,
   maskUrl,
@@ -1022,6 +1023,8 @@ export class ChromiumSession implements DriverSession {
   /**
    * Reads the browser's cookies over CDP `Storage.getCookies` (browser-wide, so cookies of
    * every site the session visited), filtered by `filter` (core's `compileCookieFilter`).
+   * The values of the cookies returned are registered with core's `registerCookieSecrets`
+   * (`httpOnly` ones, and others of 16 characters or more), so reports mask them.
    * Partitioned (CHIPS) cookies are left out. The `Network` domain stays off: `Storage`
    * commands need no domain enabled and stream no events.
    *
@@ -1037,8 +1040,10 @@ export class ChromiumSession implements DriverSession {
   readonly getCookies = (filter?: CookieFilter): Promise<readonly SessionCookie[]> =>
     this.gate.run('cookies.get', filter, TIMEOUTS.call, async (signal) => {
       const matches = compileCookieFilter(filter);
-      const cookies = (await this.storedCookies(signal)).map(fromCdpCookie);
-      return matches === undefined ? cookies : cookies.filter(matches);
+      const all = (await this.storedCookies(signal)).map(fromCdpCookie);
+      const cookies = matches === undefined ? all : all.filter(matches);
+      registerCookieSecrets(cookies);
+      return cookies;
     });
 
   /**
@@ -1051,7 +1056,10 @@ export class ChromiumSession implements DriverSession {
    * cookie is missing, it removes the cookies of the batch that were stored, puts back the
    * ones they replaced, and rejects. Either way the rejection is `invalid-request` naming the
    * cookies (never their values). A cookie whose `expires` is in the past removes the stored
-   * cookie it matches and is not stored.
+   * cookie it matches and is not stored. The undo leaves alone cookies the batch could not have
+   * changed (see `verifyCookies`), and a `timeout` or `cancelled` mid-call can leave part of the
+   * batch stored. Values are registered with core's `registerCookieSecrets`, as for
+   * `getCookies`.
    *
    * @param cookies - The cookies; host-only ones are set for exactly their domain.
    * @param options - The call's `timeoutMs` (default 10 s) and `signal`.
@@ -1075,6 +1083,7 @@ export class ChromiumSession implements DriverSession {
       }
       const now = Date.now();
       const params = cookies.map((c, i) => toCdpCookie(c, i, now));
+      registerCookieSecrets(cookies);
       if (params.length === 0) return;
       const before = await this.storedCookies(signal);
       try {
@@ -1257,9 +1266,13 @@ export class ChromiumSession implements DriverSession {
   /**
    * After `Storage.setCookies`: checks that the store holds every cookie of the batch (the last
    * one for each name, domain and path; already-expired ones excepted). When one is missing, it
-   * undoes the batch by comparing the store with `before`: cookies of the batch's names that are
-   * new or changed are removed or put back as they were, and cookies that disappeared (replaced,
-   * or evicted by the per-domain limit) are put back. Then it rejects with `invalid-request`.
+   * undoes the batch by comparing the store with `before`, limited to what the batch could have
+   * changed: cookies with a name in the batch that are new or changed are removed or put back as
+   * they were, and cookies that disappeared are put back when their name is in the batch
+   * (replaced or expired by it) or their domain is one the batch wrote (evicted by the
+   * per-domain limit). Cookies of other names that the page's server sets, renews or deletes
+   * between the two reads are left as the server left them. Then it rejects with
+   * `invalid-request`.
    */
   private async verifyCookies(
     params: readonly CdpCookieParam[],
@@ -1277,18 +1290,27 @@ export class ChromiumSession implements DriverSession {
     );
     if (missing.length === 0) return;
     const names = new Set(params.map((p) => p.name));
+    const bareHost = (domain: string): string =>
+      (domain.startsWith('.') ? domain.slice(1) : domain).toLowerCase();
+    const written = [...new Set(params.map((p) => bareHost(p.domain)))];
+    // Same host, or one a subdomain of the other: Chrome evicts per registrable domain.
+    const onWrittenDomain = (c: CdpCookie): boolean => {
+      const host = bareHost(c.domain);
+      return written.some((w) => host === w || host.endsWith(`.${w}`) || w.endsWith(`.${host}`));
+    };
     const previous = new Map(before.map((c) => [key(c), c]));
     const now = new Set(after.map(key));
     const undo: CdpCookieParam[] = [];
     for (const c of after) {
+      if (!names.has(c.name)) continue; // the batch did not write it: the page did
       const old = previous.get(key(c));
-      if (old === undefined) {
-        if (names.has(c.name)) undo.push(expiredCookie(c));
-      } else if (!sameStoredCookie(c, old)) {
-        undo.push(restoredCookie(old));
-      }
+      if (old === undefined) undo.push(expiredCookie(c));
+      else if (!sameStoredCookie(c, old)) undo.push(restoredCookie(old));
     }
-    for (const old of before) if (!now.has(key(old))) undo.push(restoredCookie(old));
+    for (const old of before) {
+      if (now.has(key(old))) continue;
+      if (names.has(old.name) || onWrittenDomain(old)) undo.push(restoredCookie(old));
+    }
     if (undo.length > 0) await this.cdp.send('Storage.setCookies', { cookies: undo }, { signal });
     missing.sort((a, b) => a.index - b.index);
     const which = missing

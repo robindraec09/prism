@@ -11,7 +11,16 @@ import type { AddressInfo } from 'node:net';
 import { findChromium } from '@prismtest/web';
 import { afterAll, afterEach, beforeAll, describe, expect as vexpect, it } from 'vitest';
 
-import { createApiClient, importSession, readSession, type ApiClient } from './api.js';
+import { maskSecrets } from '@prismtest/core';
+
+import {
+  createApiClient,
+  exportSession,
+  importSession,
+  readSession,
+  type ApiClient,
+  type SessionCookie,
+} from './api.js';
 import { by, expect, launch, type App } from './index.js';
 
 const browserPath = findChromium().path;
@@ -118,6 +127,57 @@ describe.skipIf(browserPath === undefined && !browserRequired)(
       // Nothing was set, and the page was not opened signed out.
       vexpect(await readSession(app)).toMatchObject({ cookies: [] });
       await expect(app.find(by.text('Signed out'))).toBeHidden({ timeoutMs: 500 });
+    }, 30_000);
+
+    it('reads a leading dot on domain the same way in app.signInWith and importSession', async () => {
+      const { app, api } = await open();
+      // Hosts the browser treats as ordinary sites (not localhost, which Chrome keeps host-only).
+      const cookies: SessionCookie[] = [
+        { name: 'dotted', value: 'v1', domain: '.shop.example' },
+        { name: 'dottedHost', value: 'v2', domain: '.shop.example', hostOnly: true },
+        { name: 'plain', value: 'v3', domain: 'shop.example' },
+        { name: 'plainDomain', value: 'v4', domain: 'shop.example', hostOnly: false },
+      ];
+      await app.signInWith(cookies, { navigate: false });
+      vexpect(importSession(api, cookies)).toBe(4);
+      const shape = (list: readonly SessionCookie[]) =>
+        list
+          .filter((c) => c.domain === 'shop.example')
+          .map((c) => ({ name: c.name, hostOnly: c.hostOnly }))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      const expected = [
+        { name: 'dotted', hostOnly: false },
+        { name: 'dottedHost', hostOnly: true },
+        { name: 'plain', hostOnly: true },
+        { name: 'plainDomain', hostOnly: false },
+      ];
+      vexpect(shape((await readSession(app)).cookies)).toEqual(expected);
+      vexpect(shape(exportSession(api).cookies)).toEqual(expected);
+    }, 30_000);
+
+    it('masks session cookie values in a failing test report', async () => {
+      const { app } = await open();
+      await app.navigate('/ui-login');
+      const [sid] = (await readSession(app)).cookies;
+      const value = sid?.value ?? '';
+      vexpect(value.length).toBeGreaterThan(16);
+      // An assertion that fails on the value: the runner masks registered secrets in what it reports.
+      const failure = await expect(app.find(by.text(value)))
+        .toBeVisible({ timeoutMs: 200 })
+        .then(
+          () => undefined,
+          (e: unknown) => e as Error,
+        );
+      vexpect(failure?.message).toContain(value);
+      const reported = maskSecrets(failure?.message ?? '');
+      vexpect(reported).toContain('***');
+      vexpect(reported).not.toContain(value);
+      // Values given to signInWith are masked too (httpOnly, or 16 characters and more).
+      await app.signInWith(
+        [{ name: 'auth', value: 'signin-token-123', domain: '127.0.0.1', httpOnly: true }],
+        { navigate: false },
+      );
+      vexpect(maskSecrets('token signin-token-123')).toBe('token ***');
     }, 30_000);
 
     it('hands a UI login to API calls', async () => {

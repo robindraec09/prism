@@ -30,7 +30,8 @@ import {
   track,
   type Fake,
 } from '../wait/fake-session.test-helper.js';
-import { globalSecrets } from '../secrets.js';
+import { formatTestError, serializeError } from '../runner/serialize.js';
+import { clearSecretsForTest, globalSecrets } from '../secrets.js';
 import { launchSecrets, mergeLaunchOptions } from './options.js';
 import { resetDriverRegistry } from './registry.js';
 
@@ -722,6 +723,48 @@ describe('App', () => {
     vexpect(native.message).toBe(
       "signInWith() sets cookies in the browser, but this session runs on android, whose driver cannot set cookies. Use it with platform: 'web', or sign in through the app's UI.",
     );
+  });
+
+  it('signInWith() checks every cookie first, naming itself, and never shows a value', async () => {
+    const { session } = webSession(fakeSession({ platform: 'web' }));
+    const setCookies = vi.fn(async () => undefined);
+    const app = createApp({ ...session, setCookies } as DriverSession);
+    const bad = await rejection(
+      app.signInWith([
+        { name: 'sid', value: 'abcd-secret', domain: 'shop.test' },
+        { name: 'csrf', value: 'abcd-secret', domain: 'localhost:3000' },
+      ]),
+    );
+    vexpect(bad.code).toBe('invalid-request');
+    vexpect(bad.message).toMatch(
+      /^signInWith\(\) got an invalid cookie: cookies\[1\] \("csrf"\)\.domain must be a host name without a port/,
+    );
+    vexpect(bad.message).not.toContain('abcd-secret');
+    vexpect(setCookies).not.toHaveBeenCalled();
+  });
+
+  it('signInWith() registers auth cookie values, so a failing test report masks them', async () => {
+    try {
+      const { session } = webSession(fakeSession({ platform: 'web' }));
+      const app = createApp({ ...session, setCookies: async () => undefined } as DriverSession);
+      await app.signInWith(
+        [
+          { name: 'sid', value: 'sid-1234', domain: 'shop.test', httpOnly: true },
+          { name: 'jwt', value: 'eyJhbGciOiJIUzI1NiJ9.e30.sig', domain: 'shop.test' },
+          { name: 'theme', value: 'dark', domain: 'shop.test' },
+        ],
+        { navigate: false },
+      );
+      // What the runner reports for a test that failed with the values in its message.
+      const report = formatTestError(
+        serializeError(new Error('sid-1234 / eyJhbGciOiJIUzI1NiJ9.e30.sig / dark')),
+      );
+      vexpect(report).toContain('*** / *** / dark');
+      vexpect(report).not.toContain('sid-1234');
+      vexpect(report).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    } finally {
+      clearSecretsForTest();
+    }
   });
 
   it('signInWith() fails before setting cookies when it cannot open the page', async () => {
