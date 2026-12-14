@@ -371,10 +371,12 @@ ${frame}`,
         let state: string | null;
         try {
           state = await textOf('frame-state', deadline);
-        } catch {
-          // Out of time reading the page: report the refusal, not the read's timeout.
+        } catch (readError) {
+          // Reading the page failed (usually out of time): report the refusal first, then why
+          // the read failed.
           throw new Error(
-            `frame tap refused ${refused + 1}x (not taking input yet), last: ${String(error)}`,
+            `frame tap refused ${refused + 1}x (not taking input yet), last: ${String(error)}; ` +
+              `reading the page then failed: ${String(readError)}`,
             { cause: error },
           );
         }
@@ -678,8 +680,8 @@ ${frame}`,
   /**
    * Taps into fresh cross-origin frames: PRISM_OOPIF_REPEAT times (default 10). A press that
    * reaches the parent is never retried; only the driver's refusal before pressing is (see
-   * `tapFrame`), and every tap must end up pressing inside the frame. Most first taps must also
-   * go through unrefused (see the guard at the end).
+   * `tapFrame`), and every tap must end up pressing inside the frame. At least one first tap must
+   * also go through unrefused (see the guard at the end).
    */
   const oopifRepeat = Number(process.env['PRISM_OOPIF_REPEAT'] ?? 10);
   it(
