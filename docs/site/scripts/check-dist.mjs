@@ -10,7 +10,9 @@
 //   `@import`.
 // - CSS: `url()` and `@import`.
 // - Page chunks (`*.md.*.js`): the page's HTML as strings, so the HTML rules above. Their text
-//   and code samples (`http://localhost:3000`) are content, not requests.
+//   and code samples (`http://localhost:3000`) are content, not requests. A page can also hold raw
+//   HTML such as an inline `<script>`, whose code the HTML rules do not read, so page chunks get
+//   the host blocklist too. A page must therefore not name a blocked host, even in prose.
 // - Inline `<script>` in HTML (VitePress site data): the host blocklist below.
 // - JavaScript: every absolute `http(s)://` or `//host` URL, except a short list of strings that
 //   are never fetched (XML namespaces, a parsing base, error-message and licence links), plus the
@@ -164,7 +166,7 @@ function onlyIconFallback(text, host) {
  * @param {string} text - The content of a built file.
  * @param {string} kind - The file extension: `.html`, `.svg`, `.css`, `.js` or `.json`; or `page`
  *   for a page chunk (`*.md.*.js`), which holds the page's HTML and code samples as strings and
- *   gets the HTML rules, not the any-URL rule. Other kinds are not checked.
+ *   gets the HTML rules and the host blocklist, not the any-URL rule. Other kinds are not checked.
  * @returns {string[]} The external URLs (or blocked host names) found; empty when there are none.
  *
  * @example
@@ -187,7 +189,9 @@ export function findExternalResources(text, kind) {
     found.push(...markupResources(text));
     found.push(...cssResources(text).filter((url) => !url.startsWith(ICON_FALLBACK)));
   }
-  if (kind === '.js') found.push(...scriptUrls(text), ...blockedHosts(text));
+  if (kind === '.js') found.push(...scriptUrls(text));
+  // Both: a page's raw HTML may hold an inline script that fetches from a blocked host.
+  if (kind === '.js' || kind === 'page') found.push(...blockedHosts(text));
   if (kind === '.json') found.push(...absoluteUrls(text).filter((url) => /^https?:/i.test(url)));
   return [...new Set(found)];
 }

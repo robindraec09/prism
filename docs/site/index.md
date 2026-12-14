@@ -38,7 +38,7 @@ Prism tests web, native mobile and hybrid apps through the UI, tests their APIs,
 
 <<< @/examples/home/cart.test.ts
 
-- **Reliable by default.** Every action waits for its element to be visible, stable, enabled and not covered.
+- **Reliable by default.** Every element action waits for its element to be visible, stable, enabled and not covered.
 - **Explains failures.** When an action cannot find its element, the error names the locator and the closest matches.
 - **No telemetry.** Secrets and auth tokens are masked in logs and reports.
 - **MIT licensed.**

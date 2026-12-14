@@ -350,6 +350,13 @@ describe('findExternalResources', () => {
     expect(findExternalResources(page, 'page')).toEqual(['https://img.example/a.png']);
   });
 
+  it('finds blocked hosts in page chunks, such as an inline script in raw HTML', () => {
+    const page =
+      "const html = `<script>fetch('https://www.google-analytics.com/g/collect')</script>" +
+      '<p>See http://localhost:3000</p>`;';
+    expect(findExternalResources(page, 'page')).toEqual(['google-analytics.com']);
+  });
+
   it('finds any absolute URL in JSON', () => {
     expect(findExternalResources('{"a":"UByxrN_Z"}', '.json')).toEqual([]);
     expect(findExternalResources('{"icon":"https://cdn.example/i.svg"}', '.json')).toEqual([
@@ -395,6 +402,19 @@ describe('checkDist', () => {
     });
     expect(checkDist(dir)).toEqual([
       expect.stringContaining('index.html: renders a string socialLinks icon'),
+    ]);
+    rmSync(dir, { recursive: true });
+  });
+
+  it('checks page chunks for blocked hosts', () => {
+    const dir = dist({
+      'index.html': '',
+      'assets/guide_intro.md.Ab1-x.js':
+        "const h = `<script>fetch('https://www.googletagmanager.com/gtag/js')</script>`;",
+      'assets/guide_intro.md.Ab1-x.lean.js': 'const h = `<p>http://localhost:3000</p>`;',
+    });
+    expect(checkDist(dir)).toEqual([
+      `${join('assets', 'guide_intro.md.Ab1-x.js')}: loads googletagmanager.com from another host`,
     ]);
     rmSync(dir, { recursive: true });
   });

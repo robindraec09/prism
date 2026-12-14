@@ -55,9 +55,9 @@ The package has no `build` script, so `pnpm build` (`pnpm -r --if-present build`
 | HTML, SVG | An external URL in `src`, `srcset`, `poster`, `<object data>`, `href` on elements that load it (`<link>`, `<image>`, `<use>`, `<feImage>`, `<script>`), CSS `url()` or `@import`; a blocked host in an inline `<script>` |
 | CSS | An external `url()` or `@import`; a blocked host |
 | JavaScript | **Any** absolute `http(s)://` URL, except a short, commented list of strings that are never requested (XML namespaces, the `http://a.com` base VitePress uses to parse links, Vue error-reference and focus-trap licence links, and the social-icon fallback above); the HTML and CSS rules for markup in strings; a blocked host |
-| Page chunks (`*.md.*.js`) | The HTML rules. They hold the page and its code samples as strings, so a sample's `http://localhost:3000` or a link to GitHub is content, not a request |
+| Page chunks (`*.md.*.js`) | The HTML rules and a blocked host. They hold the page and its code samples as strings, so a sample's `http://localhost:3000` or a link to GitHub is content, not a request. A page can hold raw HTML, including a `<script>` whose code is not markup, so the blocklist catches a tracker or font host there; a page must not name a blocked host, even in prose |
 | JSON | Any absolute URL |
-| Search index (`@localSearchIndex*.js`) | Not checked: it is the pages' text, searched in the browser and never fetched, and the pages themselves are checked. A page may name a blocked host in prose |
+| Search index (`@localSearchIndex*.js`) | Not checked: it is the pages' text, searched in the browser and never fetched, and the pages themselves are checked |
 
 The blocked hosts are Google Fonts, Google Analytics, Tag Manager, Algolia and api.iconify.design. The JavaScript rule is strict on purpose: a new URL in a VitePress update fails the build until a person reads the code that uses it and either removes it or adds it to the list with a reason. It reads strings, not code paths, so a URL built at runtime from parts would pass; the theme has none today.
 
@@ -94,6 +94,7 @@ Hosting is not chosen. Any static host works (the output is plain files). GitHub
 The GitHub mark is the Octicons `mark-github-16.svg` path (@primer/octicons 19.15.0, MIT, Copyright (c) 2025 GitHub Inc.); `config.mts` carries the notice.
 
 **Advisories.** VitePress 1.6.4's own range resolves to vite 5.4.21 with esbuild 0.21.5, which `pnpm audit` flags (1 high, 7 moderate, 1 low): launch-editor on Windows (GHSA-587h-7wmj-h5pm, GHSA-698v-4r3x-3vcv, GHSA-r825-w8mm-5pxw, GHSA-v6wh-96g9-6wx3), `server.fs.allow`/`server.fs.deny` bypasses (GHSA-rq7h-c2jc-7f22, GHSA-fx2h-pf6j-xcff), optimized-deps `.map` path traversal (GHSA-4w7w-66w2-5vf9), cross-origin script execution through custom middleware (GHSA-9jrq-w75r-8gcw), and esbuild's dev server answering any website (GHSA-67mh-4wv8-2f99). All affect only the dev and preview servers (`docs:dev`, `docs:preview`); the built site ships none of this code. The override in §1 moves VitePress to vite 6.4.6 with esbuild 0.25, and `pnpm audit` no longer reports any of them. Keep the dev server bound to localhost anyway (the default; do not pass `--host` on a shared network).
+
 ## 7. Follow-ups
 
 - Choose hosting and register prism.dev; then add a deploy workflow with the chosen `PRISM_DOCS_BASE` and `PRISM_DOCS_SITE_URL`.

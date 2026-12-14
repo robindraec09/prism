@@ -2,7 +2,7 @@
   "name": "@prismtest/docs-site",
   "version": "0.0.0",
   "private": true,
-  "description": "Source of the Prism docs site (prism.dev), built with VitePress (P0-14). Never published",
+  "description": "Source of the Prism docs site (planned at prism.dev), built with VitePress (P0-14). Never published",
   "license": "MIT",
   "type": "module",
   "engines": {
