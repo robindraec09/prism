@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { expiredCookie, fromCdpCookie, toCdpCookie, type CdpCookie } from './cookies.js';
+import {
+  expiredCookie,
+  fromCdpCookie,
+  restoredCookie,
+  sameStoredCookie,
+  storedAs,
+  toCdpCookie,
+  type CdpCookie,
+} from './cookies.js';
 
 const cdp = (over: Partial<CdpCookie>): CdpCookie => ({
   name: 'sid',
@@ -96,6 +104,17 @@ describe('toCdpCookie', () => {
     ).toBe('shop.test');
   });
 
+  it('sends a cookie that has already expired with expires: 1 (remove, store nothing)', () => {
+    const now = 1_800_000_000_000;
+    const at = (expires: number): number | undefined =>
+      toCdpCookie({ name: 'a', value: '', domain: 'a.test', expires }, 0, now).expires;
+    // 0 would be a session cookie to Chrome; every past time is sent the same way.
+    expect(at(0)).toBe(1);
+    expect(at(500)).toBe(1);
+    expect(at(now)).toBe(1);
+    expect(at(now + 1_500)).toBe(1_800_000_001.5);
+  });
+
   it('names the invalid field and the cookie, never its value', () => {
     const cases: [unknown, string, string][] = [
       [null, 'cookies[2].name', 'the cookie is not an object'],
@@ -111,6 +130,11 @@ describe('toCdpCookie', () => {
       [{ name: 'sid', value: 'x', domain: 'a.test', secure: 'yes' }, '.secure', 'true or false'],
       [{ name: 'sid', value: 'x', domain: 'a.test', hostOnly: 1 }, '.hostOnly', 'true or false'],
       [{ name: 'sid', value: 'x', domain: 'a.test', sameSite: 'lax' }, '.sameSite', '"Lax"'],
+      [{ name: 'sid', value: 'x', domain: 'a.test', expires: -1 }, '.expires', 'not negative'],
+      // Store rules Chrome applies silently (core's checkSessionCookie).
+      [{ name: 'sid', value: 'x', domain: 'a.test', sameSite: 'None' }, '.secure', 'SameSite'],
+      [{ name: '__Host-x', value: 'x', domain: '.a.test', secure: true }, '.hostOnly', '__Host-'],
+      [{ name: 'sid', value: 'x', domain: '10.0.0.1', hostOnly: false }, '.hostOnly', 'IP'],
     ];
     for (const [cookie, where, problem] of cases) {
       let error: unknown;
@@ -142,5 +166,77 @@ describe('expiredCookie', () => {
       sameSite: 'None',
       expires: 1,
     });
+  });
+});
+
+describe('storedAs', () => {
+  const param = toCdpCookie({ name: 'sid', value: 'v', domain: 'shop.test', path: '/a' }, 0);
+  it('matches name, path, value and domain', () => {
+    expect(storedAs(cdp({ path: '/a' }), param)).toBe(true);
+    expect(storedAs(cdp({ path: '/' }), param)).toBe(false);
+    expect(storedAs(cdp({ path: '/a', value: 'other' }), param)).toBe(false);
+    expect(storedAs(cdp({ path: '/a', domain: '.shop.test' }), param)).toBe(false);
+  });
+  it('allows for the path and host forms Chrome stores', () => {
+    const at = (domain: string, path: string) =>
+      toCdpCookie({ name: 'sid', value: 'v', domain, path }, 0);
+    expect(storedAs(cdp({ path: '/a%20b/c%3Fd' }), at('shop.test', '/a b/./x/../c?d'))).toBe(true);
+    expect(storedAs(cdp({ path: '/a/b' }), at('shop.test', '/a\\b'))).toBe(true);
+    expect(storedAs(cdp({ path: '/%C3%A4' }), at('shop.test', '/ä'))).toBe(true);
+    expect(storedAs(cdp({ path: '/%zz' }), at('shop.test', '/%zz'))).toBe(true);
+    expect(storedAs(cdp({ path: '/b' }), at('shop.test', '/a'))).toBe(false);
+    expect(storedAs(cdp({ domain: 'xn--bcher-kva.test' }), at('Bücher.test', '/'))).toBe(true);
+    // A host-only parameter is not a stored domain cookie.
+    expect(storedAs(cdp({ domain: '.shop.test' }), at('shop.test', '/'))).toBe(false);
+  });
+
+  it('accepts a dotted parameter stored host-only (Chrome on localhost)', () => {
+    const local = toCdpCookie({ name: 'sid', value: 'v', domain: 'localhost', hostOnly: false }, 0);
+    expect(storedAs(cdp({ domain: 'localhost' }), local)).toBe(true);
+    expect(storedAs(cdp({ domain: '.localhost' }), local)).toBe(true);
+  });
+});
+
+describe('restoredCookie', () => {
+  it('sets a stored cookie back with its attributes and expiry', () => {
+    expect(restoredCookie(cdp({ httpOnly: true }))).toEqual({
+      name: 'sid',
+      value: 'v',
+      domain: 'shop.test',
+      path: '/',
+      secure: false,
+      httpOnly: true,
+    });
+    expect(
+      restoredCookie(
+        cdp({ domain: '.shop.test', expires: 1_800_000_000, session: false, sameSite: 'Strict' }),
+      ),
+    ).toEqual({
+      name: 'sid',
+      value: 'v',
+      domain: '.shop.test',
+      path: '/',
+      secure: false,
+      httpOnly: false,
+      sameSite: 'Strict',
+      expires: 1_800_000_000,
+    });
+  });
+});
+
+describe('sameStoredCookie', () => {
+  it('compares every stored field', () => {
+    expect(sameStoredCookie(cdp({}), cdp({}))).toBe(true);
+    for (const over of [
+      { value: 'w' },
+      { domain: '.shop.test' },
+      { path: '/a' },
+      { secure: true },
+      { httpOnly: true },
+      { sameSite: 'Lax' },
+      { expires: 1_800_000_000 },
+    ]) {
+      expect(sameStoredCookie(cdp({}), cdp(over))).toBe(false);
+    }
   });
 });

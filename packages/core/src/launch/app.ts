@@ -225,11 +225,18 @@ export interface App {
   /**
    * Signs the app in with an API session (API-8): sets its cookies in the
    * browser, then opens `options.navigate`, by default `baseUrl`, so the
-   * page loads signed in. Rejects with `invalid-request` for a session
-   * without cookies (an API that signs in with a bearer token has no
-   * cookie session to share), with `invalid-request` when the browser
-   * refuses a cookie, and with `unsupported` when the driver cannot set
-   * cookies (native apps, until WebView cookies are supported).
+   * page loads signed in. `options.timeoutMs` and `signal` apply to each
+   * driver call separately (setting the cookies, then the navigation), not
+   * to the two together.
+   *
+   * Rejects with `invalid-request` for a session without cookies (an API
+   * that signs in with a bearer token has no cookie session to share) and
+   * when a cookie cannot be stored as given (`SameSite=None` or a
+   * `__Secure-`/`__Host-` name without `secure`, for example); then no
+   * cookie of the session is set. Rejects with `unsupported`, before setting
+   * anything, when the driver cannot set cookies (native apps, until WebView
+   * cookies are supported) or when `navigate` is a URL and the driver cannot
+   * navigate.
    *
    * @example
    * ```ts
@@ -453,6 +460,17 @@ export function createApp(session: DriverSession, settings: AppSettings = {}): A
           details: { feature: 'setCookies', platform: session.info.platform },
         });
       }
+      // The default page needs a driver that navigates; an explicit one fails before any cookie is set.
+      const next = o?.navigate ?? (session.navigate === undefined ? undefined : baseUrl);
+      if (typeof next === 'string' && session.navigate === undefined) {
+        throw new PrismError({
+          code: 'unsupported',
+          message: `signInWith() was asked to open ${JSON.stringify(maskUrl(next.slice(0, 200)))}, but this session runs on ${session.info.platform}, whose driver cannot navigate. Pass navigate: false and open the screen yourself.`,
+          retryable: false,
+          details: { feature: 'navigate', platform: session.info.platform },
+        });
+      }
+      if (typeof next === 'string') resolveUrl(next, baseUrl); // a bad URL also fails first
       const call: CallOptions = withSignal(
         {
           ...(o?.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs }),
@@ -461,9 +479,7 @@ export function createApp(session: DriverSession, settings: AppSettings = {}): A
         signal,
       );
       await session.setCookies(cookies as readonly SessionCookie[], call);
-      // The default page needs a driver that navigates; an explicit one fails clearly without.
-      const next = o?.navigate ?? (session.navigate === undefined ? undefined : baseUrl);
-      if (next !== undefined && next !== false) await navigate(next, call);
+      if (typeof next === 'string') await navigate(next, call);
     },
     screenshot: (o) => session.screenshot(withSignal(o, signal)),
     close: () => session.close(),

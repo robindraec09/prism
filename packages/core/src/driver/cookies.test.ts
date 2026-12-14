@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { compileCookieFilter, type SessionCookie } from '../index.js';
+import { checkSessionCookie, compileCookieFilter, type SessionCookie } from '../index.js';
 
 const cookie = (over: Partial<SessionCookie>): SessionCookie => ({
   name: 'sid',
@@ -23,6 +23,15 @@ describe('compileCookieFilter', () => {
     expect(byDomain?.(cookie({ domain: 'shop.example.com' }))).toBe(true);
     expect(byDomain?.(cookie({ domain: 'example.com' }))).toBe(true);
     expect(byDomain?.(cookie({ domain: 'badexample.com' }))).toBe(false);
+    // An IP address never matches a longer address by suffix.
+    const byIp = compileCookieFilter({ domain: '0.0.1' });
+    expect(byIp?.(cookie({ domain: '10.0.0.1' }))).toBe(false);
+    expect(compileCookieFilter({ domain: '2.3.4' })?.(cookie({ domain: '1.2.3.4' }))).toBe(false);
+    expect(compileCookieFilter({ domain: '10.0.0.1' })?.(cookie({ domain: '10.0.0.1' }))).toBe(
+      true,
+    );
+    // Expiry is not looked at: stores drop expired cookies themselves.
+    expect(byName?.(cookie({ expires: 1 }))).toBe(true);
     const both = compileCookieFilter({ name: 'sid', domain: 'example.com' });
     expect(both?.(cookie({ name: 'theme' }))).toBe(false);
   });
@@ -68,5 +77,74 @@ describe('compileCookieFilter', () => {
     expect(() => compileCookieFilter({ urls: ['/login?token=abcdefgh'] })).toThrow(
       'but one is "/login?token=***"',
     );
+  });
+});
+
+describe('checkSessionCookie', () => {
+  const check = (c: unknown): unknown => {
+    try {
+      checkSessionCookie(c, 3);
+      return undefined;
+    } catch (err) {
+      return err;
+    }
+  };
+
+  it('accepts cookies a browser store keeps', () => {
+    for (const c of [
+      cookie({}),
+      cookie({ domain: '.example.com', path: '/app', expires: 0, httpOnly: true }),
+      cookie({ sameSite: 'None', secure: true }),
+      cookie({ name: '__Secure-sid', secure: true, hostOnly: false }),
+      cookie({ name: '__Host-sid', secure: true, path: '/' }),
+      cookie({ name: '__host-sid', secure: true, hostOnly: true }),
+      cookie({ domain: '127.0.0.1', hostOnly: true }),
+      cookie({ domain: '[::1]' }),
+    ]) {
+      expect(check(c)).toBeUndefined();
+    }
+  });
+
+  it('names the field and the cookie, never the value', () => {
+    const cases: [unknown, string, string][] = [
+      [null, 'cookies[3].name', 'not an object'],
+      [cookie({ name: '' }), 'cookies[3].name', 'non-empty string'],
+      [cookie({ value: 42 as never }), 'cookies[3] ("sid").value', 'a string'],
+      [cookie({ domain: '.' }), '.domain', 'host name'],
+      [cookie({ path: 'app' }), '.path', 'start with "/"'],
+      [cookie({ expires: Number.NaN }), '.expires', 'epoch milliseconds'],
+      [cookie({ expires: Number.POSITIVE_INFINITY }), '.expires', 'not negative'],
+      [cookie({ expires: -1 }), '.expires', 'not negative'],
+      [cookie({ secure: 'yes' as never }), '.secure', 'true or false'],
+      [cookie({ hostOnly: 1 as never }), '.hostOnly', 'true or false'],
+      [cookie({ sameSite: 'lax' as never }), '.sameSite', '"Lax"'],
+      [cookie({ domain: '127.0.0.1', hostOnly: false }), '.hostOnly', 'IP address'],
+      [cookie({ domain: '.10.0.0.1' }), '.hostOnly', 'IP address'],
+      [cookie({ domain: '[::1]', hostOnly: false }), '.hostOnly', 'IP address'],
+      [cookie({ sameSite: 'None' }), '.secure', 'SameSite "None"'],
+      [cookie({ sameSite: 'None', secure: false }), '.secure', 'SameSite "None"'],
+      [cookie({ name: '__Secure-sid' }), '("__Secure-sid").secure', '__Secure-'],
+      [cookie({ name: '__SECURE-sid' }), '.secure', '__Secure-'],
+      [cookie({ name: '__Host-sid' }), '.secure', '__Host-'],
+      [cookie({ name: '__Host-sid', secure: true, hostOnly: false }), '.hostOnly', '__Host-'],
+      [
+        cookie({ name: '__Host-sid', secure: true, domain: '.example.com' }),
+        '.hostOnly',
+        '__Host-',
+      ],
+      [cookie({ name: '__Host-sid', secure: true, path: '/app' }), '.path', '"/" for a __Host-'],
+    ];
+    for (const [c, where, problem] of cases) {
+      const error = check(
+        c !== null && typeof c === 'object' && (c as SessionCookie).value === 'v'
+          ? { ...c, value: 'secret-value' }
+          : c,
+      ) as Error & { details?: { param?: string } };
+      expect(error, where).toMatchObject({ code: 'invalid-request' });
+      expect(error.message).toContain(where);
+      expect(error.message).toContain(problem);
+      expect(error.message).not.toContain('secret-value');
+      expect(error.details?.param).toMatch(/^cookies\[3\]\./);
+    }
   });
 });

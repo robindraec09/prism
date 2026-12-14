@@ -521,10 +521,20 @@ export interface DriverSession {
   /**
    * Adds cookies to the browser (web) or WebView cookie store, replacing
    * cookies with the same name, domain, host-only flag and path, for example
-   * to sign the UI in with an API session (API-8). All or nothing: a cookie
-   * the browser refuses rejects the call with `invalid-request` and none is
-   * set. Pages see them on their next request; navigate or reload afterwards.
-   * Web only for now, like {@link DriverSession.getCookies}.
+   * to sign the UI in with an API session (API-8). Pages see them on their
+   * next request; navigate or reload afterwards. Web only for now, like
+   * {@link DriverSession.getCookies}.
+   *
+   * Contract, all or nothing: when the call resolves, the store holds every
+   * cookie as given (except ones whose `expires` is already past: those
+   * remove the matching stored cookie). When any cookie would not be stored,
+   * the call rejects with `invalid-request` naming the cookie and field
+   * (never the value) and leaves the store as it was. Drivers check each
+   * cookie with `checkSessionCookie` first (types; `SameSite=None`,
+   * `__Secure-` and `__Host-` rules), and must also catch a cookie the store
+   * drops for a reason they did not check (for example by reading the store
+   * back and undoing the batch), because browser stores drop cookies
+   * silently.
    *
    * @example
    * ```ts

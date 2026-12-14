@@ -52,6 +52,12 @@ describe.skipIf(browserPath === undefined && !browserRequired)(
         };
         if (req.url === '/api/login' && req.method === 'POST') {
           login('ada', 204, '', 'text/plain');
+        } else if (req.url === '/api/login-none' && req.method === 'POST') {
+          // SameSite=None without Secure: the api jar keeps it, a browser drops it.
+          const id = randomUUID();
+          sessions.set(id, 'ada');
+          res.writeHead(204, { 'set-cookie': `sid=${id}; Path=/; HttpOnly; SameSite=None` });
+          res.end();
         } else if (req.url === '/ui-login') {
           login('grace', 200, '<!doctype html><title>Welcome</title><p>Welcome</p>', 'text/html');
         } else if (req.url === '/api/me') {
@@ -94,6 +100,24 @@ describe.skipIf(browserPath === undefined && !browserRequired)(
       await app.navigate('about:blank');
       await app.signInWith(api.session);
       await expect(app.find(by.text('Signed in as ada'))).toBeVisible();
+    }, 30_000);
+
+    it('refuses a session cookie the browser would drop, instead of staying signed out', async () => {
+      const { app, api } = await open();
+      vexpect((await api.post('/api/login-none')).status).toBe(204);
+      const sid = api.session.cookies.find((c) => c.name === 'sid');
+      vexpect(sid?.sameSite).toBe('None');
+      const error = await app.signInWith(api.session, { navigate: '/account' }).then(
+        () => undefined,
+        (e: unknown) => e as Error & { code?: string },
+      );
+      vexpect(error?.code).toBe('invalid-request');
+      vexpect(error?.message).toContain('cookies[0] ("sid").secure');
+      vexpect(error?.message).toContain('SameSite "None"');
+      vexpect(error?.message).not.toContain(sid?.value ?? '<none>');
+      // Nothing was set, and the page was not opened signed out.
+      vexpect(await readSession(app)).toMatchObject({ cookies: [] });
+      await expect(app.find(by.text('Signed out'))).toBeHidden({ timeoutMs: 500 });
     }, 30_000);
 
     it('hands a UI login to API calls', async () => {

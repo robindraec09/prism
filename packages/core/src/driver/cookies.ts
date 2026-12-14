@@ -45,7 +45,12 @@ export interface SessionCookie {
   readonly hostOnly?: boolean;
   /** Default `/`. */
   readonly path?: string;
-  /** Expiry in epoch milliseconds; absent for a session cookie. */
+  /**
+   * Expiry in epoch milliseconds (`>= 0`); absent for a session cookie. A
+   * time in the past makes `setCookies()` remove a stored cookie with the
+   * same name, domain and path and store nothing, as a browser does for an
+   * expired `Set-Cookie`.
+   */
   readonly expires?: number;
   readonly secure?: boolean;
   readonly httpOnly?: boolean;
@@ -72,7 +77,11 @@ export interface CookieFilter extends CallOptions {
    * is not applied: it depends on the page that makes the request.
    */
   readonly urls?: readonly string[];
-  /** Only cookies set for this domain or one of its subdomains (`example.com` also matches `shop.example.com`). */
+  /**
+   * Only cookies set for this domain or one of its subdomains (`example.com`
+   * also matches `shop.example.com`). An IP address matches only cookies set
+   * for exactly that address.
+   */
   readonly domain?: string;
   /** Only cookies with this exact name. */
   readonly name?: string;
@@ -108,7 +117,18 @@ function invalidFilter(message: string, param: string): PrismError {
   });
 }
 
-/** A cookie filter checked and parsed by {@link compileCookieFilter}. */
+/**
+ * A cookie filter checked and parsed by {@link compileCookieFilter}: `true`
+ * for a cookie the filter selects.
+ *
+ * @example
+ * ```ts
+ * import { compileCookieFilter, type CookieMatcher } from '@prismtest/core';
+ *
+ * const isSid: CookieMatcher = compileCookieFilter({ name: 'sid' }) ?? (() => true);
+ * isSid({ name: 'sid', value: 'x', domain: 'localhost' }); // true
+ * ```
+ */
 export type CookieMatcher = (cookie: SessionCookie) => boolean;
 
 /**
@@ -116,6 +136,10 @@ export type CookieMatcher = (cookie: SessionCookie) => boolean;
  * driver filters cookies by the same rules. Drivers call it before they
  * talk to the browser, so a bad filter fails with `invalid-request` and
  * nothing is read or removed.
+ *
+ * The predicate does not look at `expires`: it filters what a cookie store
+ * still holds, and stores drop expired cookies themselves. (The api client's
+ * `CookieJar.getCookies()` leaves expired cookies out for the same reason.)
  *
  * @param filter - The filter given to `getCookies()` or `clearCookies()`.
  * @returns A predicate over cookies; `undefined` when the filter selects every cookie.
@@ -152,7 +176,7 @@ export function compileCookieFilter(filter: CookieFilter | undefined): CookieMat
     const d = domain.replace(/^\./, '').toLowerCase();
     tests.push((c) => {
       const own = c.domain.replace(/^\./, '').toLowerCase();
-      return own === d || own.endsWith(`.${d}`);
+      return own === d || (!isIpHost(own) && own.endsWith(`.${d}`));
     });
   }
   if (urls !== undefined) {
@@ -192,4 +216,131 @@ export function compileCookieFilter(filter: CookieFilter | undefined): CookieMat
   }
   if (tests.length === 0) return undefined;
   return (c) => tests.every((t) => t(c));
+}
+
+function invalidCookie(index: number, field: string, name: unknown, problem: string): PrismError {
+  const which =
+    typeof name === 'string' && name !== ''
+      ? `cookies[${index}] (${JSON.stringify(name.slice(0, 100))})`
+      : `cookies[${index}]`;
+  return new PrismError({
+    code: 'invalid-request',
+    message: `setCookies() got an invalid cookie: ${which}.${field} ${problem}. For example: { name: 'sid', value: token, domain: 'localhost', path: '/' }.`,
+    retryable: false,
+    details: { param: `cookies[${index}].${field}` },
+  });
+}
+
+const SAME_SITE: ReadonlySet<string> = new Set(['Strict', 'Lax', 'None']);
+
+/**
+ * Checks a cookie before a driver sets it, so every driver accepts and
+ * refuses the same cookies: the field types, and the rules a browser's
+ * cookie store applies silently (it drops such a cookie without an error).
+ *
+ * - `name` non-empty, `value` a string, `domain` a host name (a leading dot
+ *   means a domain cookie unless `hostOnly` says otherwise);
+ * - `path` starts with `/`; `expires` is a finite, non-negative epoch time in
+ *   milliseconds;
+ * - `hostOnly: false` needs a host name, not an IP address;
+ * - `sameSite: 'None'` needs `secure: true`;
+ * - a `__Secure-` name needs `secure: true`; a `__Host-` name needs
+ *   `secure: true`, a host-only cookie and path `/` (prefixes in any case).
+ *
+ * Messages name the cookie and the field, never the value.
+ *
+ * @param cookie - The cookie to check (any value, as it comes from a test).
+ * @param index - Its position in the list, for the message and `details.param`.
+ * @throws PrismError `invalid-request` naming the field, for example `cookies[1] ("sid").secure`.
+ *
+ * @example
+ * ```ts
+ * import { checkSessionCookie } from '@prismtest/core';
+ *
+ * checkSessionCookie({ name: 'sid', value: 'v', domain: 'localhost', sameSite: 'Lax' }, 0); // ok
+ * checkSessionCookie({ name: 'sid', value: 'v', domain: 'localhost', sameSite: 'None' }, 0); // throws: secure must be true
+ * ```
+ */
+export function checkSessionCookie(
+  cookie: unknown,
+  index: number,
+): asserts cookie is SessionCookie {
+  if (typeof cookie !== 'object' || cookie === null) {
+    throw invalidCookie(index, 'name', undefined, 'is missing: the cookie is not an object');
+  }
+  const { name, value, domain, hostOnly, path, expires, secure, httpOnly, sameSite } =
+    cookie as Record<string, unknown>;
+  if (typeof name !== 'string' || name === '') {
+    throw invalidCookie(index, 'name', name, 'must be a non-empty string');
+  }
+  if (typeof value !== 'string') throw invalidCookie(index, 'value', name, 'must be a string');
+  if (typeof domain !== 'string' || domain.replace(/^\./, '') === '') {
+    throw invalidCookie(index, 'domain', name, 'must be a non-empty host name');
+  }
+  if (hostOnly !== undefined && typeof hostOnly !== 'boolean') {
+    throw invalidCookie(index, 'hostOnly', name, 'must be true or false');
+  }
+  if (path !== undefined && (typeof path !== 'string' || !path.startsWith('/'))) {
+    throw invalidCookie(index, 'path', name, 'must start with "/"');
+  }
+  if (
+    expires !== undefined &&
+    (typeof expires !== 'number' || !Number.isFinite(expires) || expires < 0)
+  ) {
+    throw invalidCookie(
+      index,
+      'expires',
+      name,
+      'must be a time in epoch milliseconds (finite and not negative; leave it out for a session cookie)',
+    );
+  }
+  for (const [field, flag] of [
+    ['secure', secure],
+    ['httpOnly', httpOnly],
+  ] as const) {
+    if (flag !== undefined && typeof flag !== 'boolean') {
+      throw invalidCookie(index, field, name, 'must be true or false');
+    }
+  }
+  if (sameSite !== undefined && (typeof sameSite !== 'string' || !SAME_SITE.has(sameSite))) {
+    throw invalidCookie(index, 'sameSite', name, 'must be "Strict", "Lax" or "None"');
+  }
+  const bare = domain.replace(/^\./, '');
+  const isHostOnly = hostOnly ?? !domain.startsWith('.');
+  if (!isHostOnly && (isIpHost(bare) || bare.includes(':'))) {
+    throw invalidCookie(
+      index,
+      'hostOnly',
+      name,
+      'must be true for an IP address domain: only host names have subdomains',
+    );
+  }
+  if (sameSite === 'None' && secure !== true) {
+    throw invalidCookie(
+      index,
+      'secure',
+      name,
+      'must be true for a SameSite "None" cookie (browsers drop it otherwise)',
+    );
+  }
+  const lower = name.toLowerCase();
+  if (lower.startsWith('__secure-') && secure !== true) {
+    throw invalidCookie(index, 'secure', name, 'must be true for a __Secure- cookie');
+  }
+  if (lower.startsWith('__host-')) {
+    if (secure !== true) {
+      throw invalidCookie(index, 'secure', name, 'must be true for a __Host- cookie');
+    }
+    if (!isHostOnly) {
+      throw invalidCookie(
+        index,
+        'hostOnly',
+        name,
+        'must be true for a __Host- cookie (a domain without a leading dot)',
+      );
+    }
+    if (path !== undefined && path !== '/') {
+      throw invalidCookie(index, 'path', name, 'must be "/" for a __Host- cookie');
+    }
+  }
 }

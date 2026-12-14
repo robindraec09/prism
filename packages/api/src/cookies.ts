@@ -1,19 +1,24 @@
 import { isIP } from 'node:net';
 import { inspect } from 'node:util';
 
+import type { CookieSameSite } from '@prismtest/core';
+
 import { MASK } from './mask.js';
 
 /**
- * The `SameSite` attribute of a cookie. Prism stores it so cookies can be
- * handed to a browser (API-8) unchanged; the HTTP client itself does not
- * enforce it, because API requests have no "site" that initiated them.
+ * The `SameSite` attribute of a cookie; defined in `@prismtest/core` and
+ * re-exported here. Prism stores it so cookies can be handed to a browser
+ * (API-8) unchanged; the HTTP client itself does not enforce it, because API
+ * requests have no "site" that initiated them.
  *
  * @example
  * ```ts
+ * import type { CookieSameSite } from '@prismtest/api';
+ *
  * const sameSite: CookieSameSite = 'Lax';
  * ```
  */
-export type CookieSameSite = 'Strict' | 'Lax' | 'None';
+export type { CookieSameSite };
 
 /**
  * A cookie stored in a {@link CookieJar}. `JSON.stringify` and `console.log`

@@ -2,7 +2,9 @@
  * Mapping between core's `SessionCookie` and CDP's cookie shapes (`Storage.getCookies`,
  * `Storage.setCookies`), for the driver's cookie methods (API-8, P0-25b). Internal.
  */
-import { PrismError, type CookieSameSite, type SessionCookie } from '@prismtest/core';
+import { domainToASCII } from 'node:url';
+
+import { checkSessionCookie, type CookieSameSite, type SessionCookie } from '@prismtest/core';
 
 /** A cookie as `Storage.getCookies` returns it (the fields the driver reads). */
 export interface CdpCookie {
@@ -70,27 +72,17 @@ export function fromCdpCookie(cookie: CdpCookie): SessionCookie {
   };
 }
 
-function invalidCookie(index: number, field: string, name: unknown, problem: string): PrismError {
-  const which =
-    typeof name === 'string' && name !== ''
-      ? `cookies[${index}] (${JSON.stringify(name.slice(0, 100))})`
-      : `cookies[${index}]`;
-  return new PrismError({
-    code: 'invalid-request',
-    message: `setCookies() got an invalid cookie: ${which}.${field} ${problem}. For example: { name: 'sid', value: token, domain: 'localhost', path: '/' }.`,
-    retryable: false,
-    details: { param: `cookies[${index}].${field}` },
-  });
-}
-
 /**
- * A `SessionCookie` as a CDP cookie parameter, after checking its fields: host-only cookies get
- * their domain without a dot, domain cookies with one (a leading dot on `domain` alone also
- * means a domain cookie); `expires` goes from milliseconds to seconds. Values never appear in
- * errors.
+ * A `SessionCookie` as a CDP cookie parameter, after core's `checkSessionCookie` (field types
+ * and the store rules Chrome would apply silently): host-only cookies get their domain without
+ * a dot, domain cookies with one (a leading dot on `domain` alone also means a domain cookie);
+ * `expires` goes from milliseconds to seconds. A cookie that has already expired (`expires` at
+ * or before `now`) gets `expires: 1`, which Chrome reads as "remove the matching cookie, store
+ * nothing" (an exact `0` would make it a session cookie). Values never appear in errors.
  *
  * @param cookie - The cookie to set.
  * @param index - Its position, for error messages.
+ * @param now - The current time in epoch milliseconds.
  * @returns The CDP parameter.
  * @throws PrismError `invalid-request` naming the field.
  *
@@ -100,38 +92,13 @@ function invalidCookie(index: number, field: string, name: unknown, problem: str
  * // { name: 'sid', value: 'v', domain: '.example.com', path: '/', secure: false, httpOnly: false }
  * ```
  */
-export function toCdpCookie(cookie: SessionCookie, index: number): CdpCookieParam {
-  if (typeof cookie !== 'object' || cookie === null) {
-    throw invalidCookie(index, 'name', undefined, 'is missing: the cookie is not an object');
-  }
+export function toCdpCookie(
+  cookie: SessionCookie,
+  index: number,
+  now: number = Date.now(),
+): CdpCookieParam {
+  checkSessionCookie(cookie, index);
   const { name, value, domain, hostOnly, path, expires, secure, httpOnly, sameSite } = cookie;
-  if (typeof name !== 'string' || name === '') {
-    throw invalidCookie(index, 'name', name, 'must be a non-empty string');
-  }
-  if (typeof value !== 'string') throw invalidCookie(index, 'value', name, 'must be a string');
-  if (typeof domain !== 'string' || domain.replace(/^\./, '') === '') {
-    throw invalidCookie(index, 'domain', name, 'must be a non-empty host name');
-  }
-  if (hostOnly !== undefined && typeof hostOnly !== 'boolean') {
-    throw invalidCookie(index, 'hostOnly', name, 'must be true or false');
-  }
-  if (path !== undefined && (typeof path !== 'string' || !path.startsWith('/'))) {
-    throw invalidCookie(index, 'path', name, 'must start with "/"');
-  }
-  if (expires !== undefined && (typeof expires !== 'number' || !Number.isFinite(expires))) {
-    throw invalidCookie(index, 'expires', name, 'must be a time in epoch milliseconds');
-  }
-  for (const [field, flag] of [
-    ['secure', secure],
-    ['httpOnly', httpOnly],
-  ] as const) {
-    if (flag !== undefined && typeof flag !== 'boolean') {
-      throw invalidCookie(index, field, name, 'must be true or false');
-    }
-  }
-  if (sameSite !== undefined && !SAME_SITE.has(sameSite)) {
-    throw invalidCookie(index, 'sameSite', name, 'must be "Strict", "Lax" or "None"');
-  }
   const bare = domain.replace(/^\./, '').toLowerCase();
   const isDomainCookie = hostOnly === undefined ? domain.startsWith('.') : !hostOnly;
   return {
@@ -142,7 +109,121 @@ export function toCdpCookie(cookie: SessionCookie, index: number): CdpCookiePara
     secure: secure ?? false,
     httpOnly: httpOnly ?? false,
     ...(sameSite === undefined ? {} : { sameSite }),
-    ...(expires === undefined ? {} : { expires: expires / 1000 }),
+    ...(expires === undefined ? {} : { expires: expires <= now ? 1 : expires / 1000 }),
+  };
+}
+
+/** A host as Chrome stores it: lower case, non-ASCII labels in punycode. */
+function canonicalHost(host: string): string {
+  const lower = host.toLowerCase();
+  if (/^[\x21-\x7e]*$/.test(lower)) return lower;
+  const ascii = domainToASCII(lower);
+  return ascii === '' ? lower : ascii;
+}
+
+/**
+ * A cookie path compared loosely, because Chrome canonicalises paths as URL paths (dot
+ * segments resolved, `\\` as `/`, spaces, `#`, `?`, quotes and non-ASCII percent-encoded):
+ * both sides get dot segments resolved and percent-escapes decoded.
+ */
+function loosePath(path: string): string {
+  const out: string[] = [];
+  for (const segment of path.replace(/\\/g, '/').split('/').slice(1)) {
+    if (segment === '..') out.pop();
+    else if (segment !== '.') out.push(segment);
+  }
+  const joined = `/${out.join('/')}`;
+  return joined.replace(/(?:%[0-9A-Fa-f]{2})+/g, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+}
+
+/**
+ * Whether a stored cookie is the one a parameter set: same name and value, the same host
+ * (Chrome stores a domain cookie for `localhost` or a public suffix as host-only, so a dotted
+ * parameter also matches the host-only cookie of the same host; non-ASCII hosts as punycode),
+ * and the same path once both are canonicalised loosely (Chrome percent-encodes and resolves
+ * paths).
+ *
+ * @param stored - From `Storage.getCookies`.
+ * @param param - What `Storage.setCookies` was given.
+ * @returns `true` when the store holds the cookie as set.
+ *
+ * @example
+ * ```ts
+ * storedAs(
+ *   { name: 'sid', value: 'v', domain: 'localhost', path: '/a%20b', expires: -1, httpOnly: false, secure: false },
+ *   { name: 'sid', value: 'v', domain: '.localhost', path: '/a b', secure: false, httpOnly: false },
+ * ); // true
+ * ```
+ */
+export function storedAs(stored: CdpCookie, param: CdpCookieParam): boolean {
+  if (stored.name !== param.name || stored.value !== param.value) return false;
+  const want = param.domain.startsWith('.') ? param.domain.slice(1) : param.domain;
+  const dotted = stored.domain.startsWith('.');
+  const have = dotted ? stored.domain.slice(1) : stored.domain;
+  if (canonicalHost(have) !== canonicalHost(want)) return false;
+  if (dotted && !param.domain.startsWith('.')) return false;
+  return stored.path === param.path || loosePath(stored.path) === loosePath(param.path);
+}
+
+/**
+ * Whether two cookies read from the store are the same cookie with the same contents
+ * (name, domain, path, value, flags, expiry).
+ *
+ * @param a - From `Storage.getCookies`.
+ * @param b - From `Storage.getCookies`.
+ * @returns `true` when nothing differs.
+ *
+ * @example
+ * ```ts
+ * const c = { name: 'sid', value: 'v', domain: 'localhost', path: '/', expires: -1, httpOnly: false, secure: false };
+ * sameStoredCookie(c, { ...c, value: 'w' }); // false
+ * ```
+ */
+export function sameStoredCookie(a: CdpCookie, b: CdpCookie): boolean {
+  return (
+    a.name === b.name &&
+    a.domain === b.domain &&
+    a.path === b.path &&
+    a.value === b.value &&
+    a.secure === b.secure &&
+    a.httpOnly === b.httpOnly &&
+    a.sameSite === b.sameSite &&
+    a.expires === b.expires
+  );
+}
+
+/**
+ * The CDP parameter that puts a stored cookie back as it was (its expiry kept), to undo a
+ * replacement when a `setCookies` batch is rolled back.
+ *
+ * @param cookie - From `Storage.getCookies`, before the batch.
+ * @returns The parameter for `Storage.setCookies`.
+ *
+ * @example
+ * ```ts
+ * restoredCookie({ name: 'sid', value: 'v', domain: 'localhost', path: '/', expires: -1, httpOnly: true, secure: false });
+ * // { name: 'sid', value: 'v', domain: 'localhost', path: '/', secure: false, httpOnly: true }
+ * ```
+ */
+export function restoredCookie(cookie: CdpCookie): CdpCookieParam {
+  const session = cookie.session === true || !(cookie.expires >= 0);
+  return {
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain,
+    path: cookie.path,
+    secure: cookie.secure,
+    httpOnly: cookie.httpOnly,
+    ...(cookie.sameSite !== undefined && SAME_SITE.has(cookie.sameSite)
+      ? { sameSite: cookie.sameSite as CookieSameSite }
+      : {}),
+    ...(session ? {} : { expires: cookie.expires }),
   };
 }
 

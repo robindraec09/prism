@@ -121,7 +121,7 @@ API-created data is shared as values (the test holds `order.id`). Auth sessions 
 - `importSession(client, session | cookies)` → stores them through `CookieJar.setCookie()` (built `Set-Cookie` lines against `https://<domain><path>`, so `Secure` cookies are accepted), with the jar's RFC 6265 rules; expired and invalid cookies are skipped, including any with `;`, CR, LF or NUL in the name, value, path or SameSite, or `=` in the name, which would otherwise inject attributes into the built line.
 - `applySession(target, session)` / `readSession(source)` move cookies into or out of a UI session through a structural `SessionCookieStore` (`setCookies(cookies)`, `getCookies()`), found on the target or on its `session` (an `App`).
 
-**Driver support (P0-25b).** `DriverSession` has optional `getCookies`, `setCookies` and `clearCookies` (driver-interface.md §4, Cookies), and `SessionCookie` moved to core (`@prismtest/api` re-exports it), so `applySession`/`readSession` work with an `App` on the web driver as they are; native drivers have no cookie members yet and still get `unsupported`. The Chromium driver implements them over CDP `Storage.*` (browser-wide, the `Network` domain stays off). `app.signInWith(api.session, { navigate? })` (core, launch.md §6) is the PRD sketch's form: it sets the cookies and opens `baseUrl` (or `navigate`), so the next step sees a signed-in page.
+**Driver support (P0-25b).** `DriverSession` has optional `getCookies`, `setCookies` and `clearCookies` (driver-interface.md §4, Cookies), and `SessionCookie` moved to core (`@prismtest/api` re-exports it), so `applySession`/`readSession` work with an `App` on the web driver as they are; native drivers have no cookie members yet and still get `unsupported`. The Chromium driver implements them over CDP `Storage.*` (browser-wide, the `Network` domain stays off). `app.signInWith(api.session, { navigate? })` (core, launch.md §6) is the PRD sketch's form: it sets the cookies and opens `baseUrl` (or `navigate`), so the next step sees a signed-in page. Setting is all or nothing: a cookie the browser would not store (for example a server-set `SameSite=None` cookie without `Secure`) rejects `signInWith` with `invalid-request` and no cookie is set, instead of leaving the page signed out.
 
 ```ts
 test('order shows in the app', async ({ api, app }) => {
@@ -138,7 +138,7 @@ test('a UI login drives API calls', async ({ api, app }) => {
 });
 ```
 
-Token sessions (an `authorization` header) are not cookies and do not move this way; `signInWith` fails with a message saying so when the session has no cookies. Native/hybrid WebView cookies need agent commands (a protocol minor version) and are not planned for 1.0.
+Token sessions (an `authorization` header) are not cookies and do not move this way; `signInWith` fails with a message saying so when the session has no cookies. Native/hybrid WebView cookies need agent commands (a protocol minor version); leaving them out of 1.0 is proposed, pending a maintainer decision (roadmap backlog B-09, hybrid WebView cookies).
 
 ## 7. Testing
 

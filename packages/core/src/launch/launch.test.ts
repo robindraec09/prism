@@ -724,6 +724,38 @@ describe('App', () => {
     );
   });
 
+  it('signInWith() fails before setting cookies when it cannot open the page', async () => {
+    const setCookies = vi.fn(async () => undefined);
+    const cookies: SessionCookie[] = [{ name: 'sid', value: 'abc', domain: 'shop.test' }];
+    // A driver with cookies but no navigation (a future WebView driver).
+    const { session: native } = fakeSession();
+    const noNav = createApp({ ...native, setCookies } as DriverSession, {
+      baseUrl: 'http://shop.test/',
+    });
+    const asked = await rejection(
+      noNav.signInWith({ cookies }, { navigate: '/orders?token=secret-token' }),
+    );
+    vexpect(asked.code).toBe('unsupported');
+    vexpect(asked.message).toMatch(/^signInWith\(\) was asked to open "\/orders\?token=\*\*\*"/);
+    vexpect(asked.message).not.toContain('secret-token');
+    vexpect(setCookies).not.toHaveBeenCalled();
+    // The default (baseUrl) is skipped on such a driver, and navigate: false is fine.
+    await noNav.signInWith({ cookies });
+    await noNav.signInWith({ cookies }, { navigate: false });
+    vexpect(setCookies).toHaveBeenCalledTimes(2);
+    // A relative page without baseUrl fails before the cookies too.
+    setCookies.mockClear();
+    const { session } = webSession(fakeSession({ platform: 'web' }));
+    const relative = await rejection(
+      createApp({ ...session, setCookies } as DriverSession).signInWith(
+        { cookies },
+        { navigate: '/orders' },
+      ),
+    );
+    vexpect(relative.code).toBe('invalid-request');
+    vexpect(setCookies).not.toHaveBeenCalled();
+  });
+
   it('screenshot() and close() go to the session', async () => {
     const { session } = webSession(fakeSession({ platform: 'web' }));
     const close = vi.fn(async () => undefined);

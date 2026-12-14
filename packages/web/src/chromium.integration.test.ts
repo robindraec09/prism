@@ -991,10 +991,18 @@ ${frame}`,
         ],
         call(),
       );
+      // The Cookie header as a list. RFC 6265 orders longer paths first; cookies with equal
+      // paths go by creation time, which can tie within one batch, so they compare as a set.
+      const sent = async (): Promise<string[]> => {
+        const text = (await textOf('cookies')) ?? '';
+        return text.slice(1, -1).split('; ').filter(Boolean);
+      };
       await session.navigate?.(`${url}echo-cookies`, call());
-      expect(await textOf('cookies')).toBe('[sid=api-session-1; sec=s]');
+      expect((await sent()).sort()).toEqual(['sec=s', 'sid=api-session-1']);
       await session.navigate?.(`${url}scoped/echo-cookies`, call());
-      expect(await textOf('cookies')).toBe('[scoped=p; sid=api-session-1; sec=s]');
+      const scoped = await sent();
+      expect(scoped[0]).toBe('scoped=p');
+      expect(scoped.slice(1).sort()).toEqual(['sec=s', 'sid=api-session-1']);
 
       // A cookie the page's server set comes back with its attributes.
       await session.navigate?.(`${url}set-cookie`, call());
@@ -1036,6 +1044,99 @@ ${frame}`,
         expect((refused as PrismError).message).toContain('"ok", "bad"');
         expect((refused as PrismError).message).not.toContain('semicolon-secret');
         expect(await session.getCookies?.({ ...call(), name: 'ok' })).toEqual([]);
+
+        // A cookie Chrome builds but its store drops (SameSite=None without Secure): refused
+        // before anything is sent, naming the field; nothing set.
+        const insecureNone = await session
+          .setCookies?.(
+            [
+              { name: 'ok', value: 'fine', domain: 'example.test' },
+              {
+                name: 'none_insecure',
+                value: 'v-secret',
+                domain: 'example.test',
+                sameSite: 'None',
+              },
+            ],
+            call(),
+          )
+          .catch((e: unknown) => e);
+        expect(insecureNone).toMatchObject({
+          code: 'invalid-request',
+          details: { param: 'cookies[1].secure' },
+        });
+        expect((insecureNone as PrismError).message).toContain('cookies[1] ("none_insecure")');
+        expect((insecureNone as PrismError).message).not.toContain('v-secret');
+        expect(await session.getCookies?.({ ...call(), domain: 'example.test' })).toEqual([
+          expect.objectContaining({ name: 'far' }),
+        ]);
+
+        // A drop no check anticipates is caught by reading the store back: Chrome keeps at most
+        // 180 cookies per domain and silently evicts down to 150. The batch is undone: new
+        // cookies removed, the replaced and the evicted ones put back.
+        await session.setCookies?.(
+          [
+            { name: 'kept', value: 'old', domain: 'many.test', httpOnly: true },
+            { name: 'other', value: 'o', domain: 'many.test', path: '/o' },
+          ],
+          call(),
+        );
+        const many = Array.from({ length: 180 }, (_, i) => ({
+          name: `c${i}`,
+          value: `v${i}-secret`,
+          domain: 'many.test',
+        }));
+        const dropped = await session
+          .setCookies?.([{ name: 'kept', value: 'new', domain: 'many.test' }, ...many], call())
+          .catch((e: unknown) => e);
+        expect(dropped).toMatchObject({ code: 'invalid-request' });
+        // Which ones Chrome evicts depends on access times, which can tie within one batch.
+        expect((dropped as PrismError).message).toMatch(
+          /^The browser did not store cookies\[\d+\] \("(?:kept|c\d+)"\), .* and \d+ more, so none/,
+        );
+        expect((dropped as PrismError).message).not.toContain('-secret');
+        const afterUndo = await session.getCookies?.({ ...call(), domain: 'many.test' });
+        expect(afterUndo?.map((c) => `${c.name}=${c.value}`).sort()).toEqual([
+          'kept=old',
+          'other=o',
+        ]);
+        expect(afterUndo?.find((c) => c.name === 'kept')).toMatchObject({ httpOnly: true });
+
+        // Chrome canonicalises a path (percent-encoding) and a non-ASCII host (punycode); the
+        // cookie still counts as stored.
+        await session.setCookies?.(
+          [{ name: 'enc', value: 'e', domain: 'bücher.test', path: '/a b/./c' }],
+          call(),
+        );
+        expect(await session.getCookies?.({ ...call(), name: 'enc' })).toEqual([
+          expect.objectContaining({ domain: 'xn--bcher-kva.test', path: '/a%20b/c' }),
+        ]);
+        await session.clearCookies?.({ ...call(), domain: 'many.test' });
+        await session.clearCookies?.({ ...call(), name: 'enc' });
+
+        // An expires in the past removes the matching cookie and stores nothing; a negative one
+        // is refused (CDP would make it a session cookie).
+        await session.setCookies?.([{ name: 'gone', value: 'g', domain: 'example.test' }], call());
+        await session.setCookies?.(
+          [
+            { name: 'gone', value: '', domain: 'example.test', expires: 0 },
+            { name: 'never', value: 'n', domain: 'example.test', expires: Date.now() - 1_000 },
+          ],
+          call(),
+        );
+        expect(
+          (await session.getCookies?.({ ...call(), domain: 'example.test' }))
+            ?.map((c) => c.name)
+            .sort(),
+        ).toEqual(['far']);
+        const negative = await session
+          .setCookies?.([{ name: 'neg', value: 'n', domain: 'example.test', expires: -5 }], call())
+          .catch((e: unknown) => e);
+        expect(negative).toMatchObject({
+          code: 'invalid-request',
+          details: { param: 'cookies[0].expires' },
+        });
+        expect(await session.getCookies?.({ ...call(), name: 'neg' })).toEqual([]);
 
         // Filtered clears: by name, then by domain (a Secure, SameSite=None domain cookie).
         await session.clearCookies?.({ ...call(), name: 'sid' });
