@@ -46,7 +46,9 @@ async function run<T>(
   if (extra.stopBeforeRun) ex.stop();
   const done = ex.run();
   if (extra.stopAfterStart) ex.stop();
-  void extra.stopWhen?.then(() => ex.stop());
+  // Stop on rejection too; `finally` would re-raise it as an unhandled rejection.
+  const stop = (): void => ex.stop();
+  void extra.stopWhen?.then(stop, stop);
   await done;
   expect(ex.active).toBe(0);
   expect(ex.queued).toBe(0);
@@ -195,14 +197,17 @@ describe('ArrivalExecutor', () => {
     const scenarioSignals: AbortSignal[] = [];
     const requestSignals: AbortSignal[] = [];
     const own = new AbortController();
-    // The run is stopped once the third iteration's requests are in flight, never by the clock:
-    // a duration short enough to end after three arrivals would, on a slow machine, end before
-    // the third one starts (it finds the one user busy and is dropped).
+    // The run is stopped once the third iteration's requests are in flight, not by the clock.
+    // With a duration just long enough for three arrivals, a slow machine (event loop stalled
+    // past the window) ends generation while the one user is still busy: the third arrival is
+    // queued, then dropped when the end timer fires before the setImmediate drain starts it.
+    // The 2 s duration is only a fallback, well under the test timeout: if the third iteration
+    // never starts, the run still ends and the assertions below say what went wrong.
     let thirdInFlight!: () => void;
     const stopWhen = new Promise<void>((resolve) => (thirdInFlight = resolve));
     const d = await run(
-      share(1000, 60_000, 1), // one user runs every iteration
-      60_000,
+      share(1000, 2_000, 1), // one user runs every iteration
+      2_000,
       async ({ api, signal }) => {
         scenarioSignals.push(signal);
         // Listeners on the iteration's signal must not pile up on the user across iterations.
