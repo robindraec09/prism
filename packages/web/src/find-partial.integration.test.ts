@@ -209,6 +209,16 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     session = await chromium.launch({ headless: true });
+    // Warm-up, part of setup (as in chromium.integration.test.ts, P0-27): the first navigation
+    // starts a renderer for the test server's site and the first tree builds the accessibility
+    // tree in it. On a busy Windows runner that cold start pushed the first test past its 5 s
+    // budget. Setup has a 60 s budget; logged so CI shows what a cold start costs.
+    const warmUp = performance.now();
+    await session.navigate?.(`${url}/torture`);
+    await session.tree({ maxNodes: 100_000 });
+    console.info(
+      `[find-partial.integration] warm-up (first navigate + tree) took ${Math.round(performance.now() - warmUp)} ms`,
+    );
     const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
     const send = cdp.send.bind(cdp);
     cdp.send = ((method: string, ...rest: unknown[]) => {
