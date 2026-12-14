@@ -8,11 +8,13 @@
 | Build | `tsc -p tsconfig.build.json && node ../../scripts/build-cjs.mjs` per package → `dist/` | No bundler needed for libraries; tests are excluded from the build config. The second step adds the CommonJS entry and `.d.cts` declarations (see "CommonJS build" below). |
 | Lint | ESLint 9 flat config + typescript-eslint `strict` and `stylistic` | `eslint-config-prettier` is applied last so ESLint never fights Prettier. Run once from the root (`pnpm lint`). |
 | Format | Prettier 3 (single quotes, 100 cols, trailing commas, LF) | Markdown is ignored so human-owned docs (PRD, CLAUDE.md) and agent-edited roadmap files are never rewritten. `.gitattributes` forces LF so Windows CI agrees. |
-| Tests | Vitest, one root config, `packages/*/src/**/*.test.ts` | Tests sit next to the code; mocks, env and globals are restored between tests. |
+| Tests | Vitest, one root config: `packages/*/src/**/*.test.ts`, `benchmarks/**/*.test.ts`, `scripts/**/*.test.ts` and `docs/site/test/**/*.test.ts` (docs site, P0-14) | Tests sit next to the code; mocks, env and globals are restored between tests. |
 
 ## Root scripts
 
 `build` runs each package's script (`pnpm -r`). `typecheck` checks the root `tsconfig.json` (`vitest.config.ts`), then each package. `test`, `lint`, `format` and `format:check` run once from the root. Each package also has a `test` script that runs the root Vitest config filtered to that package (`pnpm --filter @prismtest/core test`), and declares the dev dependencies it imports (`vitest`, `@types/node`, `typescript`). CI runs install, typecheck, lint, format check, test and build on Linux, macOS and Windows.
+
+`docs:dev`, `docs:build` and `docs:preview` run the docs site (`docs/site`, P0-14) through `pnpm --filter @prismtest/docs-site`. `docs/site` is a private workspace package (listed in `pnpm-workspace.yaml` next to `packages/*` and `tests/*`) with no `build` script, so `pnpm build` skips it; its `typecheck` script runs as part of `pnpm typecheck`. The root `package.json` has one `pnpm.overrides` entry, `"vitepress>vite": "6.4.6"`, which moves VitePress off Vite 5 and its dev-server advisories. Details, including why the override is exact: [docs-site.md](docs-site.md).
 
 `test:dist` runs the smoke test of the built packages (`tests/cjs-smoke`, below). It needs `pnpm build` first, so it is not part of `pnpm test`; CI runs it right after `pnpm build` on every OS and Node version in the matrix.
 

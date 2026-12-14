@@ -33,7 +33,7 @@
   },
   "pnpm": {
     "overrides": {
-      "vitepress>vite": "^6.4.6"
+      "vitepress>vite": "6.4.6"
     }
   }
 }

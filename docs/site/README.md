@@ -34,7 +34,7 @@ The site builds for any host. Two environment variables, both optional:
 | Variable | Default | Example |
 | --- | --- | --- |
 | `PRISM_DOCS_BASE` | `/` | `/prism/` for a GitHub Pages project site |
-| `PRISM_DOCS_SITE_URL` | unset: no sitemap | `https://prism.dev`: also writes `sitemap.xml` |
+| `PRISM_DOCS_SITE_URL` | unset: no sitemap | `https://prism.dev`: also writes `sitemap.xml`. Origin only, no path: the sitemap URLs get `PRISM_DOCS_BASE` added, so `https://example.org` with `/prism/` lists `https://example.org/prism/…` |
 
 ```sh
 PRISM_DOCS_BASE=/prism/ pnpm docs:build

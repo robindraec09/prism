@@ -26,8 +26,8 @@ export function docsBase(env: Env): string {
 }
 
 /**
- * The public origin of the site: `PRISM_DOCS_SITE_URL`, or `undefined` when unset. When it is
- * set, the build writes a sitemap with absolute URLs.
+ * The public origin of the site (scheme and host, no path): `PRISM_DOCS_SITE_URL`, or `undefined`
+ * when unset. The path comes from `PRISM_DOCS_BASE`; see {@link sitemapHostname}.
  *
  * @example
  * ```ts
@@ -44,5 +44,32 @@ export function docsSiteUrl(env: Env): string | undefined {
         'For example: PRISM_DOCS_SITE_URL=https://prism.dev',
     );
   }
+  const url = new URL(value);
+  // A path here would be dropped by sitemapHostname, so say where it belongs instead.
+  if (url.pathname !== '/' || url.search || url.hash) {
+    throw new Error(
+      `PRISM_DOCS_SITE_URL must be an origin without a path, but got ${JSON.stringify(value)}. ` +
+        'Put the path in PRISM_DOCS_BASE. For example: ' +
+        'PRISM_DOCS_SITE_URL=https://example.org PRISM_DOCS_BASE=/prism/',
+    );
+  }
   return value;
+}
+
+/**
+ * The URL sitemap entries are resolved against: the site URL joined with the base path, or
+ * `undefined` (no sitemap) when `PRISM_DOCS_SITE_URL` is unset. VitePress does not add `base` to
+ * the sitemap's `hostname` itself, so without this a site served under `/prism/` would list
+ * `https://example.org/guide/…` instead of `https://example.org/prism/guide/…`.
+ *
+ * @example
+ * ```ts
+ * sitemapHostname({ PRISM_DOCS_SITE_URL: 'https://example.org', PRISM_DOCS_BASE: '/prism/' });
+ * // 'https://example.org/prism/'
+ * sitemapHostname({}); // undefined
+ * ```
+ */
+export function sitemapHostname(env: Env): string | undefined {
+  const siteUrl = docsSiteUrl(env);
+  return siteUrl === undefined ? undefined : new URL(docsBase(env), siteUrl).href;
 }

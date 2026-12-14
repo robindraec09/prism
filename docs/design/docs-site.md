@@ -18,7 +18,7 @@
 
 VitePress fits a small, Markdown-only site whose samples must compile. The pinned version is the current stable release (published 2025-08-05). We pin it exactly so the lockfile and the site do not move under us.
 
-VitePress 1.6.4 asks for `vite@^5.4.14`, and every Vite 5 release has open dev-server advisories (§6). The root `package.json` therefore overrides it: `"pnpm": { "overrides": { "vitepress>vite": "^6.4.6" } }`. Vite 6 is inside the range of VitePress's Vue plugin (`@vitejs/plugin-vue@5`: `^5.0.0 || ^6.0.0`); `docs:build`, `docs:dev` and `docs:preview` work with it. Remove the override when VitePress itself moves to a patched Vite.
+VitePress 1.6.4 asks for `vite@^5.4.14`, and every Vite 5 release has open dev-server advisories (§6). The root `package.json` therefore overrides it: `"pnpm": { "overrides": { "vitepress>vite": "6.4.6" } }`. Vite 6 is inside the range of VitePress's Vue plugin (`@vitejs/plugin-vue@5`: `^5.0.0 || ^6.0.0`); `docs:build`, `docs:dev` and `docs:preview` work with it. The override is an exact version, not `^6.4.6`, for the same reason VitePress is pinned: VitePress 1.6.4 was released against Vite 5, so the Vite 6 it runs on is a combination nobody upstream tests. Only 6.4.6 has been checked here (build, dev server, preview, `check-dist.mjs`, `pnpm audit`), and with a range a lockfile refresh could move it to a later 6.x without anyone running those checks again. Bumping it is a one-line change in a reviewed PR that reruns them. Remove the override when VitePress itself moves to a patched Vite.
 
 ## 2. Package and scripts
 
@@ -68,7 +68,9 @@ The domain is not registered (a human item), so nothing in the config names it.
 | Variable | Default | Use |
 | --- | --- | --- |
 | `PRISM_DOCS_BASE` | `/` | Path the site is served from. `/prism/` for a GitHub Pages project site; `/` for a custom domain. Must start and end with `/` |
-| `PRISM_DOCS_SITE_URL` | unset | Public origin. When set, the build writes `sitemap.xml` with absolute URLs; when unset, no sitemap |
+| `PRISM_DOCS_SITE_URL` | unset | Public origin: scheme and host only, such as `https://prism.dev` or `https://robindraec09.github.io`. A path is an error; it goes in `PRISM_DOCS_BASE`. When set, the build writes `sitemap.xml` with absolute URLs under the origin plus the base: `https://example.org` and `/prism/` give `https://example.org/prism/guide/…`. When unset, no sitemap |
+
+VitePress does not add `base` to the sitemap's `hostname`, so `config.mts` passes it `sitemapHostname()` from `.vitepress/env.ts`, which joins the two (`new URL(base, siteUrl)`); `test/site.test.ts` covers it.
 
 Hosting is not chosen. Any static host works (the output is plain files). GitHub Pages is the obvious free option: a workflow would run `PRISM_DOCS_BASE=/prism/ pnpm docs:build` and upload `docs/site/.vitepress/dist`. That workflow is **not** added: enabling Pages and choosing a domain are human decisions. Links between pages are generated with the base, so they work under any base; `editLink` and repository links are absolute GitHub URLs.
 

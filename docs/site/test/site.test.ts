@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { docsBase, docsSiteUrl } from '../.vitepress/env.js';
+import { docsBase, docsSiteUrl, sitemapHostname } from '../.vitepress/env.js';
 import { checkDist, findExternalResources } from '../scripts/check-dist.mjs';
 
 const SITE = fileURLToPath(new URL('..', import.meta.url));
@@ -74,6 +74,9 @@ function fencedBlocks(text: string): { lang: string; code: string }[] {
   );
 }
 
+/** A static import, dynamic `import()` or `require()` of `prismtest` or an `@prismtest/` package. */
+const IMPORTS_PRISM = /(?:from\s+|import\(\s*|require\(\s*)['"](?:prismtest|@prismtest\/)/;
+
 describe('docs pages', () => {
   it('finds the pages and the examples', () => {
     expect(pages).toContain('index.md');
@@ -93,10 +96,29 @@ describe('docs pages', () => {
     const text = readFileSync(join(SITE, page), 'utf8');
     for (const block of fencedBlocks(text)) {
       expect(
-        /from\s+['"](?:prismtest|@prismtest\/)/.test(block.code),
+        IMPORTS_PRISM.test(block.code),
         `${page}: move this ${block.lang || 'code'} block to examples/ and include it with <<< @/examples/…`,
       ).toBe(false);
     }
+  });
+
+  it.each([
+    "import { test } from 'prismtest';",
+    'import type { Config } from "@prismtest/core";',
+    "const { api } = await import('prismtest/api');",
+    "const prism = await import( 'prismtest' );",
+    "const { test } = require('prismtest');",
+    "const perf = require( '@prismtest/perf' );",
+  ])('treats %j as importing Prism', (code) => {
+    expect(IMPORTS_PRISM.test(code)).toBe(true);
+  });
+
+  it.each([
+    "import { test } from 'vitest';",
+    "const x = require('prismatic');",
+    'pnpm add prismtest',
+  ])('does not treat %j as importing Prism', (code) => {
+    expect(IMPORTS_PRISM.test(code)).toBe(false);
   });
 
   it('reads include paths without region, line-highlight or label suffixes', () => {
@@ -191,6 +213,46 @@ describe('docsSiteUrl', () => {
     expect(() => docsSiteUrl({ PRISM_DOCS_SITE_URL: value })).toThrow(
       'For example: PRISM_DOCS_SITE_URL=https://prism.dev',
     );
+  });
+
+  it.each(['https://example.org/prism', 'https://example.org/prism/', 'https://prism.dev/?a=1'])(
+    'rejects %j, which has a path, and points to PRISM_DOCS_BASE',
+    (value) => {
+      expect(() => docsSiteUrl({ PRISM_DOCS_SITE_URL: value })).toThrow(
+        'Put the path in PRISM_DOCS_BASE.',
+      );
+    },
+  );
+
+  it('accepts an origin with a trailing slash', () => {
+    expect(docsSiteUrl({ PRISM_DOCS_SITE_URL: 'https://prism.dev/' })).toBe('https://prism.dev/');
+  });
+});
+
+describe('sitemapHostname', () => {
+  it('is undefined when the site URL is unset, so the build writes no sitemap', () => {
+    expect(sitemapHostname({ PRISM_DOCS_BASE: '/prism/' })).toBeUndefined();
+  });
+
+  it('is the origin at the default base', () => {
+    expect(sitemapHostname({ PRISM_DOCS_SITE_URL: 'https://prism.dev' })).toBe(
+      'https://prism.dev/',
+    );
+  });
+
+  it('adds the base path, which VitePress does not add to sitemap URLs itself', () => {
+    const env = { PRISM_DOCS_SITE_URL: 'https://example.org', PRISM_DOCS_BASE: '/prism/' };
+    expect(sitemapHostname(env)).toBe('https://example.org/prism/');
+    // How the sitemap resolves a page against it (`new URL(page, hostname)`).
+    expect(new URL('guide/getting-started', sitemapHostname(env)).href).toBe(
+      'https://example.org/prism/guide/getting-started',
+    );
+  });
+
+  it('accepts a trailing slash on the site URL', () => {
+    expect(
+      sitemapHostname({ PRISM_DOCS_SITE_URL: 'https://example.org/', PRISM_DOCS_BASE: '/prism/' }),
+    ).toBe('https://example.org/prism/');
   });
 });
 
