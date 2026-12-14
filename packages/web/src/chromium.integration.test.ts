@@ -1161,6 +1161,64 @@ ${frame}`,
     expect(await session.getCookies?.(call())).toEqual([]);
   });
 
+  it('keeps the source scheme and port of cookies it puts back, and clears them', async () => {
+    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    interface Raw {
+      name: string;
+      value: string;
+      sourceScheme?: string;
+      sourcePort?: number;
+    }
+    const raw = async (name: string): Promise<Raw[]> =>
+      (await cdp.send<{ cookies: Raw[] }>('Storage.getCookies', {})).cookies.filter(
+        (c) => c.name === name,
+      );
+    await session.clearCookies?.(call());
+    try {
+      // As if https://bound.test:8443 had set it: bound to the secure scheme and that port.
+      await cdp.send('Storage.setCookies', {
+        cookies: [
+          {
+            name: 'bound',
+            value: 'old',
+            domain: 'bound.test',
+            path: '/',
+            secure: true,
+            httpOnly: true,
+            sourceScheme: 'Secure',
+            sourcePort: 8443,
+          },
+        ],
+      });
+      expect(await raw('bound')).toEqual([
+        expect.objectContaining({ value: 'old', sourceScheme: 'Secure', sourcePort: 8443 }),
+      ]);
+      // A batch the store cannot hold (more than 180 cookies per domain) is undone: the
+      // replaced cookie comes back with its scheme and port.
+      const many = Array.from({ length: 180 }, (_, i) => ({
+        name: `c${i}`,
+        value: `v${i}`,
+        domain: 'bound.test',
+      }));
+      const dropped = await session
+        .setCookies?.(
+          [{ name: 'bound', value: 'new', domain: 'bound.test', secure: true }, ...many],
+          call(),
+        )
+        .catch((e: unknown) => e);
+      expect(dropped).toMatchObject({ code: 'invalid-request' });
+      expect(await raw('bound')).toEqual([
+        expect.objectContaining({ value: 'old', sourceScheme: 'Secure', sourcePort: 8443 }),
+      ]);
+      expect((await session.getCookies?.({ ...call(), domain: 'bound.test' }))?.length).toBe(1);
+      // A filtered clear removes it, and reads the store back to be sure.
+      await session.clearCookies?.({ ...call(), name: 'bound' });
+      expect(await raw('bound')).toEqual([]);
+    } finally {
+      await session.clearCookies?.(call());
+    }
+  });
+
   it('treats HTTP error statuses, downloads and 204/205 responses as successful navigations', async () => {
     await session.navigate?.(`${url}missing`, call());
     expect((await session.find?.({ kind: 'testId', value: 'missing' }, call()))?.total).toBe(1);

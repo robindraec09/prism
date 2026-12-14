@@ -26,6 +26,14 @@ export interface CdpCookie {
   readonly sameSite?: string;
   /** Present on partitioned (CHIPS) cookies. */
   readonly partitionKey?: unknown;
+  /**
+   * The scheme the cookie was set from (`Secure`, `NonSecure` or `Unset`). Chrome binds
+   * cookies to it (scheme-bound cookies), so the driver sends it back when it restores or
+   * removes the cookie.
+   */
+  readonly sourceScheme?: string;
+  /** The port the cookie was set from, `-1` when unspecified; sent back like `sourceScheme`. */
+  readonly sourcePort?: number;
 }
 
 /** A `Network.CookieParam` as `Storage.setCookies` takes it (the fields the driver sends). */
@@ -39,6 +47,34 @@ export interface CdpCookieParam {
   readonly sameSite?: CookieSameSite;
   /** Epoch seconds. */
   readonly expires?: number;
+  /** Only when restoring or removing a stored cookie: the scheme it was set from. */
+  readonly sourceScheme?: CdpSourceScheme;
+  /** Only when restoring or removing a stored cookie: the port it was set from. */
+  readonly sourcePort?: number;
+}
+
+/** CDP's `Network.CookieSourceScheme`. */
+export type CdpSourceScheme = 'Unset' | 'NonSecure' | 'Secure';
+
+const SOURCE_SCHEMES: ReadonlySet<string> = new Set(['Unset', 'NonSecure', 'Secure']);
+
+/**
+ * The `sourceScheme` and `sourcePort` of a stored cookie, as `Storage.setCookies` takes them,
+ * so a cookie restored or removed is bound to the same scheme and port as the one the store
+ * holds (Chrome's scheme- and port-bound cookies). Unknown or missing values are left out.
+ */
+function sourceOf(cookie: CdpCookie): Pick<CdpCookieParam, 'sourceScheme' | 'sourcePort'> {
+  const { sourceScheme, sourcePort } = cookie;
+  return {
+    ...(sourceScheme !== undefined && SOURCE_SCHEMES.has(sourceScheme)
+      ? { sourceScheme: sourceScheme as CdpSourceScheme }
+      : {}),
+    ...(typeof sourcePort === 'number' &&
+    Number.isInteger(sourcePort) &&
+    (sourcePort === -1 || (sourcePort >= 1 && sourcePort <= 65535))
+      ? { sourcePort }
+      : {}),
+  };
 }
 
 const SAME_SITE: ReadonlySet<string> = new Set(['Strict', 'Lax', 'None']);
@@ -211,11 +247,10 @@ export function sameStoredCookie(a: CdpCookie, b: CdpCookie): boolean {
  * The CDP parameter that puts a stored cookie back as it was (its expiry kept), to undo a
  * replacement when a `setCookies` batch is rolled back.
  *
- * Fields dropped on restore: CDP's `priority`, `sourceScheme` and `sourcePort` are not sent
- * back (the driver does not read them), so Chrome gives the restored cookie its defaults
- * (`Medium` priority, the scheme it infers, any port). They change no cookie a test can see
- * through `getCookies` or a request, and leaving them out keeps the restore valid on Chrome
- * versions that reject some combinations of them.
+ * `sourceScheme` and `sourcePort` are sent back as `Storage.getCookies` reported them, so a
+ * cookie set over https stays bound to the secure scheme and its port (Chrome binds cookies to
+ * both). CDP's `priority` is not sent back, so the restored cookie gets the default `Medium`
+ * priority: it only orders evictions once a domain holds more than 180 cookies.
  *
  * @param cookie - From `Storage.getCookies`, before the batch.
  * @returns The parameter for `Storage.setCookies`.
@@ -239,12 +274,15 @@ export function restoredCookie(cookie: CdpCookie): CdpCookieParam {
       ? { sameSite: cookie.sameSite as CookieSameSite }
       : {}),
     ...(session ? {} : { expires: cookie.expires }),
+    ...sourceOf(cookie),
   };
 }
 
 /**
- * The CDP parameter that removes a stored cookie: the same name, domain (dot included), path
- * and flags, with an expiry in the past, which makes Chrome delete the cookie it replaces.
+ * The CDP parameter that removes a stored cookie: the same name, domain (dot included), path,
+ * flags, `sourceScheme` and `sourcePort`, with an expiry in the past, which makes Chrome delete
+ * the cookie it replaces (a cookie written from a non-secure scheme could not replace one
+ * bound to the secure scheme).
  *
  * @param cookie - From `Storage.getCookies`.
  * @returns The parameter for `Storage.setCookies`.
@@ -267,5 +305,6 @@ export function expiredCookie(cookie: CdpCookie): CdpCookieParam {
       ? { sameSite: cookie.sameSite as CookieSameSite }
       : {}),
     expires: 1,
+    ...sourceOf(cookie),
   };
 }

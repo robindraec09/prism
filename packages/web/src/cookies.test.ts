@@ -224,6 +224,41 @@ describe('restoredCookie', () => {
   });
 });
 
+describe('source scheme and port', () => {
+  it('restores and expires a cookie bound to the scheme and port it was set from', () => {
+    const httpsSet = cdp({ secure: true, sourceScheme: 'Secure', sourcePort: 8443 });
+    expect(restoredCookie(httpsSet)).toMatchObject({
+      secure: true,
+      sourceScheme: 'Secure',
+      sourcePort: 8443,
+    });
+    expect(expiredCookie(httpsSet)).toMatchObject({
+      expires: 1,
+      sourceScheme: 'Secure',
+      sourcePort: 8443,
+    });
+    // An unspecified port (-1) and an unset scheme are sent back as such.
+    expect(restoredCookie(cdp({ sourceScheme: 'Unset', sourcePort: -1 }))).toMatchObject({
+      sourceScheme: 'Unset',
+      sourcePort: -1,
+    });
+  });
+
+  it('leaves out source fields Chrome did not report or that CDP would refuse', () => {
+    for (const over of [
+      {},
+      { sourceScheme: 'Bogus', sourcePort: 0 },
+      { sourcePort: 70_000 },
+      { sourcePort: 1.5 },
+    ]) {
+      for (const param of [restoredCookie(cdp(over)), expiredCookie(cdp(over))]) {
+        expect(param).not.toHaveProperty('sourceScheme');
+        expect(param).not.toHaveProperty('sourcePort');
+      }
+    }
+  });
+});
+
 describe('sameStoredCookie', () => {
   it('compares every stored field', () => {
     expect(sameStoredCookie(cdp({}), cdp({}))).toBe(true);

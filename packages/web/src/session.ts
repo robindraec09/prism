@@ -1024,7 +1024,7 @@ export class ChromiumSession implements DriverSession {
    * Reads the browser's cookies over CDP `Storage.getCookies` (browser-wide, so cookies of
    * every site the session visited), filtered by `filter` (core's `compileCookieFilter`).
    * The values of the cookies returned are registered with core's `registerCookieSecrets`
-   * (`httpOnly` ones, and others of 16 characters or more), so reports mask them.
+   * (16 characters or more, or 8 or more under a secret-looking name), so reports mask them.
    * Partitioned (CHIPS) cookies are left out. The `Network` domain stays off: `Storage`
    * commands need no domain enabled and stream no events.
    *
@@ -1105,10 +1105,15 @@ export class ChromiumSession implements DriverSession {
 
   /**
    * Removes cookies: every one (`Storage.clearCookies`, partitioned ones included) without a
-   * filter, else the ones `filter` selects, by setting each again with an expiry in the past.
+   * filter, else the ones `filter` selects, by setting each again with an expiry in the past
+   * (same name, domain, path, flags, source scheme and port). A filtered clear then reads the
+   * store back; a selected cookie still there unchanged is expired once more, and if it
+   * survives that too the call rejects with `internal` naming it (never its value). A cookie the
+   * page's server set again meanwhile, with a new value or expiry, is the server's and is left.
    *
    * @param filter - Which cookies, plus the call's `timeoutMs` (default 10 s) and `signal`.
-   * @throws `PrismError` `invalid-request` for an invalid filter, `timeout`, `cancelled`.
+   * @throws `PrismError` `invalid-request` for an invalid filter, `internal` when a selected
+   * cookie could not be removed, `timeout`, `cancelled`.
    *
    * @example
    * ```ts
@@ -1122,9 +1127,31 @@ export class ChromiumSession implements DriverSession {
         await this.cdp.send('Storage.clearCookies', {}, { signal });
         return;
       }
-      const doomed = (await this.storedCookies(signal)).filter((c) => matches(fromCdpCookie(c)));
-      if (doomed.length === 0) return;
-      await this.cdp.send('Storage.setCookies', { cookies: doomed.map(expiredCookie) }, { signal });
+      let doomed = (await this.storedCookies(signal)).filter((c) => matches(fromCdpCookie(c)));
+      for (let attempt = 0; doomed.length > 0; attempt++) {
+        if (attempt === 2) {
+          const which = doomed
+            .slice(0, 5)
+            .map((c) => `${JSON.stringify(c.name.slice(0, 100))} (${c.domain}${c.path})`)
+            .join(', ');
+          const more = doomed.length > 5 ? ` and ${doomed.length - 5} more` : '';
+          throw new PrismError({
+            code: 'internal',
+            message: `clearCookies() could not remove the cookies ${which}${more}: the browser kept them after two attempts. Other selected cookies were removed. Use clearCookies() without a filter to remove every cookie.`,
+            retryable: false,
+            details: { cookies: doomed.map((c) => c.name.slice(0, 100)) },
+          });
+        }
+        const targets = doomed;
+        await this.cdp.send(
+          'Storage.setCookies',
+          { cookies: targets.map(expiredCookie) },
+          { signal },
+        );
+        // Survivors: the same cookie, unchanged (one the server set again is not ours to remove).
+        const after = await this.storedCookies(signal);
+        doomed = targets.filter((c) => after.some((a) => sameStoredCookie(a, c)));
+      }
     });
 
   readonly close = (_options?: CallOptions): Promise<void> => {
@@ -1284,9 +1311,14 @@ export class ChromiumSession implements DriverSession {
     const last = new Map<string, { param: CdpCookieParam; index: number }>();
     params.forEach((param, index) => last.set(key(param), { param, index }));
     const after = await this.storedCookies(signal);
+    const readAt = Date.now();
     const missing = [...last.values()].filter(
-      // expires: 1 is an already-expired cookie: it removes, it stores nothing.
-      ({ param }) => param.expires !== 1 && !after.some((c) => storedAs(c, param)),
+      // expires: 1 is an already-expired cookie: it removes, it stores nothing. A cookie whose
+      // expiry passed between the set and this read was stored and has expired since, as asked.
+      ({ param }) =>
+        param.expires !== 1 &&
+        !(param.expires !== undefined && param.expires * 1000 <= readAt) &&
+        !after.some((c) => storedAs(c, param)),
     );
     if (missing.length === 0) return;
     const names = new Set(params.map((p) => p.name));

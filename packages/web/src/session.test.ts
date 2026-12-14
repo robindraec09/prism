@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 import { isPrismError, maskSecrets, type PrismError, type UiNode } from '@prismtest/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CdpConnection } from './cdp/connection.js';
 import type { CdpCookie, CdpCookieParam } from './cookies.js';
@@ -1913,6 +1913,107 @@ describe('ChromiumSession cookies', () => {
     const byName = Object.fromEntries(store().map((c) => [c.name, c.value]));
     // The batch's sid is put back, the evicted cookie restored; the page's changes stay.
     expect(byName).toEqual({ sid: 'old-sid', csrf: 'csrf-2', lastSeen: '12345', evictable: 'e' });
+  });
+
+  it('puts back a replaced cookie bound to its source scheme and port', async () => {
+    const { handlers, store } = cookieStore([
+      { ...stored('sid', 'old-sid'), secure: true, sourceScheme: 'Secure', sourcePort: 443 },
+    ]);
+    const { session, transport } = setup({ handlers });
+    await session
+      .setCookies([
+        { name: 'sid', value: 'new-sid', domain: 'shop.test', secure: true },
+        { name: 'dropped', value: 'x', domain: 'shop.test' },
+      ])
+      .catch(() => undefined);
+    const undo = transport.sent.filter((c) => c.method === 'Storage.setCookies')[1];
+    expect(undo?.params['cookies']).toEqual([
+      expect.objectContaining({
+        name: 'sid',
+        value: 'old-sid',
+        sourceScheme: 'Secure',
+        sourcePort: 443,
+      }),
+    ]);
+    expect(store()).toEqual([
+      expect.objectContaining({
+        name: 'sid',
+        value: 'old-sid',
+        sourceScheme: 'Secure',
+        sourcePort: 443,
+      }),
+    ]);
+  });
+
+  it('accepts a cookie whose expiry passed between the set and the read-back', async () => {
+    let clock = 1_700_000_000_000;
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      const handlers: Record<string, Handler> = {
+        'Storage.getCookies': () => ({ cookies: [] }),
+        // The store keeps it, but it expires before the driver reads the store back.
+        'Storage.setCookies': () => {
+          clock += 2_000;
+        },
+      };
+      const { session } = setup({ handlers });
+      await session.setCookies([
+        { name: 'flash', value: 'v', domain: 'shop.test', expires: clock + 1_000 },
+      ]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('expires the cookies a filtered clear selects with their source scheme and port, and reads back', async () => {
+    const { handlers, store } = cookieStore([
+      { ...stored('sid', 's'), secure: true, sourceScheme: 'Secure', sourcePort: 443 },
+      stored('keep', 'k'),
+    ]);
+    const { session, transport } = setup({ handlers });
+    await session.clearCookies({ name: 'sid' });
+    expect(store().map((c) => c.name)).toEqual(['keep']);
+    const sent = transport.sent.filter((c) => c.method === 'Storage.setCookies');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.params['cookies']).toEqual([
+      expect.objectContaining({ name: 'sid', expires: 1, sourceScheme: 'Secure', sourcePort: 443 }),
+    ]);
+    // Read before and after the removal.
+    expect(transport.methods().filter((m) => m === 'Storage.getCookies')).toHaveLength(2);
+  });
+
+  it('retries a filtered clear once when a selected cookie survives, then names it', async () => {
+    const survivor = { ...stored('sid', 'stubborn'), secure: true };
+    let attempts = 0;
+    let keepFor = 1;
+    const handlers: Record<string, Handler> = {
+      'Storage.getCookies': () => ({ cookies: attempts <= keepFor ? [survivor] : [] }),
+      'Storage.setCookies': () => {
+        attempts++;
+      },
+    };
+    // Survives the first attempt only: the retry removes it.
+    const { session } = setup({ handlers });
+    await session.clearCookies({ name: 'sid' });
+    expect(attempts).toBe(2);
+    // Survives both: rejected, naming the cookie and never its value.
+    attempts = 0;
+    keepFor = Infinity;
+    const err = await session.clearCookies({ name: 'sid' }).catch((e: unknown) => e as PrismError);
+    expect(attempts).toBe(2);
+    expect(err).toMatchObject({ code: 'internal', details: { cookies: ['sid'] } });
+    expect(err?.message).toContain('could not remove the cookies "sid" (shop.test/)');
+    expect(err?.message).not.toContain('stubborn');
+  });
+
+  it('leaves a cookie the server set again during a filtered clear', async () => {
+    const { handlers, store } = cookieStore([stored('sid', 'old')], (s) => {
+      s.push(stored('sid', 'renewed'));
+    });
+    const { session, transport } = setup({ handlers });
+    await session.clearCookies({ name: 'sid' });
+    expect(store().map((c) => c.value)).toEqual(['renewed']);
+    expect(transport.methods().filter((m) => m === 'Storage.setCookies')).toHaveLength(1);
   });
 
   it('registers the values of auth cookies it reads or sets, so reports mask them', async () => {
