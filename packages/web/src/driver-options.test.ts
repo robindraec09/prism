@@ -54,7 +54,7 @@ describe('Chromium options schema (launch.md §9)', () => {
       "options.args must be an array of strings, but got a string. For example: args: ['--lang=de'].",
     );
     expect(() => checkDriverOptions({ env: { API_TOKEN: 1 } }, chromium)).toThrow(
-      'options.env must be an object of strings',
+      'options.env.API_TOKEN must be a string, but got a whole number.',
     );
   });
 

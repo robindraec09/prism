@@ -55,6 +55,8 @@ interface Entry {
   readonly source: DriverSource;
   /** The loaded driver, or the load in progress. Cleared when loading fails. */
   loaded?: Promise<Driver<never>>;
+  /** The driver once `loaded` settled, for {@link declaredOptionNames}. */
+  driver?: Driver<never>;
 }
 
 const NAME = /^[a-z][a-z0-9-]*$/;
@@ -173,6 +175,20 @@ export function registeredDrivers(): string[] {
 }
 
 /**
+ * The option names declared (`Driver.options`) by the drivers this process
+ * knows: registered driver objects and packages already loaded. Lenient
+ * checks never take these for typos (launch.md §9.3). Internal.
+ */
+export function declaredOptionNames(): Set<string> {
+  const names = new Set<string>();
+  for (const entry of registry.values()) {
+    const driver = isDriver(entry.source) ? entry.source : entry.driver;
+    for (const key of Object.keys(driver?.options ?? {})) names.add(key);
+  }
+  return names;
+}
+
+/**
  * Returns the driver registered under `name`, importing its package on first
  * use. Plugin authors use it to wrap a driver; tests use `launch()`.
  *
@@ -201,7 +217,9 @@ export async function resolveDriver(name: string): Promise<Driver<never>> {
   const source = entry.source;
   entry.loaded ??= load(name, source);
   try {
-    return await entry.loaded;
+    const driver = await entry.loaded;
+    entry.driver = driver;
+    return driver;
   } catch (error) {
     // Not cached: installing the package, or registering a driver, fixes it without a restart.
     entry.loaded = undefined;

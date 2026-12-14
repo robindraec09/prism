@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   PrismError,
@@ -59,6 +59,22 @@ describe('closestName', () => {
     expect(closestName('viewportSize', ['viewport'], { prefix: false })).toBeUndefined();
     expect(closestName('zzz', ['headless'])).toBeUndefined();
     expect(closestName('web', ['web'])).toBeUndefined();
+  });
+
+  it('breaks ties by the longest common prefix', () => {
+    // appId is two edits from both; it shares three letters with app, two with api.
+    expect(closestName('appId', ['api', 'app'])).toBe('app');
+    expect(closestName('appId', ['app', 'api'])).toBe('app');
+    expect(closestName('headles', ['headless', 'deadless'])).toBe('headless');
+  });
+
+  it('takes a threshold that depends on the names', () => {
+    const byLength = (a: string, b: string): number => (Math.max(a.length, b.length) <= 6 ? 1 : 2);
+    expect(closestName('arch', ['args'], { maxDistance: byLength, prefix: false })).toBeUndefined();
+    expect(closestName('arg', ['args'], { maxDistance: byLength, prefix: false })).toBe('args');
+    expect(closestName('viewprot', ['viewport'], { maxDistance: byLength, prefix: false })).toBe(
+      'viewport',
+    );
   });
 });
 
@@ -145,8 +161,16 @@ describe('checkDriverOptions', () => {
         "options.args must be an array of strings, but got an array with an item that is not a string. For example: args: ['…'].",
       ],
       [
-        { env: { API_TOKEN: 1234 } },
-        "options.env must be an object of strings, but got an object with a value that is not a string. For example: env: { NAME: 'value' }.",
+        { env: { HOME: '/home/me', API_TOKEN: 1234 } },
+        "options.env.API_TOKEN must be a string, but got a whole number. For example: env: { NAME: 'value' }.",
+      ],
+      [
+        { env: ['a'] },
+        "options.env must be an object of strings, but got an array. For example: env: { NAME: 'value' }.",
+      ],
+      [
+        { env: { N: null } },
+        "options.env.N must be a string, but got null. For example: env: { NAME: 'value' }.",
       ],
       [{ scale: Number.NaN }, 'options.scale must be a finite number, but got a number.'],
       [{ retain: 1.5 }, 'options.retain must be a whole number, but got a number.'],
@@ -217,6 +241,86 @@ describe('checkDriverOptions', () => {
       /must be true or false/,
     );
   });
+
+  it('lenient: keys of other drivers are left out, even short ones near a shared or declared name (§9.3)', () => {
+    // Chromium-like schema: args, env, viewport, …; and keys Android or iOS drivers might take.
+    const others = {
+      avd: 'Pixel_7',
+      apk: 'app.apk',
+      abi: 'x86_64',
+      adb: '/opt/adb',
+      apps: ['a'],
+      arch: 'arm64',
+      deviceId: 'emulator-5554',
+      appId: 'com.acme',
+      udid: 'X',
+    };
+    const options = { headless: true, args: ['--lang=de'], ...others };
+    expect(checkDriverOptions(options, fake, { name: 'use', lenient: true })).toEqual({
+      headless: true,
+      args: ['--lang=de'],
+    });
+    // The same keys are rejected outside lenient mode (call keys, use with a platform).
+    for (const key of Object.keys(others)) {
+      expect(() => checkDriverOptions({ [key]: 1 }, fake)).toThrow(
+        `options.${key} is not an option of @acme/fake.`,
+      );
+    }
+  });
+
+  it('lenient: rejects typos of declared names and of baseUrl, headless, platform, timeoutMs', () => {
+    const typos: [string, string][] = [
+      ['headles', 'headless'],
+      ['hedless', 'headless'],
+      ['viewprot', 'viewport'],
+      ['viewPort', 'viewport'],
+      ['baseURL', 'baseUrl'],
+      ['baseurl', 'baseUrl'],
+      ['timeoutMS', 'timeoutMs'],
+      ['timeout', 'timeoutMs'],
+      ['platfrom', 'platform'],
+      ['arg', 'args'],
+      ['executablepath', 'executablePath'],
+    ];
+    for (const [key, guess] of typos) {
+      expect(() => checkDriverOptions({ [key]: 1 }, fake, { name: 'use', lenient: true })).toThrow(
+        `use.${key} is not an option of @acme/fake. Did you mean "${guess}"?`,
+      );
+    }
+  });
+
+  it('lenient: a key another known driver declares is never a typo', () => {
+    // `viewPort` would be a typo of viewport, unless a loaded driver declares it.
+    const options = { viewPort: { w: 1 } };
+    expect(
+      checkDriverOptions(options, fake, { lenient: true, declaredElsewhere: ['viewPort'] }),
+    ).toEqual({});
+    // Strict mode ignores declaredElsewhere.
+    expect(() => checkDriverOptions(options, fake, { declaredElsewhere: ['viewPort'] })).toThrow(
+      'Did you mean "viewport"?',
+    );
+  });
+
+  it('lenient: traces a left-out key under PRISM_DEBUG=1 only, without its value', () => {
+    const write = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const before = process.env['PRISM_DEBUG'];
+    try {
+      delete process.env['PRISM_DEBUG'];
+      checkDriverOptions({ avd: 's3cret' }, fake, { name: 'use', lenient: true });
+      expect(write).not.toHaveBeenCalled();
+      process.env['PRISM_DEBUG'] = '1';
+      checkDriverOptions({ avd: 's3cret' }, fake, { name: 'use', lenient: true });
+      expect(write).toHaveBeenCalledTimes(1);
+      const text = String(write.mock.calls[0]?.[0]);
+      expect(text).toBe(
+        'prism: use.avd is left out of this launch: @acme/fake does not declare it, and launch defaults without a platform may hold options of other drivers (launch.md §9.3).\n',
+      );
+    } finally {
+      write.mockRestore();
+      if (before === undefined) delete process.env['PRISM_DEBUG'];
+      else process.env['PRISM_DEBUG'] = before;
+    }
+  });
 });
 
 describe('checkDriverSchema', () => {
@@ -228,6 +332,27 @@ describe('checkDriverSchema', () => {
       [{ mode: { enum: [{}] } }, '"mode" must list at least one'],
       [{ size: { object: { w: 'wide' } } }, '"size.w" has an unknown type "wide"'],
       [{ size: 42 }, '"size" must be a type name, { enum: [...] }'],
+      [
+        { size: { type: 'integer', default: 1 } },
+        '"size" has an unknown key "default"; a spec takes only type, nullable, required and example',
+      ],
+      [{ size: { type: 'integer', nullable: 'yes' } }, '"size" must have nullable: true or false'],
+      [{ size: { type: 'integer', required: 1 } }, '"size" must have required: true or false'],
+      [{ size: { type: 'integer', example: 1 } }, '"size" must have an example that is a string'],
+      [
+        { mode: { enum: ['a'], object: {} } },
+        '"mode" must be either { enum: [...] } or { object: {...} }, with no other keys',
+      ],
+      [
+        { mode: { enum: ['a'], nullable: true } },
+        '"mode" must be either { enum: [...] } or { object: {...} }, with no other keys',
+      ],
+      [{ mode: { enum: 'a' } }, '"mode" must list at least one'],
+      [{ size: { type: { type: 'integer' } } }, '"size" must be a type name'],
+      [
+        { size: { object: { w: { type: 'integer', min: 0 } } } },
+        '"size.w" has an unknown key "min"',
+      ],
       ['string', 'options must be an object of option types'],
     ];
     for (const [options, problem] of bad) {

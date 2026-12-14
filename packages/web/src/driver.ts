@@ -69,8 +69,10 @@ export interface ChromiumLaunchOptions {
 /**
  * The options schema of the Chromium driver (launch.md §9): `launch()` and the config's `use`
  * reject a key outside it (`headles`, `executablepath`) with a "did you mean". The mapped type
- * keeps it in step with {@link ChromiumLaunchOptions}: adding an option there without declaring
- * it here is a type error.
+ * keeps its keys in step with {@link ChromiumLaunchOptions}: adding an option there without
+ * declaring it here (or declaring one that is not there) is a type error. It does not check the
+ * value types: that `executablePath` is declared `'string'` is kept right by hand
+ * (`driver-options.test.ts` checks the rejections of some of them).
  */
 const CHROMIUM_OPTIONS: {
   readonly [K in keyof Required<ChromiumLaunchOptions>]: DriverOptionType | DriverOptionSpec;

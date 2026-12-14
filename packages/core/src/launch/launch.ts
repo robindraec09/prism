@@ -10,7 +10,7 @@ import {
   type LaunchConfig,
   type LaunchOptions,
 } from './options.js';
-import { registeredDrivers, resolveDriver } from './registry.js';
+import { declaredOptionNames, registeredDrivers, resolveDriver } from './registry.js';
 import { checkDriverOptions } from './schema.js';
 
 /**
@@ -31,7 +31,9 @@ import { checkDriverOptions } from './schema.js';
  * the driver starts: an unknown key is an `invalid-request` with the closest
  * known name. A key from a `use` without a platform that this driver does not
  * declare is left out of this launch (it may be meant for another driver),
- * unless it looks like a typo of one it does. A driver without a schema gets
+ * unless no known driver declares it and it looks like a typo of one of this
+ * driver's options or of `baseUrl`, `headless`, `platform` or `timeoutMs`
+ * (launch.md §9.3); `PRISM_DEBUG=1` traces what is left out. A driver without a schema gets
  * every key unchanged.
  *
  * The user name and password of `baseUrl`, and `app.env` values under
@@ -94,6 +96,7 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
         platform,
         // Defaults without a platform may serve several drivers (§9.3).
         lenient: defaults.platform === undefined,
+        declaredElsewhere: declaredOptionNames(),
         source: DEFAULTS_SOURCE,
       })
     : defaults;
@@ -131,8 +134,10 @@ const DEFAULTS_SOURCE =
  * Checks the config's `use` against the options schema of the driver its
  * platform resolves to, for an early error before any worker starts
  * (launch.md §9.4). Skipped when `use` names no platform, or when the
- * platform cannot be resolved in this process (a plugin registered only in
- * test files): `launch()` checks again in the worker. Internal, for
+ * platform cannot be resolved in this process (`unsupported`: a package that
+ * is not installed; or an unknown platform: a plugin registered only in test
+ * files): `launch()` checks again in the worker. Any other error, such as a
+ * driver whose options schema is invalid, is thrown. Internal, for
  * `runTests`.
  */
 export async function checkLaunchConfig(use: LaunchConfig, name = 'use'): Promise<void> {
@@ -140,8 +145,11 @@ export async function checkLaunchConfig(use: LaunchConfig, name = 'use'): Promis
   let driver: Driver<never>;
   try {
     driver = await resolveDriver(use.platform);
-  } catch {
-    return;
+  } catch (error) {
+    // Only "not resolvable here" is left to launch(); a broken driver (an invalid schema) fails now.
+    if (isPrismError(error, 'unsupported')) return;
+    if (isPrismError(error, 'invalid-request') && error.details?.['param'] === 'platform') return;
+    throw error;
   }
   checkDriverOptions(use, driver, { name, platform: use.platform });
 }

@@ -825,6 +825,49 @@ test('kept @smoke', () => {});
     });
     expect(result.errors[0]?.error.message).toMatch(/^No test files found/);
   });
+
+  it('fails up front when the use platform’s driver package has an invalid options schema', async () => {
+    const restore = registerDriver('bad-schema', {
+      packageName: '@acme/bad-schema',
+      exportName: 'driver',
+      importModule: () =>
+        Promise.resolve({
+          driver: {
+            name: '@acme/bad-schema',
+            platforms: ['web'],
+            options: { size: 'float' },
+            launch: () => Promise.reject(new Error('the host never launches')),
+          },
+        }),
+    });
+    try {
+      await expect(
+        runTests({ testDir: dir, use: { platform: 'bad-schema' } }),
+      ).rejects.toMatchObject({
+        code: 'invalid-request',
+        message: expect.stringContaining(
+          'The driver @acme/bad-schema declares invalid launch options: "size" has an unknown type "float"',
+        ),
+      });
+    } finally {
+      restore();
+    }
+    // A driver package that is not installed is still left to launch() in the worker.
+    const restoreMissing = registerDriver('not-installed', {
+      packageName: '@acme/not-installed',
+      exportName: 'driver',
+    });
+    try {
+      const result = await runTests({
+        testDir: dir,
+        testMatch: '**/*.nothing.ts',
+        use: { platform: 'not-installed', anything: 1 },
+      });
+      expect(result.errors[0]?.error.message).toMatch(/^No test files found/);
+    } finally {
+      restoreMissing();
+    }
+  });
 });
 
 describe('workerExecArgv', () => {

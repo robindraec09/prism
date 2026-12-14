@@ -110,6 +110,9 @@ export const SHARED_LAUNCH_OPTIONS: readonly string[] = Object.freeze([
 
 const SHARED: ReadonlySet<string> = new Set(SHARED_LAUNCH_OPTIONS);
 
+/** The fields of a {@link DriverOptionSpec}. */
+const SPEC_KEYS: ReadonlySet<string> = new Set(['type', 'nullable', 'required', 'example']);
+
 const SIMPLE: ReadonlySet<string> = new Set([
   'string',
   'number',
@@ -120,28 +123,71 @@ const SIMPLE: ReadonlySet<string> = new Set([
   'any',
 ]);
 
+/** How many leading letters `a` and `b` share (both lower case). */
+function commonPrefix(a: string, b: string): number {
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  return i;
+}
+
 /**
  * The closest of `known` to `input`, compared without case: a typo (edit
  * distance <= `maxDistance`) or, with `prefix`, the same first four letters.
+ * Ties go to the longest common prefix (`appId` suggests `app`, not `api`).
  * `undefined` when none is close, or the closest is `input` itself. Internal;
  * the registry suggests platform names with it too.
  */
 export function closestName(
   input: string,
   known: Iterable<string>,
-  { maxDistance = 2, prefix = true }: { maxDistance?: number; prefix?: boolean } = {},
+  {
+    maxDistance = 2,
+    prefix = true,
+  }: { maxDistance?: number | ((a: string, b: string) => number); prefix?: boolean } = {},
 ): string | undefined {
   const lower = input.toLowerCase();
-  let best: { name: string; distance: number } | undefined;
+  let best: { name: string; distance: number; shared: number } | undefined;
   for (const name of known) {
     const other = name.toLowerCase();
     const distance = levenshtein(lower, other);
+    const limit = typeof maxDistance === 'number' ? maxDistance : maxDistance(lower, other);
     const close =
-      distance <= maxDistance ||
-      (prefix && lower.length >= 4 && other.startsWith(lower.slice(0, 4)));
-    if (close && (best === undefined || distance < best.distance)) best = { name, distance };
+      distance <= limit || (prefix && lower.length >= 4 && other.startsWith(lower.slice(0, 4)));
+    if (!close) continue;
+    const shared = commonPrefix(lower, other);
+    if (
+      best === undefined ||
+      distance < best.distance ||
+      (distance === best.distance && shared > best.shared)
+    ) {
+      best = { name, distance, shared };
+    }
   }
   return best === undefined || best.name === input ? undefined : best.name;
+}
+
+/**
+ * The shared options a lenient check compares keys with (launch.md §9.3):
+ * the ones long enough that a near miss is a typo. `api`, `app`, `device`
+ * and `signal` are left out: other drivers' `apk`, `apps`, `deviceId` are
+ * near them without being typos of them.
+ */
+const LENIENT_SHARED: readonly string[] = ['baseUrl', 'headless', 'platform', 'timeoutMs'];
+
+/**
+ * The typo threshold of lenient mode (launch.md §9.3): one edit when the
+ * longer name has up to 6 letters, two when it is longer. Case never counts.
+ */
+function lenientDistance(a: string, b: string): number {
+  return Math.max(a.length, b.length) <= 6 ? 1 : 2;
+}
+
+/** Leaves a trace of a key lenient mode left out, under `PRISM_DEBUG=1` only. */
+function traceDropped(param: string, driver: string): void {
+  if (process.env['PRISM_DEBUG'] !== '1') return;
+  process.stderr.write(
+    `prism: ${param} is left out of this launch: ${driver} does not declare it, and launch defaults without a platform may hold options of other drivers (launch.md §9.3).\n`,
+  );
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -183,23 +229,45 @@ export function checkDriverSchema(driver: Pick<Driver<never>, 'name' | 'options'
           `is a shared option that core checks for every driver (${SHARED_LAUNCH_OPTIONS.join(', ')}), so it must not be declared`,
         );
       }
-      const full =
-        typeof entry === 'object' && entry !== null && 'type' in entry
-          ? (entry as { type: unknown })
-          : { type: entry };
-      const type = full.type;
+      let type: unknown = entry;
+      if (isPlainObject(entry) && 'type' in entry) {
+        for (const field of Object.keys(entry)) {
+          if (!SPEC_KEYS.has(field)) {
+            fail(
+              where,
+              `has an unknown key ${JSON.stringify(field)}; a spec takes only type, nullable, required and example`,
+            );
+          }
+        }
+        for (const flag of ['nullable', 'required'] as const) {
+          if (entry[flag] !== undefined && typeof entry[flag] !== 'boolean') {
+            fail(where, `must have ${flag}: true or false`);
+          }
+        }
+        if (entry['example'] !== undefined && typeof entry['example'] !== 'string') {
+          fail(where, 'must have an example that is a string');
+        }
+        type = entry['type'];
+      }
+      const dotted = path === '' ? key : `${path}.${key}`;
       if (typeof type === 'string') {
         if (!SIMPLE.has(type)) fail(where, `has an unknown type ${JSON.stringify(type)}`);
-      } else if (isPlainObject(type) && Array.isArray(type['enum'])) {
-        const values = type['enum'] as unknown[];
-        if (
-          values.length === 0 ||
-          values.some((v) => !['string', 'number', 'boolean'].includes(typeof v))
-        ) {
-          fail(where, 'must list at least one string, number or boolean in enum');
+      } else if (isPlainObject(type) && ('enum' in type || 'object' in type)) {
+        if (Object.keys(type).length !== 1) {
+          fail(where, 'must be either { enum: [...] } or { object: {...} }, with no other keys');
         }
-      } else if (isPlainObject(type) && 'object' in type) {
-        walk(type['object'], path === '' ? key : `${path}.${key}`, false);
+        if ('enum' in type) {
+          const values = type['enum'];
+          if (
+            !Array.isArray(values) ||
+            values.length === 0 ||
+            values.some((v) => !['string', 'number', 'boolean'].includes(typeof v))
+          ) {
+            fail(where, 'must list at least one string, number or boolean in enum');
+          }
+        } else {
+          walk(type['object'], dotted, false);
+        }
       } else {
         fail(where, 'must be a type name, { enum: [...] }, { object: {...} } or { type, ... }');
       }
@@ -301,14 +369,20 @@ function checkValue(
   if (value === null && entry.nullable === true) return;
   // A nested key without its own example shows the top-level option's.
   const hint = entry.example === undefined && parentHint !== '' ? parentHint : example(key, entry);
+  if (entry.type === 'string-record' && isPlainObject(value)) {
+    // Name the key (keys are safe to show, §9.2), never the value.
+    const bad = Object.entries(value).find(([, v]) => typeof v !== 'string');
+    if (bad !== undefined) {
+      const at = `${param}.${bad[0]}`;
+      throw invalid(at, `${at} must be a string, but got ${kind(bad[1])}.${hint}`);
+    }
+  }
   if (!matches(value, entry.type)) {
     const nullable = entry.nullable === true ? ' or null' : '';
     const got =
       entry.type === 'string[]' && Array.isArray(value)
         ? 'an array with an item that is not a string'
-        : entry.type === 'string-record' && isPlainObject(value)
-          ? 'an object with a value that is not a string'
-          : kind(value);
+        : kind(value);
     throw invalid(
       param,
       `${param} must be ${expected(entry.type)}${nullable}, but got ${got}.${hint}`,
@@ -346,10 +420,18 @@ export interface CheckDriverOptionsSettings {
   /**
    * For launch defaults that name no platform, which may hold options of
    * other drivers: a key this driver does not declare is left out instead of
-   * rejected, unless it looks like a typo of one it accepts (edit distance
-   * <= 2), which is rejected (launch.md §9.3). Default `false`.
+   * rejected, unless it looks like a typo of one of its options or of
+   * `baseUrl`, `headless`, `platform` or `timeoutMs`: same letters but for
+   * case, or one edit away (two for names longer than 6 letters). A key in
+   * `declaredElsewhere` is never a typo. Left-out keys are traced to stderr
+   * under `PRISM_DEBUG=1` (launch.md §9.3). Default `false`.
    */
   readonly lenient?: boolean;
+  /**
+   * In lenient mode, option names other drivers declare (the ones this
+   * process has loaded): such a key is left out, never taken for a typo.
+   */
+  readonly declaredElsewhere?: Iterable<string>;
   /** Appended to errors, to say where the options came from. */
   readonly source?: string;
 }
@@ -394,6 +476,7 @@ export function checkDriverOptions<T extends object>(
   const { name = 'options', platform, lenient = false, source } = settings;
   const declared = Object.keys(schema);
   const known = [...declared, ...SHARED_LAUNCH_OPTIONS];
+  const elsewhere = new Set(lenient ? (settings.declaredElsewhere ?? []) : []);
   const target = platform === undefined ? driver.name : `platform "${platform}" (${driver.name})`;
   const from = source === undefined ? '' : ` ${source}`;
   let dropped = false;
@@ -405,8 +488,16 @@ export function checkDriverOptions<T extends object>(
     }
     const param = `${name}.${key}`;
     if (!Object.hasOwn(schema, key)) {
-      const guess = closestName(key, known, lenient ? { prefix: false } : {});
+      const guess = lenient
+        ? elsewhere.has(key)
+          ? undefined
+          : closestName(key, [...declared, ...LENIENT_SHARED], {
+              maxDistance: lenientDistance,
+              prefix: false,
+            })
+        : closestName(key, known);
       if (lenient && guess === undefined) {
+        traceDropped(param, driver.name);
         dropped = true;
         continue;
       }

@@ -612,6 +612,48 @@ describe('driver option schemas (launch.md §9)', () => {
     vexpect(web.calls).toHaveLength(1);
   });
 
+  it('defaults without a platform: options of other drivers do not break a web launch (§9.3)', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    // Android-style keys, none declared by any registered driver: short ones are not taken for typos.
+    setLaunchDefaults({
+      headless: true,
+      avd: 'Pixel_7',
+      apk: 'app.apk',
+      deviceId: 'emulator-5554',
+    });
+    await launch({ platform: 'web' });
+    vexpect(web.calls).toEqual([{ headless: true }]);
+
+    // A key a registered driver declares is that driver's, even one edit from web's `viewport`.
+    const android = Object.assign(schemaDriver('@acme/android'), {
+      options: { viewPort: 'string', avd: 'string' },
+    } satisfies Pick<Driver, 'options'>);
+    registerDriver('android', android);
+    setLaunchDefaults({ headless: true, viewPort: 'portrait' });
+    await launch({ platform: 'web' });
+    vexpect(web.calls[1]).toEqual({ headless: true });
+    await launch({ platform: 'android' });
+    vexpect(android.calls[0]).toEqual({ headless: true, viewPort: 'portrait' });
+  });
+
+  it('defaults without a platform: a lazily loaded driver’s options count once it is loaded', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    const tablet = { ...schemaDriver('@acme/tablet'), options: { viewPort: 'string' } } as const;
+    registerDriver('tablet', {
+      packageName: '@acme/tablet',
+      exportName: 'tablet',
+      importModule: () => Promise.resolve({ tablet }),
+    });
+    setLaunchDefaults({ viewPort: 'portrait' });
+    // Not loaded yet: viewPort looks like a typo of viewport.
+    await vexpect(launch({ platform: 'web' })).rejects.toThrow('Did you mean "viewport"?');
+    await resolveDriver('tablet');
+    await launch({ platform: 'web' });
+    vexpect(web.calls).toEqual([{}]);
+  });
+
   it('registerDriver rejects a driver with an invalid schema; a package driver fails on load', async () => {
     const bad = Object.assign(fakeDriver(), { options: { headless: 'boolean' } });
     vexpect(() => registerDriver('bad', bad)).toThrow(
