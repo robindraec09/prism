@@ -1,5 +1,6 @@
 import {
   PrismError,
+  compileCookieFilter,
   isLocatorTarget,
   isNodeTarget,
   maskUrl,
@@ -11,6 +12,7 @@ import {
   type Capability,
   type Checks,
   type ContextId,
+  type CookieFilter,
   type DriverSession,
   type FindOptions,
   type FindResult,
@@ -22,6 +24,7 @@ import {
   type ResolvedLocator,
   type Screenshot,
   type ScreenshotOptions,
+  type SessionCookie,
   type SessionInfo,
   type Settle,
   type Target,
@@ -34,6 +37,7 @@ import {
 
 import { CallGate } from './call-gate.js';
 import { CdpError, type CdpConnection } from './cdp/connection.js';
+import { expiredCookie, fromCdpCookie, toCdpCookie, type CdpCookie } from './cookies.js';
 import {
   BROWSER_QUERY_SOURCE,
   buildMatch,
@@ -560,7 +564,8 @@ function notEditable(found: FoundNode, targeted: boolean): PrismError {
  * (`@prismtest/core`). Created by {@link chromium}'s `launch`.
  *
  * Phase 0 scope: `tree`, `find` (`css`, `xpath`, `testId`), `tap`, `type`, `pressKey`,
- * `navigate`, `screenshot`, `waitForIdle` and `close`, on the main frame of one tab.
+ * `navigate`, `screenshot`, `waitForIdle`, `getCookies`, `setCookies`, `clearCookies` and
+ * `close`, on the main frame of one tab.
  *
  * @example
  * ```ts
@@ -1005,6 +1010,96 @@ export class ChromiumSession implements DriverSession {
       ),
     );
 
+  /**
+   * Reads the browser's cookies over CDP `Storage.getCookies` (browser-wide, so cookies of
+   * every site the session visited), filtered by `filter` (core's `compileCookieFilter`).
+   * Partitioned (CHIPS) cookies are left out. The `Network` domain stays off: `Storage`
+   * commands need no domain enabled and stream no events.
+   *
+   * @param filter - Which cookies, plus the call's `timeoutMs` (default 10 s) and `signal`.
+   * @returns The cookies, `expires` in epoch milliseconds.
+   * @throws `PrismError` `invalid-request` for an invalid filter, `timeout`, `cancelled`.
+   *
+   * @example
+   * ```ts
+   * const [sid] = await session.getCookies({ urls: ['http://localhost:3000/'], name: 'sid' });
+   * ```
+   */
+  readonly getCookies = (filter?: CookieFilter): Promise<readonly SessionCookie[]> =>
+    this.gate.run('cookies.get', filter, TIMEOUTS.call, async (signal) => {
+      const matches = compileCookieFilter(filter);
+      const cookies = (await this.storedCookies(signal)).map(fromCdpCookie);
+      return matches === undefined ? cookies : cookies.filter(matches);
+    });
+
+  /**
+   * Sets cookies over CDP `Storage.setCookies`, in one call: if Chrome refuses one cookie
+   * (a `;` or control character in a field, `SameSite=None` without `Secure`, a `__Host-`
+   * cookie with a domain), it sets none and the call rejects with `invalid-request` naming
+   * the cookies (never their values).
+   *
+   * @param cookies - The cookies; host-only ones are set for exactly their domain.
+   * @param options - The call's `timeoutMs` (default 10 s) and `signal`.
+   * @throws `PrismError` `invalid-request`, `timeout`, `cancelled`.
+   *
+   * @example
+   * ```ts
+   * await session.setCookies([{ name: 'sid', value: token, domain: 'localhost', httpOnly: true }]);
+   * ```
+   */
+  readonly setCookies = (cookies: readonly SessionCookie[], options?: CallOptions): Promise<void> =>
+    this.gate.run('cookies.set', options, TIMEOUTS.call, async (signal) => {
+      if (!Array.isArray(cookies)) {
+        throw new PrismError({
+          code: 'invalid-request',
+          message:
+            "setCookies() needs an array of cookies. For example: [{ name: 'sid', value: token, domain: 'localhost' }].",
+          retryable: false,
+          details: { param: 'cookies' },
+        });
+      }
+      const params = cookies.map((c, i) => toCdpCookie(c, i));
+      if (params.length === 0) return;
+      try {
+        await this.cdp.send('Storage.setCookies', { cookies: params }, { signal });
+      } catch (err) {
+        // Code -1: the connection closed, which the gate reports as a crash.
+        if (!(err instanceof CdpError) || err.code === -1) throw err;
+        const names = params.map((p) => JSON.stringify(p.name.slice(0, 100))).join(', ');
+        throw new PrismError({
+          code: 'invalid-request',
+          message: `The browser refused to set the cookies ${names} (${err.detail}), so none was set. Check each one: no ";", spaces or control characters in the name, value or path; SameSite "None" needs secure: true; a __Secure- cookie needs secure: true; a __Host- cookie needs secure: true, path "/" and a host-only domain.`,
+          retryable: false,
+          details: { param: 'cookies', errorText: err.detail },
+          cause: err,
+        });
+      }
+    });
+
+  /**
+   * Removes cookies: every one (`Storage.clearCookies`, partitioned ones included) without a
+   * filter, else the ones `filter` selects, by setting each again with an expiry in the past.
+   *
+   * @param filter - Which cookies, plus the call's `timeoutMs` (default 10 s) and `signal`.
+   * @throws `PrismError` `invalid-request` for an invalid filter, `timeout`, `cancelled`.
+   *
+   * @example
+   * ```ts
+   * await session.clearCookies({ domain: 'localhost' });
+   * ```
+   */
+  readonly clearCookies = (filter?: CookieFilter): Promise<void> =>
+    this.gate.run('cookies.clear', filter, TIMEOUTS.call, async (signal) => {
+      const matches = compileCookieFilter(filter);
+      if (matches === undefined) {
+        await this.cdp.send('Storage.clearCookies', {}, { signal });
+        return;
+      }
+      const doomed = (await this.storedCookies(signal)).filter((c) => matches(fromCdpCookie(c)));
+      if (doomed.length === 0) return;
+      await this.cdp.send('Storage.setCookies', { cookies: doomed.map(expiredCookie) }, { signal });
+    });
+
   readonly close = (_options?: CallOptions): Promise<void> => {
     this.closing ??= (async () => {
       this.gate.close();
@@ -1139,6 +1234,19 @@ export class ChromiumSession implements DriverSession {
         this.releaseObjects();
       }
     }
+  }
+
+  /**
+   * The browser's unpartitioned cookies. `Storage` commands go to the browser target (no
+   * session ID): this session's page lives in the browser's default context, which they read.
+   */
+  private async storedCookies(signal: AbortSignal): Promise<CdpCookie[]> {
+    const { cookies } = await this.cdp.send<{ cookies: CdpCookie[] }>(
+      'Storage.getCookies',
+      {},
+      { signal },
+    );
+    return cookies.filter((c) => c.partitionKey === undefined);
   }
 
   private send<T>(method: string, params: object, signal: AbortSignal): Promise<T> {

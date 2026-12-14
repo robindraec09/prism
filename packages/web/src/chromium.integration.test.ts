@@ -235,6 +235,21 @@ ${frame}`,
         );
         return;
       }
+      if (req.url === '/echo-cookies' || req.url === '/scoped/echo-cookies') {
+        // The Cookie header the page was loaded with, for the cookie tests (API-8).
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        const sent = (req.headers.cookie ?? '').replace(/[<&]/g, '');
+        res.end(`<!doctype html><title>Cookies</title><p data-testid="cookies">[${sent}]</p>`);
+        return;
+      }
+      if (req.url === '/set-cookie') {
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'set-cookie': 'fromServer=srv-1; Path=/; HttpOnly; SameSite=Lax',
+        });
+        res.end('<!doctype html><title>Set</title><p>set</p>');
+        return;
+      }
       if (req.url === '/hang') {
         // Never answers; the socket is destroyed in afterAll.
         hanging.push(res);
@@ -950,6 +965,99 @@ ${frame}`,
     } finally {
       for (const off of offs) off();
     }
+  });
+
+  it('reads, sets and clears cookies over Storage, with the Network domain off', async () => {
+    const host = new URL(url).hostname; // 127.0.0.1
+    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    await session.clearCookies?.(call());
+    expect(await session.getCookies?.(call())).toEqual([]);
+    try {
+      await session.setCookies?.(
+        [
+          { name: 'sid', value: 'api-session-1', domain: host, httpOnly: true, sameSite: 'Lax' },
+          // Secure cookies reach loopback hosts over http, as for the api client's jar.
+          { name: 'sec', value: 's', domain: host, secure: true, sameSite: 'None' },
+          { name: 'scoped', value: 'p', domain: host, path: '/scoped' },
+          {
+            name: 'far',
+            value: 'f',
+            domain: 'example.test',
+            hostOnly: false,
+            secure: true,
+            sameSite: 'None',
+            expires: Date.now() + 3_600_000,
+          },
+        ],
+        call(),
+      );
+      await session.navigate?.(`${url}echo-cookies`, call());
+      expect(await textOf('cookies')).toBe('[sid=api-session-1; sec=s]');
+      await session.navigate?.(`${url}scoped/echo-cookies`, call());
+      expect(await textOf('cookies')).toBe('[scoped=p; sid=api-session-1; sec=s]');
+
+      // A cookie the page's server set comes back with its attributes.
+      await session.navigate?.(`${url}set-cookie`, call());
+      const forPage = await session.getCookies?.({ ...call(), urls: [url] });
+      expect(forPage?.map((c) => c.name).sort()).toEqual(['fromServer', 'sec', 'sid']);
+      expect(forPage?.find((c) => c.name === 'fromServer')).toEqual({
+        name: 'fromServer',
+        value: 'srv-1',
+        domain: host,
+        hostOnly: true,
+        path: '/',
+        secure: false,
+        httpOnly: true,
+        sameSite: 'Lax',
+      });
+      const far = await session.getCookies?.({ ...call(), domain: 'test' });
+      expect(far).toHaveLength(1);
+      expect(far?.[0]).toMatchObject({ name: 'far', domain: 'example.test', hostOnly: false });
+      expect(Math.abs((far?.[0]?.expires ?? 0) - (Date.now() + 3_600_000))).toBeLessThan(60_000);
+
+      // From here the page polls: an enabled Network domain would stream events.
+      await session.navigate?.(`${url}polling`, call());
+      let networkEvents = 0;
+      const offs = ['Network.requestWillBeSent', 'Network.responseReceived'].map((name) =>
+        cdp.on(name, () => networkEvents++),
+      );
+      try {
+        // All or nothing: one cookie Chrome refuses, none set, names but no values in the error.
+        const refused = await session
+          .setCookies?.(
+            [
+              { name: 'ok', value: 'fine', domain: host },
+              { name: 'bad', value: 'has;semicolon-secret', domain: host },
+            ],
+            call(),
+          )
+          .catch((e: unknown) => e);
+        expect(refused).toMatchObject({ code: 'invalid-request' });
+        expect((refused as PrismError).message).toContain('"ok", "bad"');
+        expect((refused as PrismError).message).not.toContain('semicolon-secret');
+        expect(await session.getCookies?.({ ...call(), name: 'ok' })).toEqual([]);
+
+        // Filtered clears: by name, then by domain (a Secure, SameSite=None domain cookie).
+        await session.clearCookies?.({ ...call(), name: 'sid' });
+        await session.clearCookies?.({ ...call(), domain: 'example.test' });
+        expect((await session.getCookies?.(call()))?.map((c) => c.name).sort()).toEqual([
+          'fromServer',
+          'scoped',
+          'sec',
+        ]);
+        await session.waitForIdle?.({ ...call(), maxWaitMs: 300, quietMs: 300 });
+        expect(networkEvents).toBe(0);
+      } finally {
+        for (const off of offs) off();
+      }
+      const badFilter = await session
+        .getCookies?.({ ...call(), urls: ['localhost:3000'] })
+        .catch((e: unknown) => e);
+      expect(badFilter).toMatchObject({ code: 'invalid-request' });
+    } finally {
+      await session.clearCookies?.(call());
+    }
+    expect(await session.getCookies?.(call())).toEqual([]);
   });
 
   it('treats HTTP error statuses, downloads and 204/205 responses as successful navigations', async () => {
