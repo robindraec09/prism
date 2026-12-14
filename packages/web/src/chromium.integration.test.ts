@@ -21,8 +21,41 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { CdpConnection } from './cdp/connection.js';
 import { chromium, SHUTDOWN_WARNING_CODE } from './driver.js';
 import { imageSize } from './image.js';
-import { findChromium, launchBrowserProcess } from './launcher.js';
+import {
+  findChromium,
+  launchBrowserProcess,
+  listWindowsProcesses,
+  windowsBrowserTree,
+} from './launcher.js';
 import type { ChromiumSession } from './session.js';
+
+/**
+ * Windows only: what still names a closed browser's profile, from a fresh process listing, as
+ * one log line; ends what it finds (ours by the profile name). Evidence for P0-27e: whether a
+ * clean Chrome exit leaves processes behind, which close() no longer lists for.
+ */
+async function windowsLeftovers(label: string, userDataDir: string): Promise<number[]> {
+  const listing = await listWindowsProcesses({ timeoutMs: 30_000 });
+  if (listing.processes === undefined) {
+    console.log(`[chromium.integration] ${label}: could not list processes: ${listing.failure}`);
+    return [];
+  }
+  const tree = windowsBrowserTree(listing.processes, userDataDir);
+  const rows = listing.processes
+    .filter((row) => tree.includes(row.pid))
+    .map((row) => `${String(row.pid)} ${(row.commandLine ?? '?').slice(0, 160)}`);
+  console.log(
+    `[chromium.integration] ${label}: ${String(tree.length)} processes still named the profile (listed in ${String(listing.elapsedMs)} ms)${rows.length === 0 ? '' : `: ${rows.join(' | ')}`}`,
+  );
+  for (const pid of tree) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // Gone since the listing.
+    }
+  }
+  return tree;
+}
 
 const browserPath = findChromium().path;
 const browserRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_BROWSER'] === '1';
@@ -1077,6 +1110,10 @@ ${frame}`,
       if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
       expect(() => process.kill(pid, 0)).toThrow();
       expect(existsSync(proc?.userDataDir ?? '')).toBe(false);
+      if (process.platform === 'win32') {
+        // Logged, not asserted: close() does not look for such processes after a clean exit.
+        await windowsLeftovers('after a clean close', proc?.userDataDir ?? '');
+      }
       await short.close();
     } finally {
       process.off('warning', onWarning);
@@ -1108,6 +1145,7 @@ ${frame}`,
     const outcome = await browser.kill(0);
     expect(outcome).toEqual({ cleared: true });
     if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
+    else expect(await windowsLeftovers('after a kill', browser.userDataDir)).toEqual([]);
     expect(() => process.kill(pid, 0)).toThrow();
     expect(existsSync(browser.userDataDir)).toBe(false);
     // Idempotent: the same outcome again.
