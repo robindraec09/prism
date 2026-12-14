@@ -42,17 +42,32 @@ describe('registerCookieSecrets', () => {
     clearSecretsForTest();
   });
 
-  it('registers httpOnly values and other values of 16 characters or more', () => {
+  it('registers values of 16 characters or more, and of 8 or more under a secret-looking name', () => {
     registerCookieSecrets([
       cookie({ name: 'sid', value: 'abcd1234', httpOnly: true }),
+      cookie({ name: 'session_token', value: 's3ss10n!', httpOnly: false }),
       cookie({ name: 'jwt', value: 'eyJhbGciOi.payload.sig' }),
+      cookie({ name: 'tracking', value: 'a1b2c3d4e5f6g7h8i9' }),
       cookie({ name: 'theme', value: 'dark' }),
-      cookie({ name: 'short', value: 'abc', httpOnly: true }),
       null as never,
     ]);
-    expect(maskSecrets('sid abcd1234 jwt eyJhbGciOi.payload.sig theme dark short abc')).toBe(
-      'sid *** jwt *** theme dark short abc',
-    );
+    expect(
+      maskSecrets('sid abcd1234 st s3ss10n! jwt eyJhbGciOi.payload.sig t a1b2c3d4e5f6g7h8i9 dark'),
+    ).toBe('sid *** st *** jwt *** t *** dark');
+  });
+
+  it('does not register short httpOnly values or short values under secret-looking names', () => {
+    registerCookieSecrets([
+      cookie({ name: 'consent', value: 'true', httpOnly: true }),
+      cookie({ name: 'ab', value: 'control', httpOnly: true }),
+      cookie({ name: 'preferences', value: 'compact-view', httpOnly: true }),
+      cookie({ name: 'session', value: 'true', httpOnly: true }),
+      cookie({ name: 'auth_mode', value: 'enabled', httpOnly: true }),
+      cookie({ name: 'short', value: 'abc', httpOnly: true }),
+    ]);
+    const text =
+      'consent=true ab=control preferences=compact-view session=true auth_mode=enabled abc';
+    expect(maskSecrets(text)).toBe(text);
   });
 });
 

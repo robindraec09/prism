@@ -1,5 +1,5 @@
 import type { CallOptions } from './actions.js';
-import { maskUrl } from '../mask-url.js';
+import { isSecretParamName, maskUrl } from '../mask-url.js';
 import { registerSecret } from '../secrets.js';
 import { PrismError } from './errors.js';
 
@@ -98,24 +98,37 @@ export function isHostOnlyCookie(cookie: Pick<SessionCookie, 'domain' | 'hostOnl
 }
 
 /**
- * Shortest value of a cookie that is not `httpOnly` that
- * {@link registerCookieSecrets} masks: 16 characters. Session IDs, JWTs and
- * CSRF tokens are longer; shorter values (`true`, `dark`, `en-US`) are
- * preferences whose masking would hide unrelated words in every report.
+ * Shortest cookie value {@link registerCookieSecrets} masks whatever the
+ * cookie's name: 16 characters. Session IDs, JWTs and CSRF tokens are longer;
+ * shorter values (`true`, `dark`, `en-US`, `control`) are preferences, consent
+ * flags and A/B buckets whose masking would hide unrelated words in every
+ * report.
  */
-const MIN_SCRIPT_COOKIE_SECRET_LENGTH = 16;
+const MIN_COOKIE_SECRET_LENGTH = 16;
 
 /**
- * Registers the values of auth-like cookies as secrets (see
+ * Shortest value of a cookie with a secret-looking name (the rule URL query
+ * parameters and environment variables are masked by: `sid`, `session`,
+ * `token`, `auth`, …) that {@link registerCookieSecrets} masks: 8 characters,
+ * so `session=true` or `auth=enabled` keep "true" and "enabled" readable.
+ */
+const MIN_NAMED_COOKIE_SECRET_LENGTH = 8;
+
+/**
+ * Registers the values of cookies that are plausibly secrets (see
  * `registerSecret`), so they are masked as `***` in errors, logs and reports.
  * Drivers call it on the cookies `getCookies()` returns and `setCookies()`
  * takes; `app.signInWith()` calls it too.
  *
- * Which values: every `httpOnly` cookie's value (scripts cannot read it, so
- * it is almost always a session or auth cookie), and any other value of at
- * least 16 characters (a JWT or session ID a script can read). Shorter values
- * of other cookies are left alone, and, as for every secret, values shorter
- * than `MIN_SECRET_LENGTH` (4) are never masked.
+ * Which values (one rule, whatever `httpOnly` says): a value of at least 16
+ * characters (a session ID, JWT or CSRF token), and a value of at least 8
+ * characters of a cookie whose name looks secret by the rule `maskUrl` and
+ * environment masking use (the name contains `token`, `sess`, `auth`, `key`,
+ * `secret`, `jwt`, …, or has the word `sid`). Shorter values, such as an
+ * `httpOnly` `consent=true` or `ab=control`, are not registered: a
+ * registered secret is masked as a substring everywhere, so they would hide
+ * unrelated words in every later report. `httpOnly` is not a signal on its
+ * own, because servers set it on preference and consent cookies too.
  *
  * @param cookies - Cookies as plain data; anything that is not one is skipped.
  *
@@ -123,14 +136,22 @@ const MIN_SCRIPT_COOKIE_SECRET_LENGTH = 16;
  * ```ts
  * import { maskSecrets, registerCookieSecrets } from '@prismtest/core';
  *
- * registerCookieSecrets([{ name: 'sid', value: 's3ss10n-id', domain: 'localhost', httpOnly: true }]);
- * maskSecrets('cookie sid=s3ss10n-id'); // 'cookie sid=***'
+ * registerCookieSecrets([
+ *   { name: 'sid', value: 's3ss10n-id', domain: 'localhost', httpOnly: true },
+ *   { name: 'consent', value: 'true', domain: 'localhost', httpOnly: true },
+ * ]);
+ * maskSecrets('sid=s3ss10n-id consent=true'); // 'sid=*** consent=true'
  * ```
  */
 export function registerCookieSecrets(cookies: readonly SessionCookie[]): void {
   for (const c of cookies) {
     if (typeof c !== 'object' || c === null || typeof c.value !== 'string') continue;
-    if (c.httpOnly === true || c.value.length >= MIN_SCRIPT_COOKIE_SECRET_LENGTH) {
+    if (
+      c.value.length >= MIN_COOKIE_SECRET_LENGTH ||
+      (c.value.length >= MIN_NAMED_COOKIE_SECRET_LENGTH &&
+        typeof c.name === 'string' &&
+        isSecretParamName(c.name))
+    ) {
       registerSecret(c.value);
     }
   }
@@ -323,9 +344,14 @@ function invalidCookie(
     typeof name === 'string' && name !== ''
       ? `cookies[${index}] (${JSON.stringify(name.slice(0, 100))})`
       : `cookies[${index}]`;
+  // An api session holds every cookie the client received, so the bad one may have nothing to do with signing in.
+  const hint =
+    caller === 'signInWith'
+      ? ` This cookie may be unrelated to signing in (a session holds every cookie the api client received): pass only the cookies the app needs, for example app.signInWith(api.session.cookies.filter((c) => c.name === 'sid')), or fix the cookie.`
+      : ` For example: { name: 'sid', value: token, domain: 'localhost', path: '/' }.`;
   return new PrismError({
     code: 'invalid-request',
-    message: `${caller}() got an invalid cookie: ${which}.${field} ${problem}. For example: { name: 'sid', value: token, domain: 'localhost', path: '/' }.`,
+    message: `${caller}() got an invalid cookie: ${which}.${field} ${problem}.${hint}`,
     retryable: false,
     details: { param: `cookies[${index}].${field}` },
   });

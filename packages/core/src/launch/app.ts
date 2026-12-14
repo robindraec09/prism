@@ -238,8 +238,8 @@ export interface App {
    * when a cookie cannot be stored as given (`SameSite=None` or a
    * `__Secure-`/`__Host-` name without `secure`, for example); then no
    * cookie of the session is set. Errors never show cookie values, and the
-   * values of `httpOnly` cookies and of other cookies of 16 characters or
-   * more are registered as secrets (core's `registerCookieSecrets`), so a
+   * values that are plausibly secrets (16 characters or more, or 8 or more
+   * under a secret-looking name such as `sid` or `session`) are registered as secrets (core's `registerCookieSecrets`), so a
    * later failure or report shows them as `***`. Rejects with `unsupported`, before setting
    * anything, when the driver cannot set cookies (native apps, until WebView
    * cookies are supported) or when `navigate` is a URL and the driver cannot
@@ -457,6 +457,19 @@ export function createApp(session: DriverSession, settings: AppSettings = {}): A
             'signInWith() got a session with no cookies, so there is nothing to sign the app in with. Check that the login request succeeded and that the api client keeps cookies (use.api.cookies is not false). An API that signs in with a bearer token has no cookie session to share: sign the app in through its UI, or set the cookie your web app expects.',
           retryable: false,
           details: { param: 'session' },
+        });
+      }
+      const navigateOption: unknown = o?.navigate;
+      if (
+        navigateOption !== undefined &&
+        navigateOption !== false &&
+        typeof navigateOption !== 'string'
+      ) {
+        throw new PrismError({
+          code: 'invalid-request',
+          message: `signInWith() navigate must be a URL or path to open, or false to open nothing, but got ${typeof navigateOption === 'number' || typeof navigateOption === 'boolean' ? String(navigateOption) : navigateOption === null ? 'null' : `a value of type ${typeof navigateOption}`}. For example: app.signInWith(api.session, { navigate: '/account' }).`,
+          retryable: false,
+          details: { param: 'navigate' },
         });
       }
       // Checked here too, so errors name signInWith() and nothing is set for a bad cookie.

@@ -172,12 +172,18 @@ describe.skipIf(browserPath === undefined && !browserRequired)(
       const reported = maskSecrets(failure?.message ?? '');
       vexpect(reported).toContain('***');
       vexpect(reported).not.toContain(value);
-      // Values given to signInWith are masked too (httpOnly, or 16 characters and more).
+      // Values given to signInWith are masked too when they look secret; an
+      // httpOnly consent flag stays readable.
       await app.signInWith(
-        [{ name: 'auth', value: 'signin-token-123', domain: '127.0.0.1', httpOnly: true }],
+        [
+          { name: 'auth', value: 'signin-token-123', domain: '127.0.0.1', httpOnly: true },
+          { name: 'consent', value: 'accepted', domain: '127.0.0.1', httpOnly: true },
+        ],
         { navigate: false },
       );
-      vexpect(maskSecrets('token signin-token-123')).toBe('token ***');
+      vexpect(maskSecrets('token signin-token-123 consent accepted')).toBe(
+        'token *** consent accepted',
+      );
     }, 30_000);
 
     it('hands a UI login to API calls', async () => {

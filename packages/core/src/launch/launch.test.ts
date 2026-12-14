@@ -740,6 +740,32 @@ describe('App', () => {
       /^signInWith\(\) got an invalid cookie: cookies\[1\] \("csrf"\)\.domain must be a host name without a port/,
     );
     vexpect(bad.message).not.toContain('abcd-secret');
+    // A session holds every cookie the client got, so the message says this one may be unrelated.
+    vexpect(bad.message).toContain('This cookie may be unrelated to signing in');
+    vexpect(bad.message).toContain('api.session.cookies.filter(');
+    vexpect(setCookies).not.toHaveBeenCalled();
+  });
+
+  it('signInWith() refuses a navigate that is neither a string nor false, before any cookie', async () => {
+    const { session } = webSession(fakeSession({ platform: 'web' }));
+    const setCookies = vi.fn(async () => undefined);
+    const app = createApp({ ...session, setCookies } as DriverSession);
+    const cookies: SessionCookie[] = [{ name: 'sid', value: 'abc', domain: 'shop.test' }];
+    for (const [navigate, shown] of [
+      [true, 'got true'],
+      [0, 'got 0'],
+      [null, 'got null'],
+      [new URL('http://shop.test/'), 'got a value of type object'],
+    ] as const) {
+      const err = await rejection(
+        app.signInWith({ cookies }, { navigate: navigate as unknown as string }),
+      );
+      vexpect(err.code).toBe('invalid-request');
+      vexpect(err.details).toEqual({ param: 'navigate' });
+      vexpect(err.message).toContain(
+        `signInWith() navigate must be a URL or path to open, or false to open nothing, but ${shown}.`,
+      );
+    }
     vexpect(setCookies).not.toHaveBeenCalled();
   });
 
