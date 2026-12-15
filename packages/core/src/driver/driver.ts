@@ -534,18 +534,7 @@ export interface DriverSession {
    * `__Secure-` and `__Host-` rules), and must also catch a cookie the store
    * drops for a reason they did not check (for example by reading the store
    * back and undoing the batch), because browser stores drop cookies
-   * silently. An undo touches only cookies the batch could have changed, so
-   * cookies the page sets or removes meanwhile are kept.
-   *
-   * Not atomic against `timeout` or `cancelled`: a call stopped while the
-   * driver is writing or undoing can leave part of the batch stored. Read
-   * the store back (`getCookies`) or clear it before relying on it after
-   * such a rejection.
-   *
-   * Masking: drivers register the values of plausibly secret cookies they are
-   * given here or return from `getCookies` with core's
-   * `registerCookieSecrets` (values of 16 characters or more, or of 8 or more
-   * under a secret-looking name), so reports show them as `***`.
+   * silently.
    *
    * @example
    * ```ts

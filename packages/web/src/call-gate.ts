@@ -76,6 +76,11 @@ export class CallGate {
    * @param options - The caller's `timeoutMs` and `signal`.
    * @param defaultTimeoutMs - Budget when the caller gives none.
    * @param fn - The work; receives the call's abort signal.
+   * @param mode - `finishes: 'own-work'` for work that must not be cut off half way (a cookie
+   *   batch being undone): the call then settles only when `fn` does, `fn` honours the signal
+   *   itself, and a `PrismError` it throws after the abort is kept (it can say what the abort
+   *   left behind) instead of being replaced by the plain timeout or cancellation. The next
+   *   call waits for it.
    * @returns What `fn` returns.
    * @throws `PrismError` `timeout`, `cancelled`, `session-not-found`, or `fn`'s error converted
    * with {@link toPrismError}; URLs in the message and in `details` are masked (`maskError`).
@@ -85,7 +90,9 @@ export class CallGate {
     options: CallOptions | undefined,
     defaultTimeoutMs: number,
     fn: (signal: AbortSignal) => Promise<T>,
+    mode?: { readonly finishes: 'own-work' },
   ): Promise<T> {
+    const ownWork = mode?.finishes === 'own-work';
     if (this.closedError !== undefined) return Promise.reject(this.closedError);
     const timeoutMs = options?.timeoutMs ?? defaultTimeoutMs;
     const controller = new AbortController();
@@ -128,11 +135,12 @@ export class CallGate {
     const result = (async () => {
       await Promise.race([previous, aborted]);
       if (controller.signal.aborted) throw controller.signal.reason;
-      return await Promise.race([fn(controller.signal), aborted]);
+      return await (ownWork ? fn(controller.signal) : Promise.race([fn(controller.signal), aborted]));
     })()
       .catch((err: unknown) => {
+        const kept = ownWork && isPrismError(err);
         throw maskError(
-          toPrismError(controller.signal.aborted ? controller.signal.reason : err, cmd),
+          toPrismError(controller.signal.aborted && !kept ? controller.signal.reason : err, cmd),
         );
       })
       .finally(() => {

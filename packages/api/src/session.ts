@@ -1,6 +1,6 @@
 import { inspect } from 'node:util';
 
-import { PrismError, isHostOnlyCookie, type SessionCookie } from '@prismtest/core';
+import { PrismError, type SessionCookie } from '@prismtest/core';
 
 import type { HttpClient } from './client.js';
 import { CookieJar } from './cookies.js';
@@ -42,8 +42,7 @@ export class ApiSession {
 
   /**
    * @param cookies - The cookies. Missing fields get their defaults
-   *   (`hostOnly` from core's `isHostOnlyCookie`: `false` for a domain with a
-   *   leading dot, else `true`; `path: '/'`; `secure` and `httpOnly` `false`).
+   *   (`hostOnly: true`, `path: '/'`, `secure` and `httpOnly` `false`).
    *
    * @example
    * ```ts
@@ -57,7 +56,7 @@ export class ApiSession {
           name: c.name,
           value: c.value,
           domain: c.domain.replace(/^\./, '').toLowerCase(),
-          hostOnly: isHostOnlyCookie(c),
+          hostOnly: c.hostOnly ?? true,
           path: c.path ?? '/',
           ...(c.expires === undefined ? {} : { expires: c.expires }),
           secure: c.secure ?? false,
@@ -131,9 +130,7 @@ const UNSAFE_IN_COOKIE = /[;\r\n\0]/;
 /**
  * Adds a session's cookies to a client's jar, for example cookies read from
  * a browser after a UI login, so API calls run as the same user (API-8).
- * Cookies are stored with the jar's usual rules (RFC 6265), and a leading
- * dot on `domain` without `hostOnly` means a domain cookie, as in drivers
- * (core's `isHostOnlyCookie`); invalid ones are
+ * Cookies are stored with the jar's usual rules (RFC 6265); invalid ones are
  * skipped, as are expired ones and ones with `;`, CR, LF or NUL in the name,
  * value, path or SameSite (or `=` in the name).
  *
@@ -178,7 +175,7 @@ export function importSession(
       continue;
     }
     let header = `${c.name}=${c.value}`;
-    if (!isHostOnlyCookie(c)) header += `; Domain=${domain}`;
+    if (c.hostOnly === false) header += `; Domain=${domain}`;
     header += `; Path=${c.path ?? '/'}`;
     if (c.expires !== undefined) header += `; Expires=${new Date(c.expires).toUTCString()}`;
     if (c.secure === true) header += '; Secure';

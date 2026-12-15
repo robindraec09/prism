@@ -225,14 +225,8 @@ export type {
   WireError,
 } from './driver/errors.js';
 
-export {
-  checkSessionCookie,
-  compileCookieFilter,
-  isHostOnlyCookie,
-  registerCookieSecrets,
-} from './driver/cookies.js';
+export { checkSessionCookie, compileCookieFilter } from './driver/cookies.js';
 export type {
-  CookieCaller,
   CookieFilter,
   CookieMatcher,
   CookieSameSite,

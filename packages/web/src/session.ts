@@ -1,7 +1,6 @@
 import {
   PrismError,
   compileCookieFilter,
-  registerCookieSecrets,
   isLocatorTarget,
   isNodeTarget,
   maskUrl,
@@ -39,12 +38,15 @@ import {
 import { CallGate } from './call-gate.js';
 import { CdpError, type CdpConnection } from './cdp/connection.js';
 import {
+  expiredBy,
   expiredCookie,
   fromCdpCookie,
-  restoredCookie,
+  planCookieUndo,
   sameStoredCookie,
+  storeKey,
   storedAs,
   toCdpCookie,
+  undoHeld,
   type CdpCookie,
   type CdpCookieParam,
 } from './cookies.js';
@@ -103,6 +105,14 @@ import {
 
 /** Default per-call budgets in ms (protocol.md §9.5). */
 const TIMEOUTS = { call: 10_000, navigate: 30_000 } as const;
+
+/**
+ * The budget of a `setCookies` batch from the moment it is sent: writing it, reading the store
+ * back and undoing it. It runs on its own, not on the call's signal, so a timeout or
+ * cancellation never leaves a batch half set or half undone; such a call rejects up to this
+ * much later than its `timeoutMs`.
+ */
+export const COOKIE_COMMIT_MS = 5_000;
 
 /**
  * How long a tap without `settle` waits for the cross-origin frame under its point to take
@@ -1023,8 +1033,6 @@ export class ChromiumSession implements DriverSession {
   /**
    * Reads the browser's cookies over CDP `Storage.getCookies` (browser-wide, so cookies of
    * every site the session visited), filtered by `filter` (core's `compileCookieFilter`).
-   * The values of the cookies returned are registered with core's `registerCookieSecrets`
-   * (16 characters or more, or 8 or more under a secret-looking name), so reports mask them.
    * Partitioned (CHIPS) cookies are left out. The `Network` domain stays off: `Storage`
    * commands need no domain enabled and stream no events.
    *
@@ -1040,10 +1048,8 @@ export class ChromiumSession implements DriverSession {
   readonly getCookies = (filter?: CookieFilter): Promise<readonly SessionCookie[]> =>
     this.gate.run('cookies.get', filter, TIMEOUTS.call, async (signal) => {
       const matches = compileCookieFilter(filter);
-      const all = (await this.storedCookies(signal)).map(fromCdpCookie);
-      const cookies = matches === undefined ? all : all.filter(matches);
-      registerCookieSecrets(cookies);
-      return cookies;
+      const cookies = (await this.storedCookies(signal)).map(fromCdpCookie);
+      return matches === undefined ? cookies : cookies.filter(matches);
     });
 
   /**
@@ -1052,14 +1058,29 @@ export class ChromiumSession implements DriverSession {
    * `__Host-` needs `secure`, host-only and path `/`), so a cookie Chrome would drop is
    * refused before anything is sent. Chrome itself refuses the whole batch only when it
    * cannot build a cookie (a `;` or control character, a size limit); a cookie it builds but
-   * its store then drops is not reported. So the call reads the store back afterwards: if a
-   * cookie is missing, it removes the cookies of the batch that were stored, puts back the
-   * ones they replaced, and rejects. Either way the rejection is `invalid-request` naming the
-   * cookies (never their values). A cookie whose `expires` is in the past removes the stored
-   * cookie it matches and is not stored. The undo leaves alone cookies the batch could not have
-   * changed (see `verifyCookies`), and a `timeout` or `cancelled` mid-call can leave part of the
-   * batch stored. Values are registered with core's `registerCookieSecrets`, as for
-   * `getCookies`.
+   * its store then drops is not reported. So the call snapshots the store, sends the batch and
+   * reads the store back; if a cookie is missing (or the call timed out or was cancelled
+   * meanwhile) it undoes the batch and rejects:
+   *
+   * - The undo is scoped: cookies in the slots (name, domain, path) the batch wrote are removed
+   *   or put back as they were in the snapshot; a cookie elsewhere is put back only when it
+   *   vanished from a domain the batch pushed past Chrome's 180-cookie limit (eviction). What
+   *   the page or its server changed elsewhere meanwhile stays.
+   * - Each undo step applies only if the cookie still is what the read-back saw, and the
+   *   store is read again to confirm it. Remaining race: the page can still write a slot of
+   *   the batch between that check and the undo (one CDP round trip), or between the snapshot
+   *   and the read-back, and that write is then undone too.
+   * - A put-back cookie gets a new creation time (CDP cannot set one), so it moves within the
+   *   `Cookie` header order and the eviction order; its flags, expiry, `priority`,
+   *   `sourceScheme` and `sourcePort` are kept.
+   *
+   * From the moment the batch is sent, writing it, reading back and undoing run on their own
+   * budget ({@link COOKIE_COMMIT_MS}), not on the call's: a timeout or cancellation then takes
+   * effect once the batch is undone, and the call rejects with `timeout` or `cancelled`
+   * saying so. Every rejection says whether the undo was confirmed; when it was not,
+   * `details.unknownCookies` names the cookies whose state is unknown (names, never values).
+   * A cookie whose `expires` is in the past removes the stored cookie it matches and is not
+   * stored; one that expires within a second of the read-back counts as expired.
    *
    * @param cookies - The cookies; host-only ones are set for exactly their domain.
    * @param options - The call's `timeoutMs` (default 10 s) and `signal`.
@@ -1071,49 +1092,36 @@ export class ChromiumSession implements DriverSession {
    * ```
    */
   readonly setCookies = (cookies: readonly SessionCookie[], options?: CallOptions): Promise<void> =>
-    this.gate.run('cookies.set', options, TIMEOUTS.call, async (signal) => {
-      if (!Array.isArray(cookies)) {
-        throw new PrismError({
-          code: 'invalid-request',
-          message:
-            "setCookies() needs an array of cookies. For example: [{ name: 'sid', value: token, domain: 'localhost' }].",
-          retryable: false,
-          details: { param: 'cookies' },
-        });
-      }
-      const now = Date.now();
-      const params = cookies.map((c, i) => toCdpCookie(c, i, now));
-      registerCookieSecrets(cookies);
-      if (params.length === 0) return;
-      const before = await this.storedCookies(signal);
-      try {
-        await this.cdp.send('Storage.setCookies', { cookies: params }, { signal });
-      } catch (err) {
-        // Code -1: the connection closed, which the gate reports as a crash.
-        if (!(err instanceof CdpError) || err.code === -1) throw err;
-        const names = params.map((p) => JSON.stringify(p.name.slice(0, 100))).join(', ');
-        throw new PrismError({
-          code: 'invalid-request',
-          message: `The browser refused to set the cookies ${names} (${err.detail}), so none was set. Check each one: no ";", spaces or control characters in the name, value or path, and no more than 4096 bytes in a name and value together.`,
-          retryable: false,
-          details: { param: 'cookies', errorText: err.detail },
-          cause: err,
-        });
-      }
-      await this.verifyCookies(params, before, signal);
-    });
+    this.gate.run(
+      'cookies.set',
+      options,
+      TIMEOUTS.call,
+      async (signal) => {
+        if (!Array.isArray(cookies)) {
+          throw new PrismError({
+            code: 'invalid-request',
+            message:
+              "setCookies() needs an array of cookies. For example: [{ name: 'sid', value: token, domain: 'localhost' }].",
+            retryable: false,
+            details: { param: 'cookies' },
+          });
+        }
+        const now = Date.now();
+        const params = cookies.map((c, i) => toCdpCookie(c, i, now));
+        if (params.length === 0) return;
+        const before = await this.storedCookies(signal);
+        if (signal.aborted) throw signal.reason;
+        await this.commitCookies(params, before, signal);
+      },
+      { finishes: 'own-work' },
+    );
 
   /**
    * Removes cookies: every one (`Storage.clearCookies`, partitioned ones included) without a
-   * filter, else the ones `filter` selects, by setting each again with an expiry in the past
-   * (same name, domain, path, flags, source scheme and port). A filtered clear then reads the
-   * store back; a selected cookie still there unchanged is expired once more, and if it
-   * survives that too the call rejects with `internal` naming it (never its value). A cookie the
-   * page's server set again meanwhile, with a new value or expiry, is the server's and is left.
+   * filter, else the ones `filter` selects, by setting each again with an expiry in the past.
    *
    * @param filter - Which cookies, plus the call's `timeoutMs` (default 10 s) and `signal`.
-   * @throws `PrismError` `invalid-request` for an invalid filter, `internal` when a selected
-   * cookie could not be removed, `timeout`, `cancelled`.
+   * @throws `PrismError` `invalid-request` for an invalid filter, `timeout`, `cancelled`.
    *
    * @example
    * ```ts
@@ -1127,31 +1135,9 @@ export class ChromiumSession implements DriverSession {
         await this.cdp.send('Storage.clearCookies', {}, { signal });
         return;
       }
-      let doomed = (await this.storedCookies(signal)).filter((c) => matches(fromCdpCookie(c)));
-      for (let attempt = 0; doomed.length > 0; attempt++) {
-        if (attempt === 2) {
-          const which = doomed
-            .slice(0, 5)
-            .map((c) => `${JSON.stringify(c.name.slice(0, 100))} (${c.domain}${c.path})`)
-            .join(', ');
-          const more = doomed.length > 5 ? ` and ${doomed.length - 5} more` : '';
-          throw new PrismError({
-            code: 'internal',
-            message: `clearCookies() could not remove the cookies ${which}${more}: the browser kept them after two attempts. Other selected cookies were removed. Use clearCookies() without a filter to remove every cookie.`,
-            retryable: false,
-            details: { cookies: doomed.map((c) => c.name.slice(0, 100)) },
-          });
-        }
-        const targets = doomed;
-        await this.cdp.send(
-          'Storage.setCookies',
-          { cookies: targets.map(expiredCookie) },
-          { signal },
-        );
-        // Survivors: the same cookie, unchanged (one the server set again is not ours to remove).
-        const after = await this.storedCookies(signal);
-        doomed = targets.filter((c) => after.some((a) => sameStoredCookie(a, c)));
-      }
+      const doomed = (await this.storedCookies(signal)).filter((c) => matches(fromCdpCookie(c)));
+      if (doomed.length === 0) return;
+      await this.cdp.send('Storage.setCookies', { cookies: doomed.map(expiredCookie) }, { signal });
     });
 
   readonly close = (_options?: CallOptions): Promise<void> => {
@@ -1291,71 +1277,101 @@ export class ChromiumSession implements DriverSession {
   }
 
   /**
-   * After `Storage.setCookies`: checks that the store holds every cookie of the batch (the last
-   * one for each name, domain and path; already-expired ones excepted). When one is missing, it
-   * undoes the batch by comparing the store with `before`, limited to what the batch could have
-   * changed: cookies with a name in the batch that are new or changed are removed or put back as
-   * they were, and cookies that disappeared are put back when their name is in the batch
-   * (replaced or expired by it) or their domain is one the batch wrote (evicted by the
-   * per-domain limit). Cookies of other names that the page's server sets, renews or deletes
-   * between the two reads are left as the server left them. Then it rejects with
-   * `invalid-request`.
+   * Sends a `setCookies` batch, reads the store back and, when a cookie is missing or `signal`
+   * aborted meanwhile, undoes the batch (see `setCookies`). Runs on its own budget of
+   * {@link COOKIE_COMMIT_MS}; a closed connection is rethrown as is.
    */
-  private async verifyCookies(
+  private async commitCookies(
     params: readonly CdpCookieParam[],
     before: readonly CdpCookie[],
     signal: AbortSignal,
   ): Promise<void> {
-    const key = (c: { name: string; domain: string; path: string }): string =>
-      `${c.name}\u0000${c.domain}\u0000${c.path}`;
+    const budget = AbortSignal.timeout(COOKIE_COMMIT_MS);
     const last = new Map<string, { param: CdpCookieParam; index: number }>();
-    params.forEach((param, index) => last.set(key(param), { param, index }));
-    const after = await this.storedCookies(signal);
-    const readAt = Date.now();
-    const missing = [...last.values()].filter(
-      // expires: 1 is an already-expired cookie: it removes, it stores nothing. A cookie whose
-      // expiry passed between the set and this read was stored and has expired since, as asked.
-      ({ param }) =>
-        param.expires !== 1 &&
-        !(param.expires !== undefined && param.expires * 1000 <= readAt) &&
-        !after.some((c) => storedAs(c, param)),
-    );
-    if (missing.length === 0) return;
-    const names = new Set(params.map((p) => p.name));
-    const bareHost = (domain: string): string =>
-      (domain.startsWith('.') ? domain.slice(1) : domain).toLowerCase();
-    const written = [...new Set(params.map((p) => bareHost(p.domain)))];
-    // Same host, or one a subdomain of the other: Chrome evicts per registrable domain.
-    const onWrittenDomain = (c: CdpCookie): boolean => {
-      const host = bareHost(c.domain);
-      return written.some((w) => host === w || host.endsWith(`.${w}`) || w.endsWith(`.${host}`));
-    };
-    const previous = new Map(before.map((c) => [key(c), c]));
-    const now = new Set(after.map(key));
-    const undo: CdpCookieParam[] = [];
-    for (const c of after) {
-      if (!names.has(c.name)) continue; // the batch did not write it: the page did
-      const old = previous.get(key(c));
-      if (old === undefined) undo.push(expiredCookie(c));
-      else if (!sameStoredCookie(c, old)) undo.push(restoredCookie(old));
+    params.forEach((param, index) => last.set(storeKey(param), { param, index }));
+    const batchNames = [...new Set(params.map((p) => p.name))];
+    try {
+      await this.cdp.send('Storage.setCookies', { cookies: params }, { signal: budget });
+    } catch (err) {
+      if (!(err instanceof CdpError)) {
+        throw cookieFailure(signal, [], { unknown: batchNames, cause: err });
+      }
+      // Code -1: the connection closed, which the gate reports as a crash.
+      if (err.code === -1) throw err;
+      const names = params.map((p) => JSON.stringify(p.name.slice(0, 100))).join(', ');
+      throw new PrismError({
+        code: 'invalid-request',
+        message: `The browser refused to set the cookies ${names} (${err.detail}), so none was set. Check each one: no ";", spaces or control characters in the name, value or path, and no more than 4096 bytes in a name and value together.`,
+        retryable: false,
+        details: { param: 'cookies', errorText: err.detail },
+        cause: err,
+      });
     }
-    for (const old of before) {
-      if (now.has(key(old))) continue;
-      if (names.has(old.name) || onWrittenDomain(old)) undo.push(restoredCookie(old));
+    let missing: { param: CdpCookieParam; index: number }[] = [];
+    let undo: CookieUndoOutcome;
+    try {
+      const after = await this.storedCookies(budget);
+      const readAt = Date.now();
+      missing = [...last.values()].filter(
+        // An already-expired cookie (or one expiring now) removes; it stores nothing.
+        ({ param }) =>
+          !expiredBy(param.expires, readAt) && !after.some((c) => storedAs(c, param)),
+      );
+      if (missing.length === 0 && !signal.aborted) return;
+      undo = await this.undoCookies(params, before, after, budget);
+    } catch (err) {
+      if (err instanceof CdpError && err.code === -1) throw err;
+      undo = { unknown: batchNames, cause: err };
     }
-    if (undo.length > 0) await this.cdp.send('Storage.setCookies', { cookies: undo }, { signal });
-    missing.sort((a, b) => a.index - b.index);
-    const which = missing
-      .slice(0, 5)
-      .map((m) => `cookies[${m.index}] (${JSON.stringify(m.param.name.slice(0, 100))})`)
-      .join(', ');
-    const more = missing.length > 5 ? ` and ${missing.length - 5} more` : '';
-    throw new PrismError({
-      code: 'invalid-request',
-      message: `The browser did not store ${which}${more}, so none of the cookies was set (the store was put back as it was). Check the cookie's domain, path, secure and sameSite fields against the browser's cookie rules; a browser also keeps at most 180 cookies per domain.`,
-      retryable: false,
-      details: { param: `cookies[${String(missing[0]?.index)}]` },
+    throw cookieFailure(signal, missing, undo);
+  }
+
+  /**
+   * Undoes a batch with the steps of `planCookieUndo`: each applies only if the store still
+   * holds what the read-back saw at its key, then the store is read again to confirm them.
+   *
+   * @returns The names of the cookies whose state could not be confirmed (empty when all were).
+   */
+  private async undoCookies(
+    params: readonly CdpCookieParam[],
+    before: readonly CdpCookie[],
+    after: readonly CdpCookie[],
+    budget: AbortSignal,
+  ): Promise<CookieUndoOutcome> {
+    const steps = planCookieUndo(params, before, after, Date.now());
+    if (steps.length === 0) return { unknown: [] };
+    const atKey = (store: readonly CdpCookie[]): Map<string, CdpCookie> =>
+      new Map(store.map((c) => [storeKey(c), c]));
+    const current = atKey(await this.storedCookies(budget));
+    const due = steps.filter((step) => {
+      const now = current.get(step.key);
+      return step.found === undefined
+        ? now === undefined
+        : now !== undefined && sameStoredCookie(now, step.found);
     });
+    if (due.length === 0) return { unknown: [] };
+    try {
+      await this.cdp.send(
+        'Storage.setCookies',
+        { cookies: due.map((step) => step.param) },
+        { signal: budget },
+      );
+    } catch (err) {
+      if (err instanceof CdpError && err.code === -1) throw err;
+      // Chrome refuses a whole batch it cannot build; put back what it can, one by one.
+      if (!(err instanceof CdpError)) throw err;
+      for (const step of due) {
+        await this.cdp
+          .send('Storage.setCookies', { cookies: [step.param] }, { signal: budget })
+          .catch((one: unknown) => {
+            if (!(one instanceof CdpError) || one.code === -1) throw one;
+          });
+      }
+    }
+    const final = atKey(await this.storedCookies(budget));
+    const now = Date.now();
+    const unknown = due.filter((step) => !undoHeld(step, final.get(step.key), now));
+    return { unknown: [...new Set(unknown.map((step) => step.name))] };
   }
 
   /**
