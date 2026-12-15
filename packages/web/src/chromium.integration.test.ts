@@ -339,6 +339,21 @@ ${frame}`,
         );
         return;
       }
+      if (req.url === '/echo-cookies' || req.url === '/scoped/echo-cookies') {
+        // The Cookie header the page was loaded with, for the cookie tests (API-8).
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        const sent = (req.headers.cookie ?? '').replace(/[<&]/g, '');
+        res.end(`<!doctype html><title>Cookies</title><p data-testid="cookies">[${sent}]</p>`);
+        return;
+      }
+      if (req.url === '/set-cookie') {
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'set-cookie': 'fromServer=srv-1; Path=/; HttpOnly; SameSite=Lax',
+        });
+        res.end('<!doctype html><title>Set</title><p>set</p>');
+        return;
+      }
       if (req.url === '/hang') {
         // Never answers; the socket is destroyed in afterAll.
         hanging.push(res);
@@ -1108,6 +1123,258 @@ ${frame}`,
       expect(networkEvents).toBe(0);
     } finally {
       for (const off of offs) off();
+    }
+  });
+
+  it('reads, sets and clears cookies over Storage, with the Network domain off', async () => {
+    const host = new URL(url).hostname; // 127.0.0.1
+    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    await session.clearCookies?.(call());
+    expect(await session.getCookies?.(call())).toEqual([]);
+    try {
+      await session.setCookies?.(
+        [
+          { name: 'sid', value: 'api-session-1', domain: host, httpOnly: true, sameSite: 'Lax' },
+          // Secure cookies reach loopback hosts over http, as for the api client's jar.
+          { name: 'sec', value: 's', domain: host, secure: true, sameSite: 'None' },
+          { name: 'scoped', value: 'p', domain: host, path: '/scoped' },
+          {
+            name: 'far',
+            value: 'f',
+            domain: 'example.test',
+            hostOnly: false,
+            secure: true,
+            sameSite: 'None',
+            expires: Date.now() + 3_600_000,
+          },
+        ],
+        call(),
+      );
+      // The Cookie header as a list. RFC 6265 orders longer paths first; cookies with equal
+      // paths go by creation time, which can tie within one batch, so they compare as a set.
+      const sent = async (): Promise<string[]> => {
+        const text = (await textOf('cookies')) ?? '';
+        return text.slice(1, -1).split('; ').filter(Boolean);
+      };
+      await session.navigate?.(`${url}echo-cookies`, call());
+      expect((await sent()).sort()).toEqual(['sec=s', 'sid=api-session-1']);
+      await session.navigate?.(`${url}scoped/echo-cookies`, call());
+      const scoped = await sent();
+      expect(scoped[0]).toBe('scoped=p');
+      expect(scoped.slice(1).sort()).toEqual(['sec=s', 'sid=api-session-1']);
+
+      // A cookie the page's server set comes back with its attributes.
+      await session.navigate?.(`${url}set-cookie`, call());
+      const forPage = await session.getCookies?.({ ...call(), urls: [url] });
+      expect(forPage?.map((c) => c.name).sort()).toEqual(['fromServer', 'sec', 'sid']);
+      expect(forPage?.find((c) => c.name === 'fromServer')).toEqual({
+        name: 'fromServer',
+        value: 'srv-1',
+        domain: host,
+        hostOnly: true,
+        path: '/',
+        secure: false,
+        httpOnly: true,
+        sameSite: 'Lax',
+      });
+      const far = await session.getCookies?.({ ...call(), domain: 'test' });
+      expect(far).toHaveLength(1);
+      expect(far?.[0]).toMatchObject({ name: 'far', domain: 'example.test', hostOnly: false });
+      expect(Math.abs((far?.[0]?.expires ?? 0) - (Date.now() + 3_600_000))).toBeLessThan(60_000);
+
+      // From here the page polls: an enabled Network domain would stream events.
+      await session.navigate?.(`${url}polling`, call());
+      let networkEvents = 0;
+      const offs = ['Network.requestWillBeSent', 'Network.responseReceived'].map((name) =>
+        cdp.on(name, () => networkEvents++),
+      );
+      try {
+        // All or nothing: one cookie Chrome refuses, none set, names but no values in the error.
+        const refused = await session
+          .setCookies?.(
+            [
+              { name: 'ok', value: 'fine', domain: host },
+              { name: 'bad', value: 'has;semicolon-secret', domain: host },
+            ],
+            call(),
+          )
+          .catch((e: unknown) => e);
+        expect(refused).toMatchObject({ code: 'invalid-request' });
+        expect((refused as PrismError).message).toContain('"ok", "bad"');
+        expect((refused as PrismError).message).not.toContain('semicolon-secret');
+        expect(await session.getCookies?.({ ...call(), name: 'ok' })).toEqual([]);
+
+        // A cookie Chrome builds but its store drops (SameSite=None without Secure): refused
+        // before anything is sent, naming the field; nothing set.
+        const insecureNone = await session
+          .setCookies?.(
+            [
+              { name: 'ok', value: 'fine', domain: 'example.test' },
+              {
+                name: 'none_insecure',
+                value: 'v-secret',
+                domain: 'example.test',
+                sameSite: 'None',
+              },
+            ],
+            call(),
+          )
+          .catch((e: unknown) => e);
+        expect(insecureNone).toMatchObject({
+          code: 'invalid-request',
+          details: { param: 'cookies[1].secure' },
+        });
+        expect((insecureNone as PrismError).message).toContain('cookies[1] ("none_insecure")');
+        expect((insecureNone as PrismError).message).not.toContain('v-secret');
+        expect(await session.getCookies?.({ ...call(), domain: 'example.test' })).toEqual([
+          expect.objectContaining({ name: 'far' }),
+        ]);
+
+        // A drop no check anticipates is caught by reading the store back: Chrome keeps at most
+        // 180 cookies per domain and silently evicts down to 150. The batch is undone: new
+        // cookies removed, the replaced and the evicted ones put back.
+        await session.setCookies?.(
+          [
+            { name: 'kept', value: 'old', domain: 'many.test', httpOnly: true },
+            { name: 'other', value: 'o', domain: 'many.test', path: '/o' },
+          ],
+          call(),
+        );
+        const many = Array.from({ length: 180 }, (_, i) => ({
+          name: `c${i}`,
+          value: `v${i}-secret`,
+          domain: 'many.test',
+        }));
+        const dropped = await session
+          .setCookies?.([{ name: 'kept', value: 'new', domain: 'many.test' }, ...many], call())
+          .catch((e: unknown) => e);
+        expect(dropped).toMatchObject({ code: 'invalid-request' });
+        // Which ones Chrome evicts depends on access times, which can tie within one batch.
+        expect((dropped as PrismError).message).toMatch(
+          /^The browser did not store cookies\[\d+\] \("(?:kept|c\d+)"\), .* and \d+ more, so none/,
+        );
+        expect((dropped as PrismError).message).not.toContain('-secret');
+        const afterUndo = await session.getCookies?.({ ...call(), domain: 'many.test' });
+        expect(afterUndo?.map((c) => `${c.name}=${c.value}`).sort()).toEqual([
+          'kept=old',
+          'other=o',
+        ]);
+        expect(afterUndo?.find((c) => c.name === 'kept')).toMatchObject({ httpOnly: true });
+
+        // Chrome canonicalises a path (percent-encoding) and a non-ASCII host (punycode); the
+        // cookie still counts as stored.
+        await session.setCookies?.(
+          [{ name: 'enc', value: 'e', domain: 'bücher.test', path: '/a b/./c' }],
+          call(),
+        );
+        expect(await session.getCookies?.({ ...call(), name: 'enc' })).toEqual([
+          expect.objectContaining({ domain: 'xn--bcher-kva.test', path: '/a%20b/c' }),
+        ]);
+        await session.clearCookies?.({ ...call(), domain: 'many.test' });
+        await session.clearCookies?.({ ...call(), name: 'enc' });
+
+        // An expires in the past removes the matching cookie and stores nothing; a negative one
+        // is refused (CDP would make it a session cookie).
+        await session.setCookies?.([{ name: 'gone', value: 'g', domain: 'example.test' }], call());
+        await session.setCookies?.(
+          [
+            { name: 'gone', value: '', domain: 'example.test', expires: 0 },
+            { name: 'never', value: 'n', domain: 'example.test', expires: Date.now() - 1_000 },
+          ],
+          call(),
+        );
+        expect(
+          (await session.getCookies?.({ ...call(), domain: 'example.test' }))
+            ?.map((c) => c.name)
+            .sort(),
+        ).toEqual(['far']);
+        const negative = await session
+          .setCookies?.([{ name: 'neg', value: 'n', domain: 'example.test', expires: -5 }], call())
+          .catch((e: unknown) => e);
+        expect(negative).toMatchObject({
+          code: 'invalid-request',
+          details: { param: 'cookies[0].expires' },
+        });
+        expect(await session.getCookies?.({ ...call(), name: 'neg' })).toEqual([]);
+
+        // Filtered clears: by name, then by domain (a Secure, SameSite=None domain cookie).
+        await session.clearCookies?.({ ...call(), name: 'sid' });
+        await session.clearCookies?.({ ...call(), domain: 'example.test' });
+        expect((await session.getCookies?.(call()))?.map((c) => c.name).sort()).toEqual([
+          'fromServer',
+          'scoped',
+          'sec',
+        ]);
+        await session.waitForIdle?.({ ...call(), maxWaitMs: 300, quietMs: 300 });
+        expect(networkEvents).toBe(0);
+      } finally {
+        for (const off of offs) off();
+      }
+      const badFilter = await session
+        .getCookies?.({ ...call(), urls: ['localhost:3000'] })
+        .catch((e: unknown) => e);
+      expect(badFilter).toMatchObject({ code: 'invalid-request' });
+    } finally {
+      await session.clearCookies?.(call());
+    }
+    expect(await session.getCookies?.(call())).toEqual([]);
+  });
+
+  it('keeps the source scheme and port of cookies it puts back, and clears them', async () => {
+    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    interface Raw {
+      name: string;
+      value: string;
+      sourceScheme?: string;
+      sourcePort?: number;
+    }
+    const raw = async (name: string): Promise<Raw[]> =>
+      (await cdp.send<{ cookies: Raw[] }>('Storage.getCookies', {})).cookies.filter(
+        (c) => c.name === name,
+      );
+    await session.clearCookies?.(call());
+    try {
+      // As if https://bound.test:8443 had set it: bound to the secure scheme and that port.
+      await cdp.send('Storage.setCookies', {
+        cookies: [
+          {
+            name: 'bound',
+            value: 'old',
+            domain: 'bound.test',
+            path: '/',
+            secure: true,
+            httpOnly: true,
+            sourceScheme: 'Secure',
+            sourcePort: 8443,
+          },
+        ],
+      });
+      expect(await raw('bound')).toEqual([
+        expect.objectContaining({ value: 'old', sourceScheme: 'Secure', sourcePort: 8443 }),
+      ]);
+      // A batch the store cannot hold (more than 180 cookies per domain) is undone: the
+      // replaced cookie comes back with its scheme and port.
+      const many = Array.from({ length: 180 }, (_, i) => ({
+        name: `c${i}`,
+        value: `v${i}`,
+        domain: 'bound.test',
+      }));
+      const dropped = await session
+        .setCookies?.(
+          [{ name: 'bound', value: 'new', domain: 'bound.test', secure: true }, ...many],
+          call(),
+        )
+        .catch((e: unknown) => e);
+      expect(dropped).toMatchObject({ code: 'invalid-request' });
+      expect(await raw('bound')).toEqual([
+        expect.objectContaining({ value: 'old', sourceScheme: 'Secure', sourcePort: 8443 }),
+      ]);
+      expect((await session.getCookies?.({ ...call(), domain: 'bound.test' }))?.length).toBe(1);
+      // A filtered clear removes it, and reads the store back to be sure.
+      await session.clearCookies?.({ ...call(), name: 'bound' });
+      expect(await raw('bound')).toEqual([]);
+    } finally {
+      await session.clearCookies?.(call());
     }
   });
 
