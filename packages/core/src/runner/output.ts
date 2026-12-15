@@ -18,7 +18,7 @@ export class MaskingBuffer {
 
   /** Adds `text` and returns what can be emitted now, masked (maybe `''`). */
   push(text: string): string {
-    const masked = this.secrets.mask(this.pending + text);
+    const masked = this.secrets.mask(this.pending + text, true);
     const keep = Math.min(masked.length, Math.max(0, this.secrets.maxLength - 1));
     this.pending = masked.slice(masked.length - keep);
     return masked.slice(0, masked.length - keep);

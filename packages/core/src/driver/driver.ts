@@ -543,10 +543,13 @@ export interface DriverSession {
    * the store back (`getCookies`) or clear it before relying on it after
    * such a rejection.
    *
-   * Masking: drivers register the values of plausibly secret cookies they are
-   * given here or return from `getCookies` with core's
-   * `registerCookieSecrets` (values of 16 characters or more, or of 8 or more
-   * under a secret-looking name), so reports show them as `***`.
+   * Masking: drivers pass the cookies they are given here or return from
+   * `getCookies` to core's `registerCookieSecrets`, so reports show every
+   * value as `***` whatever its length: plausibly secret values (16
+   * characters or more, or 8 or more under a secret-looking name) anywhere,
+   * shorter ones where they follow their name (`consent=***`). Cookie objects
+   * a driver returns should go through `hideCookieValueInInspect`.
+   * Error messages name cookies, never values.
    *
    * @example
    * ```ts

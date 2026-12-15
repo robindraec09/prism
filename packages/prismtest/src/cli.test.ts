@@ -527,6 +527,9 @@ describe('api fixture end to end', () => {
       }
       if (req.method === 'POST' && req.url === '/api/login') {
         res.writeHead(204, { 'set-cookie': 'sid=e2e-sid; HttpOnly' }).end();
+      } else if (req.url === '/api/prefs') {
+        // Short cookie values (P0-25e): masked in reports wherever they appear as cookies.
+        res.writeHead(204, { 'set-cookie': ['consent=true; Path=/', 'tk=a1b; Path=/'] }).end();
       } else if (req.url === '/api/orders/1') {
         orderReads++;
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -567,6 +570,18 @@ test('reports a failed API assertion without the token', async ({ api }) => {
   await expect(api.get('/orders/404')).toHaveStatus(200);
 });
 `,
+      'project/tests/cookies.test.ts': `import assert from 'node:assert';
+import { expect, test } from 'prismtest';
+
+test('reports a failed cookie assertion without cookie values', async ({ api }) => {
+  await expect(api.post('/login')).toHaveStatus(204);
+  const prefs = await api.get('/prefs');
+  console.log('set-cookie: ' + prefs.getSetCookie().join(' | '));
+  console.log('cookies:', api.session.cookies);
+  console.log('the flag is true, the count is 7');
+  assert.deepStrictEqual(api.session.cookies, []);
+});
+`,
     });
   });
   afterAll(async () => {
@@ -584,6 +599,40 @@ test('reports a failed API assertion without the token', async ({ api }) => {
     expect(stdout).toContain('sending ***');
     expect(stdout).not.toContain('e2e-token-4711');
     expect(code).toBe(1);
+  }, 60_000);
+
+  it('masks every cookie value, whatever its length, in the list, JUnit and HTML reports (P0-25e)', async () => {
+    const project = join(dir, 'project');
+    const { code, stdout } = await runPrism(register, project, [
+      'test',
+      'cookies',
+      '--reporter',
+      'list,junit,html',
+    ]);
+    expect(code).toBe(1);
+    expect(stdout).toContain('✘ cookies.test.ts › reports a failed cookie assertion');
+    const junit = readFileSync(join(project, 'test-results', 'junit.xml'), 'utf8');
+    const html = readFileSync(join(project, 'test-results', 'report.html'), 'utf8');
+    for (const [report, text] of Object.entries({ stdout, junit, html })) {
+      // The Set-Cookie line printed by the test, and the cookie list in the console and the diff.
+      for (const leak of [
+        'e2e-sid',
+        'consent=true',
+        'tk=a1b',
+        "'true'",
+        "'a1b'",
+        '&#39;a1b&#39;',
+      ]) {
+        expect({ report, leaked: text.includes(leak) ? leak : undefined }).toEqual({
+          report,
+          leaked: undefined,
+        });
+      }
+      // Unrelated occurrences of the same short strings stay readable.
+      expect(text, report).toContain('the flag is true, the count is 7');
+    }
+    expect(stdout).toContain('set-cookie: consent=***; Path=/ | tk=***; Path=/');
+    expect(stdout).toContain("value: '***'");
   }, 60_000);
 });
 

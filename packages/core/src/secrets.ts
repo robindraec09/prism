@@ -1,4 +1,16 @@
+import { maskCookiePairs } from './cookie-mask.js';
+
 const MASK = '***';
+
+/**
+ * Most cookie `name=value` pairs a registry keeps (P0-25e). Cookies a load
+ * test's virtual users receive are registered too; past this many, new
+ * pairs are no longer masked in free text (structured cookie data still is).
+ */
+const MAX_COOKIE_PAIRS = 10_000;
+
+/** A cookie name: an RFC 6265 token. */
+const COOKIE_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 
 /**
  * Shortest secret that is masked: 4 characters. Shorter text (a 2-digit
@@ -24,6 +36,12 @@ export class SecretRegistry {
   private readonly secrets = new Set<string>();
   private ordered: string[] = [];
   private readonly listeners = new Set<(secret: string) => void>();
+  /** Cookie name -> values, for masking `name=value` pairs whatever the value's length. */
+  private readonly cookies = new Map<string, Set<string>>();
+  private cookiePairs = new Map<string, string[]>();
+  private cookieCount = 0;
+  private longestPair = 0;
+  private readonly cookieListeners = new Set<(name: string, value: string) => void>();
 
   /** Adds `text`; returns `false` when it is too short or already known. */
   add(text: string): boolean {
@@ -43,25 +61,73 @@ export class SecretRegistry {
     return true;
   }
 
+  /**
+   * Adds a cookie: from now on its value is masked wherever it follows its
+   * name as a `name=value` pair (`sid=7` becomes `sid=***`), whatever its
+   * length, while the bare value elsewhere stays readable. Returns `false`
+   * for an invalid name, an empty value, a known pair or past the cap.
+   */
+  addCookie(name: string, value: string): boolean {
+    if (typeof name !== 'string' || typeof value !== 'string') return false;
+    if (!COOKIE_NAME.test(name) || value === '' || value === MASK) return false;
+    let values = this.cookies.get(name);
+    if (values?.has(value) === true || this.cookieCount >= MAX_COOKIE_PAIRS) return false;
+    if (values === undefined) this.cookies.set(name, (values = new Set()));
+    values.add(value);
+    this.cookieCount++;
+    this.cookiePairs.set(
+      name,
+      [...values].sort((a, b) => b.length - a.length),
+    );
+    // name, "=", value, and one character on each side that decides whether the pair matches.
+    this.longestPair = Math.max(this.longestPair, name.length + value.length + 3);
+    for (const listener of this.cookieListeners) listener(name, value);
+    return true;
+  }
+
   /** Calls `listener` for every secret added from now on. */
   onAdd(listener: (secret: string) => void): void {
     this.listeners.add(listener);
   }
 
-  /** Masks every secret in the strings of `value` (see {@link maskSecrets}). */
-  mask<T>(value: T): T {
-    if (this.ordered.length === 0) return value;
-    return walk(value, this.ordered, new WeakSet()) as T;
+  /** Calls `listener` for every cookie pair added from now on (see {@link addCookie}). */
+  onAddCookie(listener: (name: string, value: string) => void): void {
+    this.cookieListeners.add(listener);
   }
 
-  /** Length of the longest secret, 0 when there is none (for maskers of split output). */
+  /**
+   * Masks every secret and cookie pair in the strings of `value` (see
+   * {@link maskSecrets}). With `partial`, text may continue after each
+   * string (a chunk of a stream), so a cookie pair at its very end is not
+   * masked yet: whether `sid=7` is the cookie depends on what follows.
+   */
+  mask<T>(value: T, partial = false): T {
+    if (this.ordered.length === 0 && this.cookiePairs.size === 0) return value;
+    const ordered = this.ordered;
+    const pairs = this.cookiePairs;
+    const maskOne = (text: string): string => {
+      const out = maskString(text, ordered);
+      return pairs.size === 0 ? out : maskCookiePairs(out, pairs, partial);
+    };
+    return walk(value, maskOne, new WeakSet()) as T;
+  }
+
+  /**
+   * Length of the longest text that can be masked (a secret, or a cookie pair
+   * with the characters around it), 0 when there is none (for maskers of
+   * split output).
+   */
   get maxLength(): number {
-    return this.ordered[0]?.length ?? 0;
+    return Math.max(this.ordered[0]?.length ?? 0, this.longestPair);
   }
 
   clear(): void {
     this.secrets.clear();
     this.ordered = [];
+    this.cookies.clear();
+    this.cookiePairs = new Map();
+    this.cookieCount = 0;
+    this.longestPair = 0;
   }
 }
 
@@ -111,8 +177,37 @@ export function registerSecret(text: string): void {
 }
 
 /**
+ * Registers a cookie for this process (P0-25e): from now on
+ * {@link maskSecrets} masks its value where it follows its name as a
+ * `name=value` pair (`sid=7; Path=/` becomes `sid=***; Path=/`), whatever
+ * the value's length. The bare value elsewhere is left alone, so a cookie
+ * `consent=true` does not hide the word "true" in a report. Core's
+ * `registerCookieSecrets` calls it for the cookies it does not register as
+ * secrets; `@prismtest/api`'s cookie jar calls it for every cookie it
+ * stores. A registry keeps at most 10,000 pairs.
+ *
+ * @param name - The cookie name (an RFC 6265 token; anything else is ignored).
+ * @param value - The cookie value; an empty value is ignored.
+ *
+ * @example
+ * ```ts
+ * import { maskSecrets, registerCookiePair } from '@prismtest/core';
+ *
+ * registerCookiePair('consent', 'true');
+ * maskSecrets('cookie consent=true; flag true'); // 'cookie consent=***; flag true'
+ * ```
+ *
+ * @internal
+ */
+export function registerCookiePair(name: string, value: string): void {
+  global.addCookie(name, value);
+}
+
+/**
  * Replaces every registered secret (see {@link registerSecret}) with `***`
- * inside the strings of `value`, walking arrays and plain objects. Keys,
+ * inside the strings of `value`, walking arrays and plain objects, and the
+ * value of every registered cookie pair (see {@link registerCookiePair})
+ * where it follows its name (`sid=***`). Keys,
  * numbers and booleans are never changed, and other objects (class
  * instances, `Error`s) are returned as they are; serialise errors first.
  * Longer secrets are masked first, so a secret that contains another is
@@ -141,12 +236,12 @@ function maskString(text: string, ordered: readonly string[]): string {
   return out;
 }
 
-function walk(value: unknown, ordered: readonly string[], seen: WeakSet<object>): unknown {
-  if (typeof value === 'string') return maskString(value, ordered);
+function walk(value: unknown, maskOne: (text: string) => string, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') return maskOne(value);
   if (typeof value !== 'object' || value === null || seen.has(value)) return value;
   seen.add(value);
   if (Array.isArray(value)) {
-    const out = value.map((item) => walk(item, ordered, seen));
+    const out = value.map((item) => walk(item, maskOne, seen));
     return out.some((item, i) => item !== value[i]) ? out : value;
   }
   const proto: unknown = Object.getPrototypeOf(value);
@@ -154,7 +249,7 @@ function walk(value: unknown, ordered: readonly string[], seen: WeakSet<object>)
   let changed = false;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
-    const clean = walk(item, ordered, seen);
+    const clean = walk(item, maskOne, seen);
     if (clean !== item) changed = true;
     out[key] = clean;
   }

@@ -56,7 +56,7 @@ describe('registerCookieSecrets', () => {
     ).toBe('sid *** st *** jwt *** t *** dark');
   });
 
-  it('does not register short httpOnly values or short values under secret-looking names', () => {
+  it('masks short values only as name=value pairs, so the bare words stay readable', () => {
     registerCookieSecrets([
       cookie({ name: 'consent', value: 'true', httpOnly: true }),
       cookie({ name: 'ab', value: 'control', httpOnly: true }),
@@ -64,10 +64,22 @@ describe('registerCookieSecrets', () => {
       cookie({ name: 'session', value: 'true', httpOnly: true }),
       cookie({ name: 'auth_mode', value: 'enabled', httpOnly: true }),
       cookie({ name: 'short', value: 'abc', httpOnly: true }),
+      cookie({ name: 'sid', value: '7' }),
     ]);
-    const text =
-      'consent=true ab=control preferences=compact-view session=true auth_mode=enabled abc';
+    // P0-25e: every cookie value is masked where it follows its name, whatever its length...
+    expect(
+      maskSecrets(
+        'consent=true ab=control preferences=compact-view session=true auth_mode=enabled short=abc sid=7',
+      ),
+    ).toBe('consent=*** ab=*** preferences=*** session=*** auth_mode=*** short=*** sid=***');
+    // ...but short values are not registered secrets: the same words elsewhere stay readable.
+    const text = 'expected true, got control (compact-view, enabled, abc, 7 tries)';
     expect(maskSecrets(text)).toBe(text);
+  });
+
+  it('still masks long values anywhere', () => {
+    registerCookieSecrets([cookie({ name: 'theme', value: 'a1b2c3d4e5f6g7h8i9' })]);
+    expect(maskSecrets('saw a1b2c3d4e5f6g7h8i9 in the page')).toBe('saw *** in the page');
   });
 });
 
@@ -155,6 +167,20 @@ describe('checkSessionCookie', () => {
       return err;
     }
   };
+
+  it('never shows a cookie value in its errors, whatever its length (P0-25e)', () => {
+    for (const bad of [
+      cookie({ name: '__Host-x', value: 'q7', secure: false }),
+      cookie({ name: 'sid', value: 'q7', sameSite: 'None' }),
+      cookie({ name: 'sid', value: 'q7', domain: 'localhost:3000' }),
+      cookie({ name: 'sid', value: 'q7', expires: -1 }),
+      { ...cookie({ value: 'q7' }), path: 7 },
+    ]) {
+      const err = check(bad) as { message: string; details?: unknown };
+      expect(err).toBeDefined();
+      expect(`${err.message} ${JSON.stringify(err.details)}`).not.toContain('q7');
+    }
+  });
 
   it('accepts cookies a browser store keeps', () => {
     for (const c of [

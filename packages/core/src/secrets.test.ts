@@ -9,6 +9,7 @@ import {
   clearSecretsForTest,
   globalSecrets,
   maskSecrets,
+  registerCookiePair,
   registerSecret,
 } from './secrets.js';
 import type { DriverSession } from './driver/driver.js';
@@ -72,6 +73,65 @@ describe('maskSecrets', () => {
     value['self'] = value;
     const out = maskSecrets(value);
     expect(out['a']).toBe('***');
+  });
+});
+
+describe('cookie pairs (P0-25e)', () => {
+  it('masks a cookie value of any length after its name, never the bare word', () => {
+    registerCookiePair('sid', '7');
+    registerCookiePair('consent', 'true');
+    registerCookiePair('tk', 'a1b');
+    expect(
+      maskSecrets({
+        header: 'cookie: sid=7; consent=true; tk=a1b',
+        message: 'expected true to be false (7 tries, token a1b)',
+      }),
+    ).toEqual({
+      header: 'cookie: sid=***; consent=***; tk=***',
+      message: 'expected true to be false (7 tries, token a1b)',
+    });
+    expect(maskSecrets('sid=70 xsid=7 consent=truer')).toBe('sid=70 xsid=7 consent=truer');
+  });
+
+  it('applies after secrets, and ignores invalid names, empty values and known pairs', () => {
+    const run = new SecretRegistry();
+    const added: string[] = [];
+    run.onAddCookie((name, value) => added.push(`${name}=${value}`));
+    expect(run.addCookie('sid', '7')).toBe(true);
+    expect(run.addCookie('sid', '7')).toBe(false);
+    expect(run.addCookie('bad name', 'x')).toBe(false);
+    expect(run.addCookie('', 'x')).toBe(false);
+    expect(run.addCookie('empty', '')).toBe(false);
+    expect(run.addCookie('masked', '***')).toBe(false);
+    expect(added).toEqual(['sid=7']);
+    run.add('long-session-value');
+    expect(run.mask('sid=7 id=long-session-value')).toBe('sid=*** id=***');
+    // The other registry is untouched.
+    expect(maskSecrets('sid=7')).toBe('sid=7');
+  });
+
+  it('counts a pair with the characters around it in maxLength, for split output', () => {
+    const run = new SecretRegistry();
+    expect(run.maxLength).toBe(0);
+    run.addCookie('consent', 'true');
+    expect(run.maxLength).toBe('consent=true'.length + 2);
+    run.add('a-much-longer-secret-value');
+    expect(run.maxLength).toBe('a-much-longer-secret-value'.length);
+  });
+
+  it('keeps at most 10,000 pairs', () => {
+    const run = new SecretRegistry();
+    for (let i = 0; i < 10_000; i++) expect(run.addCookie('v', String(i))).toBe(true);
+    expect(run.addCookie('v', 'one-too-many')).toBe(false);
+    expect(run.mask('v=9999 v=one-too-many')).toBe('v=*** v=one-too-many');
+  });
+
+  it('is forgotten by clear()', () => {
+    const run = new SecretRegistry();
+    run.addCookie('sid', '7');
+    run.clear();
+    expect(run.mask('sid=7')).toBe('sid=7');
+    expect(run.maxLength).toBe(0);
   });
 });
 

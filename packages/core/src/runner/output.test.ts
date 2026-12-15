@@ -47,6 +47,18 @@ describe('MaskingBuffer', () => {
   });
 });
 
+describe('MaskingBuffer with cookie pairs', () => {
+  it('masks a short cookie pair split across chunks, and not a longer value', () => {
+    const r = new SecretRegistry();
+    r.addCookie('sid', '7');
+    const buffer = new MaskingBuffer(r);
+    const emitted: string[] = [];
+    for (const c of 'a sid=7; b sid=70 c 7\n') emitted.push(buffer.push(c));
+    emitted.push(buffer.flush());
+    expect(emitted.join('')).toBe('a sid=***; b sid=70 c 7\n');
+  });
+});
+
 describe('appendTail', () => {
   it('masks before trimming and drops the partial first line', () => {
     const r = registry('sensitive-value');

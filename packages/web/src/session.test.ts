@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { inspect } from 'node:util';
 
 import { isPrismError, maskSecrets, type PrismError, type UiNode } from '@prismtest/core';
 import { describe, expect, it, vi } from 'vitest';
@@ -2038,6 +2039,24 @@ describe('ChromiumSession cookies', () => {
     expect(maskSecrets('read-sid-77 eyJ0eXAiOiJKV1QifQ.read.sig en-US set-auth-88')).toBe(
       '*** *** en-US ***',
     );
+    // P0-25e: the short value is masked as its name=value pair, never as a bare word.
+    expect(maskSecrets('lang=en-US; Path=/')).toBe('lang=***; Path=/');
+  });
+
+  it('masks short values of the cookies it reads and sets in reports and console output (P0-25e)', async () => {
+    const { handlers } = cookieStore([stored('sid', '7'), stored('consent', 'true')]);
+    const { session } = setup({ handlers });
+    const cookies = await session.getCookies();
+    expect(cookies.map((c) => c.value)).toEqual(['7', 'true']);
+    const shown = inspect(cookies, { breakLength: Infinity });
+    expect(shown).toContain("name: 'sid', value: '***'");
+    expect(shown).toContain("name: 'consent', value: '***'");
+    expect(shown).not.toMatch(/'7'|'true'/);
+    await session.setCookies([{ name: 'tk', value: 'a1b', domain: 'shop.test' }]);
+    expect(maskSecrets('cookie: sid=7; consent=true; tk=a1b')).toBe(
+      'cookie: sid=***; consent=***; tk=***',
+    );
+    expect(maskSecrets('expected true, got 7 (a1b)')).toBe('expected true, got 7 (a1b)');
   });
 });
 

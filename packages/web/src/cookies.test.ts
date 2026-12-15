@@ -1,3 +1,5 @@
+import { inspect } from 'node:util';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -23,6 +25,14 @@ const cdp = (over: Partial<CdpCookie>): CdpCookie => ({
 });
 
 describe('fromCdpCookie', () => {
+  it('shows the value as *** in console output only (P0-25e)', () => {
+    const cookie = fromCdpCookie(cdp({ value: '7' }));
+    expect(inspect(cookie)).toContain("value: '***'");
+    expect(inspect(cookie)).not.toContain("'7'");
+    expect(cookie.value).toBe('7');
+    expect(JSON.parse(JSON.stringify(cookie))).toMatchObject({ value: '7' });
+  });
+
   it('maps host-only and domain cookies, expiry in ms and SameSite', () => {
     expect(fromCdpCookie(cdp({}))).toEqual({
       name: 'sid',

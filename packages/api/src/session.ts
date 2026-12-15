@@ -1,6 +1,11 @@
 import { inspect } from 'node:util';
 
-import { PrismError, isHostOnlyCookie, type SessionCookie } from '@prismtest/core';
+import {
+  PrismError,
+  hideCookieValueInInspect,
+  isHostOnlyCookie,
+  type SessionCookie,
+} from '@prismtest/core';
 
 import type { HttpClient } from './client.js';
 import { CookieJar } from './cookies.js';
@@ -21,7 +26,8 @@ export type { SessionCookie };
 
 /**
  * An auth session taken from an `api` client: its cookies as plain data
- * (API-8). `JSON.stringify` and `console.log` show cookie values as `***`;
+ * (API-8). `JSON.stringify` and `console.log` show cookie values as `***`,
+ * and so does `console.log` of `session.cookies` or one cookie (P0-25e);
  * read `session.cookies[i].value` in code.
  *
  * @example
@@ -53,17 +59,19 @@ export class ApiSession {
   constructor(cookies: readonly SessionCookie[]) {
     this.cookies = Object.freeze(
       cookies.map((c) =>
-        Object.freeze({
-          name: c.name,
-          value: c.value,
-          domain: c.domain.replace(/^\./, '').toLowerCase(),
-          hostOnly: isHostOnlyCookie(c),
-          path: c.path ?? '/',
-          ...(c.expires === undefined ? {} : { expires: c.expires }),
-          secure: c.secure ?? false,
-          httpOnly: c.httpOnly ?? false,
-          ...(c.sameSite === undefined ? {} : { sameSite: c.sameSite }),
-        }),
+        Object.freeze(
+          hideCookieValueInInspect({
+            name: c.name,
+            value: c.value,
+            domain: c.domain.replace(/^\./, '').toLowerCase(),
+            hostOnly: isHostOnlyCookie(c),
+            path: c.path ?? '/',
+            ...(c.expires === undefined ? {} : { expires: c.expires }),
+            secure: c.secure ?? false,
+            httpOnly: c.httpOnly ?? false,
+            ...(c.sameSite === undefined ? {} : { sameSite: c.sameSite }),
+          }),
+        ),
       ),
     );
   }
