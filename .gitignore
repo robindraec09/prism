@@ -11,6 +11,8 @@ yarn.lock
 .env.*
 test-results/
 prism-report/
+# Docs site (VitePress); its build output is docs/site/.vitepress/dist, covered by dist/ above
+docs/site/.vitepress/cache/
 # Android
 *.apk
 .gradle/
