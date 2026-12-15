@@ -132,8 +132,9 @@ const closedRows = {
       return () => api.get('/', { name: 'get' });
     };
   },
-  // Plus the engine's per-iteration signal on every request.
-  'user+jar+signal': () => {
+  // Plus a fresh AbortController per request (one iteration per request): the pre-P0-29 engine's
+  // per-iteration signal.
+  'user+jar+iter-signal': () => {
     const root = rootClient(new ThreadMetrics());
     return () => {
       let signal;
@@ -141,6 +142,35 @@ const closedRows = {
       return () => {
         signal = new AbortController().signal;
         return api.get('/', { name: 'get' });
+      };
+    };
+  },
+  // The engine's path since P0-29 for a scenario that never reads `signal`: one controller per
+  // user, shared by all its requests.
+  'user+jar+user-signal': () => {
+    const root = rootClient(new ThreadMetrics());
+    return () => {
+      const user = new AbortController().signal;
+      const api = iterationClient(root.extend({ cookies: true }), () => user);
+      return () => api.get('/', { name: 'get' });
+    };
+  },
+  // A scenario passing its own signal on every request (an expect() poll: a fresh signal per
+  // attempt): combined with the iteration's lazily created signal (P0-29 review B1), one
+  // iteration per request.
+  'user+jar+own-signal': () => {
+    const root = rootClient(new ThreadMetrics());
+    return () => {
+      const user = new AbortController().signal;
+      let iteration;
+      const api = iterationClient(
+        root.extend({ cookies: true }),
+        () => iteration?.signal ?? user,
+        () => (iteration ??= new AbortController()).signal,
+      );
+      return () => {
+        iteration = undefined;
+        return api.get('/', { name: 'get', signal: new AbortController().signal });
       };
     };
   },
@@ -179,6 +209,8 @@ const rateRows = {
   'sched+bare': { sched: 'mini', scenario: () => bareSender() },
   'exec+bare': { sched: 'exec', scenario: () => bareSender(), client: 'none' },
   'exec+client': { sched: 'exec', client: 'engine' },
+  // The scenario passes its own fresh signal on each request (an expect()-style poll).
+  'exec+client+own-signal': { sched: 'exec', client: 'engine', ownSignal: true },
 };
 
 /** Minimal timer scheduler: wakes at the next due arrival and starts all that are due. */
@@ -240,9 +272,13 @@ async function runRate(row, rate, durationMs, vus) {
     } else {
       const root = rootClient(metrics);
       newClient = () => root.extend({ cookies: true });
-      scenario = async ({ api }) => {
-        await api.get('/', { name: 'get' });
-      };
+      scenario = row.ownSignal
+        ? async ({ api }) => {
+            await api.get('/', { name: 'get', signal: new AbortController().signal });
+          }
+        : async ({ api }) => {
+            await api.get('/', { name: 'get' });
+          };
     }
     const ex = new ArrivalExecutor({
       share,

@@ -32,7 +32,7 @@ interface Vu {
     iterations: number;
     readonly state: Record<string, unknown>;
   };
-  /** The user's client, wrapped so every request carries {@link Vu.requestSignal}. */
+  /** The user's client, wrapped so every request carries an abort signal (see `iterationClient`). */
   readonly api: HttpClient;
   /**
    * Aborted when an iteration of this user is interrupted; the user is never reused after that,
@@ -68,45 +68,68 @@ function iterationSignal(it: InFlight): AbortSignal {
 }
 
 /**
- * Signal for a request of `vu`: its iteration's own signal once the scenario has one (so a
- * scenario passing `signal` through costs no combined signal), else the user's.
+ * Signal for a request of `vu` that has no signal of its own: its iteration's own signal once the
+ * scenario has one, else the user's (no allocation on the hot path).
  */
 function requestSignal(vu: Vu): AbortSignal {
   return vu.current?.abort?.signal ?? vu.abort.signal;
 }
 
+/**
+ * Signal to combine with a signal the scenario passed itself: its iteration's own signal, created
+ * now if needed, and the user's only when no iteration of it is running. `AbortSignal.any()`
+ * registers the combined signal as a dependant of each source, and Node never prunes those from a
+ * source that stays alive: combining with the long-lived user signal would pile up one dependant
+ * per request for the whole run (with an `expect()` poll, a fresh signal per attempt), which makes
+ * later `any()` calls on it stall for seconds. The iteration's signal dies with the iteration.
+ */
+function scopedSignal(vu: Vu): AbortSignal {
+  const it = vu.current;
+  return it === undefined ? vu.abort.signal : iterationSignal(it);
+}
+
 type Opts = BodylessRequestOptions | RequestOptions | undefined;
 
 /**
- * Adds `signal` to a request's options, combined with a signal the scenario passed itself.
- * Allocates one options object per request (and a combined signal only when the scenario passed
- * its own).
+ * Adds a signal to a request's options: `signal()` when the request has none, else the request's
+ * own signal combined with `scoped()` (or `scoped()` itself when the request already passes it).
+ * Allocates one options object per request, and a combined signal only when the scenario passed
+ * a signal other than the iteration's.
  */
-function withSignal<T extends Opts>(opts: T, signal: AbortSignal): T {
+function withSignal<T extends Opts>(
+  opts: T,
+  signal: () => AbortSignal,
+  scoped: () => AbortSignal,
+): T {
   const own = opts?.signal;
-  return {
-    ...opts,
-    signal: own === undefined || own === signal ? signal : AbortSignal.any([own, signal]),
-  } as T;
+  if (own === undefined) return { ...opts, signal: signal() } as T;
+  const s = scoped();
+  return { ...opts, signal: own === s ? s : AbortSignal.any([own, s]) } as T;
 }
 
 /**
  * A virtual user's client: the same pipeline, cookie jar and pools as `client`, but every request
- * (also through clients made with `extend()`) carries `signal()`: the iteration's own signal
- * when the scenario has one, else the user's, so an interrupted iteration aborts its requests in
- * flight.
+ * (also through clients made with `extend()`) carries an abort signal, so an interrupted
+ * iteration aborts its requests in flight. A request without a signal of its own carries
+ * `signal()`; one with its own signal carries that signal combined with `scoped()` (which must be
+ * short-lived: see {@link scopedSignal}). `scoped` defaults to `signal`.
  */
-export function iterationClient(client: HttpClient, signal: () => AbortSignal): HttpClient {
+export function iterationClient(
+  client: HttpClient,
+  signal: () => AbortSignal,
+  scoped: () => AbortSignal = signal,
+): HttpClient {
+  const w = <T extends Opts>(o: T): T => withSignal(o, signal, scoped);
   return {
-    request: (url, o) => client.request(url, withSignal(o, signal())),
-    get: (url, o) => client.get(url, withSignal(o, signal())),
-    head: (url, o) => client.head(url, withSignal(o, signal())),
-    post: (url, o) => client.post(url, withSignal(o, signal())),
-    put: (url, o) => client.put(url, withSignal(o, signal())),
-    patch: (url, o) => client.patch(url, withSignal(o, signal())),
-    delete: (url, o) => client.delete(url, withSignal(o, signal())),
-    options: (url, o) => client.options(url, withSignal(o, signal())),
-    extend: (more) => iterationClient(client.extend(more), signal),
+    request: (url, o) => client.request(url, w(o)),
+    get: (url, o) => client.get(url, w(o)),
+    head: (url, o) => client.head(url, w(o)),
+    post: (url, o) => client.post(url, w(o)),
+    put: (url, o) => client.put(url, w(o)),
+    patch: (url, o) => client.patch(url, w(o)),
+    delete: (url, o) => client.delete(url, w(o)),
+    options: (url, o) => client.options(url, w(o)),
+    extend: (more) => iterationClient(client.extend(more), signal, scoped),
     get cookies() {
       return client.cookies;
     },
@@ -290,7 +313,11 @@ export class ArrivalExecutor<TData> {
     const client = this.o.newClient();
     const created: Vu = {
       user,
-      api: iterationClient(client, () => requestSignal(created)),
+      api: iterationClient(
+        client,
+        () => requestSignal(created),
+        () => scopedSignal(created),
+      ),
       abort: new AbortController(),
       current: undefined,
     };

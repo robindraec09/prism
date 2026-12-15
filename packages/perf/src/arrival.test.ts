@@ -1,5 +1,5 @@
 import type { HttpClient } from '@prismtest/api';
-import { describe, expect, test } from 'vitest';
+import { describe, expect, test, vi } from 'vitest';
 
 import { ArrivalExecutor, arrivalsDue, iterationClient } from './arrival.js';
 import type { Scenario } from './define.js';
@@ -277,6 +277,78 @@ describe('ArrivalExecutor', () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(late.every((s) => s.aborted)).toBe(true);
   });
+
+  test("combines a request's own signal with its iteration's signal, never the user's", async () => {
+    // B1 (P0-29 review): AbortSignal.any() keeps every combined signal as a dependant of each
+    // source until the source dies. Combined with the user's long-lived signal, a scenario that
+    // passes its own signal per request (an expect() poll) would pile one dependant per request
+    // on the user for the whole run. The iteration's signal dies with the iteration.
+    const requestSignals: AbortSignal[] = [];
+    const ownSignals: AbortSignal[] = [];
+    const anySources: AbortSignal[][] = [];
+    const realAny = AbortSignal.any.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, 'any').mockImplementation((sources) => {
+      anySources.push([...sources]);
+      return realAny(sources);
+    });
+    const ATTEMPTS = 50;
+    let iterations = 0;
+    let thirdInFlight!: () => void;
+    const stopWhen = new Promise<void>((resolve) => (thirdInFlight = resolve));
+    try {
+      const d = await run(
+        share(1000, 2_000, 1), // one user runs every iteration
+        2_000,
+        async (ctx) => {
+          iterations++;
+          // Never reads ctx.signal. First a request without a signal (the user's), then a poll
+          // with a fresh signal per attempt; the last attempt of each iteration stays in flight.
+          const plain = ctx.api.get('/plain').catch(() => undefined);
+          let last: Promise<unknown> = Promise.resolve();
+          for (let a = 0; a < ATTEMPTS; a++) {
+            const own = new AbortController();
+            ownSignals.push(own.signal);
+            last = ctx.api.get('/poll', { signal: own.signal }).catch(() => undefined);
+            if (a < ATTEMPTS - 1) own.abort(new Error('attempt timed out'));
+          }
+          if (iterations < 3) {
+            await Promise.race([plain, last, Promise.resolve()]);
+            return;
+          }
+          thirdInFlight();
+          await Promise.all([plain, last]);
+        },
+        { gracefulStopMs: 0, stopWhen, newClient: () => hangingClient(requestSignals) },
+      );
+      expect(d.completed).toBe(2);
+      expect(d.interrupted).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+    const perIteration = ATTEMPTS + 1;
+    expect(requestSignals).toHaveLength(3 * perIteration);
+    // The plain requests carry the user's signal, the same for every iteration.
+    const userSignal = requestSignals[0];
+    expect(requestSignals[perIteration]).toBe(userSignal);
+    expect(requestSignals[2 * perIteration]).toBe(userSignal);
+    // Every own-signal request was combined, and never with the user's signal: one iteration
+    // signal per iteration, each the second source.
+    expect(anySources).toHaveLength(3 * ATTEMPTS);
+    expect(
+      anySources.every((src) => src.length === 2 && !src.includes(userSignal as AbortSignal)),
+    ).toBe(true);
+    expect(anySources.map((src) => src[0])).toEqual(ownSignals);
+    const iterationSignals = [...new Set(anySources.map((src) => src[1]))];
+    expect(iterationSignals).toHaveLength(3);
+    // The interrupt aborted the third iteration's signal and the user's, not the earlier
+    // iterations' signals: so their still-pending last attempts (combined with those) still hang
+    // and only the third iteration's last attempt was aborted by the interrupt.
+    expect(iterationSignals.map((s) => s?.aborted)).toEqual([false, false, true]);
+    expect(userSignal?.aborted).toBe(true);
+    const lastAttempts = [1, 2, 3].map((k) => requestSignals[k * perIteration - 1]);
+    expect(lastAttempts.map((s) => s?.aborted)).toEqual([false, false, true]);
+    expect(String((lastAttempts[2]?.reason as Error).message)).toMatch(/interrupted/);
+  });
 });
 
 test('the scenario context spreads and destructures with every member', async () => {
@@ -337,5 +409,36 @@ describe('iterationClient', () => {
     expect(c.cookies).toBe('jar');
     await c.close();
     expect(closed).toBe(1);
+  });
+
+  test('uses `signal` for requests without one and combines own signals with `scoped`', () => {
+    const seen: { signal: AbortSignal }[] = [];
+    const base = {
+      get: (_u: unknown, o: { signal: AbortSignal }) => seen.push(o),
+      extend: () => base,
+    } as unknown as HttpClient;
+    const fast = new AbortController();
+    const scoped = new AbortController();
+    let fastCalls = 0;
+    let scopedCalls = 0;
+    const c = iterationClient(
+      base,
+      () => (fastCalls++, fast.signal),
+      () => (scopedCalls++, scoped.signal),
+    ).extend({});
+    const own = new AbortController();
+    void c.get('/a');
+    void c.get('/b', { signal: own.signal });
+    void c.get('/c', { signal: scoped.signal });
+    expect(seen[0]?.signal).toBe(fast.signal);
+    expect(seen[2]?.signal).toBe(scoped.signal);
+    // Each request asks for exactly the signal it needs.
+    expect([fastCalls, scopedCalls]).toEqual([1, 2]);
+    // The combined signal follows the own signal and `scoped`, not `signal`.
+    fast.abort();
+    expect(seen[1]?.signal.aborted).toBe(false);
+    scoped.abort(new Error('scoped'));
+    expect(seen[1]?.signal.aborted).toBe(true);
+    expect((seen[1]?.signal.reason as Error).message).toBe('scoped');
   });
 });

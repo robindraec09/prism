@@ -4,8 +4,37 @@ import { createHttpClient, type HttpClient } from './index.js';
 import { startTestServer, type Echo, type TestServer } from './test-utils/server.js';
 import { appendQuery, baseUrlParts, encodeParams, resolveAgainst, resolveUrl } from './url.js';
 
+/**
+ * `resolveUrl` as it was before P0-29 (main b9b1e7a), kept verbatim as the reference: the
+ * current `resolveUrl` delegates to `resolveAgainst`, so comparing those two would compare the
+ * new code with itself.
+ */
+function referenceResolveUrl(input: string | URL, base: URL | undefined): URL {
+  let url: URL;
+  if (input instanceof URL) {
+    url = new URL(input.href);
+  } else if (/^[a-z][a-z\d+.-]*:\/\//i.test(input)) {
+    url = new URL(input);
+  } else if (base !== undefined) {
+    const prefix = new URL(base.href);
+    const baseQuery = prefix.search;
+    prefix.search = '';
+    prefix.hash = '';
+    url = new URL(`${prefix.href.replace(/\/+$/, '')}/${input.replace(/^\/+/, '')}`);
+    if (baseQuery !== '') {
+      url.search = url.search === '' ? baseQuery : `${baseQuery}&${url.search.slice(1)}`;
+    }
+  } else {
+    throw new TypeError('relative URL without a base URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new TypeError(`Unsupported URL protocol "${url.protocol}".`);
+  }
+  return url;
+}
+
 describe('resolveAgainst (base split once per client)', () => {
-  it('gives the same URL as resolveUrl for every kind of base and input', () => {
+  it('gives the same URL as the pre-P0-29 resolveUrl for every kind of base and input', () => {
     const bases = [
       'http://h',
       'http://h/',
@@ -29,9 +58,28 @@ describe('resolveAgainst (base split once per client)', () => {
       const base = new URL(b);
       const parts = baseUrlParts(base);
       for (const input of inputs) {
-        expect(resolveAgainst(input, parts).href).toBe(resolveUrl(input, base).href);
+        const want = referenceResolveUrl(input, base).href;
+        expect(resolveAgainst(input, parts).href).toBe(want);
+        expect(resolveUrl(input, base).href).toBe(want);
       }
     }
+    // A few spelled out, so a change to the reference copy cannot hide a change of behaviour.
+    const v1 = new URL('http://h/api/v1///');
+    expect(resolveAgainst('/users', baseUrlParts(v1)).href).toBe('http://h/api/v1/users');
+    const q = new URL('http://h/api?api-version=1&x=%20');
+    expect(resolveAgainst('/q?b=2&c=%2F', baseUrlParts(q)).href).toBe(
+      'http://h/api/q?api-version=1&x=%20&b=2&c=%2F',
+    );
+    const cred = new URL('https://u:p@h:8443/a/b/?q=1#frag');
+    expect(resolveAgainst('users', baseUrlParts(cred)).href).toBe(
+      'https://u:p@h:8443/a/b/users?q=1',
+    );
+    expect(resolveAgainst('', baseUrlParts(new URL('http://[::1]:3000/x'))).href).toBe(
+      'http://[::1]:3000/x/',
+    );
+    expect(resolveAgainst(new URL('https://other.test/u?z=2#f'), baseUrlParts(v1)).href).toBe(
+      'https://other.test/u?z=2#f',
+    );
     // The joining rules themselves (the split must not change them).
     const api = baseUrlParts(new URL('http://h/api/v1/?k=1'));
     expect(resolveAgainst('//users?page=2', api).href).toBe('http://h/api/v1/users?k=1&page=2');
