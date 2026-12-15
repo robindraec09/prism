@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 
 import {
   CHROMIUM_PATH_ENV,
@@ -1376,6 +1376,15 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     );
     return listing;
   };
+  // Warm-up, part of setup (as in chromium.integration.test.ts, P0-27): the run's first
+  // Get-CimInstance query starts Windows' WMI provider host, which took ~10 s on an idle runner
+  // and more than 30 s on a loaded one (PR #71's run, P0-27l). Paid here, under setup's own
+  // budget, the tests' listings run warm and keep their 30 s bound. Logged, so CI shows the cost;
+  // not asserted, since a failure here leaves each test to report its own listing.
+  beforeAll(async () => {
+    await list('warm-up', 110_000);
+  }, 120_000);
+
   /** Starts the stand-in browser; resolves with it and its children's PIDs once both run. */
   const startBrowser = async (dir: string, stay: boolean) => {
     const browser = spawn(
