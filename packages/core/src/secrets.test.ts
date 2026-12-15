@@ -73,6 +73,39 @@ describe('maskSecrets', () => {
     value['self'] = value;
     const out = maskSecrets(value);
     expect(out['a']).toBe('***');
+    expect(out['self']).toBe(out);
+  });
+
+  it('masks an object met twice both times, never returning the original', () => {
+    registerSecret('s3cret');
+    const shared = { token: 's3cret' };
+    const out = maskSecrets({ first: shared, all: [shared], again: shared });
+    expect(out).toEqual({
+      first: { token: '***' },
+      all: [{ token: '***' }],
+      again: { token: '***' },
+    });
+    expect(out.all[0]).toBe(out.first);
+    const list = maskSecrets([shared, shared]);
+    expect(list[1]).toBe(list[0]);
+    expect(list[1]).toEqual({ token: '***' });
+    // Unchanged objects stay themselves, also when met twice.
+    const clean = { a: 'x' };
+    const both = { one: clean, two: clean };
+    expect(maskSecrets(both)).toBe(both);
+  });
+
+  it('masks a secret inside a cycle reached twice', () => {
+    registerSecret('s3cret');
+    const a: Record<string, unknown> = { token: 's3cret' };
+    const b: Record<string, unknown> = { a };
+    a['b'] = b;
+    const out = maskSecrets([a, b]);
+    const outA = out[0] as Record<string, unknown>;
+    const outB = out[1] as Record<string, unknown>;
+    expect(outA['token']).toBe('***');
+    expect(outA['b']).toBe(outB);
+    expect(outB['a']).toBe(outA);
   });
 });
 
@@ -100,6 +133,8 @@ describe('cookie pairs (P0-25e)', () => {
     expect(run.addCookie('sid', '7')).toBe(true);
     expect(run.addCookie('sid', '7')).toBe(false);
     expect(run.addCookie('bad name', 'x')).toBe(false);
+    // A token character, but util.inspect quotes strings with it, so it is never a pair name.
+    expect(run.addCookie("it's", 'x')).toBe(false);
     expect(run.addCookie('', 'x')).toBe(false);
     expect(run.addCookie('empty', '')).toBe(false);
     expect(run.addCookie('masked', '***')).toBe(false);
@@ -124,6 +159,17 @@ describe('cookie pairs (P0-25e)', () => {
     for (let i = 0; i < 10_000; i++) expect(run.addCookie('v', String(i))).toBe(true);
     expect(run.addCookie('v', 'one-too-many')).toBe(false);
     expect(run.mask('v=9999 v=one-too-many')).toBe('v=*** v=one-too-many');
+  });
+
+  it('adds 10,000 values of one name in bounded time (every virtual user of a load test)', () => {
+    // Before the fix each add re-sorted the name's values: about 2 s for 10,000.
+    const run = new SecretRegistry();
+    const start = performance.now();
+    for (let i = 0; i < 10_000; i++) run.addCookie('sid', `v${i}`);
+    expect(performance.now() - start).toBeLessThan(250);
+    expect(run.addCookie('sid', 'past-the-cap')).toBe(false);
+    expect(run.mask('sid=v1234; sid=v42;')).toBe('sid=***; sid=***;');
+    expect(run.maxLength).toBe('sid=v9999'.length + 2);
   });
 
   it('is forgotten by clear()', () => {

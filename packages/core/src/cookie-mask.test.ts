@@ -1,40 +1,97 @@
+import assert from 'node:assert';
 import { inspect } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 
 import {
   CookieFindings,
+  CookiePairSet,
   hideCookieValueInInspect,
   maskCookieData,
   maskCookieHeader,
-  maskCookiePairs,
 } from './cookie-mask.js';
+import { serializeError } from './runner/serialize.js';
 
-describe('maskCookiePairs', () => {
-  const pairs = new Map([
-    ['sid', ['7']],
-    ['consent', ['true']],
-    ['tk', ['a1b']],
-  ]);
+function pairSet(...pairs: [string, string][]): CookiePairSet {
+  const set = new CookiePairSet();
+  for (const [name, value] of pairs) set.add(name, value);
+  return set;
+}
+
+describe('CookiePairSet.mask', () => {
+  const pairs = pairSet(['sid', '7'], ['consent', 'true'], ['tk', 'a1b']);
 
   it('masks a known name=value pair whatever the length of the value', () => {
-    expect(maskCookiePairs('cookie: sid=7; consent=true; tk=a1b', pairs)).toBe(
+    expect(pairs.mask('cookie: sid=7; consent=true; tk=a1b')).toBe(
       'cookie: sid=***; consent=***; tk=***',
     );
-    expect(maskCookiePairs("'sid=7' (sid=7) ?sid=7&x=1 sid=7", pairs)).toBe(
+    expect(pairs.mask("'sid=7' (sid=7) ?sid=7&x=1 sid=7")).toBe(
       "'sid=***' (sid=***) ?sid=***&x=1 sid=***",
     );
   });
 
   it('leaves the bare value, other values and longer names alone', () => {
     const text = 'expected true, got 7; sid=70 sid=7.5 xsid=7 consent=truer consent=false tk:a1b';
-    expect(maskCookiePairs(text, pairs)).toBe(text);
+    expect(pairs.mask(text)).toBe(text);
+    expect(pairs.mask('sid=a=7 a==sid=7 ==7')).toBe('sid=a=7 a==sid=***' + ' ==7');
   });
 
   it('prefers the longest value of a name', () => {
-    expect(maskCookiePairs('sid=70 and sid=7', new Map([['sid', ['70', '7']]]))).toBe(
+    expect(pairSet(['sid', '7'], ['sid', '70']).mask('sid=70 and sid=7')).toBe(
       'sid=*** and sid=***',
     );
+    // The longer value does not fit at the end; the shorter one still matches.
+    expect(pairSet(['sid', '7'], ['sid', '7;x']).mask('a sid=7;')).toBe('a sid=***;');
+  });
+
+  it('reads the name after a & in a query string', () => {
+    expect(pairs.mask('/p?a=1&sid=7&b=2 x&sid=7')).toBe('/p?a=1&sid=***&b=2 x&sid=***');
+    expect(pairs.mask('/p?a=1&xsid=7')).toBe('/p?a=1&xsid=7');
+  });
+
+  it('takes the character before the text into account', () => {
+    expect(pairs.mask('sid=7;', false, 'x')).toBe('sid=7;');
+    expect(pairs.mask('sid=7;', false, ' ')).toBe('sid=***;');
+    expect(pairs.mask('sid=7;', false, '&')).toBe('sid=***;');
+  });
+
+  it('leaves a pair at the end of a partial chunk for later', () => {
+    expect(pairs.mask('a sid=7', true)).toBe('a sid=7');
+    expect(pairs.mask('a sid=7;', true)).toBe('a sid=***;');
+  });
+
+  it("accepts only names it can find in text: token characters without '", () => {
+    const set = new CookiePairSet();
+    expect(set.add("it's", '7')).toBe(false);
+    expect(set.add('bad name', '7')).toBe(false);
+    expect(set.add('', '7')).toBe(false);
+    expect(set.add('sid', '')).toBe(false);
+    expect(set.add('sid', '***')).toBe(false);
+    expect(set.add('sid', '7')).toBe(true);
+    expect(set.add('sid', '7')).toBe(false);
+    expect(set.size).toBe(1);
+    expect(set.longestPair).toBe('sid=7'.length);
+  });
+
+  it('adds 10,000 values of one name and masks 1 MB with 10,000 names in bounded time', () => {
+    // Before P0-25e's review fixes: about 2 s to add, and about 10 s to mask (quadratic).
+    // Now both take a few milliseconds; the bounds leave room for slow CI machines.
+    let start = performance.now();
+    const values = new CookiePairSet();
+    for (let i = 0; i < 10_000; i++) values.add('sid', `v${i}`);
+    expect(performance.now() - start).toBeLessThan(250);
+
+    const names = new CookiePairSet();
+    for (let i = 0; i < 10_000; i++) names.add(`c${i}`, `v${i}`);
+    const line = (i: number) =>
+      `[vu ${i}] GET /orders/${i} 200, cookie c${i % 10_000}=v${i % 10_000}\n`;
+    const text = Array.from({ length: 20_000 }, (_, i) => line(i)).join('');
+    expect(text.length).toBeGreaterThan(1_000_000);
+    start = performance.now();
+    const masked = names.mask(text);
+    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(masked).not.toMatch(/=v\d/);
+    expect(values.mask('sid=v9999; sid=v10000')).toBe('sid=***; sid=v10000');
   });
 });
 
@@ -49,6 +106,33 @@ describe('maskCookieHeader', () => {
     expect(
       maskCookieHeader('set-cookie', 'sid=7; Path=/; HttpOnly\nconsent=true; Max-Age=60'),
     ).toBe('sid=***; Path=/; HttpOnly\nconsent=***; Max-Age=60');
+  });
+
+  it('masks Set-Cookie values joined with ", " but not the comma of an Expires date', () => {
+    expect(
+      maskCookieHeader(
+        'set-cookie',
+        'sid=7; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT, consent=true; Path=/,tk=a1b',
+      ),
+    ).toBe('sid=***; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT, consent=***; Path=/,tk=***');
+    expect(maskCookieHeader('set-cookie', 'a=1\r\nb=2')).toBe('a=***\r\nb=***');
+  });
+
+  it('masks a cookie without a name, and keeps the spacing', () => {
+    expect(maskCookieHeader('cookie', '7')).toBe('***');
+    expect(maskCookieHeader('cookie', ' 7 ; sid = 8 ;')).toBe(' *** ; sid =*** ;');
+    expect(maskCookieHeader('set-cookie', '7; Path=/')).toBe('***; Path=/');
+    expect(maskCookieHeader('cookie', '')).toBe('');
+  });
+
+  it('takes linear time on long values without "="', () => {
+    // The former pattern /^(\s*[^=]*)=(.*)$/ backtracked: about 6 s for 100 KB of spaces.
+    const spaces = ' '.repeat(100_000);
+    const start = performance.now();
+    expect(maskCookieHeader('cookie', spaces)).toBe(spaces);
+    expect(maskCookieHeader('set-cookie', spaces)).toBe(spaces);
+    expect(maskCookieHeader('cookie', `${spaces}x`)).toBe(`${spaces}***`);
+    expect(performance.now() - start).toBeLessThan(200);
   });
 
   it('leaves other headers alone and records what it masked', () => {
@@ -121,7 +205,115 @@ describe('maskCookieData', () => {
     expect(maskCookieData(plain)).toBe(plain);
     const cyclic: Record<string, unknown> = { cookie: 'sid=7' };
     cyclic['self'] = cyclic;
-    expect((maskCookieData(cyclic) as Record<string, unknown>)['cookie']).toBe('sid=***');
+    const out = maskCookieData(cyclic) as Record<string, unknown>;
+    expect(out['cookie']).toBe('sid=***');
+    expect(out['self']).toBe(out);
+  });
+
+  it('masks an object met twice both times, and a cookie inside a cycle', () => {
+    const c = { name: 'sid', value: '7', domain: 'localhost' };
+    const twice = maskCookieData([c, c]);
+    expect(twice).toEqual([
+      { name: 'sid', value: '***', domain: 'localhost' },
+      { name: 'sid', value: '***', domain: 'localhost' },
+    ]);
+    expect(twice[1]).toBe(twice[0]);
+    const nested = maskCookieData({ first: c, all: [c], headers: { cookie: 'a=1' } });
+    expect(inspect(nested)).not.toMatch(/'7'|a=1/);
+
+    const ring: Record<string, unknown> = { cookies: [c] };
+    ring['ring'] = { back: ring, cookie: c };
+    const masked = maskCookieData(ring);
+    expect(inspect(masked, { depth: 5 })).not.toContain("'7'");
+    const inner = masked['ring'] as Record<string, unknown>;
+    expect(inner['back']).toBe(masked);
+    expect(inner['cookie']).toBe((masked['cookies'] as unknown[])[0]);
+  });
+
+  it('masks cookies in Maps, Headers, header tuples and raw header lists', () => {
+    const c = { name: 'sid', value: '7', path: '/' };
+    const map = maskCookieData(
+      new Map<string, unknown>([
+        ['sid', c],
+        ['Cookie', 'tk=a1b'],
+        ['set-cookie', ['consent=true; Path=/']],
+        ['note', 'true'],
+      ]),
+    );
+    expect([...map]).toEqual([
+      ['sid', { name: 'sid', value: '***', path: '/' }],
+      ['Cookie', 'tk=***'],
+      ['set-cookie', ['consent=***; Path=/']],
+      ['note', 'true'],
+    ]);
+
+    const headers = new Headers([
+      ['cookie', 'sid=7'],
+      ['accept', 'true'],
+    ]);
+    headers.append('set-cookie', 'a=1; Path=/');
+    headers.append('set-cookie', 'b=2; Expires=Wed, 21 Oct 2015 07:28:00 GMT');
+    const maskedHeaders = maskCookieData(headers);
+    expect(maskedHeaders).toBeInstanceOf(Headers);
+    expect(maskedHeaders.get('cookie')).toBe('sid=***');
+    expect(maskedHeaders.get('accept')).toBe('true');
+    expect(maskedHeaders.getSetCookie()).toEqual([
+      'a=***; Path=/',
+      'b=***; Expires=Wed, 21 Oct 2015 07:28:00 GMT',
+    ]);
+    expect(headers.get('cookie')).toBe('sid=7');
+    const noCookie = new Headers({ accept: 'true' });
+    expect(maskCookieData(noCookie)).toBe(noCookie);
+
+    expect(
+      maskCookieData({
+        tuples: [
+          ['cookie', 'sid=7'],
+          ['Set-Cookie', 'consent=true; Path=/'],
+          ['accept', 'sid=7'],
+        ],
+        raw: ['Host', 'x', 'Cookie', 'tk=a1b', 'Accept', '*/*'],
+        names: ['accept', 'cookie', 'set-cookie', 'host'],
+      }),
+    ).toEqual({
+      tuples: [
+        ['cookie', 'sid=***'],
+        ['Set-Cookie', 'consent=***; Path=/'],
+        ['accept', 'sid=7'],
+      ],
+      raw: ['Host', 'x', 'Cookie', 'tk=***', 'Accept', '*/*'],
+      // A list of header names is not a list of headers: nothing after a name has a "=".
+      names: ['accept', 'cookie', 'set-cookie', 'host'],
+    });
+  });
+
+  it('walks objects under a cookie key that are not header strings', () => {
+    expect(
+      maskCookieData({ cookie: { name: 'sid', value: '7', domain: 'x' }, Cookie: [{ n: 1 }] }),
+    ).toEqual({ cookie: { name: 'sid', value: '***', domain: 'x' }, Cookie: [{ n: 1 }] });
+  });
+
+  it('does not reach into JSON strings or name-to-value Maps (documented limits)', () => {
+    const json = JSON.stringify({ name: 'sid', value: '7', domain: 'x' });
+    expect(maskCookieData({ body: json })).toEqual({ body: json });
+    const byName = new Map([['sid', '7']]);
+    expect(maskCookieData(byName)).toBe(byName);
+  });
+});
+
+describe('serializeError with an object met twice', () => {
+  it('masks a cookie that deepStrictEqual quotes twice in actual', () => {
+    const c = { name: 'sid', value: '7', domain: 'localhost' };
+    let error: unknown;
+    try {
+      assert.deepStrictEqual({ first: c, all: [c] }, {});
+    } catch (e) {
+      error = e;
+    }
+    const s = serializeError(error);
+    expect(s.actual).not.toContain("'7'");
+    expect(s.actual).toContain("value: '***'");
+    expect(s.message).not.toContain("'7'");
   });
 });
 
@@ -138,10 +330,12 @@ describe('CookieFindings.maskText', () => {
     );
   });
 
-  it('leaves a pair at the end of a partial chunk for later', () => {
-    const pairs = new Map([['sid', ['7']]]);
-    expect(maskCookiePairs('a sid=7', pairs, true)).toBe('a sid=7');
-    expect(maskCookiePairs('a sid=7;', pairs, true)).toBe('a sid=***;');
+  it('masks a printed value field on any object, cookie or not (the safe side)', () => {
+    const found = new CookieFindings();
+    found.add('sid', '7');
+    expect(found.maskText('{ id: 3, value: \'7\' } { value: "7" } {"value": "7"} \'7\'')).toBe(
+      '{ id: 3, value: \'***\' } { value: "***" } {"value": "***"} \'7\'',
+    );
   });
 
   it('does nothing when nothing was found', () => {

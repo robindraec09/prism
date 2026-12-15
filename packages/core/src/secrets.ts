@@ -1,4 +1,4 @@
-import { maskCookiePairs } from './cookie-mask.js';
+import { CookiePairSet } from './cookie-mask.js';
 
 const MASK = '***';
 
@@ -8,9 +8,6 @@ const MASK = '***';
  * pairs are no longer masked in free text (structured cookie data still is).
  */
 const MAX_COOKIE_PAIRS = 10_000;
-
-/** A cookie name: an RFC 6265 token. */
-const COOKIE_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 
 /**
  * Shortest secret that is masked: 4 characters. Shorter text (a 2-digit
@@ -36,11 +33,8 @@ export class SecretRegistry {
   private readonly secrets = new Set<string>();
   private ordered: string[] = [];
   private readonly listeners = new Set<(secret: string) => void>();
-  /** Cookie name -> values, for masking `name=value` pairs whatever the value's length. */
-  private readonly cookies = new Map<string, Set<string>>();
-  private cookiePairs = new Map<string, string[]>();
-  private cookieCount = 0;
-  private longestPair = 0;
+  /** Cookie `name=value` pairs, masked whatever the value's length. */
+  private readonly cookiePairs = new CookiePairSet();
   private readonly cookieListeners = new Set<(name: string, value: string) => void>();
 
   /** Adds `text`; returns `false` when it is too short or already known. */
@@ -65,22 +59,14 @@ export class SecretRegistry {
    * Adds a cookie: from now on its value is masked wherever it follows its
    * name as a `name=value` pair (`sid=7` becomes `sid=***`), whatever its
    * length, while the bare value elsewhere stays readable. Returns `false`
-   * for an invalid name, an empty value, a known pair or past the cap.
+   * for a name outside the RFC 6265 token characters (and `'`, see
+   * cookie-mask.ts), an empty value, a known pair or past the cap. O(1)
+   * amortised: every virtual user of a load test adds its cookies here.
    */
   addCookie(name: string, value: string): boolean {
     if (typeof name !== 'string' || typeof value !== 'string') return false;
-    if (!COOKIE_NAME.test(name) || value === '' || value === MASK) return false;
-    let values = this.cookies.get(name);
-    if (values?.has(value) === true || this.cookieCount >= MAX_COOKIE_PAIRS) return false;
-    if (values === undefined) this.cookies.set(name, (values = new Set()));
-    values.add(value);
-    this.cookieCount++;
-    this.cookiePairs.set(
-      name,
-      [...values].sort((a, b) => b.length - a.length),
-    );
-    // name, "=", value, and one character on each side that decides whether the pair matches.
-    this.longestPair = Math.max(this.longestPair, name.length + value.length + 3);
+    if (this.cookiePairs.size >= MAX_COOKIE_PAIRS) return false;
+    if (!this.cookiePairs.add(name, value)) return false;
     for (const listener of this.cookieListeners) listener(name, value);
     return true;
   }
@@ -100,34 +86,34 @@ export class SecretRegistry {
    * {@link maskSecrets}). With `partial`, text may continue after each
    * string (a chunk of a stream), so a cookie pair at its very end is not
    * masked yet: whether `sid=7` is the cookie depends on what follows.
+   * `before` is the character that came right before a chunk, so a name at
+   * its start is known to be whole (`x` + `sid=7` is `xsid=7`).
    */
-  mask<T>(value: T, partial = false): T {
+  mask<T>(value: T, partial = false, before = ''): T {
     if (this.ordered.length === 0 && this.cookiePairs.size === 0) return value;
     const ordered = this.ordered;
     const pairs = this.cookiePairs;
     const maskOne = (text: string): string => {
       const out = maskString(text, ordered);
-      return pairs.size === 0 ? out : maskCookiePairs(out, pairs, partial);
+      return pairs.size === 0 ? out : pairs.mask(out, partial, before);
     };
-    return walk(value, maskOne, new WeakSet()) as T;
+    return walk(value, maskOne, new WeakMap()) as T;
   }
 
   /**
    * Length of the longest text that can be masked (a secret, or a cookie pair
-   * with the characters around it), 0 when there is none (for maskers of
-   * split output).
+   * with the character after it that decides whether it matches, plus one),
+   * 0 when there is none (for maskers of split output).
    */
   get maxLength(): number {
-    return Math.max(this.ordered[0]?.length ?? 0, this.longestPair);
+    const pair = this.cookiePairs.longestPair;
+    return Math.max(this.ordered[0]?.length ?? 0, pair === 0 ? 0 : pair + 2);
   }
 
   clear(): void {
     this.secrets.clear();
     this.ordered = [];
-    this.cookies.clear();
-    this.cookiePairs = new Map();
-    this.cookieCount = 0;
-    this.longestPair = 0;
+    this.cookiePairs.clear();
   }
 }
 
@@ -184,9 +170,11 @@ export function registerSecret(text: string): void {
  * `consent=true` does not hide the word "true" in a report. Core's
  * `registerCookieSecrets` calls it for the cookies it does not register as
  * secrets; `@prismtest/api`'s cookie jar calls it for every cookie it
- * stores. A registry keeps at most 10,000 pairs.
+ * stores. A registry keeps at most 10,000 pairs. The pair is matched as
+ * written: a URL-encoded or decoded form of the value is not linked to it.
  *
- * @param name - The cookie name (an RFC 6265 token; anything else is ignored).
+ * @param name - The cookie name: RFC 6265 token characters except `'`. Other
+ *   names are ignored, and only structural masking covers those cookies.
  * @param value - The cookie value; an empty value is ignored.
  *
  * @example
@@ -236,24 +224,50 @@ function maskString(text: string, ordered: readonly string[]): string {
   return out;
 }
 
-function walk(value: unknown, maskOne: (text: string) => string, seen: WeakSet<object>): unknown {
+/**
+ * `seen` maps each object already visited to its result, recorded before its
+ * children are walked: a cycle ends at the copy, and an object met twice gets
+ * the same masked copy both times, never the unmasked original.
+ */
+function walk(
+  value: unknown,
+  maskOne: (text: string) => string,
+  seen: WeakMap<object, unknown>,
+): unknown {
   if (typeof value === 'string') return maskOne(value);
-  if (typeof value !== 'object' || value === null || seen.has(value)) return value;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    const out = value.map((item) => walk(item, maskOne, seen));
-    return out.some((item, i) => item !== value[i]) ? out : value;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return value;
+  if (typeof value !== 'object' || value === null) return value;
+  if (seen.has(value)) return seen.get(value);
+  let out: unknown[] | Record<string, unknown>;
   let changed = false;
-  const out: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value)) {
-    const clean = walk(item, maskOne, seen);
-    if (clean !== item) changed = true;
-    out[key] = clean;
+  if (Array.isArray(value)) {
+    const items = value as unknown[];
+    const list: unknown[] = [];
+    seen.set(value, list);
+    for (const item of items) {
+      const clean = walk(item, maskOne, seen);
+      if (clean !== item) changed = true;
+      list.push(clean);
+    }
+    out = list;
+  } else {
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      seen.set(value, value);
+      return value;
+    }
+    const record = (proto === null ? Object.create(null) : {}) as Record<string, unknown>;
+    seen.set(value, record);
+    for (const [key, item] of Object.entries(value)) {
+      const clean = walk(item, maskOne, seen);
+      if (clean !== item) changed = true;
+      record[key] = clean;
+    }
+    out = record;
   }
-  return changed ? out : value;
+  // Nothing changed (and no cycle, whose members point at the copy): the original stands.
+  if (changed) return out;
+  seen.set(value, value);
+  return value;
 }
 
 /** Test helper: forgets every secret in the global registry. Not exported from the package. */
