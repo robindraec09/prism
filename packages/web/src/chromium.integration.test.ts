@@ -848,7 +848,9 @@ ${frame}`,
     // checks start would make it fail on the gone node instead. So it is armed by the tap's own
     // inspection: right after the driver sends the call that waits out the stability sample
     // (the only one with `stableMs`), on the same session, so the page runs it once that call
-    // has started its 1 s wait. The page then leaves 250 ms into the wait.
+    // has started its wait. The page then leaves 250 ms into the wait, which is 4 s long so the
+    // redirect has 3.75 s to commit on a stalled runner; the navigation cuts the wait short, so
+    // the test still takes about 300 ms. (4 s, not more: the test's own budget is 5 s.)
     const leave = await ref('leave');
     const internals = session as unknown as { cdp: CdpConnection; sessionId: string };
     const send = internals.cdp.send;
@@ -859,7 +861,7 @@ ${frame}`,
         armed === undefined &&
         method === 'Runtime.callFunctionOn' &&
         options?.sessionId === internals.sessionId &&
-        JSON.stringify(params).includes('"stableMs":1000')
+        JSON.stringify(params).includes('"stableMs":4000')
       ) {
         armed = send.call(
           internals.cdp,
@@ -873,12 +875,12 @@ ${frame}`,
     let err: unknown;
     try {
       err = await session
-        .tap({ node: leave.ref }, { ...call(), checks: { stableMs: 1_000 } })
+        .tap({ node: leave.ref }, { ...call(), checks: { stableMs: 4_000 } })
         .catch((e: unknown) => e);
     } finally {
       internals.cdp.send = send;
     }
-    expect(armed, 'the tap sent no inspection with stableMs 1000').toBeDefined();
+    expect(armed, 'the tap sent no inspection with stableMs 4000').toBeDefined();
     await armed;
     // The navigation ended the check itself (not a node already gone before the tap), and core
     // retries it.
