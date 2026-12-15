@@ -214,21 +214,57 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
           (req.url ?? '').startsWith('/xframe/inner')
             ? // An out-of-process frame (localhost is another site than 127.0.0.1). It says
               // nothing when it has loaded: the driver, not the test, makes sure the browser
-              // routes input to it before pressing (P0-27a). After a press on its input it says
-              // whether the input is now the focused element, rather than relying on the focus
-              // event, which Blink fires only while the page itself has focus.
+              // routes input to it before pressing (P0-27a). One task after each press on its
+              // input it says whether that press focused the input.
+              //
+              // Blink focuses the input within the mousedown's own task (its default action).
+              // The answer is 'focused' if the input got a focus event between the mousedown and
+              // that next task, or is the focused element then; otherwise 'pressed, not
+              // focused'. Neither check alone is enough: Blink fires focus events only while the
+              // page itself has focus, and a focus change the browser relays from another frame
+              // (another process) can arrive in the task gap and take focus away again, so one
+              // task later the input is no longer focused although the press focused it (P0-27g:
+              // seen on macOS CI, reproduced by moving focus between other frames while this one
+              // was busy). A focus the press did not cause, such as a script focusing the input
+              // later after the press's default was prevented, comes after the answer and does
+              // not count.
+              //
+              // It also reports every blur of the input, with where focus went as far as the
+              // frame can tell, so a test that finds focus gone later can name the cause.
               `<!doctype html><input id="far-inner" style="width:200px;height:40px">
 <script>
   const input = document.getElementById('far-inner');
-  input.addEventListener('mousedown', () => setTimeout(() => top.postMessage(document.activeElement === input ? 'focused' : 'pressed, not focused', '*')));
+  let pressed = false;
+  let focusedInPress = false;
+  input.addEventListener('focus', () => { if (pressed) focusedInPress = true; });
+  input.addEventListener('blur', (e) => {
+    const to = e.relatedTarget === null ? 'null' : e.relatedTarget.tagName;
+    top.postMessage({ blur: 'input blurred: relatedTarget=' + to + ', frame hasFocus=' + document.hasFocus() + ', during press=' + pressed }, '*');
+  });
+  input.addEventListener('mousedown', () => {
+    pressed = true;
+    focusedInPress = false;
+    setTimeout(() => {
+      const focused = focusedInPress || document.activeElement === input;
+      pressed = false;
+      top.postMessage(focused ? 'focused' : 'pressed, not focused', '*');
+    });
+  });
 </script>`
             : // The top page shows the frame's last message, or 'parent-pressed' when a press
               // meant for the frame reached a document that holds it instead. 'parent-pressed'
               // sticks: a later answer from the frame (a tap the test retried) cannot hide it.
+              // 'frame-blur' shows the frame's last blur report, with which element of the top
+              // page had focus when it arrived ('none' until the input loses focus).
               `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
+<p data-testid="frame-blur" style="position:absolute;top:340px">none</p>
 <script>
   const state = (text) => { const p = document.querySelector('[data-testid=frame-state]'); if (p.textContent !== 'parent-pressed') p.textContent = text; };
-  addEventListener('message', (e) => state(String(e.data)));
+  const blurred = (text) => {
+    const active = document.activeElement === null ? 'null' : document.activeElement.tagName;
+    document.querySelector('[data-testid=frame-blur]').textContent = text + '; top page then: activeElement=' + active + ', hasFocus=' + document.hasFocus();
+  };
+  addEventListener('message', (e) => { if (typeof e.data === 'object' && e.data !== null && 'blur' in e.data) blurred(String(e.data.blur)); else state(String(e.data)); });
   ${pressedHere};
 </script>
 ${frame}`,
@@ -351,10 +387,12 @@ ${frame}`,
    * So this retries that one refusal, and only it, until `deadline`; the driver's own readiness
    * wait paces the retries (no sleeps). Every other error, and a refusal once `deadline` has
    * passed, fails the test. After each refusal the page must still say 'none': no press reached
-   * the parent, which answers synchronously. That does not prove the frame got no press (the
-   * frame answers later, via setTimeout and postMessage); a stray press there would show up as
-   * the frame's answer, which the caller checks. 'parent-pressed' sticks, so a press that
-   * reached the parent is never hidden by a later answer, and it is never retried.
+   * the parent, which answers synchronously. That does not prove the frame got no press: the
+   * frame answers asynchronously (a task after the press, then via postMessage), so a press that
+   * landed in the frame during a refused attempt may arrive after this check reads 'none'. Such
+   * a stray press shows up as the frame's answer, which the caller checks. 'parent-pressed'
+   * sticks, so a press that reached the parent is never hidden by a later answer, and it is
+   * never retried.
    */
   async function tapFrame(point: { x: number; y: number }, deadline: number): Promise<number> {
     for (let refused = 0; ; refused++) {
@@ -665,8 +703,19 @@ ${frame}`,
       if (refused > 0)
         console.info(`[chromium.integration] frame tap refused ${refused}x (not taking input yet)`);
       expect(await pressAnswer(end)).toBe('focused');
+      // Residual risk (P0-27g): a focus change relayed from another process can take focus out
+      // of the frame right after the press focused it. The fixture's answer does not hide that
+      // (it was focused by the press), but then focus is no longer in the frame and `type` would
+      // fail here with `element-not-found`/`nothing-focused` instead. A real user's tap-then-type
+      // into a fresh cross-origin frame could hit the same, so it is not papered over: the
+      // assertion names the frame's last blur report (where focus went), so a failure here says
+      // what took focus away. Not yet understood which focus change that is; tracked as P0-27i in
+      // docs/ROADMAP.md.
       const cross = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
-      expect(cross).toMatchObject({
+      const blur = isPrismError(cross, 'unsupported')
+        ? 'not read'
+        : await textOf('frame-blur', end).catch((e: unknown) => `unreadable: ${String(e)}`);
+      expect(cross, `type after the frame tap; frame's last blur report: ${blur}`).toMatchObject({
         code: 'unsupported',
         retryable: false,
         details: { feature: 'cross-origin-frame' },
