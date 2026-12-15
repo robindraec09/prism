@@ -427,7 +427,12 @@ export interface ChromiumSessionInit {
   /** Ends the browser process; called once by `close()`. */
   readonly shutdown: () => Promise<void>;
   /** The browser process, when this session launched it. */
-  readonly browserProcess?: { readonly pid: number | undefined; readonly userDataDir: string };
+  readonly browserProcess?: {
+    readonly pid: number | undefined;
+    readonly userDataDir: string;
+    /** Resolves once Node has seen the browser process exit; settled after `close()`. */
+    readonly exited: Promise<void>;
+  };
 }
 
 interface Inspection {
@@ -581,10 +586,17 @@ export class ChromiumSession implements DriverSession {
   readonly capabilities: ReadonlySet<Capability> = new Set(CHROMIUM_CAPABILITIES);
   /**
    * The browser process this session launched (not part of `DriverSession`): its PID and
-   * temporary profile directory, both gone after `close()`.
+   * temporary profile directory, both gone after `close()`, and a promise that has settled by
+   * the time `close()` resolves (check that rather than probing the PID, which Windows may
+   * have given to another process).
    */
   readonly browserProcess:
-    | { readonly pid: number | undefined; readonly userDataDir: string }
+    | {
+        readonly pid: number | undefined;
+        readonly userDataDir: string;
+        /** Resolves once Node has seen the browser process exit; settled after `close()`. */
+        readonly exited: Promise<void>;
+      }
     | undefined;
   private readonly cdp: CdpConnection;
   private readonly sessionId: string;

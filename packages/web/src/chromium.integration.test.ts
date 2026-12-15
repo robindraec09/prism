@@ -21,8 +21,66 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { CdpConnection } from './cdp/connection.js';
 import { chromium, SHUTDOWN_WARNING_CODE } from './driver.js';
 import { imageSize } from './image.js';
-import { findChromium, launchBrowserProcess } from './launcher.js';
+import {
+  findChromium,
+  launchBrowserProcess,
+  listWindowsProcesses,
+  runWindowsProcessScript,
+  windowsBrowserTreeRows,
+} from './launcher.js';
 import type { ChromiumSession } from './session.js';
+
+/**
+ * Windows only: what still names a closed browser's profile, from a fresh process listing, as
+ * one log line; ends what it finds, each only if its creation time still matches the listing.
+ * Evidence for P0-27e: whether a clean Chrome exit leaves processes behind, which close() does
+ * not list for.
+ */
+async function windowsLeftovers(label: string, userDataDir: string): Promise<number[]> {
+  const listing = await listWindowsProcesses({ timeoutMs: 30_000 });
+  if (listing.processes === undefined) {
+    console.log(`[chromium.integration] ${label}: could not list processes: ${listing.failure}`);
+    return [];
+  }
+  const treeRows = windowsBrowserTreeRows(listing.processes, userDataDir);
+  const tree = treeRows.map((row) => row.pid);
+  const rows = treeRows.map(
+    (row) => `${String(row.pid)} ${(row.commandLine ?? '?').slice(0, 160)}`,
+  );
+  console.log(
+    `[chromium.integration] ${label}: ${String(tree.length)} processes still named the profile (listed in ${String(listing.elapsedMs)} ms)${rows.length === 0 ? '' : `: ${rows.join(' | ')}`}`,
+  );
+  if (treeRows.length > 0) {
+    await runWindowsProcessScript({
+      targets: treeRows,
+      waitMs: 2_000,
+      list: false,
+      timeoutMs: 30_000,
+    });
+  }
+  return tree;
+}
+
+/**
+ * Whether a promise has settled, after letting already-queued callbacks run: `kill()` resolves
+ * only once Node has seen the browser exit, so its `exited` promise must have settled by then.
+ */
+async function settled(promise: Promise<unknown> | undefined): Promise<boolean> {
+  if (promise === undefined) return false;
+  let done = false;
+  void promise.then(
+    () => {
+      done = true;
+    },
+    () => {
+      done = true;
+    },
+  );
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  return done;
+}
 
 const browserPath = findChromium().path;
 const browserRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_BROWSER'] === '1';
@@ -1176,8 +1234,14 @@ ${frame}`,
       // Checked right after close() resolves, with no wait: close() itself waits until the
       // group is empty.
       if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
-      expect(() => process.kill(pid, 0)).toThrow();
+      expect(await settled(proc?.exited)).toBe(true);
+      // A bare PID probe can hit another process once Windows reuses the PID (review N2).
+      if (process.platform !== 'win32') expect(() => process.kill(pid, 0)).toThrow();
       expect(existsSync(proc?.userDataDir ?? '')).toBe(false);
+      if (process.platform === 'win32') {
+        // Logged, not asserted: close() does not look for such processes after a clean exit.
+        await windowsLeftovers('after a clean close', proc?.userDataDir ?? '');
+      }
       await short.close();
     } finally {
       process.off('warning', onWarning);
@@ -1209,7 +1273,9 @@ ${frame}`,
     const outcome = await browser.kill(0);
     expect(outcome).toEqual({ cleared: true });
     if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
-    expect(() => process.kill(pid, 0)).toThrow();
+    else expect(await windowsLeftovers('after a kill', browser.userDataDir)).toEqual([]);
+    expect(await settled(browser.exited)).toBe(true);
+    if (process.platform !== 'win32') expect(() => process.kill(pid, 0)).toThrow();
     expect(existsSync(browser.userDataDir)).toBe(false);
     // Idempotent: the same outcome again.
     expect(await browser.kill(0)).toEqual({ cleared: true });
