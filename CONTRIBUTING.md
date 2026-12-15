@@ -64,10 +64,21 @@ Run these from the repository root. CI runs the first five, in this order, on ev
 | `pnpm build`        | Each package's `build` script (`tsc -p tsconfig.build.json` into `dist/`)                                  |
 | `pnpm format`       | Prettier, writing fixes                                                                                   |
 | `pnpm test:watch`   | Vitest in watch mode                                                                                      |
+| `pnpm test:coverage` | Core's unit tests with coverage; fails below 85% lines or statements (see [Coverage](#coverage))         |
 | `pnpm docs:dev`     | Docs site preview with live reload (VitePress, `docs/site`)                                              |
 | `pnpm docs:build`   | Builds the docs site and checks it loads nothing from other hosts. CI runs it on one Linux job           |
 
 Test one package with its filter, for example `pnpm --filter @prismtest/core test`. Tests import other packages from their sources, so you do not need `pnpm build` before `pnpm test`.
+
+### Coverage
+
+`@prismtest/core` must keep at least 85% unit-test coverage of lines and statements (PRD, quality). Check it locally before you open a PR that changes core:
+
+```sh
+pnpm test:coverage
+```
+
+It runs only core's own tests (`packages/core/src/**/*.test.ts`) and measures `packages/core/src`. It prints a table per file, writes `coverage/core/index.html` (open it in a browser to see uncovered lines) and `coverage/core/coverage-summary.json`, and exits with an error if lines or statements drop below 85%. Branches and functions are reported but do not fail the run. CI runs it in the Ubuntu, Node LTS job and uploads `coverage/core/` as the `core-coverage` artifact (kept 7 days). If you fall below the threshold, add tests for the code you changed; do not exclude files or lower the threshold. The details are in [docs/design/tooling.md](docs/design/tooling.md#coverage-p0-17).
 
 Markdown is not formatted by Prettier, so follow the style of the file you edit.
 
