@@ -3,7 +3,6 @@ import { PrismError } from '../driver/errors.js';
 import { isSecretParamName, maskUrl } from '../mask-url.js';
 import { globalSecrets } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
-import { APP_KEYS, appKeyNearMiss } from './schema.js';
 
 /** URL schemes `baseUrl` may use: the ones a browser page can be opened from. */
 const BASE_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'file:']);
@@ -140,18 +139,6 @@ function checkApp(value: unknown, param: string): void {
     throw invalid(
       param,
       `${param} must be an object, but got ${describe(value)}. For example: ${example}.`,
-    );
-  }
-  // Before the values: `{ ID: 'x' }` is a typo of id, not a missing id. Only
-  // near misses: other keys may belong to the driver (launch.md §9.1), which
-  // checks them against its schema in launch(), or itself without one.
-  for (const [key, item] of Object.entries(value)) {
-    if (item === undefined) continue;
-    const guess = appKeyNearMiss(key);
-    if (guess === undefined) continue;
-    throw invalid(
-      `${param}.${key}`,
-      `${param}.${key} is not a key of app. Did you mean "${guess}"? Keys of app: ${APP_KEYS.join(', ')}, and the ones the driver adds. For example: ${param}: { id: 'com.example.shop', activity: '.MainActivity' }.`,
     );
   }
   expectString(value['id'], `${param}.id`, example);

@@ -55,7 +55,7 @@ await session.close();
 
 | Host side (`DriverSession`) | Wire (agent drivers) | Differences |
 | --- | --- | --- |
-| `Driver.launch(options)` | `GET /version`, `hello`, `session.start`, `device.info` | One call. Agent start, port forwarding, token and version negotiation are the driver's job. `options.app` is `session.start.app`. Driver-specific options come through `Driver<TOptions>`, and their names and types are declared in `Driver.options` (a `DriverOptionsSchema`), which `launch()` checks before calling the driver; see [launch.md §9](./launch.md#9-driver-option-schemas-p0-28) |
+| `Driver.launch(options)` | `GET /version`, `hello`, `session.start`, `device.info` | One call. Agent start, port forwarding, token and version negotiation are the driver's job. `options.app` is `session.start.app`. Driver-specific options come through `Driver<TOptions>` |
 | `session.info: SessionInfo` | `hello` result + `session.start` result + `device.info` | `device.serial` / `udid` filled by the host (§7.1); `protocol` is the selected `MAJOR.MINOR`. Web drivers fill `DeviceInfo` without an agent: `platform: 'web'`, `osVersion` = host OS and version, `model` = emulated device descriptor or `desktop`, `emulator: false`, `screen` = viewport (CSS px, `scale` = `devicePixelRatio`), and `browser: { name, version }` |
 | `session.capabilities: ReadonlySet<Capability>` | `hello.capabilities[]` | A set, for `has()`. Web drivers advertise the capabilities that apply to them |
 | `tree(options)` → `UiSnapshot` | `tree.get` → `Snapshot` | `delivery` and `since` are not exposed: the driver may fetch large trees as artifacts and apply diffs (phase 3), but always returns a full snapshot |

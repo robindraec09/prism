@@ -17,6 +17,11 @@ import { checkDriverSchema, closestName } from './schema.js';
  * that depend on the driver package (such as `prismtest`) pass their own
  * `() => import('…')` so it resolves from their dependencies.
  *
+ * `optionNames` lists the option names the driver declares (the keys of its
+ * `Driver.options`), so launch defaults without a platform know them before
+ * the package is imported (launch.md §9.3). Keep it equal to the schema's
+ * keys; a test that compares them is the easiest way.
+ *
  * @example
  * ```ts
  * import { registerDriver, type DriverPackage } from '@prismtest/core';
@@ -25,6 +30,7 @@ import { checkDriverSchema, closestName } from './schema.js';
  *   packageName: '@acme/prism-firefox',
  *   exportName: 'firefox',
  *   importModule: () => import('@acme/prism-firefox'),
+ *   optionNames: ['executablePath', 'args', 'prefs'],
  * };
  * registerDriver('firefox', firefox);
  * ```
@@ -36,6 +42,12 @@ export interface DriverPackage {
   readonly exportName: string;
   /** Imports the package. Default: `import(packageName)` from `@prismtest/core`. */
   readonly importModule?: () => Promise<unknown>;
+  /**
+   * The keys of the driver's `options` schema, known without importing the
+   * package. Lenient checks of launch defaults never take these for typos
+   * (launch.md §9.3). Default: none.
+   */
+  readonly optionNames?: readonly string[];
 }
 
 /**
@@ -55,8 +67,6 @@ interface Entry {
   readonly source: DriverSource;
   /** The loaded driver, or the load in progress. Cleared when loading fails. */
   loaded?: Promise<Driver<never>>;
-  /** The driver once `loaded` settled, for {@link declaredOptionNames}. */
-  driver?: Driver<never>;
 }
 
 const NAME = /^[a-z][a-z0-9-]*$/;
@@ -99,7 +109,10 @@ function isDriverPackage(value: unknown): value is DriverPackage {
     p.packageName !== '' &&
     typeof p.exportName === 'string' &&
     p.exportName !== '' &&
-    (p.importModule === undefined || typeof p.importModule === 'function')
+    (p.importModule === undefined || typeof p.importModule === 'function') &&
+    (p.optionNames === undefined ||
+      (Array.isArray(p.optionNames) &&
+        p.optionNames.every((name) => typeof name === 'string' && name !== '')))
   );
 }
 
@@ -139,7 +152,7 @@ export function registerDriver(name: string, source: DriverSource): () => void {
   if (!isDriver(source) && !isDriverPackage(source)) {
     throw new PrismError({
       code: 'invalid-request',
-      message: `registerDriver("${name}") needs a Driver ({ name, platforms, launch }) or a package ({ packageName, exportName, importModule? }).`,
+      message: `registerDriver("${name}") needs a Driver ({ name, platforms, launch }) or a package ({ packageName, exportName, importModule?, optionNames? }).`,
       details: { param: 'source' },
     });
   }
@@ -175,24 +188,17 @@ export function registeredDrivers(): string[] {
 }
 
 /**
- * The option names declared (`Driver.options`) by the drivers this process
- * knows: registered driver objects and packages already loaded. Keys a
- * schema adds to `app` are listed as `app.<key>`. Lenient checks never take
- * these for typos (launch.md §9.3). Internal.
+ * The option names the registered drivers declare: the keys of
+ * `Driver.options` for driver objects, and `optionNames` for packages.
+ * Lenient checks never take these for typos (launch.md §9.3). Built only from
+ * the registrations, never from packages loaded since, so the result does not
+ * depend on which platforms this process happened to launch first. Internal.
  */
 export function declaredOptionNames(): Set<string> {
   const names = new Set<string>();
-  for (const entry of registry.values()) {
-    const driver = isDriver(entry.source) ? entry.source : entry.driver;
-    for (const [key, declared] of Object.entries(driver?.options ?? {})) {
-      if (key !== 'app') {
-        names.add(key);
-        continue;
-      }
-      const type = typeof declared === 'object' && 'type' in declared ? declared.type : declared;
-      if (typeof type !== 'object' || !('object' in type)) continue;
-      for (const added of Object.keys(type.object)) names.add(`app.${added}`);
-    }
+  for (const { source } of registry.values()) {
+    const keys = isDriver(source) ? Object.keys(source.options ?? {}) : (source.optionNames ?? []);
+    for (const key of keys) names.add(key);
   }
   return names;
 }
@@ -226,9 +232,7 @@ export async function resolveDriver(name: string): Promise<Driver<never>> {
   const source = entry.source;
   entry.loaded ??= load(name, source);
   try {
-    const driver = await entry.loaded;
-    entry.driver = driver;
-    return driver;
+    return await entry.loaded;
   } catch (error) {
     // Not cached: installing the package, or registering a driver, fixes it without a restart.
     entry.loaded = undefined;
@@ -299,12 +303,10 @@ export function replaceBuiltinDriver(name: string, source: DriverSource): boolea
   if (!isDriver(source) && !isDriverPackage(source)) {
     throw new PrismError({
       code: 'invalid-request',
-      message: `replaceBuiltinDriver("${name}") needs a Driver ({ name, platforms, launch }) or a package ({ packageName, exportName, importModule? }).`,
+      message: `replaceBuiltinDriver("${name}") needs a Driver ({ name, platforms, launch }) or a package ({ packageName, exportName, importModule?, optionNames? }).`,
       details: { param: 'source' },
     });
   }
-  // Like registerDriver: a bad options schema fails here, not at the first launch.
-  if (isDriver(source)) checkDriverSchema(source);
   register(name, source);
   // Still core's default: a later replaceBuiltinDriver (a second copy of prismtest) may update it.
   const replaced = registry.get(name);

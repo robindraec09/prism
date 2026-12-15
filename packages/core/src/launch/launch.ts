@@ -11,7 +11,7 @@ import {
   type LaunchOptions,
 } from './options.js';
 import { declaredOptionNames, registeredDrivers, resolveDriver } from './registry.js';
-import { checkDriverOptions, checkDriverOptionsWith } from './schema.js';
+import { checkDriverOptions } from './schema.js';
 
 /**
  * Starts a browser page, app or device session and returns it as an
@@ -89,12 +89,11 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
     defaults.platform === undefined ||
     (await resolvesTo(defaults.platform, driver));
   // Driver option schemas (launch.md §9): checked once the driver is known, before it starts.
-  checkDriverOptions(call, driver, { name: 'launch() options', platform, context: 'launch' });
+  checkDriverOptions(call, driver, { name: 'launch() options', platform });
   const base = keepDefaults
-    ? checkDriverOptionsWith(defaults, driver, {
+    ? checkDriverOptions(defaults, driver, {
         name: 'use',
         platform,
-        context: 'config',
         // Defaults without a platform may serve several drivers (§9.3).
         lenient: defaults.platform === undefined,
         declaredElsewhere: declaredOptionNames(),
@@ -134,17 +133,12 @@ const DEFAULTS_SOURCE =
 /**
  * Checks the config's `use` against the options schema of the driver its
  * platform resolves to, for an early error before any worker starts
- * (launch.md §9.4). The host may not see the driver the workers launch: a
- * plugin registered only in test files can replace the platform's driver
- * with one that takes other options. So only near misses of a declared or
- * shared option (`headles`, the lenient typo rule of §9.3) and wrong types
- * of declared options are rejected here; other unknown keys are left to
- * `launch()` in the worker, which checks them strictly against the driver
- * registered there. Skipped when `use` names no platform, or when the
+ * (launch.md §9.4). Skipped when `use` names no platform, or when the
  * platform cannot be resolved in this process (`unsupported`: a package that
  * is not installed; or an unknown platform: a plugin registered only in test
- * files). Any other error, such as a driver whose options schema is invalid,
- * is thrown. Internal, for `runTests`.
+ * files): `launch()` checks again in the worker. Any other error, such as a
+ * driver whose options schema is invalid, is thrown. Internal, for
+ * `runTests`.
  */
 export async function checkLaunchConfig(use: LaunchConfig, name = 'use'): Promise<void> {
   if (use.platform === undefined) return;
@@ -157,15 +151,7 @@ export async function checkLaunchConfig(use: LaunchConfig, name = 'use'): Promis
     if (isPrismError(error, 'invalid-request') && error.details?.['param'] === 'platform') return;
     throw error;
   }
-  checkDriverOptionsWith(use, driver, {
-    name,
-    platform: use.platform,
-    context: 'config',
-    lenient: true,
-    keepUnknown: true,
-    declaredElsewhere: declaredOptionNames(),
-    source: `This was checked before any worker started, against the driver registered for "${use.platform}" in the host process (${driver.name}), before any test file was loaded. If a plugin registers "${use.platform}" in test files only, register it in prism.config.ts too.`,
-  });
+  checkDriverOptions(use, driver, { name, platform: use.platform });
 }
 
 /**

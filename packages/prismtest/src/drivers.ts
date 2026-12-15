@@ -7,10 +7,33 @@
  */
 import { replaceBuiltinDriver } from '@prismtest/core';
 
+/**
+ * The keys of the Chromium driver's options schema, listed here so lenient
+ * checks of launch defaults know them without importing `@prismtest/web`
+ * (launch.md §9.3). `drivers.test.ts` checks they equal `chromium.options`.
+ */
+export const CHROMIUM_OPTION_NAMES: readonly string[] = [
+  'executablePath',
+  'args',
+  'viewport',
+  'deviceScaleFactor',
+  'testIdAttribute',
+  'noSandbox',
+  'env',
+  'snapshotRetain',
+];
+
+/**
+ * The keys of the Android driver's options schema. None yet: `@prismtest/android` exports no
+ * driver until P0-03. `drivers.test.ts` checks this once it does.
+ */
+export const ANDROID_OPTION_NAMES: readonly string[] = [];
+
 const web = {
   packageName: '@prismtest/web',
   exportName: 'chromium',
   importModule: () => import('@prismtest/web'),
+  optionNames: CHROMIUM_OPTION_NAMES,
 } as const;
 
 /**
@@ -24,5 +47,6 @@ export function registerBundledDrivers(): void {
     packageName: '@prismtest/android',
     exportName: 'android',
     importModule: () => import('@prismtest/android'),
+    optionNames: ANDROID_OPTION_NAMES,
   });
 }

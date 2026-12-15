@@ -1,6 +1,6 @@
 import { registerDriver, resolveDriver, type Driver } from '@prismtest/core';
-import { chromium } from '@prismtest/web';
 import { describe, expect, it } from 'vitest';
+import { ANDROID_OPTION_NAMES, CHROMIUM_OPTION_NAMES } from './drivers.js';
 
 describe('bundled drivers', () => {
   it('importing prismtest after a plugin keeps the plugin driver, and points the other names at prismtest', async () => {
@@ -19,57 +19,13 @@ describe('bundled drivers', () => {
     expect(await resolveDriver('chromium')).toBe(chromium);
   });
 
-  it('declare no option names within near-miss distance of each other (launch.md §9.3)', async () => {
-    // Lenient mode never takes a key another loaded driver declares for a typo, so a shared
-    // use must not depend on which bundled packages are loaded yet. The typo rule of §9.3:
-    // equal but for case, or 1 edit (names up to 6 letters) or 2 edits (longer names) apart.
-    const names = (driver: Driver<never>): string[] =>
-      Object.entries(driver.options ?? {}).flatMap(([key, entry]) => {
-        if (key !== 'app') return [key];
-        const type = typeof entry === 'object' && 'type' in entry ? entry.type : entry;
-        return typeof type === 'object' && 'object' in type
-          ? Object.keys(type.object).map((k) => `app.${k}`)
-          : [];
-      });
-    // The exports registerBundledDrivers points at; @prismtest/android has no driver export yet.
-    const androidModule: Record<string, unknown> = await import('@prismtest/android');
-    const bundled = [chromium, androidModule['android']].filter(
-      (d): d is Driver<never> => d !== undefined,
+  it('lists the option names of each bundled driver, equal to its schema (launch.md §9.3)', async () => {
+    const { chromium } = await import('@prismtest/web');
+    expect([...CHROMIUM_OPTION_NAMES].sort()).toEqual(Object.keys(chromium.options ?? {}).sort());
+    // @prismtest/android exports no driver yet (P0-03); once it does, its schema must match.
+    const android = (await import('@prismtest/android')) as { android?: Driver<never> };
+    expect([...ANDROID_OPTION_NAMES].sort()).toEqual(
+      Object.keys(android.android?.options ?? {}).sort(),
     );
-    const close: string[] = [];
-    for (const [i, a] of bundled.entries()) {
-      for (const b of bundled.slice(i + 1)) {
-        for (const x of names(a)) {
-          for (const y of names(b)) {
-            if (x === y) continue; // the same option of two drivers is not a typo
-            const limit = Math.max(x.length, y.length) <= 6 ? 1 : 2;
-            if (editDistance(x.toLowerCase(), y.toLowerCase()) <= limit) {
-              close.push(`${a.name} ${x} ~ ${b.name} ${y}`);
-            }
-          }
-        }
-      }
-    }
-    expect(close).toEqual([]);
-    // Only Chromium declares options today; the pairs are compared once another bundled driver does.
-    expect(names(chromium)).toContain('viewport');
-    expect(editDistance('viewport', 'viewprot')).toBe(2);
   });
 });
-
-/** Levenshtein distance, for the test above. */
-function editDistance(a: string, b: string): number {
-  let row = Array.from({ length: b.length + 1 }, (_, j) => j);
-  for (let i = 1; i <= a.length; i++) {
-    const next = [i];
-    for (let j = 1; j <= b.length; j++) {
-      next[j] = Math.min(
-        (row[j] ?? 0) + 1,
-        (next[j - 1] ?? 0) + 1,
-        (row[j - 1] ?? 0) + (a[i - 1] === b[j - 1] ? 0 : 1),
-      );
-    }
-    row = next;
-  }
-  return row[b.length] ?? 0;
-}

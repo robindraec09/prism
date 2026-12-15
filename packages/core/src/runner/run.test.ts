@@ -793,10 +793,6 @@ test('kept @smoke', () => {});
     ],
     [{ use: { headless: 'yes' } }, 'use.headless must be true or false, but got "yes".'],
     [{ use: { hook: () => 1 } }, 'use.hook must be plain data'],
-    [
-      { use: { app: { id: 'x', envs: {} } } },
-      'use.app.envs is not a key of app. Did you mean "env"?',
-    ],
   ] as const)('rejects invalid options %o', async (options, message) => {
     // Cast: some cases are invalid on purpose, as from a JavaScript config.
     await expect(runTests({ testDir: dir, ...(options as RunConfig) })).rejects.toThrow(message);
@@ -818,20 +814,6 @@ test('kept @smoke', () => {});
       await expect(
         runTests({ testDir: dir, use: { platform: 'schema-web', executablePath: 1 } }),
       ).rejects.toThrow('use.executablePath must be a string, but got a whole number.');
-      // Errors say the host checked against its own registration, and what to do about a plugin.
-      await expect(
-        runTests({ testDir: dir, use: { platform: 'schema-web', headles: true } }),
-      ).rejects.toThrow(
-        'If a plugin registers "schema-web" in test files only, register it in prism.config.ts too.',
-      );
-      // A key that is not a near miss may belong to a driver a test file registers for the
-      // platform (a Firefox plugin replacing web): the host leaves it to launch() in the worker.
-      const result = await runTests({
-        testDir: dir,
-        testMatch: '**/*.nothing.ts',
-        use: { platform: 'schema-web', firefoxPrefs: { 'dom.webnotifications.enabled': false } },
-      });
-      expect(result.errors[0]?.error.message).toMatch(/^No test files found/);
     } finally {
       restore();
     }
