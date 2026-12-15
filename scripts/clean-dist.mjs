@@ -33,7 +33,8 @@ export function cleanDist(packageDir) {
   }
   const dist = join(packageDir, 'dist');
   if (!existsSync(dist)) return false;
-  rmSync(dist, { recursive: true, force: true });
+  // Retries ride out a transient EBUSY/EPERM on Windows (an editor or virus scanner holding a file).
+  rmSync(dist, { recursive: true, force: true, maxRetries: 3 });
   return true;
 }
 

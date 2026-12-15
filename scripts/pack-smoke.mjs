@@ -4,7 +4,8 @@
  * Packed-tarball smoke test (P0-30), run as `pnpm test:pack`. It tests what `pnpm publish`
  * would upload, not the workspace:
  *
- * 1. removes every published package's `dist/` and runs `pnpm build`;
+ * 1. removes every published package's `dist/` and runs `pnpm build` (skipped with
+ *    `--no-build`, for CI, which has just built);
  * 2. runs `pnpm pack` for each package under `packages/` that has a package.json, and checks
  *    each tarball's file list (scripts/pack-check.mjs);
  * 3. installs all tarballs with npm into two fresh projects outside the workspace, one
@@ -12,12 +13,22 @@
  *    resolve to the tarballs (third-party dependencies come from the registry);
  * 4. in each project runs the tests/cjs-smoke checks (`tsc` of a consumer under `node16`,
  *    `node --test` of the require/import identity and singleton checks) and `prism --version`
- *    through the installed bin.
+ *    through the installed bin;
+ * 5. installs each tarball alone, with nothing else in the project's `dependencies` (the others
+ *    only through `overrides`, nested, without hoisting), and loads each of its entries with
+ *    `require` and `import()`: a dependency between the packages that is used but not declared
+ *    fails here.
  *
- * Options: `--keep` keeps the temporary directory and prints its path.
+ * Consumer commands run without NODE_PATH and NODE_OPTIONS (and other NODE_* variables but
+ * NODE_EXTRA_CA_CERTS), so nothing resolves through global directories or is silenced by flags.
+ *
+ * Linux, macOS and Windows; CI runs it on Linux.
+ *
+ * Options: `--keep` keeps the temporary directory and prints its path; `--no-build` packs the
+ * existing `dist/` instead of cleaning and rebuilding it (run `pnpm build` first).
  * See docs/design/tooling.md, "Packed-tarball smoke test".
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -35,11 +46,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { checkTarball, readTarball } from './pack-check.mjs';
+import { checkTarball, importedPackages, readTarball } from './pack-check.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const smokeDir = join(root, 'tests', 'cjs-smoke');
 const keep = process.argv.includes('--keep');
+const noBuild = process.argv.includes('--no-build');
 const isWindows = process.platform === 'win32';
 
 class SmokeError extends Error {}
@@ -54,14 +66,69 @@ class SmokeError extends Error {}
  */
 function run(command, args, { cwd, env, what }) {
   const started = Date.now();
-  const result = spawnSync(command, args, {
+  const options = {
     cwd,
     env: env ?? process.env,
-    encoding: 'utf8',
-    // pnpm, npm and .bin shims are .cmd files on Windows.
-    shell: isWindows,
+    encoding: /** @type {const} */ ('utf8'),
     maxBuffer: 64 * 1024 * 1024,
+  };
+  // pnpm, npm and .bin shims are .cmd files on Windows, which need a shell. Pass it one quoted
+  // command line (paths may hold spaces; Node.js deprecates args together with `shell`).
+  const result = isWindows
+    ? spawnSync(commandLine(command, args), { ...options, shell: true })
+    : spawnSync(command, args, options);
+  return finish(command, args, { cwd, what, started }, result);
+}
+
+/**
+ * Like {@link run}, without blocking, so independent installs can run side by side.
+ *
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd: string, env?: NodeJS.ProcessEnv, what: string }} options
+ * @returns {Promise<string>} Standard output.
+ */
+function runAsync(command, args, { cwd, env, what }) {
+  const started = Date.now();
+  const options = { cwd, env: env ?? process.env };
+  const child = isWindows
+    ? spawn(commandLine(command, args), { ...options, shell: true })
+    : spawn(command, args, options);
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
+  child.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
+  return new Promise((resolve, reject) => {
+    /** @type {Error | undefined} */
+    let error;
+    child.on('error', (err) => (error = err));
+    child.on('close', (status, signal) => {
+      try {
+        resolve(
+          finish(command, args, { cwd, what, started }, { status, signal, stdout, stderr, error }),
+        );
+      } catch (failure) {
+        reject(failure);
+      }
+    });
   });
+}
+
+/** @param {string} command @param {string[]} args */
+function commandLine(command, args) {
+  return [command, ...args].map(quoteForCmd).join(' ');
+}
+
+/**
+ * Logs a finished command, or throws with its output when it failed.
+ *
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd: string, what: string, started: number }} context
+ * @param {{ status: number | null, signal: NodeJS.Signals | null, stdout: string, stderr: string, error?: Error }} result
+ * @returns {string} Standard output.
+ */
+function finish(command, args, { cwd, what, started }, result) {
   const seconds = ((Date.now() - started) / 1000).toFixed(1);
   if (result.status !== 0) {
     throw new SmokeError(
@@ -71,6 +138,15 @@ function run(command, args, { cwd, env, what }) {
   }
   console.log(`pack-smoke: ${what} (${seconds}s)`);
   return result.stdout;
+}
+
+/**
+ * Quotes one argument for a cmd.exe command line when it holds spaces or special characters.
+ *
+ * @param {string} arg
+ */
+function quoteForCmd(arg) {
+  return /[\s"&|<>^()%!]/.test(arg) ? `"${arg.replace(/"/g, '""')}"` : arg;
 }
 
 /** @returns {{ dir: string, name: string }[]} Every package under packages/ with a package.json. */
@@ -119,33 +195,59 @@ function npmEnv() {
 }
 
 /**
+ * The environment for the consumer commands (tsc, node --test, the bin, loading the packages):
+ * without NODE_PATH, which lets CommonJS `require` fall back to global directories, without
+ * NODE_OPTIONS (which could preload modules or hide warnings) and without other NODE_*
+ * variables, such as NODE_NO_WARNINGS, apart from NODE_EXTRA_CA_CERTS; and without the npm_* and
+ * pnpm_* variables of the pnpm script. Proxy and CA variables stay.
+ */
+function consumerEnv() {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/^NODE_/i.test(key) && key.toUpperCase() !== 'NODE_EXTRA_CA_CERTS') continue;
+    if (/^(npm|pnpm)_/i.test(key)) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
+/**
+ * Writes a project's package.json and installs it with npm.
+ *
+ * @param {string} dir
+ * @param {Record<string, unknown>} manifest
+ * @param {string[]} flags Extra `npm install` flags.
+ * @param {string} what
+ * @returns {Promise<string>}
+ */
+function npmInstall(dir, manifest, flags, what) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest, null, 2));
+  return runAsync(
+    'npm',
+    ['install', '--prefer-offline', '--no-audit', '--no-fund', '--loglevel=error', ...flags],
+    { cwd: dir, env: npmEnv(), what },
+  );
+}
+
+/** @param {Record<string, string>} tarballs @returns {Record<string, string>} npm specs. */
+function fileSpecs(tarballs) {
+  /** @type {Record<string, string>} */
+  const specs = {};
+  for (const [name, path] of Object.entries(tarballs)) specs[name] = `file:${path}`;
+  return specs;
+}
+
+/**
  * Creates one consumer project and installs the tarballs into it.
  *
  * @param {string} dir
  * @param {'commonjs' | 'module'} type
  * @param {Record<string, string>} tarballs Package name to absolute .tgz path.
  */
-function createProject(dir, type, tarballs) {
+async function createProject(dir, type, tarballs) {
   mkdirSync(dir, { recursive: true });
-  /** @type {Record<string, string>} */
-  const specs = {};
-  for (const [name, path] of Object.entries(tarballs)) specs[name] = `file:${path}`;
-  writeFileSync(
-    join(dir, 'package.json'),
-    JSON.stringify(
-      {
-        name: `prism-pack-smoke-${type}`,
-        private: true,
-        type,
-        dependencies: specs,
-        // Dependencies between the packages (prismtest → @prismtest/core, …) resolve to the
-        // tarballs too, never to the registry or the workspace.
-        overrides: specs,
-      },
-      null,
-      2,
-    ),
-  );
   // The smoke test files, renamed so the project's "type" decides their module format.
   const cjs = type === 'commonjs';
   copyFileSync(join(smokeDir, cjs ? 'consumer.cts' : 'consumer.mts'), join(dir, 'consumer.ts'));
@@ -168,11 +270,168 @@ function createProject(dir, type, tarballs) {
       2,
     ),
   );
-  run('npm', ['install', '--prefer-offline', '--no-audit', '--no-fund', '--loglevel=error'], {
+  const specs = fileSpecs(tarballs);
+  await npmInstall(
+    dir,
+    {
+      name: `prism-pack-smoke-${type}`,
+      private: true,
+      type,
+      dependencies: specs,
+      // Dependencies between the packages (prismtest → @prismtest/core, …) resolve to the
+      // tarballs too, never to the registry or the workspace.
+      overrides: specs,
+    },
+    [],
+    `npm install of the tarballs (${type} project)`,
+  );
+}
+
+/**
+ * Installs one package's tarball alone, in a CommonJS project whose `dependencies` hold only that
+ * package. The others are reachable only through its declared dependencies (`overrides` point
+ * them at the tarballs), and `--install-strategy=nested` keeps npm from hoisting them to the
+ * project's node_modules.
+ *
+ * @param {string} dir
+ * @param {string} name
+ * @param {Record<string, string>} tarballs Package name to absolute .tgz path.
+ * @returns {Promise<string>}
+ */
+function installIsolated(dir, name, tarballs) {
+  const specs = fileSpecs(tarballs);
+  return npmInstall(
+    dir,
+    {
+      name: 'prism-pack-smoke-isolated',
+      private: true,
+      type: 'commonjs',
+      dependencies: { [name]: specs[name] },
+      overrides: specs,
+    },
+    ['--install-strategy=nested'],
+    `npm install of ${name} alone`,
+  );
+}
+
+/**
+ * Tests a package installed by {@link installIsolated}: every package its compiled files import
+ * (also lazily) is installed where Node.js finds it ({@link checkReachable}), every entry of its
+ * `exports` loads with `require` and `import()`, silently (no require(esm) ExperimentalWarning
+ * on Node 22.12), and for prismtest `prism --version` runs. A package that uses another without
+ * declaring it fails here.
+ *
+ * @param {string} dir
+ * @param {string} name
+ * @param {string} version Expected `prism --version` output.
+ */
+function testIsolated(dir, name, version) {
+  const installed = join(dir, 'node_modules', ...name.split('/'));
+  if (lstatSync(installed).isSymbolicLink()) {
+    throw new SmokeError(
+      `${name} in ${dir} is a link to ${realpathSync(installed)}, not its tarball.`,
+    );
+  }
+  checkReachable(dir, installed);
+  /** @type {Record<string, unknown>} */
+  const exportsMap = readJson(join(installed, 'package.json')).exports ?? { '.': null };
+  const entries = Object.keys(exportsMap)
+    .filter((key) => key !== './package.json')
+    .map((key) => (key === '.' ? name : `${name}/${key.slice(2)}`));
+  writeFileSync(
+    join(dir, 'load.cjs'),
+    [
+      "'use strict';",
+      `const entries = ${JSON.stringify(entries)};`,
+      'for (const entry of entries) require(entry);',
+      '(async () => {',
+      '  for (const entry of entries) await import(entry);',
+      '})().catch((error) => {',
+      '  console.error(error);',
+      '  process.exitCode = 1;',
+      '});',
+      '',
+    ].join('\n'),
+  );
+  const started = Date.now();
+  const result = spawnSync(process.execPath, ['load.cjs'], {
     cwd: dir,
-    env: npmEnv(),
-    what: `npm install of the tarballs (${type} project)`,
+    env: consumerEnv(),
+    encoding: 'utf8',
   });
+  if (result.status !== 0 || result.stderr.trim() !== '') {
+    throw new SmokeError(
+      `Loading ${entries.join(', ')} with only ${name} in dependencies failed or was not silent ` +
+        `(exit ${result.status}). A package it uses may be missing from its dependencies:\n` +
+        result.stderr,
+    );
+  }
+  console.log(
+    `pack-smoke: require and import of ${entries.join(', ')} with only ${name} installed ` +
+      `(${((Date.now() - started) / 1000).toFixed(1)}s)`,
+  );
+  if (name === 'prismtest') checkBin(dir, `${name} alone`, version);
+}
+
+/**
+ * Checks that every package each compiled file of an installed package imports (also lazily,
+ * with `import()`, which loading the entries does not reach) can be found from that file the way
+ * Node.js looks it up: in a `node_modules` directory of the file's folder or one above it.
+ *
+ * @param {string} dir Project directory.
+ * @param {string} installed Directory of the installed package.
+ */
+function checkReachable(dir, installed) {
+  const name = String(readJson(join(installed, 'package.json')).name);
+  /** @type {string[]} */
+  const missing = [];
+  for (const file of filesUnder(join(installed, 'dist'))) {
+    if (!/\.(c?js|d\.c?ts)$/.test(file)) continue;
+    const path = join(installed, 'dist', file);
+    for (const imported of importedPackages(readFileSync(path, 'utf8'))) {
+      if (imported === name) continue;
+      let folder = dirname(path);
+      let found = false;
+      for (;;) {
+        if (existsSync(join(folder, 'node_modules', ...imported.split('/'), 'package.json'))) {
+          found = true;
+          break;
+        }
+        const parent = dirname(folder);
+        if (parent === folder || !parent.startsWith(dir)) break;
+        folder = parent;
+      }
+      if (!found) missing.push(`dist/${file} imports ${imported}`);
+    }
+  }
+  if (missing.length > 0) {
+    throw new SmokeError(
+      `With only ${name} in dependencies, these imports find no installed package ` +
+        `(declare them in its package.json dependencies):\n- ${missing.join('\n- ')}`,
+    );
+  }
+}
+
+/**
+ * Runs `prism --version` through the project's installed bin.
+ *
+ * @param {string} dir
+ * @param {string} label
+ * @param {string} version
+ */
+function checkBin(dir, label, version) {
+  const out = run(
+    join(dir, 'node_modules', '.bin', isWindows ? 'prism.cmd' : 'prism'),
+    ['--version'],
+    {
+      cwd: dir,
+      env: consumerEnv(),
+      what: `prism --version through the installed bin (${label})`,
+    },
+  );
+  if (out.trim() !== version) {
+    throw new SmokeError(`prism --version printed "${out.trim()}", expected "${version}".`);
+  }
 }
 
 /**
@@ -213,7 +472,7 @@ function checkInstalled(dir, names) {
       );
     }
     const path = /** @type {string} */ (found[0]);
-    if (lstatSync(path).isSymbolicLink() || !realpathSync(path).startsWith(project)) {
+    if (lstatSync(path).isSymbolicLink() || !realpathSync(path).startsWith(project + sep)) {
       throw new SmokeError(
         `${name} in ${dir} is a link to ${realpathSync(path)}, not its tarball.`,
       );
@@ -230,30 +489,24 @@ function checkInstalled(dir, names) {
  */
 function testProject(dir, type, version) {
   const tsc = join(root, 'node_modules', 'typescript', 'bin', 'tsc');
+  const env = consumerEnv();
   run(process.execPath, [tsc, '-p', 'tsconfig.json'], {
     cwd: dir,
+    env,
     what: `tsc of the ${type} consumer (node16)`,
   });
   run(process.execPath, ['--test', 'smoke.test.js'], {
     cwd: dir,
+    env,
     what: `require/import identity and singleton checks (${type} project)`,
   });
-  const out = run(
-    join(dir, 'node_modules', '.bin', isWindows ? 'prism.cmd' : 'prism'),
-    ['--version'],
-    {
-      cwd: dir,
-      what: `prism --version through the installed bin (${type} project)`,
-    },
-  );
-  if (out.trim() !== version) {
-    throw new SmokeError(`prism --version printed "${out.trim()}", expected "${version}".`);
-  }
-  // Loading from node_modules must be silent, even on Node 22.12 where require(esm) from
-  // outside node_modules prints an ExperimentalWarning (docs/design/tooling.md).
+  checkBin(dir, `${type} project`, version);
+  // Loading must be silent. In the CommonJS project this checks that require(esm) from under
+  // node_modules prints no ExperimentalWarning on Node 22.12 (docs/design/tooling.md); import()
+  // never prints it, so the ESM project only checks for other output.
   const loader =
     type === 'commonjs' ? "require('prismtest')" : "import('prismtest').then(() => undefined)";
-  const result = spawnSync(process.execPath, ['-e', loader], { cwd: dir, encoding: 'utf8' });
+  const result = spawnSync(process.execPath, ['-e', loader], { cwd: dir, env, encoding: 'utf8' });
   if (result.status !== 0 || result.stderr.trim() !== '') {
     throw new SmokeError(
       `Loading prismtest in the ${type} project was not silent (exit ${result.status}):\n${result.stderr}`,
@@ -261,7 +514,7 @@ function testProject(dir, type, version) {
   }
 }
 
-function main() {
+async function main() {
   const started = Date.now();
   const packages = publishedPackages();
   const require = createRequire(import.meta.url);
@@ -278,8 +531,19 @@ function main() {
     );
   }
 
-  for (const { dir } of packages) rmSync(join(dir, 'dist'), { recursive: true, force: true });
-  run('pnpm', ['build'], { cwd: root, what: 'pnpm build from a clean dist/' });
+  if (noBuild) {
+    const unbuilt = packages.filter(({ dir }) => !existsSync(join(dir, 'dist')));
+    if (unbuilt.length > 0) {
+      throw new SmokeError(
+        `--no-build, but ${unbuilt.map((pkg) => pkg.name).join(', ')} ha${unbuilt.length === 1 ? 's' : 've'} no dist/. ` +
+          'Run pnpm build first, or drop --no-build to build from a clean dist/.',
+      );
+    }
+    console.log('pack-smoke: --no-build, packing the existing dist/ (pnpm build cleans it)');
+  } else {
+    for (const { dir } of packages) rmSync(join(dir, 'dist'), { recursive: true, force: true });
+    run('pnpm', ['build'], { cwd: root, what: 'pnpm build from a clean dist/' });
+  }
 
   const temp = mkdtempSync(join(realpathSync(tmpdir()), 'prism-pack-smoke-'));
   try {
@@ -312,10 +576,15 @@ function main() {
 
     for (const type of /** @type {const} */ (['commonjs', 'module'])) {
       const dir = join(temp, type === 'commonjs' ? 'cjs-project' : 'esm-project');
-      createProject(dir, type, tarballs);
+      await createProject(dir, type, tarballs);
       checkInstalled(dir, names);
       testProject(dir, type, version);
     }
+    const isolatedDir = (/** @type {string} */ name) =>
+      join(temp, 'isolated', name.replace(/[@/]/g, '_'));
+    // The installs are independent: run them side by side, then test one by one.
+    await Promise.all(names.map((name) => installIsolated(isolatedDir(name), name, tarballs)));
+    for (const name of names) testIsolated(isolatedDir(name), name, version);
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     console.log(
       `pack-smoke: passed for ${names.join(', ')} on Node.js ${process.version} (${seconds}s)`,
@@ -326,9 +595,7 @@ function main() {
   }
 }
 
-try {
-  main();
-} catch (error) {
+main().catch((error) => {
   console.error(error instanceof SmokeError ? `pack-smoke failed: ${error.message}` : error);
   process.exitCode = 1;
-}
+});

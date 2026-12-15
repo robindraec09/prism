@@ -4,13 +4,16 @@
  * side effects so scripts/pack-check.test.ts can test each rule on hand-made tarballs.
  * See docs/design/tooling.md, "Packed-tarball smoke test".
  */
-import { posix } from 'node:path';
 import { Buffer } from 'node:buffer';
+import { builtinModules } from 'node:module';
+import { posix } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
 /**
  * Reads the regular files of a `.tgz` made by `npm pack` / `pnpm pack`. Paths lose the
- * leading `package/` directory, so they are relative to the package root.
+ * leading `package/` directory, so they are relative to the package root. Throws on what it
+ * cannot read faithfully: GNU long-name (`L`, `K`) and sparse (`S`) entries, and a truncated
+ * archive (a file body shorter than its header's size).
  *
  * @example
  * ```js
@@ -39,6 +42,18 @@ export function readTarball(tgz) {
     const type = field(156, 1) || '0';
     const prefix = field(345, 155);
     const name = prefix ? `${prefix}/${field(0, 100)}` : field(0, 100);
+    if (type === 'L' || type === 'K' || type === 'S') {
+      throw new Error(
+        `Tar entry "${name}" has GNU type "${type}" (long name, long link or sparse file), which ` +
+          'this reader does not support; npm pack and pnpm pack write ustar with PAX headers.',
+      );
+    }
+    if (offset + 512 + size > tar.length) {
+      throw new Error(
+        `Tar entry "${paxPath ?? name}" declares ${size} bytes, but the archive ends after ` +
+          `${tar.length - offset - 512}: the tarball is truncated. Pack it again.`,
+      );
+    }
     const body = tar.subarray(offset + 512, offset + 512 + size);
     offset += 512 + Math.ceil(size / 512) * 512;
     if (type === 'x') {
@@ -104,6 +119,46 @@ export function manifestTargets(pkg) {
   return targets;
 }
 
+/** Static `import … from` / `export … from` (also the `} from '…'` line of a multi-line one). */
+const STATIC_IMPORT =
+  /^\s*(?:(?:import|export)\b[^'"]*?\bfrom|\}\s*from|import)\s*(['"])([^'"\s]+)\1/;
+/** Dynamic `import('…')` and `require('…')` with a literal specifier. */
+const DYNAMIC_IMPORT = /\b(?:import|require)\(\s*(['"])([^'"\s]+)\1\s*\)/g;
+const BUILTINS = new Set(builtinModules);
+
+/**
+ * The packages a compiled `.js`, `.cjs`, `.d.ts` or `.d.cts` file imports: bare specifiers of
+ * static imports and re-exports, `import()` and `require()`, reduced to the package name
+ * (`@scope/name` or `name`). Relative paths and Node.js built-ins are left out, and so are
+ * comment lines, where TSDoc examples import the package itself.
+ *
+ * @example
+ * ```js
+ * importedPackages("import { a } from '@prismtest/core/x';\nconst w = () => import('ws');");
+ * // ['@prismtest/core', 'ws']
+ * ```
+ * @param {string} text File contents.
+ * @returns {string[]} Package names, each once, in order of appearance.
+ */
+export function importedPackages(text) {
+  /** @type {Set<string>} */
+  const names = new Set();
+  for (const line of text.split('\n')) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.startsWith('//')) continue;
+    const specifiers = [...line.matchAll(DYNAMIC_IMPORT)].map((match) => match[2]);
+    const staticMatch = STATIC_IMPORT.exec(line);
+    if (staticMatch) specifiers.unshift(staticMatch[2]);
+    for (const specifier of specifiers) {
+      if (!specifier || specifier.startsWith('.') || specifier.startsWith('/')) continue;
+      if (specifier.startsWith('node:') || BUILTINS.has(specifier)) continue;
+      const parts = specifier.split('/');
+      names.add(specifier.startsWith('@') ? parts.slice(0, 2).join('/') : String(parts[0]));
+    }
+  }
+  return [...names];
+}
+
 /** Files allowed outside `dist/`. */
 const TOP_LEVEL = /^(package\.json|README\.md|LICENSE)$/;
 /** Test code that must never reach `dist/`, whatever the build config excludes. */
@@ -120,6 +175,9 @@ const COMPILED = /^dist\/(.+?)(\.d\.cts|\.d\.ts|\.cjs|\.js)(\.map)?$/;
  * - no test files or test utilities in `dist/`;
  * - every `exports` target, `main`, `types`, `bin` and `sideEffects` entry is in the tarball,
  *   and each bin starts with a `#!/usr/bin/env node` line;
+ * - every package a compiled file imports (also lazily, with `import()`) is the package itself
+ *   or in its `dependencies`, `peerDependencies` or `optionalDependencies`, so it is installed
+ *   with it, never only by chance through hoisting;
  * - every source map either inlines its sources or points at files in the tarball, and every
  *   `sourceMappingURL` comment points at a file in the tarball;
  * - with `sources`, every compiled file in `dist/` has a source file of the same name, so a stale
@@ -178,6 +236,26 @@ export function checkTarball(files, options = {}) {
       !file.toString('utf8').startsWith('#!/usr/bin/env node')
     ) {
       report(`${field} (./${path}) does not start with "#!/usr/bin/env node".`);
+    }
+  }
+
+  const declared = new Set([
+    name,
+    ...['dependencies', 'peerDependencies', 'optionalDependencies'].flatMap((field) => {
+      const value = pkg[field];
+      return isObject(value) ? Object.keys(value) : [];
+    }),
+  ]);
+  for (const [path, contents] of files) {
+    if (!path.startsWith('dist/') || !/\.(c?js|d\.c?ts)$/.test(path)) continue;
+    for (const imported of importedPackages(contents.toString('utf8'))) {
+      if (!declared.has(imported)) {
+        report(
+          `${path} imports ${imported}, which is not in dependencies, peerDependencies or ` +
+            'optionalDependencies. Declare it in package.json, or users who install this ' +
+            'package without it get "Cannot find package".',
+        );
+      }
     }
   }
 

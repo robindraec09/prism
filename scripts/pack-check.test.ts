@@ -6,28 +6,46 @@ import { gzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { cleanDist } from './clean-dist.mjs';
-import { checkTarball, manifestTargets, readTarball } from './pack-check.mjs';
+import { checkTarball, importedPackages, manifestTargets, readTarball } from './pack-check.mjs';
 
-/** A minimal ustar writer, enough for readTarball: regular files, optional PAX path records. */
-function tgz(entries: Record<string, string>, { pax = false } = {}): Buffer {
+/** One ustar header block; `prefix` is the ustar prefix field (the directory part of long names). */
+function header(name: string, size: number, type: string, prefix = ''): Buffer {
+  const block = Buffer.alloc(512);
+  block.write(name.slice(0, 100), 0, 'utf8');
+  block.write('0000644\0', 100);
+  block.write(size.toString(8).padStart(11, '0') + '\0', 124);
+  block.write(type, 156);
+  block.write('ustar\u000000', 257);
+  block.write(prefix.slice(0, 155), 345, 'utf8');
+  block.write('        ', 148);
+  let sum = 0;
+  for (const byte of block) sum += byte;
+  block.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
+  return block;
+}
+
+/** A file body padded to whole 512-byte blocks. */
+function body(data: Buffer): Buffer {
+  return Buffer.concat([data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+}
+
+/**
+ * A minimal ustar writer, enough for readTarball: regular files, with long names either in PAX
+ * path records (`pax`) or split into the ustar prefix and name fields (`ustarPrefix`).
+ */
+function tgz(entries: Record<string, string>, { pax = false, ustarPrefix = false } = {}): Buffer {
   const blocks: Buffer[] = [];
-  const header = (name: string, size: number, type: string): Buffer => {
-    const block = Buffer.alloc(512);
-    block.write(name.slice(0, 100), 0, 'utf8');
-    block.write('0000644\0', 100);
-    block.write(size.toString(8).padStart(11, '0') + '\0', 124);
-    block.write(type, 156);
-    block.write('ustar\u000000', 257);
-    block.write('        ', 148);
-    let sum = 0;
-    for (const byte of block) sum += byte;
-    block.write(sum.toString(8).padStart(6, '0') + '\0 ', 148);
-    return block;
-  };
-  const body = (data: Buffer): Buffer =>
-    Buffer.concat([data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
   for (const [path, text] of Object.entries(entries)) {
     const name = `package/${path}`;
+    if (ustarPrefix) {
+      const slash = name.lastIndexOf('/');
+      const data = Buffer.from(text);
+      blocks.push(
+        header(name.slice(slash + 1), data.length, '0', name.slice(0, slash)),
+        body(data),
+      );
+      continue;
+    }
     if (pax) {
       // "<length> path=<name>\n", where <length> counts the whole record, digits included.
       const record = ` path=${name}\n`;
@@ -93,6 +111,67 @@ describe('readTarball', () => {
     const files = readTarball(tgz({ [long]: 'y' }, { pax: true }));
     expect(files.get(long)?.toString()).toBe('y');
   });
+
+  it('joins the ustar prefix and name fields of long names', () => {
+    const long = `dist/${'nested/'.repeat(16)}file.js`;
+    const files = readTarball(tgz({ [long]: 'z' }, { ustarPrefix: true }));
+    expect([...files.keys()]).toEqual([long]);
+    expect(files.get(long)?.toString()).toBe('z');
+  });
+
+  it.each(['L', 'K', 'S'])('refuses GNU entries of type %s', (type) => {
+    const data = Buffer.from('package/dist/long-name.js');
+    const tar = Buffer.concat([header('././@LongLink', data.length, type), body(data)]);
+    expect(() => readTarball(gzipSync(Buffer.concat([tar, Buffer.alloc(1024)])))).toThrow(
+      `Tar entry "././@LongLink" has GNU type "${type}"`,
+    );
+  });
+
+  it('refuses a truncated archive', () => {
+    const tar = Buffer.concat([header('package/dist/a.js', 2000, '0'), Buffer.alloc(512)]);
+    expect(() => readTarball(gzipSync(tar))).toThrow(
+      'Tar entry "package/dist/a.js" declares 2000 bytes, but the archive ends after 512: the tarball is truncated.',
+    );
+  });
+});
+
+describe('importedPackages', () => {
+  it('finds static, dynamic and CommonJS imports, reduced to package names', () => {
+    const text = [
+      "import { a } from '@prismtest/core';",
+      "import '@scope/side-effect/register';",
+      "export * from 'lodash/fp';",
+      'import {',
+      '  b,',
+      "} from 'multi-line';",
+      "const lazy = () => import('@prismtest/web');",
+      "const c = require('cjs-dep');",
+      "import { readFile } from 'node:fs';",
+      "import path from 'path';",
+      "import { local } from './local.js';",
+      "const d = await import('../up.js');",
+    ].join('\n');
+    expect(importedPackages(text)).toEqual([
+      '@prismtest/core',
+      '@scope/side-effect',
+      'lodash',
+      'multi-line',
+      '@prismtest/web',
+      'cjs-dep',
+    ]);
+  });
+
+  it('ignores comment lines and specifiers quoted in strings', () => {
+    const text = [
+      '/**',
+      ' * @example',
+      " * import { test } from 'prismtest';",
+      ' */',
+      "// import { x } from 'commented-out';",
+      'throw new Error("call createApiClient() from \'prismtest/api\'.");',
+    ].join('\n');
+    expect(importedPackages(text)).toEqual([]);
+  });
 });
 
 describe('manifestTargets', () => {
@@ -120,6 +199,26 @@ describe('manifestTargets', () => {
 describe('checkTarball', () => {
   it('accepts a package with only dist/, package.json, README.md and LICENSE', () => {
     expect(check(goodPackage())).toEqual([]);
+  });
+
+  it('reports packages imported by dist/ files but not declared as dependencies', () => {
+    const files = goodPackage();
+    const pkg = JSON.parse(files['package.json'] ?? '{}');
+    files['package.json'] = JSON.stringify({
+      ...pkg,
+      dependencies: { '@prismtest/core': '0.0.0' },
+      peerDependencies: { peer: '*' },
+      optionalDependencies: { optional: '*' },
+    });
+    files['dist/index.js'] =
+      "import { a } from '@prismtest/core';\nimport 'peer';\nimport 'optional';\n" +
+      "import { self } from '@prismtest/demo/sub';\n" +
+      "export const web = () => import('@prismtest/web');\n//# sourceMappingURL=index.js.map";
+    files['dist/index.d.ts'] = "export type { T } from 'types-only';";
+    expect(check(files)).toEqual([
+      '@prismtest/demo: dist/index.js imports @prismtest/web, which is not in dependencies, peerDependencies or optionalDependencies. Declare it in package.json, or users who install this package without it get "Cannot find package".',
+      expect.stringContaining('dist/index.d.ts imports types-only, which is not in dependencies'),
+    ]);
   });
 
   it('reports a tarball without package.json', () => {
