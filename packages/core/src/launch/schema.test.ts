@@ -6,8 +6,14 @@ import {
   checkDriverOptions,
   type Driver,
   type DriverOptionsSchema,
+  type DriverOptionsSchemaFor,
 } from '../index.js';
-import { checkDriverOptionsWith, checkDriverSchema, closestName } from './schema.js';
+import {
+  appKeyNearMiss,
+  checkDriverOptionsWith,
+  checkDriverSchema,
+  closestName,
+} from './schema.js';
 
 const schema: DriverOptionsSchema = {
   executablePath: { type: 'string', example: "executablePath: '/usr/bin/chromium'" },
@@ -356,6 +362,68 @@ describe('checkDriverOptions', () => {
     );
   });
 
+  it('app: type-checks the keys a schema adds, rejects other keys but in lenient mode (§9.1)', () => {
+    const ios = driverWith({
+      app: { type: { object: { path: 'string', launchArgs: 'string[]' } } },
+      noReset: 'boolean',
+    });
+    const app = { id: 'x', activity: undefined, path: './Shop.app', launchArgs: ['-a'] };
+    expect(checkDriverOptions({ app }, ios)).toEqual({ app });
+    // app is not listed as one of the driver's own options.
+    expect(error(() => checkDriverOptions({ noRest: true }, ios)).message).toContain(
+      'Options of @acme/fake: noReset;',
+    );
+    expect(error(() => checkDriverOptions({ app: { id: 'x', path: 1 } }, ios)).message).toBe(
+      'options.app.path must be a string, but got a whole number.',
+    );
+    const typo = error(() =>
+      checkDriverOptions({ app: { id: 'x', launchArg: [] } }, ios, { platform: 'ios' }),
+    );
+    expect(typo.message).toBe(
+      'options.app.launchArg is not a key of app for platform "ios" (@acme/fake). Did you mean "launchArgs"? Keys of app: id, activity, args, env; @acme/fake adds path, launchArgs.',
+    );
+    expect(typo.details).toEqual({
+      param: 'options.app.launchArg',
+      option: 'app.launchArg',
+      driver: '@acme/fake',
+      platform: 'ios',
+    });
+    // A schema without an app entry adds none; core's keys are not checked here (checkLaunchOptions does).
+    expect(error(() => checkDriverOptions({ app: { id: 'x', path: 'p' } }, fake)).message).toBe(
+      'options.app.path is not a key of app for @acme/fake. Keys of app: id, activity, args, env; @acme/fake adds none.',
+    );
+    expect(checkDriverOptions({ app: { id: 1, args: 'x' } }, fake)).toBeDefined();
+    // Lenient: another driver's app key is left out (a copy), a near miss is still rejected.
+    const shared = { headless: true, app: { id: 'x', path: './Shop.app', bundle: 'b' } };
+    const kept = checkDriverOptionsWith(shared, fake, { name: 'use', lenient: true });
+    expect(kept).toEqual({ headless: true, app: { id: 'x' } });
+    expect(shared.app).toEqual({ id: 'x', path: './Shop.app', bundle: 'b' });
+    expect(() =>
+      checkDriverOptionsWith({ app: { id: 'x', pth: 'p' } }, ios, { name: 'use', lenient: true }),
+    ).toThrow('use.app.pth is not a key of app for @acme/fake. Did you mean "path"?');
+    // A key another loaded driver adds to app is never a near miss.
+    expect(
+      checkDriverOptionsWith({ app: { id: 'x', pth: 'p' } }, ios, {
+        lenient: true,
+        declaredElsewhere: ['app.pth'],
+      }),
+    ).toEqual({ app: { id: 'x' } });
+    // keepUnknown (host check): kept unchecked, the same object.
+    const host = { app: { id: 'x', bundle: 'b' } };
+    expect(checkDriverOptionsWith(host, ios, { lenient: true, keepUnknown: true })).toBe(host);
+    expect(() =>
+      checkDriverOptionsWith({ app: { id: 'x', pth: 'p' } }, ios, {
+        lenient: true,
+        keepUnknown: true,
+        source: 'Checked early.',
+      }),
+    ).toThrow(/Did you mean "path"\? .*adds path, launchArgs\. Checked early\.$/);
+    // A driver without a schema accepts every app key.
+    expect(checkDriverOptions({ app: { id: 'x', path: 'p' } }, driverWith(undefined))).toEqual({
+      app: { id: 'x', path: 'p' },
+    });
+  });
+
   it('context: lists and suggests only the shared options valid where the options come from', () => {
     const config = error(() => checkDriverOptionsWith({ signl: 1 }, fake, { context: 'config' }));
     expect(config.message).toContain(
@@ -422,6 +490,28 @@ describe('checkDriverSchema', () => {
         '"size.w" has an unknown key "min"',
       ],
       ['string', 'options must be an object of option types'],
+      [
+        { app: 'any' },
+        '"app" must be { object: {...} } (or a spec with that type): a schema may only add keys to app',
+      ],
+      [{ app: { enum: ['a'] } }, '"app" must be { object: {...} }'],
+      [
+        { app: { type: { object: { path: 'string' } }, nullable: true } },
+        '"app" must not be nullable',
+      ],
+      [
+        { app: { object: { activity: 'string' } } },
+        '"app.activity" is a key of app that core checks for every driver (id, activity, args, env)',
+      ],
+      [
+        { app: { object: { envs: 'string-record' } } },
+        '"app.envs" is too close to app.env, which core checks for every driver: core takes it for a typo. Choose another name',
+      ],
+      [
+        { app: { object: { path: { type: 'string', required: true } } } },
+        '"app.path" must not be required',
+      ],
+      [{ app: { object: { path: 'path' } } }, '"app.path" has an unknown type "path"'],
     ];
     for (const [options, problem] of bad) {
       const e = error(() =>
@@ -432,6 +522,20 @@ describe('checkDriverSchema', () => {
         `The driver @acme/bad declares invalid launch options: ${problem}`,
       );
     }
+    // app may add keys; other shared names cannot be declared.
+    expect(() =>
+      checkDriverSchema({
+        name: 'ok',
+        options: {
+          app: { type: { object: { path: 'string' } }, example: "app: { id, path: 'p' }" },
+        },
+      }),
+    ).not.toThrow();
+    expect(
+      error(() => checkDriverSchema({ name: '@acme/bad', options: { device: 'string' } })).message,
+    ).toContain(
+      'so it must not be declared; only app may be, as { object: {...} }, to add keys to app',
+    );
     // A shared name is allowed inside a nested object.
     expect(() =>
       checkDriverSchema({ name: 'ok', options: { proxy: { object: { headless: 'boolean' } } } }),
@@ -457,5 +561,60 @@ describe('checkDriverSchema', () => {
       checkDriverSchema({ name: '@acme/bad', options: bad as DriverOptionsSchema }),
     ).toThrow();
     expect(Object.isFrozen(bad)).toBe(false);
+  });
+
+  it('freezes nested types even when the author froze the top level', () => {
+    const size = { type: { object: { w: 'integer' } } };
+    const mode = { enum: ['a', 'b'] };
+    const options = Object.freeze({ size, mode });
+    checkDriverSchema({ name: '@acme/shallow', options: options as DriverOptionsSchema });
+    expect(Object.isFrozen(size)).toBe(true);
+    expect(Object.isFrozen(size.type.object)).toBe(true);
+    expect(Object.isFrozen(mode.enum)).toBe(true);
+    expect(() => mode.enum.push('c')).toThrow(TypeError);
+    // A value reached twice, or frozen already, is walked once without looping.
+    const shared = Object.freeze({ object: { w: 'integer' } });
+    const twice = { a: { type: shared }, b: { type: shared } };
+    checkDriverSchema({ name: '@acme/twice', options: twice as DriverOptionsSchema });
+    expect(Object.isFrozen(shared.object)).toBe(true);
+  });
+});
+
+describe('appKeyNearMiss', () => {
+  it("takes the typo rule of §9.3 over core's app keys", () => {
+    expect(appKeyNearMiss('actvity')).toBe('activity');
+    expect(appKeyNearMiss('ID')).toBe('id');
+    expect(appKeyNearMiss('envs')).toBe('env');
+    expect(appKeyNearMiss('argz')).toBe('args');
+    // Not near: names other drivers' app may take.
+    for (const key of ['id', 'path', 'bundle', 'bundleId', 'launchArgs', 'url', 'apk']) {
+      expect(appKeyNearMiss(key)).toBeUndefined();
+    }
+  });
+});
+
+describe('DriverOptionsSchemaFor', () => {
+  it("keeps a schema's keys in step with the driver's options type", () => {
+    interface Options {
+      readonly executablePath?: string;
+      readonly retain?: number;
+      readonly headless?: boolean;
+    }
+    const options: DriverOptionsSchemaFor<Options> = {
+      executablePath: 'string',
+      retain: 'integer',
+      app: { object: { path: 'string' } },
+    };
+    // @ts-expect-error retain is missing.
+    const missing: DriverOptionsSchemaFor<Options> = { executablePath: 'string' };
+    const extra: DriverOptionsSchemaFor<Options> = {
+      executablePath: 'string',
+      retain: 'integer',
+      // @ts-expect-error an option that is not in Options.
+      colour: 'string',
+    };
+    const schema: DriverOptionsSchema = options;
+    expect(() => checkDriverSchema({ name: 'ok', options: schema })).not.toThrow();
+    expect([missing, extra]).toHaveLength(2);
   });
 });

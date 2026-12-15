@@ -176,14 +176,23 @@ export function registeredDrivers(): string[] {
 
 /**
  * The option names declared (`Driver.options`) by the drivers this process
- * knows: registered driver objects and packages already loaded. Lenient
- * checks never take these for typos (launch.md §9.3). Internal.
+ * knows: registered driver objects and packages already loaded. Keys a
+ * schema adds to `app` are listed as `app.<key>`. Lenient checks never take
+ * these for typos (launch.md §9.3). Internal.
  */
 export function declaredOptionNames(): Set<string> {
   const names = new Set<string>();
   for (const entry of registry.values()) {
     const driver = isDriver(entry.source) ? entry.source : entry.driver;
-    for (const key of Object.keys(driver?.options ?? {})) names.add(key);
+    for (const [key, declared] of Object.entries(driver?.options ?? {})) {
+      if (key !== 'app') {
+        names.add(key);
+        continue;
+      }
+      const type = typeof declared === 'object' && 'type' in declared ? declared.type : declared;
+      if (typeof type !== 'object' || !('object' in type)) continue;
+      for (const added of Object.keys(type.object)) names.add(`app.${added}`);
+    }
   }
   return names;
 }

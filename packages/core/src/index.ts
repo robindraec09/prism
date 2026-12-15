@@ -158,6 +158,7 @@ export type {
   DriverOptionSpec,
   DriverOptionType,
   DriverOptionsSchema,
+  DriverOptionsSchemaFor,
 } from './launch/schema.js';
 export type { BuiltinFixtures } from './launch/fixture.js';
 

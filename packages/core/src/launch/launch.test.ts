@@ -252,11 +252,11 @@ describe('launch options', () => {
       ],
       [
         { app: { id: 'x', actvity: '.Main' } },
-        `use.app.actvity is not a key of app. Did you mean "activity"? Keys of app: id, activity, args, env. For example: use.app: { id: 'com.example.shop', activity: '.MainActivity' }.`,
+        `use.app.actvity is not a key of app. Did you mean "activity"? Keys of app: id, activity, args, env, and the ones the driver adds. For example: use.app: { id: 'com.example.shop', activity: '.MainActivity' }.`,
       ],
-      // A typo of id is reported as a typo, not as a missing id; a far-off key gets no guess.
+      // A typo of id is reported as a typo, not as a missing id.
       [{ app: { ID: 'x' } }, 'use.app.ID is not a key of app. Did you mean "id"?'],
-      [{ app: { id: 'x', bundle: 'y' } }, 'use.app.bundle is not a key of app. Keys of app:'],
+      [{ app: { id: 'x', envs: {} } }, 'use.app.envs is not a key of app. Did you mean "env"?'],
       [
         { app: { id: 'a', args: [1] } },
         "use.app.args must be an array of strings, but got an array. For example: args: ['--demo'].",
@@ -551,8 +551,8 @@ function schemaDriver(name = '@acme/web'): ReturnType<typeof fakeDriver> {
 }
 
 describe('driver option schemas (launch.md §9)', () => {
-  it('rejects an unknown key of app in launch() and in the defaults, for every driver', async () => {
-    // A driver with a schema, and one without: app is core's shared option either way.
+  it('rejects a near miss of a key of app in launch() and in the defaults, for every driver', async () => {
+    // A driver with a schema, and one without: core's app keys are checked either way.
     for (const driver of [schemaDriver(), fakeDriver()]) {
       registerDriver('web', driver);
       await vexpect(
@@ -567,6 +567,69 @@ describe('driver option schemas (launch.md §9)', () => {
       await launch({ platform: 'web', app: { id: 'x', activity: undefined } as never });
       vexpect(driver.calls).toHaveLength(1);
     }
+  });
+
+  it('passes other app keys to a driver without a schema, as before P0-28 (launch.md §9.1)', async () => {
+    const driver = fakeDriver();
+    registerDriver('web', driver);
+    setLaunchDefaults({ app: { id: 'x', bundle: 'y' } as never });
+    await launch({ platform: 'web', app: { id: 'x', path: './App.app' } as never });
+    await launch({ platform: 'web' });
+    vexpect(driver.calls).toEqual([
+      { app: { id: 'x', path: './App.app' } },
+      { app: { id: 'x', bundle: 'y' } },
+    ]);
+  });
+
+  it("checks app keys strictly against core's and the ones a driver schema adds", async () => {
+    const plain = schemaDriver();
+    const ios = Object.assign(
+      fakeDriver(() => fakeSession({ platform: 'web' }), '@acme/ios'),
+      {
+        options: {
+          app: {
+            type: { object: { path: { type: 'string' }, launchArgs: 'string[]' } },
+            example: "app: { id: 'com.example.shop', path: './Shop.app' }",
+          },
+        },
+      } satisfies Pick<Driver, 'options'>,
+    );
+    registerDriver('web', plain);
+    registerDriver('ios-sim', ios);
+    // A schema without an app entry adds no keys: launch() rejects others.
+    vexpect(
+      (await rejection(launch({ platform: 'web', app: { id: 'x', path: './App.app' } as never })))
+        .message,
+    ).toBe(
+      'launch() options.app.path is not a key of app for platform "web" (@acme/web). Keys of app: id, activity, args, env; @acme/web adds none.',
+    );
+    await launch({
+      platform: 'ios-sim',
+      app: { id: 'x', path: './Shop.app', launchArgs: ['-a'] } as never,
+    });
+    vexpect(ios.calls).toEqual([{ app: { id: 'x', path: './Shop.app', launchArgs: ['-a'] } }]);
+    const typo = await rejection(
+      launch({ platform: 'ios-sim', app: { id: 'x', pth: './Shop.app' } as never }),
+    );
+    vexpect(typo.message).toBe(
+      'launch() options.app.pth is not a key of app for platform "ios-sim" (@acme/ios). Did you mean "path"? Keys of app: id, activity, args, env; @acme/ios adds path, launchArgs.',
+    );
+    vexpect(typo.details).toMatchObject({ param: 'launch() options.app.pth', option: 'app.pth' });
+    vexpect(
+      (await rejection(launch({ platform: 'ios-sim', app: { id: 'x', path: 1 } as never })))
+        .message,
+    ).toBe(
+      "launch() options.app.path must be a string, but got a whole number. For example: app: { id: 'com.example.shop', path: './Shop.app' }.",
+    );
+    // Defaults without a platform: another driver's app key is left out, a near miss is not.
+    setLaunchDefaults({ app: { id: 'x', path: './Shop.app' } as never });
+    await launch({ platform: 'web' });
+    vexpect(plain.calls).toEqual([{ app: { id: 'x' } }]);
+    setLaunchDefaults({ app: { id: 'x', pth: './Shop.app' } as never });
+    await launch({ platform: 'web' });
+    vexpect((await rejection(launch({ platform: 'ios-sim' }))).message).toContain(
+      'use.app.pth is not a key of app for platform "ios-sim" (@acme/ios). Did you mean "path"?',
+    );
   });
 
   it('rejects a typo in launch() options with a "did you mean", before the driver starts', async () => {

@@ -67,10 +67,12 @@ export interface DriverOptionSpec {
  * The launch options a driver accepts besides the shared ones
  * ({@link SHARED_LAUNCH_OPTIONS}: `platform`, `baseUrl`, `app`, `device`,
  * `headless`, `timeoutMs`, `signal`, `api`), which core checks for every
- * driver and which a schema must not declare. Set it as `Driver.options`.
- * A driver without a schema accepts any key, as before P0-28. Core freezes
- * a schema (deeply) the first time it checks it, so it cannot be changed
- * after that; build a new schema instead of editing one.
+ * driver and which a schema must not declare. One exception: `app` may be
+ * declared as `{ object: {...} }` to add keys to `app` (`AppSpec`) besides
+ * core's `id`, `activity`, `args` and `env` (launch.md §9.1). Set it as
+ * `Driver.options`. A driver without a schema accepts any key, as before
+ * P0-28. Core freezes a schema (deeply) the first time it checks it, so it
+ * cannot be changed after that; build a new schema instead of editing one.
  *
  * @example
  * ```ts
@@ -111,6 +113,54 @@ export const SHARED_LAUNCH_OPTIONS: readonly string[] = Object.freeze([
 ]);
 
 const SHARED: ReadonlySet<string> = new Set(SHARED_LAUNCH_OPTIONS);
+
+/** The shared option names, as a type: a schema does not declare them. */
+type SharedLaunchOptionName =
+  | 'api'
+  | 'app'
+  | 'baseUrl'
+  | 'device'
+  | 'headless'
+  | 'platform'
+  | 'signal'
+  | 'timeoutMs';
+
+/**
+ * A {@link DriverOptionsSchema} with exactly the keys of a driver's own
+ * options type `T` (shared options left out), each required: adding an
+ * option to `T` without declaring it, or declaring one that is not in `T`,
+ * is a type error. It keeps the keys in step, not the value types. `app`
+ * may be added to extend `AppSpec` (launch.md §9.1).
+ *
+ * @example
+ * ```ts
+ * import type { Driver, DriverOptionsSchemaFor } from '@prismtest/core';
+ *
+ * interface FirefoxOptions {
+ *   readonly executablePath?: string;
+ *   readonly args?: readonly string[];
+ *   readonly colorScheme?: 'light' | 'dark';
+ * }
+ *
+ * const options: DriverOptionsSchemaFor<FirefoxOptions> = {
+ *   executablePath: { type: 'string', example: "executablePath: '/usr/bin/firefox'" },
+ *   args: 'string[]',
+ *   colorScheme: { enum: ['light', 'dark'] },
+ * };
+ * declare const launchFirefox: Driver<FirefoxOptions>['launch'];
+ * const firefox: Driver<FirefoxOptions> = { name: '@acme/prism-firefox', platforms: ['web'], options, launch: launchFirefox };
+ * ```
+ */
+export type DriverOptionsSchemaFor<T extends object> = Readonly<
+  Record<Exclude<keyof T, SharedLaunchOptionName> & string, DriverOptionType | DriverOptionSpec>
+> & { readonly app?: DriverOptionType | DriverOptionSpec };
+
+/**
+ * The keys of `app` (`AppSpec`) that core checks for every driver, in the
+ * order errors list them. A driver's schema may add others (launch.md §9.1).
+ * Internal.
+ */
+export const APP_KEYS: readonly string[] = Object.freeze(['id', 'activity', 'args', 'env']);
 
 /** The fields of a {@link DriverOptionSpec}. */
 const SPEC_KEYS: ReadonlySet<string> = new Set(['type', 'nullable', 'required', 'example']);
@@ -184,6 +234,18 @@ function lenientDistance(a: string, b: string): number {
   return Math.max(a.length, b.length) <= 6 ? 1 : 2;
 }
 
+/**
+ * The core `app` key that `key` is a near miss of (the typo rule of §9.3:
+ * same but for case, or one edit away, two for names longer than 6 letters),
+ * or `undefined`. A key of core's own is not a near miss. `checkLaunchOptions`
+ * rejects such keys for every driver; a driver's schema may not add one
+ * (launch.md §9.1). Internal.
+ */
+export function appKeyNearMiss(key: string): string | undefined {
+  if (APP_KEYS.includes(key)) return undefined;
+  return closestName(key, APP_KEYS, { maxDistance: lenientDistance, prefix: false });
+}
+
 /** Leaves a trace of a key lenient mode left out, under `PRISM_DEBUG=1` only. */
 function traceDropped(param: string, driver: string): void {
   if (process.env['PRISM_DEBUG'] !== '1') return;
@@ -209,11 +271,53 @@ function spec(entry: DriverOptionType | DriverOptionSpec): DriverOptionSpec {
  */
 const checkedSchemas = new WeakSet<object>();
 
-/** Freezes `value` and every object and array in it. */
-function deepFreeze(value: unknown): void {
-  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) return;
+/**
+ * Freezes `value` and every object and array in it. An object that is
+ * already frozen is still walked: an author's `Object.freeze(schema)` is
+ * shallow, and the nested types must be frozen too.
+ */
+function deepFreeze(value: unknown, seen = new Set<object>()): void {
+  if (typeof value !== 'object' || value === null || seen.has(value)) return;
+  seen.add(value);
   Object.freeze(value);
-  for (const item of Object.values(value)) deepFreeze(item);
+  for (const item of Object.values(value)) deepFreeze(item, seen);
+}
+
+/**
+ * The rules for a schema's `app` entry, on top of the usual ones (launch.md
+ * §9.1): an `{ object: {...} }` type, not nullable, whose keys are optional
+ * and are neither core's `app` keys nor near misses of them (core rejects
+ * those for every driver before the driver is known).
+ */
+function checkAppExtension(entry: unknown, fail: (where: string, problem: string) => never): void {
+  const s = isPlainObject(entry) && 'type' in entry ? entry : { type: entry };
+  const type = s['type'];
+  if (!isPlainObject(type) || !('object' in type) || !isPlainObject(type['object'])) {
+    fail(
+      '"app"',
+      'must be { object: {...} } (or a spec with that type): a schema may only add keys to app',
+    );
+  }
+  if (s['nullable'] === true) fail('"app"', 'must not be nullable');
+  for (const [key, child] of Object.entries(type['object'])) {
+    const where = `"app.${key}"`;
+    if (APP_KEYS.includes(key)) {
+      fail(where, `is a key of app that core checks for every driver (${APP_KEYS.join(', ')})`);
+    }
+    const near = appKeyNearMiss(key);
+    if (near !== undefined) {
+      fail(
+        where,
+        `is too close to app.${near}, which core checks for every driver: core takes it for a typo. Choose another name`,
+      );
+    }
+    if (isPlainObject(child) && child['required'] === true) {
+      fail(
+        where,
+        'must not be required: keys of app are optional, the driver checks what it needs',
+      );
+    }
+  }
 }
 
 /**
@@ -237,10 +341,12 @@ export function checkDriverSchema(driver: Pick<Driver<never>, 'name' | 'options'
     if (!isPlainObject(s)) fail(path || 'options', 'must be an object of option types');
     for (const [key, entry] of Object.entries(s)) {
       const where = path === '' ? `"${key}"` : `"${path}.${key}"`;
-      if (top && SHARED.has(key)) {
+      if (top && key === 'app') {
+        checkAppExtension(entry, fail);
+      } else if (top && SHARED.has(key)) {
         fail(
           where,
-          `is a shared option that core checks for every driver (${SHARED_LAUNCH_OPTIONS.join(', ')}), so it must not be declared`,
+          `is a shared option that core checks for every driver (${SHARED_LAUNCH_OPTIONS.join(', ')}), so it must not be declared; only app may be, as { object: {...} }, to add keys to app`,
         );
       }
       let type: unknown = entry;
@@ -547,15 +653,51 @@ export function checkDriverOptionsWith<T extends object>(
   checkDriverSchema(driver);
   const { name = 'options', platform, lenient = false, source, context } = settings;
   const keepUnknown = lenient && settings.keepUnknown === true;
-  const declared = Object.keys(schema);
+  // `app` in a schema extends AppSpec (§9.1); it is still a shared option.
+  const declared = Object.keys(schema).filter((k) => k !== 'app');
   const shared = sharedFor(context);
   const known = [...declared, ...shared];
   const elsewhere = new Set(lenient ? (settings.declaredElsewhere ?? []) : []);
   const target = platform === undefined ? driver.name : `platform "${platform}" (${driver.name})`;
   const from = source === undefined ? '' : ` ${source}`;
+  const withSource = (check: () => void): void => {
+    try {
+      check();
+    } catch (error) {
+      if (from === '' || !(error instanceof PrismError)) throw error;
+      throw new PrismError({
+        code: error.code,
+        message: `${error.message}${from}`,
+        retryable: false,
+        ...(error.details === undefined ? {} : { details: error.details }),
+      });
+    }
+  };
+  // Lenient mode without keepUnknown explains why a typo is not left out.
+  const why =
+    lenient && !keepUnknown
+      ? ' Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but this key looks like a typo, so it is not left out. Fix it, or name the platform in the defaults.'
+      : '';
   let dropped = false;
   const kept: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(options)) {
+    if (key === 'app' && isPlainObject(value)) {
+      const app = checkAppKeys(value, schema, {
+        param: `${name}.app`,
+        driver: driver.name,
+        target,
+        platform,
+        lenient,
+        keepUnknown,
+        elsewhere,
+        why,
+        withSource,
+        from,
+      });
+      if (app !== value) dropped = true;
+      kept[key] = app;
+      continue;
+    }
     if (SHARED.has(key) || value === undefined) {
       kept[key] = value;
       continue;
@@ -581,10 +723,6 @@ export function checkDriverOptionsWith<T extends object>(
         continue;
       }
       // The did-you-mean says it is a typo; lenient mode adds why it is not left out.
-      const why =
-        lenient && !keepUnknown
-          ? ' Launch defaults without a platform may hold options of other drivers, which this launch leaves out, but this key looks like a typo, so it is not left out. Fix it, or name the platform in the defaults.'
-          : '';
       throw invalid(
         param,
         `${param} is not an option of ${target}.${guess === undefined ? '' : ` Did you mean "${guess}"?`} Options of ${driver.name}: ${declared.join(', ') || '(none)'}; options of every platform: ${[...shared].sort().join(', ')}.${why}${from}`,
@@ -592,20 +730,79 @@ export function checkDriverOptionsWith<T extends object>(
       );
     }
     const entry = schema[key];
-    if (entry !== undefined) {
-      try {
-        checkValue(value, spec(entry), key, param);
-      } catch (error) {
-        if (from === '' || !(error instanceof PrismError)) throw error;
-        throw new PrismError({
-          code: error.code,
-          message: `${error.message}${from}`,
-          retryable: false,
-          ...(error.details === undefined ? {} : { details: error.details }),
-        });
-      }
-    }
+    if (entry !== undefined) withSource(() => checkValue(value, spec(entry), key, param));
     kept[key] = value;
   }
   return dropped ? (kept as T) : options;
+}
+
+/** What {@link checkAppKeys} needs from the check of the whole options. */
+interface AppCheck {
+  readonly param: string;
+  readonly driver: string;
+  readonly target: string;
+  readonly platform: string | undefined;
+  readonly lenient: boolean;
+  readonly keepUnknown: boolean;
+  readonly elsewhere: ReadonlySet<string>;
+  readonly why: string;
+  readonly from: string;
+  readonly withSource: (check: () => void) => void;
+}
+
+/**
+ * The keys of `app` for a driver with a schema (launch.md §9.1): core's keys
+ * (checked by `checkLaunchOptions`) and the ones the schema's `app` entry
+ * adds, whose values are type-checked. Any other key is rejected with a
+ * "did you mean", or in lenient mode left out (dropped, or kept unchecked
+ * with `keepUnknown`) unless it is a near miss; a key another loaded driver
+ * adds to `app` is never a near miss. Returns `app`, or a copy without the
+ * left-out keys.
+ */
+function checkAppKeys(
+  app: Record<string, unknown>,
+  schema: DriverOptionsSchema,
+  c: AppCheck,
+): Record<string, unknown> {
+  const entry = schema['app'];
+  const type = entry === undefined ? undefined : spec(entry).type;
+  const added: DriverOptionsSchema =
+    typeof type === 'object' && 'object' in type ? type.object : {};
+  const hint = entry === undefined ? '' : example('app', spec(entry));
+  const addedKeys = Object.keys(added);
+  const candidates = [...APP_KEYS, ...addedKeys];
+  const leftOut = new Set<string>();
+  for (const [key, value] of Object.entries(app)) {
+    if (value === undefined || APP_KEYS.includes(key)) continue;
+    const param = `${c.param}.${key}`;
+    const child = Object.hasOwn(added, key) ? added[key] : undefined;
+    if (child !== undefined) {
+      c.withSource(() => checkValue(value, spec(child), key, param, hint));
+      continue;
+    }
+    const guess = c.lenient
+      ? c.elsewhere.has(`app.${key}`)
+        ? undefined
+        : closestName(key, candidates, { maxDistance: lenientDistance, prefix: false })
+      : closestName(key, candidates);
+    if (c.keepUnknown && guess === undefined) continue;
+    if (c.lenient && guess === undefined) {
+      traceDropped(param, c.driver);
+      leftOut.add(key);
+      continue;
+    }
+    const adds =
+      addedKeys.length === 0 ? `${c.driver} adds none` : `${c.driver} adds ${addedKeys.join(', ')}`;
+    throw invalid(
+      param,
+      `${param} is not a key of app for ${c.target}.${guess === undefined ? '' : ` Did you mean "${guess}"?`} Keys of app: ${APP_KEYS.join(', ')}; ${adds}.${c.why}${c.from}`,
+      {
+        option: `app.${key}`,
+        driver: c.driver,
+        ...(c.platform === undefined ? {} : { platform: c.platform }),
+      },
+    );
+  }
+  if (leftOut.size === 0) return app;
+  return Object.fromEntries(Object.entries(app).filter(([key]) => !leftOut.has(key)));
 }
