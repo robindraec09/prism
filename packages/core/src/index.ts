@@ -142,7 +142,14 @@ export type { NearestCandidate } from './wait/nearest.js';
 
 export { launch } from './launch/launch.js';
 export { createApp } from './launch/app.js';
-export type { App, AppSettings, LongPressActionOptions, TypeTextOptions } from './launch/app.js';
+export type {
+  App,
+  AppSettings,
+  LongPressActionOptions,
+  SignInOptions,
+  SignInSession,
+  TypeTextOptions,
+} from './launch/app.js';
 export { checkLaunchOptions, getLaunchDefaults, setLaunchDefaults } from './launch/options.js';
 export type { DriverSpecificOptions, LaunchConfig, LaunchOptions } from './launch/options.js';
 export {
@@ -217,6 +224,20 @@ export type {
   RetryContext,
   WireError,
 } from './driver/errors.js';
+
+export {
+  checkSessionCookie,
+  compileCookieFilter,
+  isHostOnlyCookie,
+  registerCookieSecrets,
+} from './driver/cookies.js';
+export type {
+  CookieCaller,
+  CookieFilter,
+  CookieMatcher,
+  CookieSameSite,
+  SessionCookie,
+} from './driver/cookies.js';
 
 export { KNOWN_CAPABILITIES } from './driver/capabilities.js';
 export type { Capability, KnownCapability } from './driver/capabilities.js';

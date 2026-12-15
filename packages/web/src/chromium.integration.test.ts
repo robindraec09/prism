@@ -21,8 +21,66 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { CdpConnection } from './cdp/connection.js';
 import { chromium, SHUTDOWN_WARNING_CODE } from './driver.js';
 import { imageSize } from './image.js';
-import { findChromium, launchBrowserProcess } from './launcher.js';
+import {
+  findChromium,
+  launchBrowserProcess,
+  listWindowsProcesses,
+  runWindowsProcessScript,
+  windowsBrowserTreeRows,
+} from './launcher.js';
 import type { ChromiumSession } from './session.js';
+
+/**
+ * Windows only: what still names a closed browser's profile, from a fresh process listing, as
+ * one log line; ends what it finds, each only if its creation time still matches the listing.
+ * Evidence for P0-27e: whether a clean Chrome exit leaves processes behind, which close() does
+ * not list for.
+ */
+async function windowsLeftovers(label: string, userDataDir: string): Promise<number[]> {
+  const listing = await listWindowsProcesses({ timeoutMs: 30_000 });
+  if (listing.processes === undefined) {
+    console.log(`[chromium.integration] ${label}: could not list processes: ${listing.failure}`);
+    return [];
+  }
+  const treeRows = windowsBrowserTreeRows(listing.processes, userDataDir);
+  const tree = treeRows.map((row) => row.pid);
+  const rows = treeRows.map(
+    (row) => `${String(row.pid)} ${(row.commandLine ?? '?').slice(0, 160)}`,
+  );
+  console.log(
+    `[chromium.integration] ${label}: ${String(tree.length)} processes still named the profile (listed in ${String(listing.elapsedMs)} ms)${rows.length === 0 ? '' : `: ${rows.join(' | ')}`}`,
+  );
+  if (treeRows.length > 0) {
+    await runWindowsProcessScript({
+      targets: treeRows,
+      waitMs: 2_000,
+      list: false,
+      timeoutMs: 30_000,
+    });
+  }
+  return tree;
+}
+
+/**
+ * Whether a promise has settled, after letting already-queued callbacks run: `kill()` resolves
+ * only once Node has seen the browser exit, so its `exited` promise must have settled by then.
+ */
+async function settled(promise: Promise<unknown> | undefined): Promise<boolean> {
+  if (promise === undefined) return false;
+  let done = false;
+  void promise.then(
+    () => {
+      done = true;
+    },
+    () => {
+      done = true;
+    },
+  );
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  return done;
+}
 
 const browserPath = findChromium().path;
 const browserRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_BROWSER'] === '1';
@@ -90,6 +148,15 @@ const REDIRECTING = (afterMs: number) => `<!doctype html><title>Leaving</title>
 <button data-testid="leave">Leaving soon</button>
 <script>setTimeout(() => location.replace('/landed'), ${afterMs});</script>`;
 
+/**
+ * A page that replaces itself with /landed only when told to: `leaveIn(ms)` arms the redirect.
+ * A test that must find something on the page before it goes arms it after the find, so the find
+ * never races a timer started at load.
+ */
+const LEAVE_ON_DEMAND = `<!doctype html><title>Leaving</title>
+<button data-testid="leave">Leaving soon</button>
+<script>window.leaveIn = (ms) => setTimeout(() => location.replace('/landed'), ms);</script>`;
+
 /** DOM domain events; any of them arriving means the DOM agent is enabled. */
 const DOM_EVENTS = [
   'DOM.attributeModified',
@@ -134,6 +201,7 @@ const PAGES: Record<string, string> = {
   '/busy': `<!doctype html><title>Busy</title><button data-testid="tick" data-n="0">Tick</button>
 <script>setInterval(() => { const b = document.querySelector('button'); b.dataset.n = String(+b.dataset.n + 1); }, 5);</script>`,
   '/redirect': REDIRECTING(250),
+  '/leave-on-demand': LEAVE_ON_DEMAND,
   '/landed': '<!doctype html><title>Landed</title><p data-testid="landed">Landed</p>',
   // Both report the body's text as the document title, which is the tree root's name.
   '/editable-body': `<!doctype html><title>Editable body</title><body contenteditable="true"><p>Note:</p>
@@ -214,25 +282,76 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
           (req.url ?? '').startsWith('/xframe/inner')
             ? // An out-of-process frame (localhost is another site than 127.0.0.1). It says
               // nothing when it has loaded: the driver, not the test, makes sure the browser
-              // routes input to it before pressing (P0-27a). After a press on its input it says
-              // whether the input is now the focused element, rather than relying on the focus
-              // event, which Blink fires only while the page itself has focus.
+              // routes input to it before pressing (P0-27a). One task after each press on its
+              // input it says whether that press focused the input.
+              //
+              // Blink focuses the input within the mousedown's own task (its default action).
+              // The answer is 'focused' if the input got a focus event between the mousedown and
+              // that next task, or is the focused element then; otherwise 'pressed, not
+              // focused'. Neither check alone is enough: Blink fires focus events only while the
+              // page itself has focus, and a focus change the browser relays from another frame
+              // (another process) can arrive in the task gap and take focus away again, so one
+              // task later the input is no longer focused although the press focused it (P0-27g:
+              // seen on macOS CI, reproduced by moving focus between other frames while this one
+              // was busy). A focus the press did not cause, such as a script focusing the input
+              // later after the press's default was prevented, comes after the answer and does
+              // not count.
+              //
+              // It also reports every blur of the input, with where focus went as far as the
+              // frame can tell, so a test that finds focus gone later can name the cause.
               `<!doctype html><input id="far-inner" style="width:200px;height:40px">
 <script>
   const input = document.getElementById('far-inner');
-  input.addEventListener('mousedown', () => setTimeout(() => top.postMessage(document.activeElement === input ? 'focused' : 'pressed, not focused', '*')));
+  let pressed = false;
+  let focusedInPress = false;
+  input.addEventListener('focus', () => { if (pressed) focusedInPress = true; });
+  input.addEventListener('blur', (e) => {
+    const to = e.relatedTarget === null ? 'null' : e.relatedTarget.tagName;
+    top.postMessage({ blur: 'input blurred: relatedTarget=' + to + ', frame hasFocus=' + document.hasFocus() + ', during press=' + pressed }, '*');
+  });
+  input.addEventListener('mousedown', () => {
+    pressed = true;
+    focusedInPress = false;
+    setTimeout(() => {
+      const focused = focusedInPress || document.activeElement === input;
+      pressed = false;
+      top.postMessage(focused ? 'focused' : 'pressed, not focused', '*');
+    });
+  });
 </script>`
             : // The top page shows the frame's last message, or 'parent-pressed' when a press
               // meant for the frame reached a document that holds it instead. 'parent-pressed'
               // sticks: a later answer from the frame (a tap the test retried) cannot hide it.
+              // 'frame-blur' shows the frame's last blur report, with which element of the top
+              // page had focus when it arrived ('none' until the input loses focus).
               `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
+<p data-testid="frame-blur" style="position:absolute;top:340px">none</p>
 <script>
   const state = (text) => { const p = document.querySelector('[data-testid=frame-state]'); if (p.textContent !== 'parent-pressed') p.textContent = text; };
-  addEventListener('message', (e) => state(String(e.data)));
+  const blurred = (text) => {
+    const active = document.activeElement === null ? 'null' : document.activeElement.tagName;
+    document.querySelector('[data-testid=frame-blur]').textContent = text + '; top page then: activeElement=' + active + ', hasFocus=' + document.hasFocus();
+  };
+  addEventListener('message', (e) => { if (typeof e.data === 'object' && e.data !== null && 'blur' in e.data) blurred(String(e.data.blur)); else state(String(e.data)); });
   ${pressedHere};
 </script>
 ${frame}`,
         );
+        return;
+      }
+      if (req.url === '/echo-cookies' || req.url === '/scoped/echo-cookies') {
+        // The Cookie header the page was loaded with, for the cookie tests (API-8).
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        const sent = (req.headers.cookie ?? '').replace(/[<&]/g, '');
+        res.end(`<!doctype html><title>Cookies</title><p data-testid="cookies">[${sent}]</p>`);
+        return;
+      }
+      if (req.url === '/set-cookie') {
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'set-cookie': 'fromServer=srv-1; Path=/; HttpOnly; SameSite=Lax',
+        });
+        res.end('<!doctype html><title>Set</title><p>set</p>');
         return;
       }
       if (req.url === '/hang') {
@@ -351,10 +470,12 @@ ${frame}`,
    * So this retries that one refusal, and only it, until `deadline`; the driver's own readiness
    * wait paces the retries (no sleeps). Every other error, and a refusal once `deadline` has
    * passed, fails the test. After each refusal the page must still say 'none': no press reached
-   * the parent, which answers synchronously. That does not prove the frame got no press (the
-   * frame answers later, via setTimeout and postMessage); a stray press there would show up as
-   * the frame's answer, which the caller checks. 'parent-pressed' sticks, so a press that
-   * reached the parent is never hidden by a later answer, and it is never retried.
+   * the parent, which answers synchronously. That does not prove the frame got no press: the
+   * frame answers asynchronously (a task after the press, then via postMessage), so a press that
+   * landed in the frame during a refused attempt may arrive after this check reads 'none'. Such
+   * a stray press shows up as the frame's answer, which the caller checks. 'parent-pressed'
+   * sticks, so a press that reached the parent is never hidden by a later answer, and it is
+   * never retried.
    */
   async function tapFrame(point: { x: number; y: number }, deadline: number): Promise<number> {
     for (let refused = 0; ; refused++) {
@@ -665,8 +786,19 @@ ${frame}`,
       if (refused > 0)
         console.info(`[chromium.integration] frame tap refused ${refused}x (not taking input yet)`);
       expect(await pressAnswer(end)).toBe('focused');
+      // Residual risk (P0-27g): a focus change relayed from another process can take focus out
+      // of the frame right after the press focused it. The fixture's answer does not hide that
+      // (it was focused by the press), but then focus is no longer in the frame and `type` would
+      // fail here with `element-not-found`/`nothing-focused` instead. A real user's tap-then-type
+      // into a fresh cross-origin frame could hit the same, so it is not papered over: the
+      // assertion names the frame's last blur report (where focus went), so a failure here says
+      // what took focus away. Not yet understood which focus change that is; tracked as P0-27i in
+      // docs/ROADMAP.md.
       const cross = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
-      expect(cross).toMatchObject({
+      const blur = isPrismError(cross, 'unsupported')
+        ? 'not read'
+        : await textOf('frame-blur', end).catch((e: unknown) => `unreadable: ${String(e)}`);
+      expect(cross, `type after the frame tap; frame's last blur report: ${blur}`).toMatchObject({
         code: 'unsupported',
         retryable: false,
         details: { feature: 'cross-origin-frame' },
@@ -831,12 +963,54 @@ ${frame}`,
   });
 
   it('reports a redirect during an action’s checks as retryable stale-node', async () => {
-    await session.navigate?.(`${url}redirect`, call());
+    await session.navigate?.(`${url}leave-on-demand`, call());
+    // The ref first, then the redirect. Armed at load (as /redirect does), its 250 ms had to
+    // cover navigate's tail and a testId find; on a stalled runner they took longer and the find
+    // already saw /landed (P0-27h). Armed between the find and the tap, a stall before the tap's
+    // checks start would make it fail on the gone node instead. So it is armed by the tap's own
+    // inspection: right after the driver sends the call that waits out the stability sample
+    // (the only one with `stableMs`), on the same session, so the page runs it once that call
+    // has started its wait. The page then leaves 250 ms into the wait, which is 4 s long so the
+    // redirect has 3.75 s to commit on a stalled runner; the navigation cuts the wait short, so
+    // the test still takes about 300 ms. (4 s, not more: the test's own budget is 5 s.)
     const leave = await ref('leave');
-    const err = await session
-      .tap({ node: leave.ref }, { ...call(), checks: { stableMs: 1_000 } })
-      .catch((e: unknown) => e);
-    expect(err).toMatchObject({ code: 'stale-node', retryable: true });
+    const internals = session as unknown as { cdp: CdpConnection; sessionId: string };
+    const send = internals.cdp.send;
+    let armed: Promise<unknown> | undefined;
+    internals.cdp.send = ((method: string, params?: object, options?: { sessionId?: string }) => {
+      const sent = send.call(internals.cdp, method, params, options);
+      if (
+        armed === undefined &&
+        method === 'Runtime.callFunctionOn' &&
+        options?.sessionId === internals.sessionId &&
+        JSON.stringify(params).includes('"stableMs":4000')
+      ) {
+        armed = send.call(
+          internals.cdp,
+          'Runtime.evaluate',
+          { expression: 'leaveIn(250)' },
+          { sessionId: internals.sessionId, signal: testCalls.signal },
+        );
+      }
+      return sent;
+    }) as typeof send;
+    let err: unknown;
+    try {
+      err = await session
+        .tap({ node: leave.ref }, { ...call(), checks: { stableMs: 4_000 } })
+        .catch((e: unknown) => e);
+    } finally {
+      internals.cdp.send = send;
+    }
+    expect(armed, 'the tap sent no inspection with stableMs 4000').toBeDefined();
+    await armed;
+    // The navigation ended the check itself (not a node already gone before the tap), and core
+    // retries it.
+    expect(err).toMatchObject({
+      code: 'stale-node',
+      retryable: true,
+      message: expect.stringContaining('navigated while the action was being checked') as string,
+    });
   });
 
   it('reports an unreachable server as navigation-failed and a bad URL as invalid-request', async () => {
@@ -949,6 +1123,258 @@ ${frame}`,
       expect(networkEvents).toBe(0);
     } finally {
       for (const off of offs) off();
+    }
+  });
+
+  it('reads, sets and clears cookies over Storage, with the Network domain off', async () => {
+    const host = new URL(url).hostname; // 127.0.0.1
+    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    await session.clearCookies?.(call());
+    expect(await session.getCookies?.(call())).toEqual([]);
+    try {
+      await session.setCookies?.(
+        [
+          { name: 'sid', value: 'api-session-1', domain: host, httpOnly: true, sameSite: 'Lax' },
+          // Secure cookies reach loopback hosts over http, as for the api client's jar.
+          { name: 'sec', value: 's', domain: host, secure: true, sameSite: 'None' },
+          { name: 'scoped', value: 'p', domain: host, path: '/scoped' },
+          {
+            name: 'far',
+            value: 'f',
+            domain: 'example.test',
+            hostOnly: false,
+            secure: true,
+            sameSite: 'None',
+            expires: Date.now() + 3_600_000,
+          },
+        ],
+        call(),
+      );
+      // The Cookie header as a list. RFC 6265 orders longer paths first; cookies with equal
+      // paths go by creation time, which can tie within one batch, so they compare as a set.
+      const sent = async (): Promise<string[]> => {
+        const text = (await textOf('cookies')) ?? '';
+        return text.slice(1, -1).split('; ').filter(Boolean);
+      };
+      await session.navigate?.(`${url}echo-cookies`, call());
+      expect((await sent()).sort()).toEqual(['sec=s', 'sid=api-session-1']);
+      await session.navigate?.(`${url}scoped/echo-cookies`, call());
+      const scoped = await sent();
+      expect(scoped[0]).toBe('scoped=p');
+      expect(scoped.slice(1).sort()).toEqual(['sec=s', 'sid=api-session-1']);
+
+      // A cookie the page's server set comes back with its attributes.
+      await session.navigate?.(`${url}set-cookie`, call());
+      const forPage = await session.getCookies?.({ ...call(), urls: [url] });
+      expect(forPage?.map((c) => c.name).sort()).toEqual(['fromServer', 'sec', 'sid']);
+      expect(forPage?.find((c) => c.name === 'fromServer')).toEqual({
+        name: 'fromServer',
+        value: 'srv-1',
+        domain: host,
+        hostOnly: true,
+        path: '/',
+        secure: false,
+        httpOnly: true,
+        sameSite: 'Lax',
+      });
+      const far = await session.getCookies?.({ ...call(), domain: 'test' });
+      expect(far).toHaveLength(1);
+      expect(far?.[0]).toMatchObject({ name: 'far', domain: 'example.test', hostOnly: false });
+      expect(Math.abs((far?.[0]?.expires ?? 0) - (Date.now() + 3_600_000))).toBeLessThan(60_000);
+
+      // From here the page polls: an enabled Network domain would stream events.
+      await session.navigate?.(`${url}polling`, call());
+      let networkEvents = 0;
+      const offs = ['Network.requestWillBeSent', 'Network.responseReceived'].map((name) =>
+        cdp.on(name, () => networkEvents++),
+      );
+      try {
+        // All or nothing: one cookie Chrome refuses, none set, names but no values in the error.
+        const refused = await session
+          .setCookies?.(
+            [
+              { name: 'ok', value: 'fine', domain: host },
+              { name: 'bad', value: 'has;semicolon-secret', domain: host },
+            ],
+            call(),
+          )
+          .catch((e: unknown) => e);
+        expect(refused).toMatchObject({ code: 'invalid-request' });
+        expect((refused as PrismError).message).toContain('"ok", "bad"');
+        expect((refused as PrismError).message).not.toContain('semicolon-secret');
+        expect(await session.getCookies?.({ ...call(), name: 'ok' })).toEqual([]);
+
+        // A cookie Chrome builds but its store drops (SameSite=None without Secure): refused
+        // before anything is sent, naming the field; nothing set.
+        const insecureNone = await session
+          .setCookies?.(
+            [
+              { name: 'ok', value: 'fine', domain: 'example.test' },
+              {
+                name: 'none_insecure',
+                value: 'v-secret',
+                domain: 'example.test',
+                sameSite: 'None',
+              },
+            ],
+            call(),
+          )
+          .catch((e: unknown) => e);
+        expect(insecureNone).toMatchObject({
+          code: 'invalid-request',
+          details: { param: 'cookies[1].secure' },
+        });
+        expect((insecureNone as PrismError).message).toContain('cookies[1] ("none_insecure")');
+        expect((insecureNone as PrismError).message).not.toContain('v-secret');
+        expect(await session.getCookies?.({ ...call(), domain: 'example.test' })).toEqual([
+          expect.objectContaining({ name: 'far' }),
+        ]);
+
+        // A drop no check anticipates is caught by reading the store back: Chrome keeps at most
+        // 180 cookies per domain and silently evicts down to 150. The batch is undone: new
+        // cookies removed, the replaced and the evicted ones put back.
+        await session.setCookies?.(
+          [
+            { name: 'kept', value: 'old', domain: 'many.test', httpOnly: true },
+            { name: 'other', value: 'o', domain: 'many.test', path: '/o' },
+          ],
+          call(),
+        );
+        const many = Array.from({ length: 180 }, (_, i) => ({
+          name: `c${i}`,
+          value: `v${i}-secret`,
+          domain: 'many.test',
+        }));
+        const dropped = await session
+          .setCookies?.([{ name: 'kept', value: 'new', domain: 'many.test' }, ...many], call())
+          .catch((e: unknown) => e);
+        expect(dropped).toMatchObject({ code: 'invalid-request' });
+        // Which ones Chrome evicts depends on access times, which can tie within one batch.
+        expect((dropped as PrismError).message).toMatch(
+          /^The browser did not store cookies\[\d+\] \("(?:kept|c\d+)"\), .* and \d+ more, so none/,
+        );
+        expect((dropped as PrismError).message).not.toContain('-secret');
+        const afterUndo = await session.getCookies?.({ ...call(), domain: 'many.test' });
+        expect(afterUndo?.map((c) => `${c.name}=${c.value}`).sort()).toEqual([
+          'kept=old',
+          'other=o',
+        ]);
+        expect(afterUndo?.find((c) => c.name === 'kept')).toMatchObject({ httpOnly: true });
+
+        // Chrome canonicalises a path (percent-encoding) and a non-ASCII host (punycode); the
+        // cookie still counts as stored.
+        await session.setCookies?.(
+          [{ name: 'enc', value: 'e', domain: 'bücher.test', path: '/a b/./c' }],
+          call(),
+        );
+        expect(await session.getCookies?.({ ...call(), name: 'enc' })).toEqual([
+          expect.objectContaining({ domain: 'xn--bcher-kva.test', path: '/a%20b/c' }),
+        ]);
+        await session.clearCookies?.({ ...call(), domain: 'many.test' });
+        await session.clearCookies?.({ ...call(), name: 'enc' });
+
+        // An expires in the past removes the matching cookie and stores nothing; a negative one
+        // is refused (CDP would make it a session cookie).
+        await session.setCookies?.([{ name: 'gone', value: 'g', domain: 'example.test' }], call());
+        await session.setCookies?.(
+          [
+            { name: 'gone', value: '', domain: 'example.test', expires: 0 },
+            { name: 'never', value: 'n', domain: 'example.test', expires: Date.now() - 1_000 },
+          ],
+          call(),
+        );
+        expect(
+          (await session.getCookies?.({ ...call(), domain: 'example.test' }))
+            ?.map((c) => c.name)
+            .sort(),
+        ).toEqual(['far']);
+        const negative = await session
+          .setCookies?.([{ name: 'neg', value: 'n', domain: 'example.test', expires: -5 }], call())
+          .catch((e: unknown) => e);
+        expect(negative).toMatchObject({
+          code: 'invalid-request',
+          details: { param: 'cookies[0].expires' },
+        });
+        expect(await session.getCookies?.({ ...call(), name: 'neg' })).toEqual([]);
+
+        // Filtered clears: by name, then by domain (a Secure, SameSite=None domain cookie).
+        await session.clearCookies?.({ ...call(), name: 'sid' });
+        await session.clearCookies?.({ ...call(), domain: 'example.test' });
+        expect((await session.getCookies?.(call()))?.map((c) => c.name).sort()).toEqual([
+          'fromServer',
+          'scoped',
+          'sec',
+        ]);
+        await session.waitForIdle?.({ ...call(), maxWaitMs: 300, quietMs: 300 });
+        expect(networkEvents).toBe(0);
+      } finally {
+        for (const off of offs) off();
+      }
+      const badFilter = await session
+        .getCookies?.({ ...call(), urls: ['localhost:3000'] })
+        .catch((e: unknown) => e);
+      expect(badFilter).toMatchObject({ code: 'invalid-request' });
+    } finally {
+      await session.clearCookies?.(call());
+    }
+    expect(await session.getCookies?.(call())).toEqual([]);
+  });
+
+  it('keeps the source scheme and port of cookies it puts back, and clears them', async () => {
+    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    interface Raw {
+      name: string;
+      value: string;
+      sourceScheme?: string;
+      sourcePort?: number;
+    }
+    const raw = async (name: string): Promise<Raw[]> =>
+      (await cdp.send<{ cookies: Raw[] }>('Storage.getCookies', {})).cookies.filter(
+        (c) => c.name === name,
+      );
+    await session.clearCookies?.(call());
+    try {
+      // As if https://bound.test:8443 had set it: bound to the secure scheme and that port.
+      await cdp.send('Storage.setCookies', {
+        cookies: [
+          {
+            name: 'bound',
+            value: 'old',
+            domain: 'bound.test',
+            path: '/',
+            secure: true,
+            httpOnly: true,
+            sourceScheme: 'Secure',
+            sourcePort: 8443,
+          },
+        ],
+      });
+      expect(await raw('bound')).toEqual([
+        expect.objectContaining({ value: 'old', sourceScheme: 'Secure', sourcePort: 8443 }),
+      ]);
+      // A batch the store cannot hold (more than 180 cookies per domain) is undone: the
+      // replaced cookie comes back with its scheme and port.
+      const many = Array.from({ length: 180 }, (_, i) => ({
+        name: `c${i}`,
+        value: `v${i}`,
+        domain: 'bound.test',
+      }));
+      const dropped = await session
+        .setCookies?.(
+          [{ name: 'bound', value: 'new', domain: 'bound.test', secure: true }, ...many],
+          call(),
+        )
+        .catch((e: unknown) => e);
+      expect(dropped).toMatchObject({ code: 'invalid-request' });
+      expect(await raw('bound')).toEqual([
+        expect.objectContaining({ value: 'old', sourceScheme: 'Secure', sourcePort: 8443 }),
+      ]);
+      expect((await session.getCookies?.({ ...call(), domain: 'bound.test' }))?.length).toBe(1);
+      // A filtered clear removes it, and reads the store back to be sure.
+      await session.clearCookies?.({ ...call(), name: 'bound' });
+      expect(await raw('bound')).toEqual([]);
+    } finally {
+      await session.clearCookies?.(call());
     }
   });
 
@@ -1075,8 +1501,14 @@ ${frame}`,
       // Checked right after close() resolves, with no wait: close() itself waits until the
       // group is empty.
       if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
-      expect(() => process.kill(pid, 0)).toThrow();
+      expect(await settled(proc?.exited)).toBe(true);
+      // A bare PID probe can hit another process once Windows reuses the PID (review N2).
+      if (process.platform !== 'win32') expect(() => process.kill(pid, 0)).toThrow();
       expect(existsSync(proc?.userDataDir ?? '')).toBe(false);
+      if (process.platform === 'win32') {
+        // Logged, not asserted: close() does not look for such processes after a clean exit.
+        await windowsLeftovers('after a clean close', proc?.userDataDir ?? '');
+      }
       await short.close();
     } finally {
       process.off('warning', onWarning);
@@ -1108,7 +1540,9 @@ ${frame}`,
     const outcome = await browser.kill(0);
     expect(outcome).toEqual({ cleared: true });
     if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
-    expect(() => process.kill(pid, 0)).toThrow();
+    else expect(await windowsLeftovers('after a kill', browser.userDataDir)).toEqual([]);
+    expect(await settled(browser.exited)).toBe(true);
+    if (process.platform !== 'win32') expect(() => process.kill(pid, 0)).toThrow();
     expect(existsSync(browser.userDataDir)).toBe(false);
     // Idempotent: the same outcome again.
     expect(await browser.kill(0)).toEqual({ cleared: true });

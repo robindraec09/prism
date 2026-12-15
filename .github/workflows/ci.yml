@@ -68,6 +68,12 @@ jobs:
       # Needs the build: loads every published package from dist/ through its `exports`, with
       # require() and import() from CommonJS, and typechecks CommonJS and ESM consumers (P0-16).
       - run: pnpm test:dist
+      # Docs site (P0-14, docs/design/docs-site.md §5): builds the VitePress site and checks it
+      # loads nothing from other hosts. Fails on broken page links and includes. One matrix entry
+      # is enough: the site does not depend on the OS or the Node.js floor.
+      - name: Build the docs site
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 'lts/*'
+        run: pnpm docs:build
 
   # Gradle project for the on-device agent (packages/android-agent, AND-1).
   # Runs on every push and PR, without a path filter: a job skipped by a

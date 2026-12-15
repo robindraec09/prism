@@ -1,0 +1,24 @@
+{
+  // Typechecks every code sample the pages include (examples/) and the VitePress config against
+  // the workspace packages' sources, so a sample that no longer matches the public API fails
+  // `pnpm typecheck`. Nothing is emitted.
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // scripts/*.mjs are plain JavaScript run by Node; check them through their JSDoc types.
+    "allowJs": true,
+    "checkJs": true,
+    "paths": {
+      "prismtest": ["../../packages/prismtest/src/index.ts"],
+      "prismtest/api": ["../../packages/prismtest/src/api.ts"],
+      "@prismtest/android": ["../../packages/android/src/index.ts"],
+      "@prismtest/api": ["../../packages/api/src/index.ts"],
+      "@prismtest/core": ["../../packages/core/src/index.ts"],
+      "@prismtest/perf": ["../../packages/perf/src/index.ts"],
+      "@prismtest/reporter-html": ["../../packages/reporter-html/src/index.ts"],
+      "@prismtest/reporter-junit": ["../../packages/reporter-junit/src/index.ts"],
+      "@prismtest/web": ["../../packages/web/src/index.ts"]
+    }
+  },
+  "include": ["examples", ".vitepress/*.ts", ".vitepress/*.mts", "scripts", "test"]
+}

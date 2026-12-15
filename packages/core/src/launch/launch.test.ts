@@ -17,7 +17,9 @@ import {
   type Driver,
   type DriverLaunchOptions,
   type DriverSession,
+  type CallOptions,
   type Screenshot,
+  type SessionCookie,
 } from '../index.js';
 import {
   fakeSession,
@@ -28,7 +30,8 @@ import {
   track,
   type Fake,
 } from '../wait/fake-session.test-helper.js';
-import { globalSecrets } from '../secrets.js';
+import { formatTestError, serializeError } from '../runner/serialize.js';
+import { clearSecretsForTest, globalSecrets } from '../secrets.js';
 import { launchSecrets, mergeLaunchOptions } from './options.js';
 import { resetDriverRegistry } from './registry.js';
 
@@ -664,6 +667,162 @@ describe('App', () => {
     vexpect(native.message).toBe(
       "navigate() opens web pages, but this session runs on android, whose driver cannot navigate. Use it with platform: 'web', or open a screen of the app with taps.",
     );
+  });
+
+  it('signInWith() sets the cookies, then opens baseUrl or the given page', async () => {
+    const { session, navigations } = webSession(fakeSession({ platform: 'web' }));
+    const set: { cookies: readonly SessionCookie[]; options: CallOptions | undefined }[] = [];
+    const withCookies: DriverSession = {
+      ...session,
+      setCookies: async (cookies, options) => {
+        set.push({ cookies, options });
+      },
+    };
+    const launchSignal = new AbortController();
+    const cookies: SessionCookie[] = [{ name: 'sid', value: 'abc', domain: 'shop.test' }];
+    const app = createApp(withCookies, {
+      baseUrl: 'http://shop.test/app/',
+      signal: launchSignal.signal,
+    });
+    await app.signInWith({ cookies });
+    await app.signInWith(cookies, { navigate: 'orders', timeoutMs: 2_000 });
+    await app.signInWith({ cookies }, { navigate: false });
+    vexpect(set.map((s) => s.cookies)).toEqual([cookies, cookies, cookies]);
+    vexpect(set[1]?.options).toEqual({ timeoutMs: 2_000, signal: launchSignal.signal });
+    vexpect(navigations).toEqual([
+      { url: 'http://shop.test/app/', options: { signal: launchSignal.signal } },
+      {
+        url: 'http://shop.test/app/orders',
+        options: { timeoutMs: 2_000, signal: launchSignal.signal },
+      },
+    ]);
+    // Without baseUrl nothing is opened unless asked.
+    navigations.length = 0;
+    await createApp(withCookies).signInWith({ cookies });
+    vexpect(navigations).toEqual([]);
+  });
+
+  it('signInWith() explains an empty or missing session and a driver without cookies', async () => {
+    const { session } = webSession(fakeSession({ platform: 'web' }));
+    const setCookies = vi.fn(async () => undefined);
+    const app = createApp({ ...session, setCookies } as DriverSession);
+    const empty = await rejection(app.signInWith({ cookies: [] }));
+    vexpect(empty.code).toBe('invalid-request');
+    vexpect(empty.message).toMatch(/^signInWith\(\) got a session with no cookies/);
+    const missing = await rejection(app.signInWith(undefined as unknown as SessionCookie[]));
+    vexpect(missing.message).toBe(
+      'signInWith() needs an API session, for example app.signInWith(api.session), or an array of cookies.',
+    );
+    vexpect(setCookies).not.toHaveBeenCalled();
+    const native = await rejection(
+      createApp(fakeSession().session).signInWith({
+        cookies: [{ name: 'sid', value: 'abc', domain: 'shop.test' }],
+      }),
+    );
+    vexpect(native.code).toBe('unsupported');
+    vexpect(native.message).toBe(
+      "signInWith() sets cookies in the browser, but this session runs on android, whose driver cannot set cookies. Use it with platform: 'web', or sign in through the app's UI.",
+    );
+  });
+
+  it('signInWith() checks every cookie first, naming itself, and never shows a value', async () => {
+    const { session } = webSession(fakeSession({ platform: 'web' }));
+    const setCookies = vi.fn(async () => undefined);
+    const app = createApp({ ...session, setCookies } as DriverSession);
+    const bad = await rejection(
+      app.signInWith([
+        { name: 'sid', value: 'abcd-secret', domain: 'shop.test' },
+        { name: 'csrf', value: 'abcd-secret', domain: 'localhost:3000' },
+      ]),
+    );
+    vexpect(bad.code).toBe('invalid-request');
+    vexpect(bad.message).toMatch(
+      /^signInWith\(\) got an invalid cookie: cookies\[1\] \("csrf"\)\.domain must be a host name without a port/,
+    );
+    vexpect(bad.message).not.toContain('abcd-secret');
+    // A session holds every cookie the client got, so the message says this one may be unrelated.
+    vexpect(bad.message).toContain('This cookie may be unrelated to signing in');
+    vexpect(bad.message).toContain('api.session.cookies.filter(');
+    vexpect(setCookies).not.toHaveBeenCalled();
+  });
+
+  it('signInWith() refuses a navigate that is neither a string nor false, before any cookie', async () => {
+    const { session } = webSession(fakeSession({ platform: 'web' }));
+    const setCookies = vi.fn(async () => undefined);
+    const app = createApp({ ...session, setCookies } as DriverSession);
+    const cookies: SessionCookie[] = [{ name: 'sid', value: 'abc', domain: 'shop.test' }];
+    for (const [navigate, shown] of [
+      [true, 'got true'],
+      [0, 'got 0'],
+      [null, 'got null'],
+      [new URL('http://shop.test/'), 'got a value of type object'],
+    ] as const) {
+      const err = await rejection(
+        app.signInWith({ cookies }, { navigate: navigate as unknown as string }),
+      );
+      vexpect(err.code).toBe('invalid-request');
+      vexpect(err.details).toEqual({ param: 'navigate' });
+      vexpect(err.message).toContain(
+        `signInWith() navigate must be a URL or path to open, or false to open nothing, but ${shown}.`,
+      );
+    }
+    vexpect(setCookies).not.toHaveBeenCalled();
+  });
+
+  it('signInWith() registers auth cookie values, so a failing test report masks them', async () => {
+    try {
+      const { session } = webSession(fakeSession({ platform: 'web' }));
+      const app = createApp({ ...session, setCookies: async () => undefined } as DriverSession);
+      await app.signInWith(
+        [
+          { name: 'sid', value: 'sid-1234', domain: 'shop.test', httpOnly: true },
+          { name: 'jwt', value: 'eyJhbGciOiJIUzI1NiJ9.e30.sig', domain: 'shop.test' },
+          { name: 'theme', value: 'dark', domain: 'shop.test' },
+        ],
+        { navigate: false },
+      );
+      // What the runner reports for a test that failed with the values in its message.
+      const report = formatTestError(
+        serializeError(new Error('sid-1234 / eyJhbGciOiJIUzI1NiJ9.e30.sig / dark')),
+      );
+      vexpect(report).toContain('*** / *** / dark');
+      vexpect(report).not.toContain('sid-1234');
+      vexpect(report).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    } finally {
+      clearSecretsForTest();
+    }
+  });
+
+  it('signInWith() fails before setting cookies when it cannot open the page', async () => {
+    const setCookies = vi.fn(async () => undefined);
+    const cookies: SessionCookie[] = [{ name: 'sid', value: 'abc', domain: 'shop.test' }];
+    // A driver with cookies but no navigation (a future WebView driver).
+    const { session: native } = fakeSession();
+    const noNav = createApp({ ...native, setCookies } as DriverSession, {
+      baseUrl: 'http://shop.test/',
+    });
+    const asked = await rejection(
+      noNav.signInWith({ cookies }, { navigate: '/orders?token=secret-token' }),
+    );
+    vexpect(asked.code).toBe('unsupported');
+    vexpect(asked.message).toMatch(/^signInWith\(\) was asked to open "\/orders\?token=\*\*\*"/);
+    vexpect(asked.message).not.toContain('secret-token');
+    vexpect(setCookies).not.toHaveBeenCalled();
+    // The default (baseUrl) is skipped on such a driver, and navigate: false is fine.
+    await noNav.signInWith({ cookies });
+    await noNav.signInWith({ cookies }, { navigate: false });
+    vexpect(setCookies).toHaveBeenCalledTimes(2);
+    // A relative page without baseUrl fails before the cookies too.
+    setCookies.mockClear();
+    const { session } = webSession(fakeSession({ platform: 'web' }));
+    const relative = await rejection(
+      createApp({ ...session, setCookies } as DriverSession).signInWith(
+        { cookies },
+        { navigate: '/orders' },
+      ),
+    );
+    vexpect(relative.code).toBe('invalid-request');
+    vexpect(setCookies).not.toHaveBeenCalled();
   });
 
   it('screenshot() and close() go to the session', async () => {

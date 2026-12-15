@@ -17,7 +17,10 @@
     "test:dist": "pnpm --filter @prismtest/cjs-smoke test",
     "lint": "eslint .",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "docs:dev": "pnpm --filter @prismtest/docs-site docs:dev",
+    "docs:build": "pnpm --filter @prismtest/docs-site docs:build",
+    "docs:preview": "pnpm --filter @prismtest/docs-site docs:preview"
   },
   "devDependencies": {
     "@eslint/js": "^9.22.0",
@@ -29,5 +32,10 @@
     "typescript": "^5.6.0",
     "typescript-eslint": "^8.20.0",
     "vitest": "^3.0.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "vitepress>vite": "6.4.6"
+    }
   }
 }

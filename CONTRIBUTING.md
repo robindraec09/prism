@@ -60,11 +60,13 @@ Run these from the repository root. CI runs the first five, in this order, on ev
 | `pnpm typecheck`    | `tsc` on the root config, `benchmarks/load-engine` and every package                                      |
 | `pnpm lint`         | ESLint 9 (typescript-eslint `strict` and `stylistic`) over the whole repo                                 |
 | `pnpm format:check` | Prettier check. Markdown is in `.prettierignore` and is not checked; TypeScript, JSON and YAML are         |
-| `pnpm test`         | Vitest, once, over `packages/*/src/**/*.test.ts` and `benchmarks/**/*.test.ts`                            |
+| `pnpm test`         | Vitest, once, over `packages/*/src/**/*.test.ts`, `benchmarks/`, `scripts/` and `docs/site/test/`         |
 | `pnpm build`        | Each package's `build` script (`tsc -p tsconfig.build.json` into `dist/`)                                  |
 | `pnpm format`       | Prettier, writing fixes                                                                                   |
 | `pnpm test:watch`   | Vitest in watch mode                                                                                      |
 | `pnpm test:coverage` | Core's unit tests with coverage; fails below 85% lines or statements (see [Coverage](#coverage))         |
+| `pnpm docs:dev`     | Docs site preview with live reload (VitePress, `docs/site`)                                              |
+| `pnpm docs:build`   | Builds the docs site and checks it loads nothing from other hosts. CI runs it on one Linux job           |
 
 Test one package with its filter, for example `pnpm --filter @prismtest/core test`. Tests import other packages from their sources, so you do not need `pnpm build` before `pnpm test`.
 
@@ -80,6 +82,10 @@ It runs only core's own tests (`packages/core/src/**/*.test.ts`) and measures `p
 
 Markdown is not formatted by Prettier, so follow the style of the file you edit.
 
+### Docs site
+
+The docs site lives in `docs/site` ([VitePress](https://vitepress.dev)). Code samples are `.ts` files in `docs/site/examples/`, included in pages with `<<< @/examples/…`, so `pnpm typecheck` compiles them against the current API. Do not paste a sample that imports `prismtest` straight into a page; `pnpm test` fails on it. See [docs/site/README.md](docs/site/README.md).
+
 ## Repository layout
 
 ```
@@ -90,6 +96,7 @@ packages/
   android/          host-side Android driver (Node.js, talks to the agent over ADB)
   android-agent/    on-device agent APK (Kotlin); a Gradle project, not a pnpm package
   api/              HTTP engine and API testing
+  perf/             load engine (phase 0 skeleton)
   reporter-html/    HTML reporter
   reporter-junit/   JUnit XML reporter
 benchmarks/
@@ -98,11 +105,12 @@ docs/
   PRD.md            requirements with IDs (human-owned)
   ROADMAP.md        phases, tasks, status and owner agent
   design/           design notes and protocol specs
+  site/             docs site source (VitePress); code samples in site/examples/ are typechecked
   status/           weekly status reports
 .claude/            agent definitions and slash commands for Claude Code
 ```
 
-Planned packages that do not exist yet: `ios`, `ios-runner`, `perf`, `heal`, `visual`, `bdd`, `cloud-*`, `reporter-allure`. Firefox (WebDriver BiDi) support in `web` is planned too. See [docs/PRD.md](docs/PRD.md) for the target architecture.
+Planned packages that do not exist yet: `ios`, `ios-runner`, `heal`, `visual`, `bdd`, `cloud-*`, `reporter-allure`. Firefox (WebDriver BiDi) support in `web` is planned too. See [docs/PRD.md](docs/PRD.md) for the target architecture.
 
 ## How work is organised
 

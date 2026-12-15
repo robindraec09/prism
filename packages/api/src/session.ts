@@ -1,20 +1,14 @@
 import { inspect } from 'node:util';
 
-import { PrismError } from '@prismtest/core';
+import { PrismError, isHostOnlyCookie, type SessionCookie } from '@prismtest/core';
 
 import type { HttpClient } from './client.js';
-import { CookieJar, type CookieSameSite } from './cookies.js';
+import { CookieJar } from './cookies.js';
 import { MASK } from './mask.js';
 
 /**
- * A cookie as plain data, in the shape browsers and drivers use, so an auth
- * session can move between the `api` client and a UI test (API-8).
- *
- * Mapping for drivers: a host-only cookie is set for exactly `domain` (CDP
- * `Network.setCookie` with `url`, WebDriver BiDi `storage.setCookie` without a
- * leading dot); a domain cookie for `domain` and its subdomains (CDP and BiDi
- * `domain: '.' + domain`). `expires` is epoch **milliseconds** (CDP uses
- * seconds).
+ * A cookie as plain data (API-8); defined in `@prismtest/core`, where the
+ * driver cookie methods use it, and re-exported here.
  *
  * @example
  * ```ts
@@ -23,21 +17,7 @@ import { MASK } from './mask.js';
  * const sid: SessionCookie = { name: 'sid', value: 'abc', domain: 'localhost', path: '/', httpOnly: true };
  * ```
  */
-export interface SessionCookie {
-  readonly name: string;
-  readonly value: string;
-  /** Domain without a leading dot, for example `shop.example.com`. */
-  readonly domain: string;
-  /** `true`: only for exactly `domain`. `false`: also its subdomains. Default `true`. */
-  readonly hostOnly?: boolean;
-  /** Default `/`. */
-  readonly path?: string;
-  /** Expiry in epoch milliseconds; absent for a session cookie. */
-  readonly expires?: number;
-  readonly secure?: boolean;
-  readonly httpOnly?: boolean;
-  readonly sameSite?: CookieSameSite;
-}
+export type { SessionCookie };
 
 /**
  * An auth session taken from an `api` client: its cookies as plain data
@@ -62,7 +42,8 @@ export class ApiSession {
 
   /**
    * @param cookies - The cookies. Missing fields get their defaults
-   *   (`hostOnly: true`, `path: '/'`, `secure` and `httpOnly` `false`).
+   *   (`hostOnly` from core's `isHostOnlyCookie`: `false` for a domain with a
+   *   leading dot, else `true`; `path: '/'`; `secure` and `httpOnly` `false`).
    *
    * @example
    * ```ts
@@ -76,7 +57,7 @@ export class ApiSession {
           name: c.name,
           value: c.value,
           domain: c.domain.replace(/^\./, '').toLowerCase(),
-          hostOnly: c.hostOnly ?? true,
+          hostOnly: isHostOnlyCookie(c),
           path: c.path ?? '/',
           ...(c.expires === undefined ? {} : { expires: c.expires }),
           secure: c.secure ?? false,
@@ -150,7 +131,9 @@ const UNSAFE_IN_COOKIE = /[;\r\n\0]/;
 /**
  * Adds a session's cookies to a client's jar, for example cookies read from
  * a browser after a UI login, so API calls run as the same user (API-8).
- * Cookies are stored with the jar's usual rules (RFC 6265); invalid ones are
+ * Cookies are stored with the jar's usual rules (RFC 6265), and a leading
+ * dot on `domain` without `hostOnly` means a domain cookie, as in drivers
+ * (core's `isHostOnlyCookie`); invalid ones are
  * skipped, as are expired ones and ones with `;`, CR, LF or NUL in the name,
  * value, path or SameSite (or `=` in the name).
  *
@@ -195,7 +178,7 @@ export function importSession(
       continue;
     }
     let header = `${c.name}=${c.value}`;
-    if (c.hostOnly === false) header += `; Domain=${domain}`;
+    if (!isHostOnlyCookie(c)) header += `; Domain=${domain}`;
     header += `; Path=${c.path ?? '/'}`;
     if (c.expires !== undefined) header += `; Expires=${new Date(c.expires).toUTCString()}`;
     if (c.secure === true) header += '; Secure';
@@ -216,17 +199,18 @@ export function importSession(
 
 /**
  * What a UI session needs to take part in session sharing: setting cookies
- * in the browser or WebView, and reading them back. This is the host-side
- * seam for API-8; drivers implement it on their session (see
- * docs/design/api-testing.md §6).
+ * in the browser or WebView, and reading them back. A `DriverSession` with
+ * the optional `setCookies`/`getCookies` members (the web driver's) is one;
+ * see docs/design/api-testing.md §6.
  *
  * @example
  * ```ts
- * import type { SessionCookieStore } from '@prismtest/api';
+ * import type { SessionCookie, SessionCookieStore } from '@prismtest/api';
  *
+ * const saved: SessionCookie[] = [];
  * const store: SessionCookieStore = {
- *   setCookies: async (cookies) => { await cdp.send('Network.setCookies', { cookies: toCdp(cookies) }); },
- *   getCookies: async () => fromCdp(await cdp.send('Storage.getCookies')),
+ *   setCookies: async (cookies) => { saved.push(...cookies); },
+ *   getCookies: async () => saved,
  * };
  * ```
  */
@@ -252,9 +236,9 @@ function storeOf(target: unknown, fn: string): SessionCookieStore {
   throw new PrismError({
     code: 'unsupported',
     message:
-      `${fn}() needs an app whose driver can read and set cookies, and this one cannot yet. ` +
-      'Cookie support in the web driver is a follow-up of P0-25 (docs/design/api-testing.md §6). ' +
-      'Until then, sign in through the UI, or pass an object with setCookies()/getCookies().',
+      `${fn}() needs an app whose driver can ${fn === 'applySession' ? 'set' : 'read'} cookies, and this one cannot. ` +
+      'The web driver can; native apps cannot yet (WebView cookies need agent support). ' +
+      'Sign in through the UI instead, or pass an object with setCookies()/getCookies().',
     retryable: false,
   });
 }
@@ -265,8 +249,9 @@ function storeOf(target: unknown, fn: string): SessionCookieStore {
  * Navigate (or reload) afterwards for the page to send them.
  *
  * Works with any target that has `setCookies()`, on itself or on its
- * `session` (an `App`). **No bundled driver has it yet** (follow-up); until
- * then this rejects with `unsupported`.
+ * `session` (an `App`): the web driver does, native drivers do not yet.
+ * `app.signInWith(api.session)` does the same and then opens the app's
+ * start page.
  *
  * @param target - An `App`, a driver session, or a {@link SessionCookieStore}.
  * @param session - The session, for example `api.session`.
