@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 
+import { CookieFindings, maskCookieData } from '../cookie-mask.js';
 import { HOST_ERROR_CODES } from '../driver/errors.js';
 import { globalSecrets, type SecretRegistry } from '../secrets.js';
 import type { SerializedError } from './types.js';
@@ -26,7 +27,10 @@ function trimStack(stack: string): string {
  * Turns anything thrown into a {@link SerializedError} that can cross the
  * worker/host boundary, with registered secrets masked in its free text.
  * Assertion errors (`PrismAssertionError`, Node's `AssertionError`) keep
- * `expected`/`actual` as `util.inspect` text.
+ * `expected`/`actual` as `util.inspect` text. Cookie values in `details`,
+ * `expected` and `actual` (cookie objects, `cookie`/`set-cookie` headers) are
+ * masked whatever their length, and so are those values in the message and
+ * stack where they appear as `name=value` or quoted (P0-25e).
  */
 export function serializeError(
   error: unknown,
@@ -83,9 +87,12 @@ function toSerialized(error: unknown): SerializedError {
   }
   if (typeof e['code'] === 'string') out.code = e['code'];
   if (typeof e['retryable'] === 'boolean') out.retryable = e['retryable'];
+  // Cookies in the error's data (cookie objects, Cookie/Set-Cookie headers) are shown with
+  // every value masked, whatever its length (P0-25e); `cookies` collects them for the message.
+  const cookies = new CookieFindings();
   const details = e['details'];
   if (typeof details === 'object' && details !== null) {
-    out.details = jsonSafe(details) as Record<string, unknown>;
+    out.details = maskCookieData(jsonSafe(details), cookies) as Record<string, unknown>;
   }
   const isAssertion = out.code === HOST_ERROR_CODES.ASSERTION_FAILED || name === 'AssertionError';
   if (isAssertion) {
@@ -93,8 +100,14 @@ function toSerialized(error: unknown): SerializedError {
     const matcher = e['matcher'] ?? e['operator'];
     if (typeof matcher === 'string') out.matcher = matcher;
     if (typeof e['negated'] === 'boolean') out.negated = e['negated'];
-    if ('expected' in e) out.expected = inspect(e['expected'], INSPECT);
-    if ('actual' in e) out.actual = inspect(e['actual'], INSPECT);
+    if ('expected' in e) out.expected = inspect(maskCookieData(e['expected'], cookies), INSPECT);
+    if ('actual' in e) out.actual = inspect(maskCookieData(e['actual'], cookies), INSPECT);
+  }
+  if (cookies.size > 0) {
+    // The message quotes the same data (an AssertionError diff does): mask those cookies there,
+    // as `name=value` pairs and quoted values only, so unrelated words stay readable.
+    out.message = cookies.maskText(out.message);
+    if (out.stack !== undefined) out.stack = cookies.maskText(out.stack);
   }
   return out;
 }

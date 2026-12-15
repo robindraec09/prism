@@ -2,7 +2,16 @@ import { inspect } from 'node:util';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { CookieJar, createHttpClient, HttpRequestError, type RequestMetrics } from './index.js';
+import { maskSecrets } from '@prismtest/core';
+
+import {
+  CookieJar,
+  createHttpClient,
+  expect as apiExpect,
+  exportSession,
+  HttpRequestError,
+  type RequestMetrics,
+} from './index.js';
 import { failure } from './test-utils/failure.js';
 import { startHandlerServer, type HandlerServer } from './test-utils/server.js';
 
@@ -240,6 +249,13 @@ describe('cookies in the HTTP client', () => {
         res.end();
         return;
       }
+      if (url.pathname === '/short') {
+        res.writeHead(200, {
+          'set-cookie': ['sid=7; Path=/; HttpOnly', 'consent=true; Path=/', 'tk=a1b; Path=/'],
+        });
+        res.end();
+        return;
+      }
       if (url.pathname === '/login-redirect') {
         res.writeHead(302, { location: '/me', 'set-cookie': 'sid=from-redirect; Path=/' });
         res.end();
@@ -351,6 +367,53 @@ describe('cookies in the HTTP client', () => {
     expect(everything).not.toContain('zed-secret');
     expect(everything).not.toContain('own-secret');
     expect(err.request.headers.cookie).toBe('***');
+    await api.close();
+  });
+
+  it('masks short cookie values in every structural place, not the same words elsewhere (P0-25e)', async () => {
+    const api = createHttpClient({ baseURL: server.url, cookies: true });
+    const login = await api.get('/short');
+    const echo = await api.get('/echo');
+    expect(echo.text()).toBe('sid=7; consent=true; tk=a1b');
+    expect(echo.request.headers.cookie).toBe('***');
+    expect(login.toJSON()['headers']).toMatchObject({ 'set-cookie': '***' });
+    const err = await failure(api.get('/slow', { timeout: 100, headers: { cookie: 'own=1' } }));
+    expect(err.request.headers.cookie).toBe('***');
+    const header = await apiExpect(login)
+      .toHaveHeader('set-cookie', 'sid=8; Path=/; HttpOnly')
+      .then(
+        () => new Error('passed'),
+        (e: unknown) => e as Error,
+      );
+    const session = exportSession(api);
+    const shown = [
+      JSON.stringify(login),
+      inspect(login, { depth: 5 }),
+      JSON.stringify(echo.request),
+      inspect(echo, { depth: 5 }),
+      err.message,
+      inspect(err, { depth: 5 }),
+      JSON.stringify(err.request),
+      header.message,
+      inspect(api.cookies),
+      inspect(api.cookies?.all()),
+      JSON.stringify(session),
+      inspect(session),
+      inspect(session.cookies),
+      inspect(session.cookies[0]),
+    ].join('\n');
+    for (const pair of ['sid=7', 'consent=true', 'tk=a1b', 'own=1', "'7'", "'true'", "'a1b'"]) {
+      expect(shown).not.toContain(pair);
+    }
+    expect(header.message).toContain('sid=***; Path=/; HttpOnly');
+    // The jar registered each name=value pair: text that quotes one is masked in reports...
+    expect(maskSecrets('cookie: sid=7; consent=true; tk=a1b')).toBe(
+      'cookie: sid=***; consent=***; tk=***',
+    );
+    // ...while the same short strings elsewhere stay readable.
+    expect(maskSecrets('expected true, got 7 (a1b)')).toBe('expected true, got 7 (a1b)');
+    // Code still reads the real values.
+    expect(session.cookies.map((c) => c.value)).toEqual(['7', 'true', 'a1b']);
     await api.close();
   });
 

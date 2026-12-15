@@ -1,6 +1,6 @@
 import type { CallOptions } from './actions.js';
 import { isSecretParamName, maskUrl } from '../mask-url.js';
-import { registerSecret } from '../secrets.js';
+import { registerCookiePair, registerSecret } from '../secrets.js';
 import { PrismError } from './errors.js';
 
 const COOKIE_SCHEMES: ReadonlySet<string> = new Set(['http:', 'https:', 'ws:', 'wss:']);
@@ -98,8 +98,8 @@ export function isHostOnlyCookie(cookie: Pick<SessionCookie, 'domain' | 'hostOnl
 }
 
 /**
- * Shortest cookie value {@link registerCookieSecrets} masks whatever the
- * cookie's name: 16 characters. Session IDs, JWTs and CSRF tokens are longer;
+ * Shortest cookie value {@link registerCookieSecrets} registers as a secret
+ * (masked anywhere) whatever the cookie's name: 16 characters. Session IDs, JWTs and CSRF tokens are longer;
  * shorter values (`true`, `dark`, `en-US`, `control`) are preferences, consent
  * flags and A/B buckets whose masking would hide unrelated words in every
  * report.
@@ -109,26 +109,39 @@ const MIN_COOKIE_SECRET_LENGTH = 16;
 /**
  * Shortest value of a cookie with a secret-looking name (the rule URL query
  * parameters and environment variables are masked by: `sid`, `session`,
- * `token`, `auth`, …) that {@link registerCookieSecrets} masks: 8 characters,
- * so `session=true` or `auth=enabled` keep "true" and "enabled" readable.
+ * `token`, `auth`, …) that {@link registerCookieSecrets} registers as a
+ * secret: 8 characters, so "true" and "enabled" of `session=true` or
+ * `auth=enabled` stay readable outside the pair (which is masked).
  */
 const MIN_NAMED_COOKIE_SECRET_LENGTH = 8;
 
 /**
- * Registers the values of cookies that are plausibly secrets (see
- * `registerSecret`), so they are masked as `***` in errors, logs and reports.
- * Drivers call it on the cookies `getCookies()` returns and `setCookies()`
- * takes; `app.signInWith()` calls it too.
+ * Registers cookies for masking, so no cookie value appears in errors, logs
+ * or reports (P0-25e). Drivers call it on the cookies `getCookies()` returns
+ * and `setCookies()` takes, and `app.signInWith()` calls it, so
+ * `@prismtest/api`'s `applySession`/`readSession` reach it too.
  *
- * Which values (one rule, whatever `httpOnly` says): a value of at least 16
- * characters (a session ID, JWT or CSRF token), and a value of at least 8
- * characters of a cookie whose name looks secret by the rule `maskUrl` and
- * environment masking use (the name contains `token`, `sess`, `auth`, `key`,
- * `secret`, `jwt`, …, or has the word `sid`). Shorter values, such as an
- * `httpOnly` `consent=true` or `ab=control`, are not registered: a
- * registered secret is masked as a substring everywhere, so they would hide
- * unrelated words in every later report. `httpOnly` is not a signal on its
- * own, because servers set it on preference and consent cookies too.
+ * Two rules, by length:
+ *
+ * - A value that is plausibly a secret is registered with `registerSecret`
+ *   and masked as a substring everywhere: a value of at least 16 characters
+ *   (a session ID, JWT or CSRF token), or of at least 8 characters under a
+ *   name that looks secret by the rule `maskUrl` and environment masking use
+ *   (the name contains `token`, `sess`, `auth`, `key`, `secret`, `jwt`, …,
+ *   or has the word `sid`).
+ * - Every other value, whatever its length (`sid=7`, `consent=true`), is
+ *   registered as a cookie pair (`registerCookiePair`): it is masked where
+ *   it follows its name (`consent=***`), but the bare word elsewhere in a
+ *   report stays readable, because masking `true` or `en` everywhere would
+ *   make reports unreadable.
+ *
+ * Wherever cookies are structured data, every value is masked regardless:
+ * `Cookie`/`Set-Cookie` header values and cookie objects in errors
+ * (`expected`, `actual`, `details`, and the quoted values in the error's
+ * message), `@prismtest/api` request and response serialisation, and
+ * `console.log` of the cookies drivers and `ApiSession` return (see
+ * `docs/design/driver-interface.md` §4). Behaviour change in P0-25e: short
+ * values used to stay readable in `name=value` text.
  *
  * @param cookies - Cookies as plain data; anything that is not one is skipped.
  *
@@ -140,7 +153,7 @@ const MIN_NAMED_COOKIE_SECRET_LENGTH = 8;
  *   { name: 'sid', value: 's3ss10n-id', domain: 'localhost', httpOnly: true },
  *   { name: 'consent', value: 'true', domain: 'localhost', httpOnly: true },
  * ]);
- * maskSecrets('sid=s3ss10n-id consent=true'); // 'sid=*** consent=true'
+ * maskSecrets('sid s3ss10n-id; consent=true; flag true'); // 'sid ***; consent=***; flag true'
  * ```
  */
 export function registerCookieSecrets(cookies: readonly SessionCookie[]): void {
@@ -153,6 +166,8 @@ export function registerCookieSecrets(cookies: readonly SessionCookie[]): void {
         isSecretParamName(c.name))
     ) {
       registerSecret(c.value);
+    } else if (typeof c.name === 'string') {
+      registerCookiePair(c.name, c.value);
     }
   }
 }

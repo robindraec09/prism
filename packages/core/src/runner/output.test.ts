@@ -47,6 +47,62 @@ describe('MaskingBuffer', () => {
   });
 });
 
+describe('MaskingBuffer with cookie pairs', () => {
+  it('masks a short cookie pair split across chunks, and not a longer value', () => {
+    const r = new SecretRegistry();
+    r.addCookie('sid', '7');
+    const buffer = new MaskingBuffer(r);
+    const emitted: string[] = [];
+    for (const c of 'a sid=7; b sid=70 c 7\n') emitted.push(buffer.push(c));
+    emitted.push(buffer.flush());
+    expect(emitted.join('')).toBe('a sid=***; b sid=70 c 7\n');
+  });
+
+  it('masks exactly what the whole text would mask, wherever the chunks split', () => {
+    const r = new SecretRegistry();
+    r.addCookie('sid', '7');
+    r.addCookie('consent', 'true');
+    r.add('s3cret');
+    const texts = [
+      'aaaaxsid=7;',
+      'aaaa sid=7;',
+      'xsid=7',
+      'a xsid=70 sid=7 ',
+      '?a=1&sid=7&b',
+      'x s3cret sid=7 consent=true;',
+      'aaconsent=true;;',
+    ];
+    const wrong: string[] = [];
+    for (const text of texts) {
+      const whole = r.mask(text);
+      for (let a = 0; a <= text.length; a++) {
+        for (let b = a; b <= text.length; b++) {
+          const buffer = new MaskingBuffer(r);
+          const parts = [text.slice(0, a), text.slice(a, b), text.slice(b)];
+          const out = parts.map((p) => buffer.push(p)).join('') + buffer.flush();
+          if (out !== whole) wrong.push(`${JSON.stringify(parts)}: ${out} (whole: ${whole})`);
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it('does not over-mask a longer name held back whole (xsid=7 in one chunk)', () => {
+    const r = new SecretRegistry();
+    r.addCookie('sid', '7');
+    const buffer = new MaskingBuffer(r);
+    expect(buffer.push('aaaaxsid=7;') + buffer.flush()).toBe('aaaaxsid=7;');
+  });
+
+  it('starts afresh after flush(), whose next text goes elsewhere (another test)', () => {
+    const r = new SecretRegistry();
+    r.addCookie('sid', '7');
+    const buffer = new MaskingBuffer(r);
+    expect(buffer.push('test one ends with x') + buffer.flush()).toBe('test one ends with x');
+    expect(buffer.push('sid=7;') + buffer.flush()).toBe('sid=***;');
+  });
+});
+
 describe('appendTail', () => {
   it('masks before trimming and drops the partial first line', () => {
     const r = registry('sensitive-value');

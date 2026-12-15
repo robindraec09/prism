@@ -7,6 +7,7 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { inspect } from 'node:util';
 
 import { findChromium } from '@prismtest/web';
 import { afterAll, afterEach, beforeAll, describe, expect as vexpect, it } from 'vitest';
@@ -184,6 +185,34 @@ describe.skipIf(browserPath === undefined && !browserRequired)(
       vexpect(maskSecrets('token signin-token-123 consent accepted')).toBe(
         'token *** consent accepted',
       );
+    }, 30_000);
+
+    it('masks short cookie values read from the browser, not the same words elsewhere (P0-25e)', async () => {
+      const { app } = await open();
+      await app.signInWith(
+        [
+          { name: 'sid', value: '7', domain: '127.0.0.1' },
+          { name: 'consent', value: 'true', domain: '127.0.0.1' },
+          { name: 'tk', value: 'a1b', domain: '127.0.0.1' },
+        ],
+        { navigate: false },
+      );
+      const { cookies } = await readSession(app);
+      vexpect(cookies.map((c) => `${c.name}=${c.value}`).sort()).toEqual([
+        'consent=true',
+        'sid=7',
+        'tk=a1b',
+      ]);
+      // Console output of the cookies a driver returns.
+      const shown = inspect(cookies, { breakLength: Infinity });
+      vexpect(shown).not.toMatch(/'7'|'true'|'a1b'/);
+      vexpect(shown).toContain("value: '***'");
+      // A failing assertion on them is masked by the runner (cli.test.ts checks the reports).
+      // name=value text in free output, and the same words elsewhere.
+      vexpect(maskSecrets('cookie: sid=7; consent=true; tk=a1b')).toBe(
+        'cookie: sid=***; consent=***; tk=***',
+      );
+      vexpect(maskSecrets('expected true, got 7 (a1b)')).toBe('expected true, got 7 (a1b)');
     }, 30_000);
 
     it('hands a UI login to API calls', async () => {

@@ -119,6 +119,7 @@ const secrets = globalSecrets();
 // Secrets registered here (by act(), or by the test) also reach the host, which masks
 // raw output and crash reports with them.
 secrets.onAdd((text) => send({ type: 'secret', text }));
+secrets.onAddCookie((name, value) => send({ type: 'cookie', name, value }));
 
 const current: Current = {};
 let config: WorkerConfig | undefined;

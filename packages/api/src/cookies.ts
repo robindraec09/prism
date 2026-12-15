@@ -1,7 +1,7 @@
 import { isIP } from 'node:net';
 import { inspect } from 'node:util';
 
-import type { CookieSameSite } from '@prismtest/core';
+import { registerCookiePair, type CookieSameSite } from '@prismtest/core';
 
 import { MASK } from './mask.js';
 
@@ -171,7 +171,9 @@ function parseSameSite(value: string): CookieSameSite | undefined {
  * set a cookie for a parent domain such as `Domain=co.uk` (single-label
  * domains like `Domain=com` are refused); `SameSite` is stored but not
  * enforced. Values are never logged: `JSON.stringify` and `console.log` of
- * the jar or its cookies show `***`.
+ * the jar or its cookies show `***`, and each stored cookie's `name=value`
+ * is masked in reports whatever its length (core's `registerCookiePair`;
+ * at most 10,000 pairs per process).
  *
  * @example
  * ```ts
@@ -316,6 +318,9 @@ export class CookieJar {
       }
       return false;
     }
+    // Its `name=value` is masked in reports from now on, whatever the value's length (P0-25e);
+    // the bare value is not registered as a secret, so `theme=dark` does not hide "dark".
+    registerCookiePair(name, value);
     const cookie = new StoredCookie(
       name,
       value,

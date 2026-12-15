@@ -1,4 +1,4 @@
-import { AssertionError } from 'node:assert';
+import assert, { AssertionError } from 'node:assert';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -116,6 +116,78 @@ describe('serializeError', () => {
     );
     expect(JSON.stringify(s)).not.toContain('hunter2');
     expect(s.expected).toBe("'***'");
+  });
+});
+
+describe('serializeError masks cookie values whatever their length (P0-25e)', () => {
+  const cookies = [
+    { name: 'sid', value: '7', domain: 'localhost', path: '/', httpOnly: true },
+    { name: 'consent', value: 'true', domain: 'localhost', path: '/' },
+    { name: 'tk', value: 'a1b', domain: 'localhost', path: '/' },
+  ];
+
+  function thrown(fn: () => void): unknown {
+    try {
+      fn();
+    } catch (error) {
+      return error;
+    }
+    throw new Error('did not throw');
+  }
+
+  it('in a deepStrictEqual of cookie lists: expected, actual and the diff in the message', () => {
+    const error = thrown(() =>
+      assert.deepStrictEqual(cookies, [{ ...cookies[0], value: '8' }, cookies[1], cookies[2]]),
+    );
+    // Node quotes the values in its diff.
+    expect((error as Error).message).toContain("value: '7'");
+    const s = serializeError(error);
+    const all = [s.message, s.stack ?? '', s.expected ?? '', s.actual ?? ''].join('\n');
+    for (const quoted of ["'7'", "'8'", "'true'", "'a1b'"]) expect(all).not.toContain(quoted);
+    expect(s.actual).toContain("name: 'consent', value: '***'");
+    expect(s.expected).toContain("name: 'sid', value: '***'");
+    expect(s.message).toContain("value: '***'");
+  });
+
+  it('in Cookie and Set-Cookie headers, keeping the unrelated word "true" in the message', () => {
+    const error = new AssertionError({
+      message: 'expected cached to be true for sid=7',
+      actual: { 'set-cookie': ['sid=7; Path=/', 'consent=true; Max-Age=60'], cached: 'true' },
+      expected: { cookie: 'tk=a1b', cached: 'false' },
+      operator: 'deepStrictEqual',
+    });
+    const s = serializeError(error);
+    expect(s.message).toMatch(/^expected cached to be true for sid=\*\*\*/);
+    // Node appends a diff of actual and expected; the unrelated 'true' there stays too.
+    expect(s.message).not.toMatch(/sid=7|tk=a1b|consent=true/);
+    if (s.message.includes('cached:')) expect(s.message).toContain("cached: 'true'");
+    expect(s.actual).toBe(
+      "{ 'set-cookie': [ 'sid=***; Path=/', 'consent=***; Max-Age=60' ], cached: 'true' }",
+    );
+    expect(s.expected).toBe("{ cookie: 'tk=***', cached: 'false' }");
+  });
+
+  it('in the details of any error, without touching an error that holds no cookie', () => {
+    const s = serializeError(
+      new PrismError({
+        code: 'invalid-request',
+        message: 'Could not set sid (true is not allowed)',
+        retryable: false,
+        details: { cookies, request: { headers: { Cookie: 'sid=7' } } },
+      }),
+    );
+    expect(JSON.stringify(s.details)).not.toMatch(/"7"|"true"|"a1b"|sid=7/);
+    expect(s.details?.['request']).toEqual({ headers: { Cookie: 'sid=***' } });
+    // The message names the cookie but has no value of it: the word "true" stays.
+    expect(s.message).toBe('Could not set sid (true is not allowed)');
+    const plain = serializeError(new Error("got 'true' for sid=7"));
+    expect(plain.message).toBe("got 'true' for sid=7");
+  });
+
+  it('still masks long values anywhere through the registry', () => {
+    registerSecret('long-session-identifier');
+    const s = serializeError(new Error('saw long-session-identifier'));
+    expect(s.message).toBe('saw ***');
   });
 });
 

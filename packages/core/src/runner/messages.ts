@@ -63,6 +63,8 @@ export type WorkerMessage =
   | { readonly type: 'alive' }
   /** A secret registered in the worker (for example by `act()`), so the host masks it too. */
   | { readonly type: 'secret'; readonly text: string }
+  /** A cookie registered in the worker (`registerCookiePair`), so the host masks its `name=value` too. */
+  | { readonly type: 'cookie'; readonly name: string; readonly value: string }
   | {
       readonly type: 'fileCollected';
       readonly file: string;
