@@ -10,13 +10,15 @@
 //   `@import`.
 // - CSS: `url()` and `@import`.
 // - Page chunks (`*.md.*.js`): the page's HTML as strings, so the HTML rules above. Their text
-//   and code samples (`http://localhost:3000`) are content, not requests. A page can also hold raw
-//   HTML such as an inline `<script>`, whose code the HTML rules do not read, so page chunks get
-//   the host blocklist too. A page must therefore not name a blocked host, even in prose.
+//   and code samples (`http://localhost:3000`) are content, not requests. Pages are pure Markdown
+//   (test/site.test.ts fails on `<script>`, `<iframe>`, `<object>` or `<embed>` in a page), so a
+//   page chunk holds no page code. As a backstop, a blocked host written as a URL (`//host`) fails
+//   too; prose naming a host without a scheme does not.
 // - Inline `<script>` in HTML (VitePress site data): the host blocklist below.
 // - JavaScript: every absolute `http(s)://` or `//host` URL, except a short list of strings that
 //   are never fetched (XML namespaces, a parsing base, error-message and licence links), plus the
-//   HTML and CSS rules above for markup held in strings. A new URL fails the check until a person
+//   HTML and CSS rules above for markup held in strings. An allowlist entry matches a whole URL, or
+//   a URL that continues with `/`, `?` or `#` after it. A new URL fails the check until a person
 //   decides it is safe, so the check errs on the strict side. Also a blocklist of tracker, font and
 //   search hosts.
 // - JSON: every absolute URL.
@@ -42,14 +44,16 @@ const BLOCKED_HOSTS = [
 ];
 
 /**
- * URLs in the built JavaScript that are never requested. Each entry is a prefix and the reason.
- * Keep this list short; add to it only after reading the code that uses the string.
+ * URLs in the built JavaScript that are never requested. Each entry is a prefix and the reason; see
+ * {@link hasPrefix} for how a URL matches one. Keep this list short and each entry as narrow as the
+ * code allows; add to it only after reading the code that uses the string.
  */
 const NEVER_FETCHED = [
   ['http://www.w3.org/', 'XML namespace identifiers (SVG, MathML, XLink) used by Vue'],
   ['http://a.com', 'dummy base for new URL() when VitePress parses relative links'],
   ['https://vuejs.org/error-reference/', 'link in Vue error messages'],
-  ['https://github.com/focus-trap/', 'licence comments of focus-trap and tabbable'],
+  ['https://github.com/focus-trap/focus-trap/blob/master/LICENSE', 'licence comment of focus-trap'],
+  ['https://github.com/focus-trap/tabbable/blob/master/LICENSE', 'licence comment of tabbable'],
 ];
 
 /**
@@ -60,6 +64,21 @@ const NEVER_FETCHED = [
  * {@link checkDist} fails if any built page still renders such a span.
  */
 const ICON_FALLBACK = 'https://api.iconify.design/simple-icons/';
+
+/**
+ * True when `url` is `prefix`, or starts with it and continues with `/`, `?` or `#`, so
+ * `http://a.com` matches `http://a.com/x` but not `http://a.com.evil.example/x` or
+ * `http://a.comcast.example/`. A prefix that already ends in `/`, `?` or `#` has its boundary.
+ *
+ * @param {string} url
+ * @param {string} prefix
+ * @returns {boolean}
+ */
+export function hasPrefix(url, prefix) {
+  if (!url.startsWith(prefix)) return false;
+  if (url.length === prefix.length || /[/?#]$/.test(prefix)) return true;
+  return '/?#'.includes(url.charAt(prefix.length));
+}
 
 /** An absolute URL to another host: `https:`, `http:` or protocol-relative `//`. */
 const EXTERNAL = /^(?:https?:)?\/\//i;
@@ -135,8 +154,8 @@ function absoluteUrls(text) {
 function scriptUrls(text) {
   return absoluteUrls(text)
     .filter((url) => /^https?:/i.test(url)) // `//x.y` alone is too often a comment or a regex
-    .filter((url) => !NEVER_FETCHED.some(([prefix]) => url.startsWith(prefix ?? '')))
-    .filter((url) => !url.startsWith(ICON_FALLBACK));
+    .filter((url) => !NEVER_FETCHED.some(([prefix]) => hasPrefix(url, prefix ?? '')))
+    .filter((url) => !hasPrefix(url, ICON_FALLBACK));
 }
 
 /**
@@ -145,6 +164,20 @@ function scriptUrls(text) {
  */
 function blockedHosts(text) {
   return BLOCKED_HOSTS.filter((host) => text.includes(host) && !onlyIconFallback(text, host));
+}
+
+/**
+ * Blocked hosts written as a URL or a protocol-relative reference (`//host`, `https://www.host/x`),
+ * for page chunks, whose prose may name a host without a scheme.
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function blockedHostUrls(text) {
+  return BLOCKED_HOSTS.filter((host) => {
+    const escaped = host.replaceAll('.', '\\.');
+    return new RegExp(`//(?:[a-z0-9-]+\\.)*${escaped}(?![a-z0-9-])`, 'i').test(text);
+  });
 }
 
 /**
@@ -166,7 +199,8 @@ function onlyIconFallback(text, host) {
  * @param {string} text - The content of a built file.
  * @param {string} kind - The file extension: `.html`, `.svg`, `.css`, `.js` or `.json`; or `page`
  *   for a page chunk (`*.md.*.js`), which holds the page's HTML and code samples as strings and
- *   gets the HTML rules and the host blocklist, not the any-URL rule. Other kinds are not checked.
+ *   gets the HTML rules and blocked hosts written as URLs, not the any-URL rule. Other kinds are not
+ *   checked.
  * @returns {string[]} The external URLs (or blocked host names) found; empty when there are none.
  *
  * @example
@@ -187,11 +221,10 @@ export function findExternalResources(text, kind) {
   if (kind === '.css') found.push(...cssResources(text), ...blockedHosts(text));
   if (kind === '.js' || kind === 'page') {
     found.push(...markupResources(text));
-    found.push(...cssResources(text).filter((url) => !url.startsWith(ICON_FALLBACK)));
+    found.push(...cssResources(text).filter((url) => !hasPrefix(url, ICON_FALLBACK)));
   }
-  if (kind === '.js') found.push(...scriptUrls(text));
-  // Both: a page's raw HTML may hold an inline script that fetches from a blocked host.
-  if (kind === '.js' || kind === 'page') found.push(...blockedHosts(text));
+  if (kind === '.js') found.push(...scriptUrls(text), ...blockedHosts(text));
+  if (kind === 'page') found.push(...blockedHostUrls(text));
   if (kind === '.json') found.push(...absoluteUrls(text).filter((url) => /^https?:/i.test(url)));
   return [...new Set(found)];
 }

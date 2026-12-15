@@ -4,10 +4,8 @@
 //
 // - PRISM_DOCS_BASE: the path the site is served from. Default `/` (local preview, a custom
 //   domain such as prism.dev). For a GitHub Pages project site use `/prism/`.
-// - PRISM_DOCS_SITE_URL: the public origin, scheme and host only, for example `https://prism.dev`.
-//   Optional. When it is set, the build also writes sitemap.xml with absolute URLs under the origin
-//   plus PRISM_DOCS_BASE (`https://example.org` + `/prism/` lists `https://example.org/prism/…`);
-//   when it is not, there is no sitemap. A path in it is an error: the path goes in PRISM_DOCS_BASE.
+// - PRISM_DOCS_SITE_URL: the public origin, for example `https://prism.dev`. Optional. When it is
+//   set, the build also writes sitemap.xml with absolute URLs; when it is not, there is no sitemap.
 //
 // No telemetry: VitePress and Vite collect none and have no setting for it. The built site calls
 // no third-party service: `useWebFonts: false` keeps the theme on its self-hosted Inter font (the
@@ -17,12 +15,11 @@
 
 import { defineConfig } from 'vitepress';
 
-import { docsBase, sitemapHostname } from './env.js';
+import { docsBase, docsSiteUrl } from './env.js';
 
 const REPO = 'https://github.com/robindraec09/prism';
 
-// VitePress does not add `base` to the sitemap hostname, so sitemapHostname joins them.
-const hostname = sitemapHostname(process.env);
+const hostname = docsSiteUrl(process.env);
 
 // The GitHub mark from Octicons (`mark-github-16.svg`, @primer/octicons 19.15.0),
 // Copyright (c) 2025 GitHub Inc., MIT licence: https://github.com/primer/octicons/blob/main/LICENSE

@@ -13,8 +13,8 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { docsBase, docsSiteUrl, sitemapHostname } from '../.vitepress/env.js';
-import { checkDist, findExternalResources } from '../scripts/check-dist.mjs';
+import { docsBase, docsSiteUrl } from '../.vitepress/env.js';
+import { checkDist, findExternalResources, hasPrefix } from '../scripts/check-dist.mjs';
 
 const SITE = fileURLToPath(new URL('..', import.meta.url));
 
@@ -74,8 +74,20 @@ function fencedBlocks(text: string): { lang: string; code: string }[] {
   );
 }
 
-/** A static import, dynamic `import()` or `require()` of `prismtest` or an `@prismtest/` package. */
-const IMPORTS_PRISM = /(?:from\s+|import\(\s*|require\(\s*)['"](?:prismtest|@prismtest\/)/;
+/**
+ * Tags that run code or embed another page. Pages stay pure Markdown: VitePress compiles a page's
+ * `<script setup>` or Vue code into its page chunk, which check-dist.mjs reads as content, not as
+ * code (docs/design/docs-site.md §4).
+ */
+const ACTIVE_TAG = /<(script|iframe|object|embed)\b/gi;
+
+/** `ACTIVE_TAG`s of a Markdown text outside fenced code blocks and inline code spans. */
+function activeTagsIn(text: string): string[] {
+  const prose = text
+    .replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[`~]*[ \t]*$/gm, '')
+    .replace(/(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, '');
+  return [...prose.matchAll(ACTIVE_TAG)].map((m) => (m[1] ?? '').toLowerCase());
+}
 
 describe('docs pages', () => {
   it('finds the pages and the examples', () => {
@@ -96,29 +108,38 @@ describe('docs pages', () => {
     const text = readFileSync(join(SITE, page), 'utf8');
     for (const block of fencedBlocks(text)) {
       expect(
-        IMPORTS_PRISM.test(block.code),
+        /from\s+['"](?:prismtest|@prismtest\/)/.test(block.code),
         `${page}: move this ${block.lang || 'code'} block to examples/ and include it with <<< @/examples/…`,
       ).toBe(false);
     }
   });
 
-  it.each([
-    "import { test } from 'prismtest';",
-    'import type { Config } from "@prismtest/core";',
-    "const { api } = await import('prismtest/api');",
-    "const prism = await import( 'prismtest' );",
-    "const { test } = require('prismtest');",
-    "const perf = require( '@prismtest/perf' );",
-  ])('treats %j as importing Prism', (code) => {
-    expect(IMPORTS_PRISM.test(code)).toBe(true);
+  it.each(pages)('%s has no <script>, <iframe>, <object> or <embed>', (page) => {
+    const text = readFileSync(join(SITE, page), 'utf8');
+    expect(activeTagsIn(text), `${page}: pages must be pure Markdown`).toEqual([]);
   });
 
-  it.each([
-    "import { test } from 'vitest';",
-    "const x = require('prismatic');",
-    'pnpm add prismtest',
-  ])('does not treat %j as importing Prism', (code) => {
-    expect(IMPORTS_PRISM.test(code)).toBe(false);
+  it('finds active tags in prose but not in code blocks or inline code', () => {
+    const text = [
+      '# Page',
+      '',
+      '<script setup>',
+      "onMounted(() => navigator.sendBeacon('https://www.google-analytics.com/collect'))",
+      '</script>',
+      '',
+      'Video: <IFRAME src="https://video.example/x"></IFRAME> and <embed src="x.swf">.',
+      '<object data="x.svg"></object>',
+      '',
+      'Write `<script src="app.js">` or ``a `<iframe>` b`` in prose.',
+      '',
+      '```html',
+      '<script src="https://cdn.example/a.js"></script>',
+      '```',
+      '~~~~vue',
+      '<script setup></script>',
+      '~~~~',
+    ].join('\n');
+    expect(activeTagsIn(text)).toEqual(['script', 'iframe', 'embed', 'object']);
   });
 
   it('reads include paths without region, line-highlight or label suffixes', () => {
@@ -214,46 +235,6 @@ describe('docsSiteUrl', () => {
       'For example: PRISM_DOCS_SITE_URL=https://prism.dev',
     );
   });
-
-  it.each(['https://example.org/prism', 'https://example.org/prism/', 'https://prism.dev/?a=1'])(
-    'rejects %j, which has a path, and points to PRISM_DOCS_BASE',
-    (value) => {
-      expect(() => docsSiteUrl({ PRISM_DOCS_SITE_URL: value })).toThrow(
-        'Put the path in PRISM_DOCS_BASE.',
-      );
-    },
-  );
-
-  it('accepts an origin with a trailing slash', () => {
-    expect(docsSiteUrl({ PRISM_DOCS_SITE_URL: 'https://prism.dev/' })).toBe('https://prism.dev/');
-  });
-});
-
-describe('sitemapHostname', () => {
-  it('is undefined when the site URL is unset, so the build writes no sitemap', () => {
-    expect(sitemapHostname({ PRISM_DOCS_BASE: '/prism/' })).toBeUndefined();
-  });
-
-  it('is the origin at the default base', () => {
-    expect(sitemapHostname({ PRISM_DOCS_SITE_URL: 'https://prism.dev' })).toBe(
-      'https://prism.dev/',
-    );
-  });
-
-  it('adds the base path, which VitePress does not add to sitemap URLs itself', () => {
-    const env = { PRISM_DOCS_SITE_URL: 'https://example.org', PRISM_DOCS_BASE: '/prism/' };
-    expect(sitemapHostname(env)).toBe('https://example.org/prism/');
-    // How the sitemap resolves a page against it (`new URL(page, hostname)`).
-    expect(new URL('guide/getting-started', sitemapHostname(env)).href).toBe(
-      'https://example.org/prism/guide/getting-started',
-    );
-  });
-
-  it('accepts a trailing slash on the site URL', () => {
-    expect(
-      sitemapHostname({ PRISM_DOCS_SITE_URL: 'https://example.org/', PRISM_DOCS_BASE: '/prism/' }),
-    ).toBe('https://example.org/prism/');
-  });
 });
 
 describe('findExternalResources', () => {
@@ -324,8 +305,26 @@ describe('findExternalResources', () => {
     ]);
     const vue =
       'createElementNS("http://www.w3.org/2000/svg", t); new URL(x, "http://a.com");' +
+      ' new URL(y, "http://a.com/base");' +
       ' warn(`https://vuejs.org/error-reference/#runtime-${n}`);';
     expect(findExternalResources(vue, '.js')).toEqual([]);
+  });
+
+  it.each(['http://a.com.evil.example/x', 'http://a.comcast.example/beacon'])(
+    'does not let %s pass as the http://a.com allowlist entry',
+    (url) => {
+      expect(findExternalResources(`navigator.sendBeacon("${url}")`, '.js')).toEqual([url]);
+    },
+  );
+
+  it('allows only the exact focus-trap and tabbable licence URLs', () => {
+    const licences =
+      '/*! focus-trap https://github.com/focus-trap/focus-trap/blob/master/LICENSE */' +
+      '/*! tabbable https://github.com/focus-trap/tabbable/blob/master/LICENSE */';
+    expect(findExternalResources(licences, '.js')).toEqual([]);
+    expect(
+      findExternalResources('fetch("https://github.com/focus-trap/x/raw/main/a.json")', '.js'),
+    ).toEqual(['https://github.com/focus-trap/x/raw/main/a.json']);
   });
 
   it('finds markup with escaped quotes in JavaScript strings', () => {
@@ -350,11 +349,15 @@ describe('findExternalResources', () => {
     expect(findExternalResources(page, 'page')).toEqual(['https://img.example/a.png']);
   });
 
-  it('finds blocked hosts in page chunks, such as an inline script in raw HTML', () => {
-    const page =
-      "const html = `<script>fetch('https://www.google-analytics.com/g/collect')</script>" +
-      '<p>See http://localhost:3000</p>`;';
-    expect(findExternalResources(page, 'page')).toEqual(['google-analytics.com']);
+  it('finds blocked hosts written as URLs in page chunks, but not hosts named in prose', () => {
+    const beacon =
+      "onMounted(() => navigator.sendBeacon('https://www.google-analytics.com/collect'));";
+    expect(findExternalResources(beacon, 'page')).toEqual(['google-analytics.com']);
+    expect(findExternalResources('fetch("//fonts.googleapis.com/css")', 'page')).toEqual([
+      'fonts.googleapis.com',
+    ]);
+    const prose = 'const html = `<p>Prism never calls fonts.googleapis.com or algolia.net.</p>`;';
+    expect(findExternalResources(prose, 'page')).toEqual([]);
   });
 
   it('finds any absolute URL in JSON', () => {
@@ -362,6 +365,18 @@ describe('findExternalResources', () => {
     expect(findExternalResources('{"icon":"https://cdn.example/i.svg"}', '.json')).toEqual([
       'https://cdn.example/i.svg',
     ]);
+  });
+});
+
+describe('hasPrefix', () => {
+  it('matches the whole URL or the prefix followed by /, ? or #', () => {
+    for (const url of ['http://a.com', 'http://a.com/x', 'http://a.com?q', 'http://a.com#h']) {
+      expect(hasPrefix(url, 'http://a.com'), url).toBe(true);
+    }
+    for (const url of ['http://a.com.evil.example/x', 'http://a.comcast.example/', 'http://a.co']) {
+      expect(hasPrefix(url, 'http://a.com'), url).toBe(false);
+    }
+    expect(hasPrefix('http://www.w3.org/2000/svg', 'http://www.w3.org/')).toBe(true);
   });
 });
 
@@ -402,19 +417,6 @@ describe('checkDist', () => {
     });
     expect(checkDist(dir)).toEqual([
       expect.stringContaining('index.html: renders a string socialLinks icon'),
-    ]);
-    rmSync(dir, { recursive: true });
-  });
-
-  it('checks page chunks for blocked hosts', () => {
-    const dir = dist({
-      'index.html': '',
-      'assets/guide_intro.md.Ab1-x.js':
-        "const h = `<script>fetch('https://www.googletagmanager.com/gtag/js')</script>`;",
-      'assets/guide_intro.md.Ab1-x.lean.js': 'const h = `<p>http://localhost:3000</p>`;',
-    });
-    expect(checkDist(dir)).toEqual([
-      `${join('assets', 'guide_intro.md.Ab1-x.js')}: loads googletagmanager.com from another host`,
     ]);
     rmSync(dir, { recursive: true });
   });

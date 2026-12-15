@@ -29,7 +29,7 @@ Prism finds the browser in its standard install location. To use another one, se
 
 ### Actions
 
-`app.tap`, `doubleTap`, `longPress`, `hover`, `type`, `fill`, `clear`, `setValue`, `navigate`, `screenshot` and `close`. Every element action waits for its element to be visible, stable, enabled and not covered, up to `actionTimeoutMs` (10 s).
+`app.tap`, `doubleTap`, `longPress`, `hover`, `type`, `fill`, `clear`, `setValue`, `navigate`, `screenshot` and `close`. Every action waits for its element to be visible, stable, enabled and not covered, up to `actionTimeoutMs` (10 s).
 
 ### Assertions
 
