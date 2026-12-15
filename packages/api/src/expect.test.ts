@@ -1,3 +1,5 @@
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
+
 import {
   PrismAssertionError,
   PrismError,
@@ -97,6 +99,31 @@ afterEach(() => {
   hits.clear();
   vi.useRealTimers();
 });
+
+/** A TCP server that destroys every connection it accepts, and counts them. */
+async function startDropServer(): Promise<{
+  url: string;
+  connections(): number;
+  close(): Promise<void>;
+}> {
+  let connections = 0;
+  const dropper = createNetServer((socket) => {
+    connections++;
+    socket.destroy();
+  });
+  await new Promise<void>((resolve) => {
+    dropper.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = dropper.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    connections: () => connections,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        dropper.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
 
 async function failure(promise: Promise<void>): Promise<PrismAssertionError> {
   const error: unknown = await promise.then(
@@ -339,16 +366,37 @@ describe('expect(send): retries', () => {
   });
 
   it('retries requests that fail without a response, and reports the last error', async () => {
-    const down = createHttpClient({ baseURL: 'http://127.0.0.1:1' });
-    let calls = 0;
-    await expect(() => (++calls < 3 ? down.get('/x') : client.get('/order'))).toHaveStatus(200);
-    vexpect(calls).toBe(3);
+    // A server that accepts each connection and destroys it at once: every request fails
+    // fast without a response on every OS. A connect to a closed port is no substitute:
+    // Windows retries the SYN before reporting ECONNREFUSED, which can take longer than
+    // the whole timeout, so only one request would fit.
+    const dropper = await startDropServer();
+    const down = createHttpClient({ baseURL: dropper.url });
+    try {
+      let calls = 0;
+      await expect(() => (++calls < 3 ? down.get('/x') : client.get('/order'))).toHaveStatus(200);
+      vexpect(calls).toBe(3);
+      vexpect(dropper.connections()).toBe(2);
 
-    const e = await failure(expect(() => down.get('/x')).toHaveStatus(200, { timeoutMs: 60 }));
-    vexpect(e.message).toMatch(
-      /^expect\(request\)\.toHaveStatus\(200\) failed after \d+ms \(timeout 60ms, \d+ requests\)\. Received: no response; the last request failed: GET http:\/\/127\.0\.0\.1:1\/x .*\. Check that the server is running and reachable\.$/,
-    );
-    vexpect(e.details?.['lastError']).toMatchObject({ name: 'HttpRequestError', code: 'NETWORK' });
+      const before = dropper.connections();
+      const e = await failure(expect(() => down.get('/x')).toHaveStatus(200, { timeoutMs: 60 }));
+      const attempts = e.details?.['attempts'] as number;
+      // Requests at 0 and 50 ms fit in 60 ms; then a last request at the deadline.
+      vexpect(attempts).toBeGreaterThanOrEqual(2);
+      vexpect(dropper.connections() - before).toBe(attempts);
+      vexpect(e.message).toMatch(
+        new RegExp(
+          `^expect\\(request\\)\\.toHaveStatus\\(200\\) failed after \\d+ms \\(timeout 60ms, ${attempts} requests\\)\\. Received: no response; the last request failed: GET ${dropper.url}/x .*\\. Check that the server is running and reachable\\.$`,
+        ),
+      );
+      vexpect(e.details?.['lastError']).toMatchObject({
+        name: 'HttpRequestError',
+        code: 'NETWORK',
+      });
+    } finally {
+      await down.close();
+      await dropper.close();
+    }
   });
 
   it('rethrows other errors from the function at once', async () => {
