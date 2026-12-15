@@ -232,6 +232,37 @@ function wireHeaders(req: PreparedRequest, jar: CookieJar | undefined): Record<s
   return headers;
 }
 
+/**
+ * The `node:http` options for a request to `url`: the fields `url.urlToHttpOptions()` derives
+ * that `ClientRequest` reads (protocol, host, port, path, credentials), built directly. Passing
+ * the `URL` itself made Node copy every URL property into a new object and then merge it with
+ * the options for each request (P0-29 profile: about 2 µs per request).
+ */
+function requestOptions(
+  url: URL,
+  method: string,
+  headers: Record<string, string>,
+  agent: http.Agent,
+): http.RequestOptions {
+  const { hostname, pathname, port, username, password, search } = url;
+  const options: http.RequestOptions = {
+    protocol: url.protocol,
+    // IPv6 literals: `[::1]` in a URL, `::1` for the socket.
+    hostname: hostname.startsWith('[') ? hostname.slice(1, -1) : hostname,
+    path: pathname + search,
+    method,
+    headers,
+    agent,
+  };
+  if (port !== '') {
+    options.port = Number(port);
+  }
+  if (username !== '' || password !== '') {
+    options.auth = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`;
+  }
+  return options;
+}
+
 function hasNoBody(method: string, status: number): boolean {
   return method === 'HEAD' || status === 204 || status === 304 || (status >= 100 && status < 200);
 }
@@ -359,11 +390,9 @@ function exchange(
       encodedBytes = 0;
       let cr: http.ClientRequest;
       try {
-        cr = (isHttps ? https : http).request(req.url, {
-          method: req.method,
-          headers,
-          agent: ctx.agentFor(req.url.protocol),
-        });
+        cr = (isHttps ? https : http).request(
+          requestOptions(req.url, req.method, headers, ctx.agentFor(req.url.protocol)),
+        );
       } catch (cause) {
         fail(
           new HttpRequestError(

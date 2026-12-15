@@ -50,6 +50,18 @@ describe('methods, URLs and query', () => {
     expect(res.body.length).toBe(0);
   });
 
+  it('sends the path, query, host and URL credentials the URL holds', async () => {
+    const port = new URL(server.url).port;
+    const echo = await api
+      .get(`http://us%40er:p%3Ass@127.0.0.1:${port}/echo?x=1&y=%2F&z=a%20b#frag`)
+      .json<Echo>();
+    expect(echo.url).toBe('/echo?x=1&y=%2F&z=a%20b');
+    expect(echo.headers.host).toBe(`127.0.0.1:${port}`);
+    expect(echo.headers.authorization).toBe(
+      `Basic ${Buffer.from('us@er:p:ss').toString('base64')}`,
+    );
+  });
+
   it('sends any method token through request()', async () => {
     const echo = await api.request('/echo', { method: 'propfind' }).json<Echo>();
     expect(echo.method).toBe('PROPFIND');

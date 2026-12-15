@@ -240,6 +240,58 @@ describe('ArrivalExecutor', () => {
     expect(scenarioSignals.map((s) => s.aborted)).toEqual([false, false, true]);
     expect(requestSignals.map((s) => s.aborted)).toEqual([false, false, false, false, true, true]);
   });
+
+  test('aborts requests of a scenario that never reads its signal, and only on interrupt', async () => {
+    // P0-29: without `signal` read, requests carry the user's signal (no controller per
+    // iteration). Interrupting must still abort them, and a signal read late is already aborted.
+    const requestSignals: AbortSignal[] = [];
+    const late: AbortSignal[] = [];
+    let iterations = 0;
+    let thirdInFlight!: () => void;
+    const stopWhen = new Promise<void>((resolve) => (thirdInFlight = resolve));
+    const d = await run(
+      share(1000, 2_000, 1),
+      2_000,
+      async (ctx) => {
+        iterations++;
+        const req = ctx.api.get('/a').catch(() => undefined);
+        if (iterations < 3) {
+          await Promise.race([req, Promise.resolve()]);
+          return;
+        }
+        thirdInFlight();
+        await req;
+        late.push(ctx.signal);
+      },
+      { gracefulStopMs: 0, stopWhen, newClient: () => hangingClient(requestSignals) },
+    );
+    expect(d.completed).toBe(2);
+    expect(d.interrupted).toBe(1);
+    expect(requestSignals).toHaveLength(3);
+    // One user and its one signal, aborted by the interrupt with the interrupt's reason (the
+    // fake requests of the two completed iterations hang until then too).
+    expect(new Set(requestSignals).size).toBe(1);
+    expect(requestSignals[0]?.aborted).toBe(true);
+    expect(String((requestSignals[0]?.reason as Error).message)).toMatch(/interrupted/);
+    // The interrupted iteration's own signal, first read after the interrupt, is aborted.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(late.every((s) => s.aborted)).toBe(true);
+  });
+});
+
+test('the scenario context spreads and destructures with every member', async () => {
+  const seen: { keys: string[]; signal: AbortSignal; same: boolean }[] = [];
+  await run(share(1000, 3, 1), 3, (ctx) => {
+    const { signal } = ctx;
+    seen.push({ keys: Object.keys({ ...ctx }).sort(), signal, same: ctx.signal === signal });
+  });
+  expect(seen.length).toBeGreaterThan(0);
+  for (const s of seen) {
+    expect(s.keys).toEqual(['api', 'data', 'signal', 'sleep', 'vu']);
+    expect(s.signal).toBeInstanceOf(AbortSignal);
+    expect(s.same).toBe(true);
+  }
+  expect(new Set(seen.map((s) => s.signal)).size).toBe(seen.length);
 });
 
 describe('arrivalsDue', () => {

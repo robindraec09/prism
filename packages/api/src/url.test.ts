@@ -2,7 +2,48 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createHttpClient, type HttpClient } from './index.js';
 import { startTestServer, type Echo, type TestServer } from './test-utils/server.js';
-import { appendQuery, encodeParams } from './url.js';
+import { appendQuery, baseUrlParts, encodeParams, resolveAgainst, resolveUrl } from './url.js';
+
+describe('resolveAgainst (base split once per client)', () => {
+  it('gives the same URL as resolveUrl for every kind of base and input', () => {
+    const bases = [
+      'http://h',
+      'http://h/',
+      'http://h/api',
+      'http://h/api/v1///',
+      'http://h/api?api-version=1&x=%20',
+      'https://u:p@h:8443/a/b/?q=1#frag',
+      'http://[::1]:3000/x',
+    ];
+    const inputs = [
+      '/users',
+      'users',
+      '//users/1?page=2',
+      '',
+      'files:batchDelete',
+      'http://other.test/abs?y=1',
+      new URL('https://other.test/u?z=2#f'),
+      '/q?b=2&c=%2F',
+    ];
+    for (const b of bases) {
+      const base = new URL(b);
+      const parts = baseUrlParts(base);
+      for (const input of inputs) {
+        expect(resolveAgainst(input, parts).href).toBe(resolveUrl(input, base).href);
+      }
+    }
+    // The joining rules themselves (the split must not change them).
+    const api = baseUrlParts(new URL('http://h/api/v1/?k=1'));
+    expect(resolveAgainst('//users?page=2', api).href).toBe('http://h/api/v1/users?k=1&page=2');
+    expect(resolveAgainst('files:batchDelete', api).href).toBe(
+      'http://h/api/v1/files:batchDelete?k=1',
+    );
+    expect(() => resolveAgainst('/x', undefined)).toThrow(TypeError);
+    expect(() => resolveAgainst('ftp://h/x', baseUrlParts(new URL('http://h')))).toThrow(
+      /Unsupported URL protocol/,
+    );
+  });
+});
 
 describe('appendQuery', () => {
   // Regression (P0-24): `url.searchParams.append` re-serialised the existing query, so

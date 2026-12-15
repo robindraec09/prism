@@ -5,7 +5,8 @@ targets from the PRD: **≥ 5,000 req/s and 5,000 virtual users from one 8-core 
 HTTP)**, **< 1 ms engine overhead on reported p95**, and **warn when the load machine saturates**.
 
 Status: spike result (P0-12), input to the phase 0 go/no-go, plus the first engine built from it
-in `packages/perf` (P0-26, see [Engine skeleton](#engine-skeleton-p0-26)). Harness:
+in `packages/perf` (P0-26, see [Engine skeleton](#engine-skeleton-p0-26)), profiled and optimised
+in P0-29 ([Engine profile and optimisation](#engine-profile-and-optimisation-p0-29)). Harness:
 [`benchmarks/load-engine/`](../../benchmarks/load-engine/README.md). Raw results:
 `benchmarks/load-engine/results/*.json` (file names carry the UTC date and host).
 
@@ -496,11 +497,136 @@ and a worse tail on this host**, not noise. What it comes from, as far as this h
   (Metrics row above); with one key, as here, it took about 1 ms before and after, so it does not
   explain either build's tail.
 
+## Engine profile and optimisation (P0-29)
+
+Host: the same kind of 2-vCPU agent VM as above (Intel Xeon @ 2.30 GHz, KVM guest, 8 GiB, Linux
+6.18, Node v22.23.5), **not the 8-core reference machine**, unpinned, generator and target sharing
+both vCPUs, other jobs possible (load average 0.5–1.2 during the runs). `before` = `origin/main`
+(b9b1e7a) built in a separate worktree, `after` = this branch; runs interleaved.
+
+### Method
+
+| Tool | What it measures |
+| --- | --- |
+| `node --cpu-prof` on `bench/engine.mjs --runs 5000x1` and on the P0-12 harness (`bench.ts --client http --threads 1 --model open --rate 5000 --vus 2000`) | Where the worker thread's time goes, per area (Node internals, `@prismtest/api`, `@prismtest/perf`, GC, native) |
+| `node packages/perf/bench/request-path.mjs` (new) | CPU µs per request of each layer, one thread, against the P0-12 `raw` target in its own process. `closed`: 8 loops back to back (low noise, per-request cost only); `--mode rate`: 5,000/s with a timer scheduler (wake-ups included), minimal scheduler vs `ArrivalExecutor`. Rows in random order every round; also GC pause per request and longest pause (`gc` performance entries) |
+| Same-process A/B | `request-path.mjs` rows built from both builds' `dist` in one process (scratch copy; the committed script runs one build), so both see the same host noise |
+| `node packages/perf/bench/engine.mjs --runs 5000x1` | End to end, as in P0-26 (CPU includes the coordinator and worker start-up, about 3 µs per iteration at 50,000 iterations) |
+| `node --trace-gc` | Scavenge and mark-compact pauses of the worker |
+
+### Where the time went (before)
+
+Worker thread, one profile each at 5,000/s for 10 s (sampling at 200 µs inflates absolute numbers;
+read the differences). Non-idle time per iteration: **engine ~61 µs, harness ~42 µs**. The extra
+~19 µs:
+
+| Area | Engine − harness, µs/iteration | What |
+| --- | --- | --- |
+| native | +5.3 | `writeLatin1String` (socket write of the request head) +4.8; URL parsing (`parse`, `update`) |
+| `@prismtest/api` JS | +5.2 | `prepare` (1.2), `resolveUrl` (1.0: three URL parses per request: the base copied, its query and hash cleared, then the joined URL), body finish and cleanup, metrics record |
+| GC | +2.3 | |
+| `node:internal/url` | +0.9 | `http.request(URL, …)` copies every URL property (`urlToHttpOptions`) and merges it with the options |
+| timers | +1.5 | the per-request timeout timer, the agent's socket timeout |
+| `node:net` | +1.1 | new connections opened during bursts (see Tail) |
+| abort signal | +1.0 | `AbortController` per iteration, abort listener added and removed per request |
+| `@prismtest/perf` JS | +1.7 | scheduler, context, metrics `record` |
+
+Checked and **not** hot spots:
+
+- **Cookie lookups:** `CookieJar.getCookieHeader` returns at once while a user's jar is empty
+  (0.04 µs per request inclusive); `storeCookies` only runs with `set-cookie`. No change.
+- **Per-exchange metrics record:** building the `RequestMetrics` object and the metrics hook
+  (`reportExchange` + `ThreadMetrics.onRequest` + histogram `record`) cost ~0.8 µs per request.
+  A pooled, reused record would change what hooks that keep a reference see (the api engine's
+  contract), for at most a fraction of a µs. No change.
+- **Histogram flush over touched ranges:** already done in the P0-26 review (each histogram
+  tracks the counters that became non-zero; `bench/flush.mjs`: 0.7 ms p50 with 100 keys). The
+  flush is ~0.1 % of the worker's time at 5,000/s with one key. No change.
+- **Coordinator:** 87 ms of JavaScript in a 10 s run. No change.
+
+Per layer, `request-path.mjs` closed mode, before: bare `node:http` (harness client) 32–38 µs;
+the same with a `URL` object and the `accept-encoding` header **+5 µs**; `@prismtest/api`
+`get()` in discard mode **+9 to +10 µs** over bare; metrics hook, per-user cookie jar and the
+per-iteration signal another **+4 to +7 µs** together (each alone within noise).
+
+### Changes
+
+| Change | Package | Behaviour |
+| --- | --- | --- |
+| A client splits its base URL once (`baseUrlParts`) and joins each path with one URL parse (`resolveAgainst`) instead of three | `api` (`url.ts`, `client.ts`) | Same URL for every input (test compares with `resolveUrl` over bases with paths, queries, credentials, IPv6, and inputs that are paths, absolute URLs, `URL` objects, `files:batchDelete`) |
+| The transport hands `node:http` an options object with the fields `ClientRequest` reads (protocol, hostname without IPv6 brackets, port, path + query, `auth` from URL credentials) instead of the `URL` | `api` (`transport.ts`) | Same request line, `Host` and `Authorization` (test: path, query, host and percent-encoded URL credentials as seen by the server) |
+| `checkSingleBody` counts body options instead of allocating an array per request | `api` (`client.ts`) | Same error |
+| One `AbortController` per virtual user for its requests (a user is retired after an interrupt, so one is enough); the iteration's own signal is created only when the scenario reads `signal` or calls `sleep()`, and is then used for its requests | `perf` (`arrival.ts`) | `signal` is still per iteration and aborted by an interrupt, also when first read afterwards; requests of a scenario that never reads it are still aborted on interrupt (tests). The context's `signal` is an own getter, so spreading and destructuring the context keep it |
+
+The `@prismtest/api` changes cross into `api-engineer`'s package: they are internal (no public API
+or behaviour change), and the load engine cannot avoid them because every load request goes
+through that client (no second HTTP client). Its whole suite passes unchanged, plus the two tests
+above.
+
+Not changed, with reasons: the abort listener per request (one listener per signal shared by its
+requests would leave a listener on a caller's signal after the request, which the api tests rule
+out; ~0.7 µs); the per-request timeout timer (~0.5 µs; a coarse shared deadline timer is an api
+design change); `accept-encoding` in discard mode (deliberate, `http-engine.md` §6).
+
+### Results (before → after)
+
+**Per request, same process A/B** (`request-path.mjs` closed, 8 in flight, 15,000 requests × 11
+rounds, median CPU µs per request; two runs, the second on a busier host):
+
+| Row | Run 1 | Run 2 |
+| --- | --- | --- |
+| bare `node:http` | 35.4 | 44.1 |
+| api `get()` before → after | 45.3 → 41.5 (−3.8) | 54.9 → 49.1 (−5.8) |
+| engine user path (hook, own jar, signal) before → after | 49.5 → 43.0 (−6.5) | 60.1 → 51.0 (−9.1) |
+| engine user path over bare, before → after | +14.1 → **+7.6** | +16.0 → **+6.9** |
+
+**End to end** (`engine.mjs --runs 5000x1`, 10 s, 2,000 VUs, 8 interleaved pairs, alternating
+which build went first; median and range; harness = P0-12 bare client, 3 runs, same hour, CPU over
+its measured window only):
+
+| Build | Iter/s | Gen CPU µs/iter (incl. start-up) | Service p50 / p95 / p99 ms | Corrected p95 ms | Lag p99 ms | `generator-saturated` |
+| --- | --- | --- | --- | --- | --- | --- |
+| before | 4,998–4,999 | 87 (71–118) | 0.33 / 2.7 (1.4–8.7) / 23 (9.6–95) | 4.5 (2.7–13.6) | 21 (7.5–53) | 4 of 8 runs |
+| after | 4,997–4,999 | **80** (66–90) | 0.28 / **1.47** (0.90–6.7) / 14 (9.1–106) | **2.8** (2.2–10.7) | **11** (6.1–52) | 2 of 8 runs |
+| harness (bare `node:http`) | 4,999–5,000 | 49–60 | 0.26–0.30 / 0.58–0.70 / 1.2–1.7 | 1.8–2.0 | — | — |
+
+`after` used less CPU than the `before` run next to it in 6 of 8 pairs. Without start-up (~3 µs),
+the engine now costs **~1.35× the bare client** at 5,000/s (before ~1.5×).
+
+**Max sustained rate, one worker** (2 runs each, interleaved): at 15,000/s offered, `before`
+completed 10,600–11,700 iterations/s, `after` 12,300–12,400/s (both saturated, dropping). 10,000/s
+on one worker held the rate in both but saturated (lag p99 155–310 ms). 20,000/s on 2 workers:
+16,800–18,100/s before, 17,100–20,000/s after (one `after` run held it). These are 2-vCPU numbers
+with the target on the same vCPUs.
+
+### Tail: what is left
+
+**The < 1 ms p95 target is still not met on this host** (service p95 median 1.47 ms, one run
+0.90 ms; harness 0.58–0.70 ms). The remaining gap is not per-request JavaScript:
+
+- In one thread with no workers (`request-path.mjs --mode rate`, 5,000/s, 4 s × 5 rounds) the
+  engine's schedule lag p99 is ~2 ms and the longest GC pause ~5 ms; in the worker runs above it
+  is 6–52 ms. The difference is the 2-vCPU host: worker, coordinator, V8's GC threads and the
+  target compete for two vCPUs.
+- **Runs are bimodal.** In good runs the worker's scavenges keep ~0.3 MB and pause ~1 ms; in bad
+  runs (`--trace-gc`) each scavenge promotes ~3 MB that dies before the next mark-compact, and
+  scavenges pause 3–9 ms. A stall lets arrivals pile up; with up to 2,000 VUs the engine then
+  creates users and opens sockets for the burst, requests live longer, more survives each
+  scavenge, and the next stall is longer. With `--vus 50` (3 runs) lag p99 stayed at 2.6–3.7 ms
+  and service p99 at 5.9–7.5 ms, against 5–36 ms and 6.7–42 ms with 2,000 VUs in the runs next to
+  them. The bare harness keeps no per-user objects and did not show this.
+- What survives in the bad runs was not identified (a heap snapshot during a stall is the next
+  step). Candidates: per-burst users (client, cookie jar, closures) and in-flight request state.
+
+Options, to decide with 8-core numbers (P0-22): pre-create users up to the expected in-flight
+count instead of on demand during a burst; a smaller default `vus` cap relative to the rate (the
+cap mainly matters when the target is slow); the adaptive spinning scheduler (follow-up 2); and,
+if the 8-core runs still miss the target, the undici `Pool` transport option above.
+
 ### Follow-ups from P0-26
 
-1. Profile the engine at 5,000/s (CPU and tail against the harness); candidates: per-request
-   cookie-jar lookups for users that never got a cookie, the metrics record the api engine builds
-   per exchange (§5 of `http-engine.md` left pooling open), scenario context allocation.
+1. ~~Profile the engine at 5,000/s~~ Done in P0-29 (above); remaining: identify what survives
+   scavenges in the bimodal "bad" runs, and re-measure on 8 cores.
 2. Adaptive spinning scheduler and think-time jitter (Reducing engine overhead, above).
 3. Remaining load models (constant VUs, ramps, stages; stress, spike and soak presets; PERF-2).
 4. Thresholds with exit codes (PERF-4), live console summary and HTML report with time series

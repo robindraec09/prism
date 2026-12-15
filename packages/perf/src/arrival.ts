@@ -32,19 +32,47 @@ interface Vu {
     iterations: number;
     readonly state: Record<string, unknown>;
   };
-  /** The user's client, wrapped so every request carries the current iteration's signal. */
+  /** The user's client, wrapped so every request carries {@link Vu.requestSignal}. */
   readonly api: HttpClient;
-  /** Signal of the iteration this user runs now (read by `api` when a request is sent). */
-  signal: AbortSignal;
+  /**
+   * Aborted when an iteration of this user is interrupted; the user is never reused after that,
+   * so one controller per user covers every request it sends (P0-29: no controller per
+   * iteration unless the scenario asks for its signal).
+   */
+  readonly abort: AbortController;
+  /** The iteration this user runs now. */
+  current: InFlight | undefined;
 }
 
 interface InFlight {
   readonly intended: number;
   readonly start: number;
   readonly vu: Vu;
-  /** One per iteration, so listeners a scenario adds die with the iteration. */
-  readonly abort: AbortController;
+  /**
+   * The iteration's own controller, created when the scenario first reads `signal` (or sleeps),
+   * so listeners a scenario adds die with the iteration.
+   */
+  abort: AbortController | undefined;
   interrupted: boolean;
+}
+
+const INTERRUPTED = 'Iteration interrupted: the graceful stop ran out.';
+
+/** The iteration's signal, created on first use (already aborted if the iteration was interrupted). */
+function iterationSignal(it: InFlight): AbortSignal {
+  if (it.abort === undefined) {
+    it.abort = new AbortController();
+    if (it.interrupted) it.abort.abort(it.vu.abort.signal.reason);
+  }
+  return it.abort.signal;
+}
+
+/**
+ * Signal for a request of `vu`: its iteration's own signal once the scenario has one (so a
+ * scenario passing `signal` through costs no combined signal), else the user's.
+ */
+function requestSignal(vu: Vu): AbortSignal {
+  return vu.current?.abort?.signal ?? vu.abort.signal;
 }
 
 type Opts = BodylessRequestOptions | RequestOptions | undefined;
@@ -64,8 +92,9 @@ function withSignal<T extends Opts>(opts: T, signal: AbortSignal): T {
 
 /**
  * A virtual user's client: the same pipeline, cookie jar and pools as `client`, but every request
- * (also through clients made with `extend()`) carries `signal()`, the user's current iteration
- * signal, so an interrupted iteration aborts its requests in flight.
+ * (also through clients made with `extend()`) carries `signal()`: the iteration's own signal
+ * when the scenario has one, else the user's, so an interrupted iteration aborts its requests in
+ * flight.
  */
 export function iterationClient(client: HttpClient, signal: () => AbortSignal): HttpClient {
   return {
@@ -84,8 +113,6 @@ export function iterationClient(client: HttpClient, signal: () => AbortSignal): 
     close: () => client.close(),
   };
 }
-
-const NEVER = new AbortController().signal;
 
 /**
  * Number of a worker's arrivals whose intended time `t0 + arrivalOffset(share, k)` is at or before
@@ -223,7 +250,9 @@ export class ArrivalExecutor<TData> {
     for (const it of this.inFlight) {
       it.interrupted = true;
       this.o.metrics.iterationInterrupted((at - it.intended) * 1000);
-      it.abort.abort(new Error('Iteration interrupted: the graceful stop ran out.'));
+      const reason = new Error(INTERRUPTED);
+      it.abort?.abort(reason);
+      it.vu.abort.abort(reason);
     }
     this.inFlight.clear();
     this.checkDone();
@@ -259,7 +288,12 @@ export class ArrivalExecutor<TData> {
     this.created++;
     const user = { id: this.o.share.vuIdOffset + this.created, iterations: 0, state: {} };
     const client = this.o.newClient();
-    const created: Vu = { user, api: iterationClient(client, () => created.signal), signal: NEVER };
+    const created: Vu = {
+      user,
+      api: iterationClient(client, () => requestSignal(created)),
+      abort: new AbortController(),
+      current: undefined,
+    };
     return created;
   }
 
@@ -277,18 +311,20 @@ export class ArrivalExecutor<TData> {
   private start(vu: Vu, intended: number, fromQueue: boolean): void {
     const start = this.now();
     this.o.metrics.iterationStarted((start - intended) * 1000, fromQueue);
-    const abort = new AbortController();
-    const it: InFlight = { intended, start, vu, abort, interrupted: false };
+    const it: InFlight = { intended, start, vu, abort: undefined, interrupted: false };
     this.inFlight.add(it);
+    vu.current = it;
     const data = this.o.data;
-    const signal = abort.signal;
-    vu.signal = signal;
     const context: ScenarioContext<TData> = {
       api: vu.api,
       vu: vu.user as VirtualUser,
       data: data === undefined ? undefined : data[(vu.user.id - 1) % data.length],
-      signal,
-      sleep: (d: Duration) => sleepFor(parseDuration(d, 'sleep()'), undefined, { signal }),
+      // An own enumerable getter, so spreading or destructuring the context still works.
+      get signal() {
+        return iterationSignal(it);
+      },
+      sleep: (d: Duration) =>
+        sleepFor(parseDuration(d, 'sleep()'), undefined, { signal: iterationSignal(it) }),
     };
     let p: Promise<void> | void;
     try {
@@ -305,6 +341,7 @@ export class ArrivalExecutor<TData> {
   private end(it: InFlight, error: { thrown: unknown } | undefined): void {
     if (it.interrupted) return; // already counted; its user is not reused
     this.inFlight.delete(it);
+    it.vu.current = undefined;
     const end = this.now();
     this.o.metrics.iterationEnded((end - it.start) * 1000, (end - it.intended) * 1000, error);
     it.vu.user.iterations++;
