@@ -223,7 +223,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
               // focused'. Neither check alone is enough: Blink fires focus events only while the
               // page itself has focus, and a focus change the browser relays from another frame
               // (another process) can arrive in the task gap and take focus away again, so one
-              // task later the input is no longer focused although the press focused it (P0-27f:
+              // task later the input is no longer focused although the press focused it (P0-27g:
               // seen on macOS CI, reproduced by moving focus between other frames while this one
               // was busy). A focus the press did not cause, such as a script focusing the input
               // later after the press's default was prevented, comes after the answer and does
@@ -391,8 +391,8 @@ ${frame}`,
    * frame answers asynchronously (a task after the press, then via postMessage), so a press that
    * landed in the frame during a refused attempt may arrive after this check reads 'none'. Such
    * a stray press shows up as the frame's answer, which the caller checks. 'parent-pressed'
-   * sticks, so a press that
-   * reached the parent is never hidden by a later answer, and it is never retried.
+   * sticks, so a press that reached the parent is never hidden by a later answer, and it is
+   * never retried.
    */
   async function tapFrame(point: { x: number; y: number }, deadline: number): Promise<number> {
     for (let refused = 0; ; refused++) {
@@ -703,14 +703,14 @@ ${frame}`,
       if (refused > 0)
         console.info(`[chromium.integration] frame tap refused ${refused}x (not taking input yet)`);
       expect(await pressAnswer(end)).toBe('focused');
-      // Residual risk (P0-27f): a focus change relayed from another process can take focus out
+      // Residual risk (P0-27g): a focus change relayed from another process can take focus out
       // of the frame right after the press focused it. The fixture's answer does not hide that
       // (it was focused by the press), but then focus is no longer in the frame and `type` would
       // fail here with `element-not-found`/`nothing-focused` instead. A real user's tap-then-type
       // into a fresh cross-origin frame could hit the same, so it is not papered over: the
       // assertion names the frame's last blur report (where focus went), so a failure here says
-      // what took focus away. Not yet understood which focus change that is; tracked as a
-      // follow-up.
+      // what took focus away. Not yet understood which focus change that is; tracked as P0-27i in
+      // docs/ROADMAP.md.
       const cross = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
       const blur = isPrismError(cross, 'unsupported')
         ? 'not read'
