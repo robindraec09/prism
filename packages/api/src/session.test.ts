@@ -2,6 +2,8 @@ import { inspect } from 'node:util';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { isHostOnlyCookie } from '@prismtest/core';
+
 import { createHttpClient, type HttpClient } from './client.js';
 import { CookieJar } from './cookies.js';
 import {
@@ -73,7 +75,27 @@ describe('exportSession / importSession', () => {
     expect(JSON.stringify(session)).not.toContain('very-secret-sid');
     expect(inspect(session)).not.toContain('very-secret-sid');
     expect(inspect(session)).toContain("value: '***'");
-    expect(session.cookies[0]).toMatchObject({ domain: 'shop.test', hostOnly: true, path: '/' });
+    // A leading dot without hostOnly is a domain cookie (core's isHostOnlyCookie), as in drivers.
+    expect(session.cookies[0]).toMatchObject({ domain: 'shop.test', hostOnly: false, path: '/' });
+  });
+
+  it('reads a leading dot on domain as drivers do: a domain cookie unless hostOnly says so', () => {
+    const cookies: SessionCookie[] = [
+      { name: 'dotted', value: '1', domain: '.shop.test' },
+      { name: 'dottedHost', value: '2', domain: '.shop.test', hostOnly: true },
+      { name: 'plain', value: '3', domain: 'shop.test' },
+      { name: 'plainDomain', value: '4', domain: 'shop.test', hostOnly: false },
+    ];
+    const jar = new CookieJar();
+    expect(importSession(jar, cookies)).toBe(4);
+    const expected = cookies.map((c) => ({ name: c.name, hostOnly: isHostOnlyCookie(c) }));
+    expect(expected.map((c) => c.hostOnly)).toEqual([false, true, true, false]);
+    for (const session of [new ApiSession(cookies), exportSession(jar)]) {
+      expect(session.cookies.map((c) => ({ name: c.name, hostOnly: c.hostOnly }))).toEqual(
+        expected,
+      );
+    }
+    expect(jar.getCookieHeader('https://m.shop.test/')).toBe('dotted=1; plainDomain=4');
   });
 
   it('imports browser cookies with domain, path, Secure and expiry, and skips invalid or expired ones', () => {
@@ -140,7 +162,13 @@ describe('applySession / readSession', () => {
     await expect(applySession(app, session)).rejects.toMatchObject({
       code: 'unsupported',
       message: expect.stringContaining(
-        'applySession() needs an app whose driver can read and set cookies, and this one cannot yet.',
+        'applySession() needs an app whose driver can set cookies, and this one cannot. The web driver can; native apps cannot yet',
+      ) as unknown,
+    });
+    await expect(readSession(app)).rejects.toMatchObject({
+      code: 'unsupported',
+      message: expect.stringContaining(
+        'readSession() needs an app whose driver can read cookies',
       ) as unknown,
     });
     await expect(readSession({ setCookies: () => Promise.resolve() })).rejects.toThrow(

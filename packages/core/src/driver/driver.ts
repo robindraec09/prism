@@ -19,6 +19,7 @@ import type {
 } from './actions.js';
 import type { Capability } from './capabilities.js';
 import type { DriverOptionsSchema } from '../launch/schema.js';
+import type { CookieFilter, SessionCookie } from './cookies.js';
 import type { Point, ScreenInfo } from './geometry.js';
 import type { ResolvedLocator } from './locator.js';
 import type { Screenshot, ScreenshotOptions } from './screenshot.js';
@@ -500,6 +501,71 @@ export interface DriverSession {
    * ```
    */
   readonly waitForIdle?: (options: WaitForIdleOptions) => Promise<Idle>;
+
+  /**
+   * Reads the cookies of the browser (web) or WebView cookie store, for
+   * example to hand a UI login to API calls (API-8). Partitioned (CHIPS)
+   * cookies are left out. Web only for now: there is no agent command, so
+   * native drivers leave it out until WebView cookies get one (a protocol
+   * change). Core fails with `unsupported` when it is missing.
+   *
+   * @param filter - Which cookies to return (see {@link CookieFilter}); every cookie when absent.
+   *   An invalid filter rejects with `invalid-request` (drivers check it with `compileCookieFilter`).
+   *
+   * @example
+   * ```ts
+   * const cookies = await session.getCookies?.({ urls: ['http://localhost:3000/'] });
+   * ```
+   */
+  readonly getCookies?: (filter?: CookieFilter) => Promise<readonly SessionCookie[]>;
+
+  /**
+   * Adds cookies to the browser (web) or WebView cookie store, replacing
+   * cookies with the same name, domain, host-only flag and path, for example
+   * to sign the UI in with an API session (API-8). Pages see them on their
+   * next request; navigate or reload afterwards. Web only for now, like
+   * {@link DriverSession.getCookies}.
+   *
+   * Contract, all or nothing: when the call resolves, the store holds every
+   * cookie as given (except ones whose `expires` is already past: those
+   * remove the matching stored cookie). When any cookie would not be stored,
+   * the call rejects with `invalid-request` naming the cookie and field
+   * (never the value) and leaves the store as it was. Drivers check each
+   * cookie with `checkSessionCookie` first (types; `SameSite=None`,
+   * `__Secure-` and `__Host-` rules), and must also catch a cookie the store
+   * drops for a reason they did not check (for example by reading the store
+   * back and undoing the batch), because browser stores drop cookies
+   * silently. An undo touches only cookies the batch could have changed, so
+   * cookies the page sets or removes meanwhile are kept.
+   *
+   * Not atomic against `timeout` or `cancelled`: a call stopped while the
+   * driver is writing or undoing can leave part of the batch stored. Read
+   * the store back (`getCookies`) or clear it before relying on it after
+   * such a rejection.
+   *
+   * Masking: drivers register the values of plausibly secret cookies they are
+   * given here or return from `getCookies` with core's
+   * `registerCookieSecrets` (values of 16 characters or more, or of 8 or more
+   * under a secret-looking name), so reports show them as `***`.
+   *
+   * @example
+   * ```ts
+   * await session.setCookies?.([{ name: 'sid', value: token, domain: 'localhost', httpOnly: true }]);
+   * ```
+   */
+  readonly setCookies?: (cookies: readonly SessionCookie[], options?: CallOptions) => Promise<void>;
+
+  /**
+   * Removes cookies from the browser (web) or WebView cookie store: the ones
+   * the filter selects, or every cookie (partitioned ones included) when
+   * there is no filter. Web only for now, like {@link DriverSession.getCookies}.
+   *
+   * @example
+   * ```ts
+   * await session.clearCookies?.({ domain: 'example.com' });
+   * ```
+   */
+  readonly clearCookies?: (filter?: CookieFilter) => Promise<void>;
 }
 
 /**

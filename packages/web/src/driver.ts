@@ -294,7 +294,11 @@ async function launchChromium(
       instanceId: id,
       testIdAttribute: options.testIdAttribute ?? 'data-testid',
       ...(options.snapshotRetain === undefined ? {} : { snapshotRetain: options.snapshotRetain }),
-      browserProcess: { pid: browser.pid, userDataDir: browser.userDataDir },
+      browserProcess: {
+        pid: browser.pid,
+        userDataDir: browser.userDataDir,
+        exited: browser.exited,
+      },
       info: {
         id: `${id}.sess-1`,
         platform: 'web',
