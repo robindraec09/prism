@@ -6,7 +6,7 @@
  */
 import type { Driver } from '../driver/driver.js';
 import { PrismError } from '../driver/errors.js';
-import { levenshtein } from '../wait/nearest.js';
+import { checkDriverSchema, closestName } from './schema.js';
 
 /**
  * A driver that lives in a package and is imported on first use.
@@ -55,6 +55,8 @@ interface Entry {
   readonly source: DriverSource;
   /** The loaded driver, or the load in progress. Cleared when loading fails. */
   loaded?: Promise<Driver<never>>;
+  /** The driver once `loaded` settled, for {@link declaredOptionNames}. */
+  driver?: Driver<never>;
 }
 
 const NAME = /^[a-z][a-z0-9-]*$/;
@@ -141,6 +143,8 @@ export function registerDriver(name: string, source: DriverSource): () => void {
       details: { param: 'source' },
     });
   }
+  // A plugin author learns about a bad options schema here, not at the first launch.
+  if (isDriver(source)) checkDriverSchema(source);
   return register(name, source);
 }
 
@@ -168,6 +172,29 @@ function register(name: string, source: DriverSource): () => void {
  */
 export function registeredDrivers(): string[] {
   return [...registry.keys()].sort();
+}
+
+/**
+ * The option names declared (`Driver.options`) by the drivers this process
+ * knows: registered driver objects and packages already loaded. Keys a
+ * schema adds to `app` are listed as `app.<key>`. Lenient checks never take
+ * these for typos (launch.md §9.3). Internal.
+ */
+export function declaredOptionNames(): Set<string> {
+  const names = new Set<string>();
+  for (const entry of registry.values()) {
+    const driver = isDriver(entry.source) ? entry.source : entry.driver;
+    for (const [key, declared] of Object.entries(driver?.options ?? {})) {
+      if (key !== 'app') {
+        names.add(key);
+        continue;
+      }
+      const type = typeof declared === 'object' && 'type' in declared ? declared.type : declared;
+      if (typeof type !== 'object' || !('object' in type)) continue;
+      for (const added of Object.keys(type.object)) names.add(`app.${added}`);
+    }
+  }
+  return names;
 }
 
 /**
@@ -199,7 +226,9 @@ export async function resolveDriver(name: string): Promise<Driver<never>> {
   const source = entry.source;
   entry.loaded ??= load(name, source);
   try {
-    return await entry.loaded;
+    const driver = await entry.loaded;
+    entry.driver = driver;
+    return driver;
   } catch (error) {
     // Not cached: installing the package, or registering a driver, fixes it without a restart.
     entry.loaded = undefined;
@@ -235,6 +264,7 @@ async function load(name: string, source: DriverPackage): Promise<Driver<never>>
       details: { feature: 'driver', platform: name, package: source.packageName },
     });
   }
+  checkDriverSchema(driver);
   return driver;
 }
 
@@ -273,6 +303,8 @@ export function replaceBuiltinDriver(name: string, source: DriverSource): boolea
       details: { param: 'source' },
     });
   }
+  // Like registerDriver: a bad options schema fails here, not at the first launch.
+  if (isDriver(source)) checkDriverSchema(source);
   register(name, source);
   // Still core's default: a later replaceBuiltinDriver (a second copy of prismtest) may update it.
   const replaced = registry.get(name);
@@ -282,14 +314,8 @@ export function replaceBuiltinDriver(name: string, source: DriverSource): boolea
 
 /** The closest registered name: a typo (edit distance <= 2) or the same first four letters. */
 function suggest(name: string): string {
-  const lower = name.toLowerCase();
-  let best: { name: string; distance: number } | undefined;
-  for (const known of registeredDrivers()) {
-    const distance = levenshtein(lower, known);
-    const close = distance <= 2 || (lower.length >= 4 && known.startsWith(lower.slice(0, 4)));
-    if (close && (best === undefined || distance < best.distance)) best = { name: known, distance };
-  }
-  return best === undefined || best.name === name ? '' : ` Did you mean "${best.name}"?`;
+  const best = closestName(name, registeredDrivers());
+  return best === undefined ? '' : ` Did you mean "${best}"?`;
 }
 
 /** Test helper: back to the built-in registrations. */

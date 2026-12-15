@@ -115,6 +115,14 @@ describe('driver registry', () => {
     vexpect(await resolveDriver('chromium')).toBe(again);
     vexpect(() => replaceBuiltinDriver('android', {} as never)).toThrow(
       'replaceBuiltinDriver("android") needs a Driver',
+    ); // Like registerDriver, a driver object's options schema is checked here.
+    vexpect(() =>
+      replaceBuiltinDriver('android', {
+        ...fakeDriver(undefined, '@acme/bad'),
+        options: { size: 'float' },
+      } as never),
+    ).toThrow(
+      'The driver @acme/bad declares invalid launch options: "size" has an unknown type "float"',
     );
   });
 
@@ -246,6 +254,13 @@ describe('launch options', () => {
         `use.app.id must be a non-empty string, but got 1. For example: use.app: { id: 'com.example.shop' }.`,
       ],
       [
+        { app: { id: 'x', actvity: '.Main' } },
+        `use.app.actvity is not a key of app. Did you mean "activity"? Keys of app: id, activity, args, env, and the ones the driver adds. For example: use.app: { id: 'com.example.shop', activity: '.MainActivity' }.`,
+      ],
+      // A typo of id is reported as a typo, not as a missing id.
+      [{ app: { ID: 'x' } }, 'use.app.ID is not a key of app. Did you mean "id"?'],
+      [{ app: { id: 'x', envs: {} } }, 'use.app.envs is not a key of app. Did you mean "env"?'],
+      [
         { app: { id: 'a', args: [1] } },
         "use.app.args must be an array of strings, but got an array. For example: args: ['--demo'].",
       ],
@@ -349,7 +364,7 @@ describe('launch options', () => {
     vexpect(android.calls[1]).toEqual({});
   });
 
-  it('applies defaults without a platform to every launch, driver keys included', async () => {
+  it('applies defaults without a platform to every launch, driver keys included, for a driver without an options schema', async () => {
     const android = fakeDriver(() => fakeSession(), '@acme/android');
     registerDriver('android', android);
     setLaunchDefaults({ headless: true, viewport: { width: 1, height: 1 } });
@@ -516,6 +531,243 @@ function webSession(fake: Fake): {
   } as DriverSession;
   return { session, navigations };
 }
+
+/** A fake driver that declares an options schema, like the Chromium driver. */
+function schemaDriver(name = '@acme/web'): ReturnType<typeof fakeDriver> {
+  return Object.assign(
+    fakeDriver(() => fakeSession({ platform: 'web' }), name),
+    {
+      options: {
+        executablePath: { type: 'string', example: "executablePath: '/usr/bin/chromium'" },
+        viewport: {
+          type: {
+            object: {
+              width: { type: 'integer', required: true },
+              height: { type: 'integer', required: true },
+            },
+          },
+          nullable: true,
+        },
+      },
+    } satisfies Pick<Driver, 'options'>,
+  );
+}
+
+describe('driver option schemas (launch.md §9)', () => {
+  it('rejects a near miss of a key of app in launch() and in the defaults, for every driver', async () => {
+    // A driver with a schema, and one without: core's app keys are checked either way.
+    for (const driver of [schemaDriver(), fakeDriver()]) {
+      registerDriver('web', driver);
+      await vexpect(
+        launch({ platform: 'web', app: { id: 'x', actvity: '.Main' } as never }),
+      ).rejects.toThrow(
+        'launch() options.app.actvity is not a key of app. Did you mean "activity"?',
+      );
+      vexpect(() =>
+        setLaunchDefaults({ platform: 'web', app: { id: 'x', argz: [] } as never }),
+      ).toThrow('launch defaults.app.argz is not a key of app. Did you mean "args"?');
+      // undefined is not a key, as elsewhere in the options.
+      await launch({ platform: 'web', app: { id: 'x', activity: undefined } as never });
+      vexpect(driver.calls).toHaveLength(1);
+    }
+  });
+
+  it('passes other app keys to a driver without a schema, as before P0-28 (launch.md §9.1)', async () => {
+    const driver = fakeDriver();
+    registerDriver('web', driver);
+    setLaunchDefaults({ app: { id: 'x', bundle: 'y' } as never });
+    await launch({ platform: 'web', app: { id: 'x', path: './App.app' } as never });
+    await launch({ platform: 'web' });
+    vexpect(driver.calls).toEqual([
+      { app: { id: 'x', path: './App.app' } },
+      { app: { id: 'x', bundle: 'y' } },
+    ]);
+  });
+
+  it("checks app keys strictly against core's and the ones a driver schema adds", async () => {
+    const plain = schemaDriver();
+    const ios = Object.assign(
+      fakeDriver(() => fakeSession({ platform: 'web' }), '@acme/ios'),
+      {
+        options: {
+          app: {
+            type: { object: { path: { type: 'string' }, launchArgs: 'string[]' } },
+            example: "app: { id: 'com.example.shop', path: './Shop.app' }",
+          },
+        },
+      } satisfies Pick<Driver, 'options'>,
+    );
+    registerDriver('web', plain);
+    registerDriver('ios-sim', ios);
+    // A schema without an app entry adds no keys: launch() rejects others.
+    vexpect(
+      (await rejection(launch({ platform: 'web', app: { id: 'x', path: './App.app' } as never })))
+        .message,
+    ).toBe(
+      'launch() options.app.path is not a key of app for platform "web" (@acme/web). Keys of app: id, activity, args, env; @acme/web adds none.',
+    );
+    await launch({
+      platform: 'ios-sim',
+      app: { id: 'x', path: './Shop.app', launchArgs: ['-a'] } as never,
+    });
+    vexpect(ios.calls).toEqual([{ app: { id: 'x', path: './Shop.app', launchArgs: ['-a'] } }]);
+    const typo = await rejection(
+      launch({ platform: 'ios-sim', app: { id: 'x', pth: './Shop.app' } as never }),
+    );
+    vexpect(typo.message).toBe(
+      'launch() options.app.pth is not a key of app for platform "ios-sim" (@acme/ios). Did you mean "path"? Keys of app: id, activity, args, env; @acme/ios adds path, launchArgs.',
+    );
+    vexpect(typo.details).toMatchObject({ param: 'launch() options.app.pth', option: 'app.pth' });
+    vexpect(
+      (await rejection(launch({ platform: 'ios-sim', app: { id: 'x', path: 1 } as never })))
+        .message,
+    ).toBe(
+      "launch() options.app.path must be a string, but got a whole number. For example: app: { id: 'com.example.shop', path: './Shop.app' }.",
+    );
+    // Defaults without a platform: another driver's app key is left out, a near miss is not.
+    setLaunchDefaults({ app: { id: 'x', path: './Shop.app' } as never });
+    await launch({ platform: 'web' });
+    vexpect(plain.calls).toEqual([{ app: { id: 'x' } }]);
+    setLaunchDefaults({ app: { id: 'x', pth: './Shop.app' } as never });
+    await launch({ platform: 'web' });
+    vexpect((await rejection(launch({ platform: 'ios-sim' }))).message).toContain(
+      'use.app.pth is not a key of app for platform "ios-sim" (@acme/ios). Did you mean "path"?',
+    );
+  });
+
+  it('rejects a typo in launch() options with a "did you mean", before the driver starts', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    const error = await rejection(launch({ platform: 'web', headles: true }));
+    vexpect(error.code).toBe('invalid-request');
+    vexpect(error.message).toBe(
+      'launch() options.headles is not an option of platform "web" (@acme/web). Did you mean "headless"? ' +
+        'Options of @acme/web: executablePath, viewport; options of every platform: app, baseUrl, device, headless, platform, signal, timeoutMs.',
+    );
+    vexpect(error.details).toMatchObject({ option: 'headles', platform: 'web' });
+    await vexpect(
+      launch({ platform: 'web', viewport: { width: '390px', height: 844 } }),
+    ).rejects.toThrow('launch() options.viewport.width must be a whole number, but got a string.');
+    vexpect(web.calls).toEqual([]);
+    // Valid options reach the driver unchanged.
+    await launch({ platform: 'web', executablePath: '/usr/bin/chromium', viewport: null });
+    vexpect(web.calls).toEqual([{ executablePath: '/usr/bin/chromium', viewport: null }]);
+  });
+
+  it('rejects a typo in defaults that name the platform, saying where it comes from', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    setLaunchDefaults({ platform: 'web', executablepath: '/usr/bin/chromium' });
+    const error = await rejection(launch());
+    vexpect(error.message).toMatch(
+      /^use\.executablepath is not an option of platform "web" \(@acme\/web\)\. Did you mean "executablePath"\? Options of @acme\/web: .*timeoutMs\. It comes from the launch defaults: use in prism\.config\.ts, or setLaunchDefaults\(\)\.$/,
+    );
+    // The same with a call that overrides other keys, and through another name of the same driver.
+    registerDriver('chromium', web);
+    await vexpect(launch({ platform: 'chromium', headless: false })).rejects.toThrow(
+      /^use\.executablepath is not an option of platform "chromium"/,
+    );
+    setLaunchDefaults({ platform: 'web', viewport: { width: 1 } });
+    await vexpect(launch()).rejects.toThrow(
+      'use.viewport.height is required. It comes from the launch defaults',
+    );
+    vexpect(web.calls).toEqual([]);
+  });
+
+  it('does not check defaults it drops: a call on another driver ignores the defaults of web', async () => {
+    registerDriver('web', schemaDriver());
+    const android = schemaDriver('@acme/android');
+    registerDriver('android', android);
+    setLaunchDefaults({ platform: 'web', headles: true });
+    await launch({ platform: 'android', device: 'emulator-5554' });
+    vexpect(android.calls).toEqual([{ device: 'emulator-5554' }]);
+  });
+
+  it('defaults without a platform: leaves out keys this driver does not declare, rejects typos and wrong types', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    // `orientation` belongs to another driver; `viewport` is checked because this driver declares it.
+    setLaunchDefaults({
+      headless: true,
+      orientation: 'portrait',
+      viewport: { width: 1, height: 1 },
+    });
+    await launch({ platform: 'web' });
+    vexpect(web.calls).toEqual([{ headless: true, viewport: { width: 1, height: 1 } }]);
+
+    setLaunchDefaults({ headles: true });
+    await vexpect(launch({ platform: 'web' })).rejects.toThrow(
+      /^use\.headles is not an option of platform "web" \(@acme\/web\)\. Did you mean "headless"\? Options of @acme\/web: .*\. Launch defaults without a platform may hold options of other drivers, .* It comes from the launch defaults/,
+    );
+    setLaunchDefaults({ viewport: { width: 'wide', height: 1 } });
+    await vexpect(launch({ platform: 'web' })).rejects.toThrow(
+      'use.viewport.width must be a whole number, but got a string.',
+    );
+    // The call's own keys are always checked strictly.
+    setLaunchDefaults({});
+    await vexpect(launch({ platform: 'web', orientation: 'portrait' })).rejects.toThrow(
+      'launch() options.orientation is not an option of platform "web"',
+    );
+    vexpect(web.calls).toHaveLength(1);
+  });
+
+  it('defaults without a platform: options of other drivers do not break a web launch (§9.3)', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    // Android-style keys, none declared by any registered driver: short ones are not taken for typos.
+    setLaunchDefaults({
+      headless: true,
+      avd: 'Pixel_7',
+      apk: 'app.apk',
+      deviceId: 'emulator-5554',
+    });
+    await launch({ platform: 'web' });
+    vexpect(web.calls).toEqual([{ headless: true }]);
+
+    // A key a registered driver declares is that driver's, even one edit from web's `viewport`.
+    const android = Object.assign(schemaDriver('@acme/android'), {
+      options: { viewPort: 'string', avd: 'string' },
+    } satisfies Pick<Driver, 'options'>);
+    registerDriver('android', android);
+    setLaunchDefaults({ headless: true, viewPort: 'portrait' });
+    await launch({ platform: 'web' });
+    vexpect(web.calls[1]).toEqual({ headless: true });
+    await launch({ platform: 'android' });
+    vexpect(android.calls[0]).toEqual({ headless: true, viewPort: 'portrait' });
+  });
+
+  it('defaults without a platform: a lazily loaded driver’s options count once it is loaded', async () => {
+    const web = schemaDriver();
+    registerDriver('web', web);
+    const tablet = { ...schemaDriver('@acme/tablet'), options: { viewPort: 'string' } } as const;
+    registerDriver('tablet', {
+      packageName: '@acme/tablet',
+      exportName: 'tablet',
+      importModule: () => Promise.resolve({ tablet }),
+    });
+    setLaunchDefaults({ viewPort: 'portrait' });
+    // Not loaded yet: viewPort looks like a typo of viewport.
+    await vexpect(launch({ platform: 'web' })).rejects.toThrow('Did you mean "viewport"?');
+    await resolveDriver('tablet');
+    await launch({ platform: 'web' });
+    vexpect(web.calls).toEqual([{}]);
+  });
+
+  it('registerDriver rejects a driver with an invalid schema; a package driver fails on load', async () => {
+    const bad = Object.assign(fakeDriver(), { options: { headless: 'boolean' } });
+    vexpect(() => registerDriver('bad', bad)).toThrow(
+      'The driver @acme/fake declares invalid launch options: "headless" is a shared option',
+    );
+    registerDriver('lazy', {
+      packageName: '@acme/lazy',
+      exportName: 'lazy',
+      importModule: async () => ({ lazy: { ...fakeDriver(), options: { size: 'float' } } }),
+    });
+    await vexpect(resolveDriver('lazy')).rejects.toThrow(
+      'The driver @acme/fake declares invalid launch options: "size" has an unknown type "float"',
+    );
+  });
+});
 
 describe('App', () => {
   it('find() binds a locator to the session for the retrying expect()', async () => {

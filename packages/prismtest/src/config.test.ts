@@ -125,6 +125,10 @@ describe('validateConfig', () => {
       'use.baseUrl must be an absolute http:, https: or file: URL, but got "/app".',
     ],
     [{ use: { signal: 1 } }, 'use.signal cannot be set in the config.'],
+    [
+      { use: { app: { id: 'x', actvity: '.Main' } } },
+      'Invalid prism.config.ts: use.app.actvity is not a key of app. Did you mean "activity"? Keys of app: id, activity, args, env, and the ones the driver adds.',
+    ],
     [{ use: { launchHook: () => 1 } }, 'use.launchHook must be plain data'],
     [
       { use: { api: { baseURL: 'http://x' } } },

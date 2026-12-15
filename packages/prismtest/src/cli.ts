@@ -13,6 +13,7 @@ import {
 } from './args.js';
 import { loadConfig, toRunConfig } from './config.js';
 import { formatDoctorReport, runChecks, systemDoctorEnv, type DoctorEnv } from './doctor.js';
+import { registerBundledDrivers } from './drivers.js';
 import { UsageError } from './errors.js';
 import { packageInfo } from './package-info.js';
 import { chooseReporters, loadReporters } from './reporters.js';
@@ -131,6 +132,9 @@ export function toFileFilters(filters: readonly string[], cwd: string): string[]
 }
 
 async function test(args: TestArgs, io: CliIO): Promise<number> {
+  // runTests checks use against its driver's options schema in this process (launch.md §9.4),
+  // so the bundled drivers must resolve here too, also for a config that does not import prismtest.
+  registerBundledDrivers();
   const { config, rootDir } = await loadConfig({
     cwd: io.cwd,
     ...(args.config === undefined ? {} : { explicit: args.config }),

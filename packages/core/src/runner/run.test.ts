@@ -6,6 +6,7 @@ import { basename, join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { registerDriver } from '../launch/registry.js';
 import { runTests, workerExecArgv } from './run.js';
 import type { Reporter, RunConfig, RunResult, TestCaseResult } from './types.js';
 
@@ -792,9 +793,98 @@ test('kept @smoke', () => {});
     ],
     [{ use: { headless: 'yes' } }, 'use.headless must be true or false, but got "yes".'],
     [{ use: { hook: () => 1 } }, 'use.hook must be plain data'],
+    [
+      { use: { app: { id: 'x', envs: {} } } },
+      'use.app.envs is not a key of app. Did you mean "env"?',
+    ],
   ] as const)('rejects invalid options %o', async (options, message) => {
     // Cast: some cases are invalid on purpose, as from a JavaScript config.
     await expect(runTests({ testDir: dir, ...(options as RunConfig) })).rejects.toThrow(message);
+  });
+
+  it('checks use against the options schema of its platform before starting workers (launch.md §9.4)', async () => {
+    const restore = registerDriver('schema-web', {
+      name: '@acme/schema-web',
+      platforms: ['web'],
+      options: { executablePath: 'string' },
+      launch: () => Promise.reject(new Error('the host never launches')),
+    });
+    try {
+      await expect(
+        runTests({ testDir: dir, use: { platform: 'schema-web', headles: true } }),
+      ).rejects.toThrow(
+        'use.headles is not an option of platform "schema-web" (@acme/schema-web). Did you mean "headless"?',
+      );
+      await expect(
+        runTests({ testDir: dir, use: { platform: 'schema-web', executablePath: 1 } }),
+      ).rejects.toThrow('use.executablePath must be a string, but got a whole number.');
+      // Errors say the host checked against its own registration, and what to do about a plugin.
+      await expect(
+        runTests({ testDir: dir, use: { platform: 'schema-web', headles: true } }),
+      ).rejects.toThrow(
+        'If a plugin registers "schema-web" in test files only, register it in prism.config.ts too.',
+      );
+      // A key that is not a near miss may belong to a driver a test file registers for the
+      // platform (a Firefox plugin replacing web): the host leaves it to launch() in the worker.
+      const result = await runTests({
+        testDir: dir,
+        testMatch: '**/*.nothing.ts',
+        use: { platform: 'schema-web', firefoxPrefs: { 'dom.webnotifications.enabled': false } },
+      });
+      expect(result.errors[0]?.error.message).toMatch(/^No test files found/);
+    } finally {
+      restore();
+    }
+    // A platform the host cannot resolve (registered only in test files) is left to launch() in the worker.
+    const result = await runTests({
+      testDir: dir,
+      testMatch: '**/*.nothing.ts',
+      use: { platform: 'only-in-tests', anything: 1 },
+    });
+    expect(result.errors[0]?.error.message).toMatch(/^No test files found/);
+  });
+
+  it('fails up front when the use platform’s driver package has an invalid options schema', async () => {
+    const restore = registerDriver('bad-schema', {
+      packageName: '@acme/bad-schema',
+      exportName: 'driver',
+      importModule: () =>
+        Promise.resolve({
+          driver: {
+            name: '@acme/bad-schema',
+            platforms: ['web'],
+            options: { size: 'float' },
+            launch: () => Promise.reject(new Error('the host never launches')),
+          },
+        }),
+    });
+    try {
+      await expect(
+        runTests({ testDir: dir, use: { platform: 'bad-schema' } }),
+      ).rejects.toMatchObject({
+        code: 'invalid-request',
+        message: expect.stringContaining(
+          'The driver @acme/bad-schema declares invalid launch options: "size" has an unknown type "float"',
+        ),
+      });
+    } finally {
+      restore();
+    }
+    // A driver package that is not installed is still left to launch() in the worker.
+    const restoreMissing = registerDriver('not-installed', {
+      packageName: '@acme/not-installed',
+      exportName: 'driver',
+    });
+    try {
+      const result = await runTests({
+        testDir: dir,
+        testMatch: '**/*.nothing.ts',
+        use: { platform: 'not-installed', anything: 1 },
+      });
+      expect(result.errors[0]?.error.message).toMatch(/^No test files found/);
+    } finally {
+      restoreMissing();
+    }
   });
 });
 

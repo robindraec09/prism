@@ -159,6 +159,14 @@ export {
   resolveDriver,
 } from './launch/registry.js';
 export type { DriverPackage, DriverSource } from './launch/registry.js';
+export { SHARED_LAUNCH_OPTIONS, checkDriverOptions } from './launch/schema.js';
+export type {
+  CheckDriverOptionsSettings,
+  DriverOptionSpec,
+  DriverOptionType,
+  DriverOptionsSchema,
+  DriverOptionsSchemaFor,
+} from './launch/schema.js';
 export type { BuiltinFixtures } from './launch/fixture.js';
 
 export { isLocatorTarget, isNodeTarget, isPointTarget } from './driver/actions.js';

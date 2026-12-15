@@ -3,6 +3,7 @@ import { PrismError } from '../driver/errors.js';
 import { isSecretParamName, maskUrl } from '../mask-url.js';
 import { globalSecrets } from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
+import { APP_KEYS, appKeyNearMiss } from './schema.js';
 
 /** URL schemes `baseUrl` may use: the ones a browser page can be opened from. */
 const BASE_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'file:']);
@@ -10,7 +11,8 @@ const BASE_URL_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'fil
 /**
  * Options of a driver that core does not know, for example `executablePath`
  * or `viewport` of the Chromium driver. They are passed to the driver as they
- * are.
+ * are, after `launch()` checked them against the driver's options schema
+ * when it declares one (`Driver.options`, launch.md §9).
  *
  * @example
  * ```ts
@@ -140,6 +142,18 @@ function checkApp(value: unknown, param: string): void {
       `${param} must be an object, but got ${describe(value)}. For example: ${example}.`,
     );
   }
+  // Before the values: `{ ID: 'x' }` is a typo of id, not a missing id. Only
+  // near misses: other keys may belong to the driver (launch.md §9.1), which
+  // checks them against its schema in launch(), or itself without one.
+  for (const [key, item] of Object.entries(value)) {
+    if (item === undefined) continue;
+    const guess = appKeyNearMiss(key);
+    if (guess === undefined) continue;
+    throw invalid(
+      `${param}.${key}`,
+      `${param}.${key} is not a key of app. Did you mean "${guess}"? Keys of app: ${APP_KEYS.join(', ')}, and the ones the driver adds. For example: ${param}: { id: 'com.example.shop', activity: '.MainActivity' }.`,
+    );
+  }
   expectString(value['id'], `${param}.id`, example);
   if (value['activity'] !== undefined) {
     expectString(
@@ -201,7 +215,9 @@ function checkBaseUrl(value: string, param: string): void {
  * Checks launch options (from a `launch()` call, or the config's `use` when
  * `inConfig` is true) and throws a `PrismError` `invalid-request` that names
  * the option, what it got and an example. Driver-specific options are not
- * checked here, except that config values must be plain data.
+ * checked here, except that config values must be plain data: their names
+ * and types are checked against the driver's schema once the driver is known
+ * (`checkDriverOptions`, called by `launch()` and `runTests`).
  *
  * @param value - The options.
  * @param name - How errors name them, for example `use` or `launch() options`.

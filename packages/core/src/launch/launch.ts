@@ -7,9 +7,11 @@ import {
   mergeLaunchOptions,
   registerLaunchSecrets,
   type DriverSpecificOptions,
+  type LaunchConfig,
   type LaunchOptions,
 } from './options.js';
-import { registeredDrivers, resolveDriver } from './registry.js';
+import { declaredOptionNames, registeredDrivers, resolveDriver } from './registry.js';
+import { checkDriverOptions, checkDriverOptionsWith } from './schema.js';
 
 /**
  * Starts a browser page, app or device session and returns it as an
@@ -22,9 +24,17 @@ import { registeredDrivers, resolveDriver } from './registry.js';
  * When the call names a platform whose driver differs from the driver of the
  * config's platform, the config's `use` is ignored (names that resolve to the
  * same driver, such as `web` and `chromium`, share it). A `use` without a
- * platform applies to every launch, driver-specific keys included, so keep
- * driver keys (`executablePath`, `viewport`, …) out of a `use` that serves
- * several platforms. Keys core does not know go to the driver unchanged.
+ * platform applies to every launch.
+ *
+ * Driver-specific keys (`executablePath`, `viewport`, …) are checked against
+ * the driver's options schema when it declares one (`Driver.options`), before
+ * the driver starts: an unknown key is an `invalid-request` with the closest
+ * known name. A key from a `use` without a platform that this driver does not
+ * declare is left out of this launch (it may be meant for another driver),
+ * unless no known driver declares it and it looks like a typo of one of this
+ * driver's options or of `baseUrl`, `headless`, `platform` or `timeoutMs`
+ * (launch.md §9.3); `PRISM_DEBUG=1` traces what is left out. A driver without a schema gets
+ * every key unchanged.
  *
  * The user name and password of `baseUrl`, and `app.env` values under
  * secret-looking names (`API_TOKEN`, …), are registered as secrets, so
@@ -36,9 +46,9 @@ import { registeredDrivers, resolveDriver } from './registry.js';
  *
  * @param options - Platform and driver options; see {@link LaunchOptions}.
  * @returns The app. Close it with `app.close()`.
- * @throws PrismError `invalid-request` for no platform, an unknown platform or
- *   an invalid option; `unsupported` when the driver package is missing; or
- *   whatever the driver rejects with (for example `app-not-running` when the
+ * @throws PrismError `invalid-request` for no platform, an unknown platform,
+ *   an invalid option, or a key the driver's options schema does not know;
+ *   `unsupported` when the driver package is missing; or whatever the driver rejects with (for example `app-not-running` when the
  *   browser cannot start), with the platform added to the message.
  *
  * @example
@@ -52,6 +62,10 @@ import { registeredDrivers, resolveDriver } from './registry.js';
  * } finally {
  *   await app.close();
  * }
+ *
+ * // A typo fails before the browser starts:
+ * await launch({ platform: 'web', headles: true });
+ * // PrismError: launch() options.headles is not an option of platform "web" (@prismtest/web). Did you mean "headless"? …
  * ```
  */
 export async function launch<TDriverOptions extends object = DriverSpecificOptions>(
@@ -74,7 +88,20 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
     call.platform === undefined ||
     defaults.platform === undefined ||
     (await resolvesTo(defaults.platform, driver));
-  const merged = mergeLaunchOptions(defaults, call, keepDefaults);
+  // Driver option schemas (launch.md §9): checked once the driver is known, before it starts.
+  checkDriverOptions(call, driver, { name: 'launch() options', platform, context: 'launch' });
+  const base = keepDefaults
+    ? checkDriverOptionsWith(defaults, driver, {
+        name: 'use',
+        platform,
+        context: 'config',
+        // Defaults without a platform may serve several drivers (§9.3).
+        lenient: defaults.platform === undefined,
+        declaredElsewhere: declaredOptionNames(),
+        source: DEFAULTS_SOURCE,
+      })
+    : defaults;
+  const merged = mergeLaunchOptions(base, call, keepDefaults);
   registerLaunchSecrets(merged);
   // `api` holds the api fixture's options (@prismtest/api), not the driver's.
   const { platform: _platform, baseUrl, api: _api, ...driverOptions } = merged;
@@ -97,6 +124,47 @@ export async function launch<TDriverOptions extends object = DriverSpecificOptio
   return createApp(session, {
     ...(baseUrl === undefined ? {} : { baseUrl }),
     ...(call.signal === undefined ? {} : { signal: call.signal }),
+  });
+}
+
+/** Where launch defaults come from, for errors about them. */
+const DEFAULTS_SOURCE =
+  'It comes from the launch defaults: use in prism.config.ts, or setLaunchDefaults().';
+
+/**
+ * Checks the config's `use` against the options schema of the driver its
+ * platform resolves to, for an early error before any worker starts
+ * (launch.md §9.4). The host may not see the driver the workers launch: a
+ * plugin registered only in test files can replace the platform's driver
+ * with one that takes other options. So only near misses of a declared or
+ * shared option (`headles`, the lenient typo rule of §9.3) and wrong types
+ * of declared options are rejected here; other unknown keys are left to
+ * `launch()` in the worker, which checks them strictly against the driver
+ * registered there. Skipped when `use` names no platform, or when the
+ * platform cannot be resolved in this process (`unsupported`: a package that
+ * is not installed; or an unknown platform: a plugin registered only in test
+ * files). Any other error, such as a driver whose options schema is invalid,
+ * is thrown. Internal, for `runTests`.
+ */
+export async function checkLaunchConfig(use: LaunchConfig, name = 'use'): Promise<void> {
+  if (use.platform === undefined) return;
+  let driver: Driver<never>;
+  try {
+    driver = await resolveDriver(use.platform);
+  } catch (error) {
+    // Only "not resolvable here" is left to launch(); a broken driver (an invalid schema) fails now.
+    if (isPrismError(error, 'unsupported')) return;
+    if (isPrismError(error, 'invalid-request') && error.details?.['param'] === 'platform') return;
+    throw error;
+  }
+  checkDriverOptionsWith(use, driver, {
+    name,
+    platform: use.platform,
+    context: 'config',
+    lenient: true,
+    keepUnknown: true,
+    declaredElsewhere: declaredOptionNames(),
+    source: `This was checked before any worker started, against the driver registered for "${use.platform}" in the host process (${driver.name}), before any test file was loaded. If a plugin registers "${use.platform}" in test files only, register it in prism.config.ts too.`,
   });
 }
 

@@ -18,6 +18,7 @@ import type {
   TypeResult,
 } from './actions.js';
 import type { Capability } from './capabilities.js';
+import type { DriverOptionsSchema } from '../launch/schema.js';
 import type { CookieFilter, SessionCookie } from './cookies.js';
 import type { Point, ScreenInfo } from './geometry.js';
 import type { ResolvedLocator } from './locator.js';
@@ -595,6 +596,12 @@ export interface Driver<TOptions extends object = Record<never, never>> {
   readonly name: string;
   /** Platforms this driver can start sessions on. */
   readonly platforms: readonly Platform[];
+  /**
+   * The driver-specific launch options it accepts (launch.md §9). With it,
+   * `launch()` and the config's `use` reject unknown keys with a "did you
+   * mean" and wrong types; without it, any key is passed through.
+   */
+  readonly options?: DriverOptionsSchema;
   /**
    * Starts a session. Rejects with a `PrismError`, for example
    * `version-mismatch`, `app-not-running` or `timeout`, whose message says how

@@ -6,6 +6,8 @@ import {
   isPrismError,
   type Driver,
   type DriverLaunchOptions,
+  type DriverOptionSpec,
+  type DriverOptionType,
   type DriverSession,
 } from '@prismtest/core';
 
@@ -64,6 +66,36 @@ export interface ChromiumLaunchOptions {
   readonly snapshotRetain?: number;
 }
 
+/**
+ * The options schema of the Chromium driver (launch.md §9): `launch()` and the config's `use`
+ * reject a key outside it (`headles`, `executablepath`) with a "did you mean". The mapped type
+ * keeps its keys in step with {@link ChromiumLaunchOptions}: adding an option there without
+ * declaring it here (or declaring one that is not there) is a type error. It does not check the
+ * value types: that `executablePath` is declared `'string'` is kept right by hand
+ * (`driver-options.test.ts` checks the rejections of some of them).
+ */
+const CHROMIUM_OPTIONS: {
+  readonly [K in keyof Required<ChromiumLaunchOptions>]: DriverOptionType | DriverOptionSpec;
+} = {
+  executablePath: { type: 'string', example: "executablePath: '/usr/bin/chromium'" },
+  args: { type: 'string[]', example: "args: ['--lang=de']" },
+  viewport: {
+    type: {
+      object: {
+        width: { type: 'integer', required: true },
+        height: { type: 'integer', required: true },
+      },
+    },
+    nullable: true,
+    example: 'viewport: { width: 1280, height: 720 }',
+  },
+  deviceScaleFactor: { type: 'number', example: 'deviceScaleFactor: 2' },
+  testIdAttribute: { type: 'string', example: "testIdAttribute: 'data-test'" },
+  noSandbox: 'boolean',
+  env: { type: 'string-record', example: "env: { TZ: 'Europe/Berlin' }" },
+  snapshotRetain: { type: 'integer', example: 'snapshotRetain: 8' },
+};
+
 const DEFAULT_VIEWPORT = { width: 1280, height: 720 } as const;
 const LAUNCH_TIMEOUT_MS = 30_000;
 
@@ -109,7 +141,9 @@ function hostOs(): string {
 /**
  * Creates the Chromium driver: launches a local Chrome, Chromium or Edge with a fresh profile
  * and drives one tab over the Chrome DevTools Protocol (WEB-1). No Playwright, Puppeteer or
- * chromedriver is involved, and nothing is downloaded: the browser must be installed.
+ * chromedriver is involved, and nothing is downloaded: the browser must be installed. The driver
+ * declares its options (`driver.options`), so `launch()` and the config's `use` reject an unknown
+ * key such as `headles` with a "did you mean".
  *
  * @returns A `Driver` for platform `web`.
  *
@@ -128,6 +162,7 @@ export function createChromiumDriver(): Driver<ChromiumLaunchOptions> {
   return {
     name: '@prismtest/web',
     platforms: ['web'],
+    options: CHROMIUM_OPTIONS,
     launch: (options) => launchChromium(options ?? {}),
   };
 }
