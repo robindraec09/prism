@@ -61,6 +61,27 @@ async function windowsLeftovers(label: string, userDataDir: string): Promise<num
   return tree;
 }
 
+/**
+ * Whether a promise has settled, after letting already-queued callbacks run: `kill()` resolves
+ * only once Node has seen the browser exit, so its `exited` promise must have settled by then.
+ */
+async function settled(promise: Promise<unknown> | undefined): Promise<boolean> {
+  if (promise === undefined) return false;
+  let done = false;
+  void promise.then(
+    () => {
+      done = true;
+    },
+    () => {
+      done = true;
+    },
+  );
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  return done;
+}
+
 const browserPath = findChromium().path;
 const browserRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_BROWSER'] === '1';
 if (browserPath === undefined && !browserRequired) {
@@ -1112,7 +1133,9 @@ ${frame}`,
       // Checked right after close() resolves, with no wait: close() itself waits until the
       // group is empty.
       if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
-      expect(() => process.kill(pid, 0)).toThrow();
+      expect(await settled(proc?.exited)).toBe(true);
+      // A bare PID probe can hit another process once Windows reuses the PID (review N2).
+      if (process.platform !== 'win32') expect(() => process.kill(pid, 0)).toThrow();
       expect(existsSync(proc?.userDataDir ?? '')).toBe(false);
       if (process.platform === 'win32') {
         // Logged, not asserted: close() does not look for such processes after a clean exit.
@@ -1150,7 +1173,8 @@ ${frame}`,
     expect(outcome).toEqual({ cleared: true });
     if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
     else expect(await windowsLeftovers('after a kill', browser.userDataDir)).toEqual([]);
-    expect(() => process.kill(pid, 0)).toThrow();
+    expect(await settled(browser.exited)).toBe(true);
+    if (process.platform !== 'win32') expect(() => process.kill(pid, 0)).toThrow();
     expect(existsSync(browser.userDataDir)).toBe(false);
     // Idempotent: the same outcome again.
     expect(await browser.kill(0)).toEqual({ cleared: true });

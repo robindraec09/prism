@@ -274,12 +274,14 @@ export interface BrowserProcess {
   stderrTail(): string;
   /**
    * Waits up to `graceMs` for the process to exit on its own (after `Browser.close`), then
-   * kills it and its process tree (POSIX: its process group; Windows: `taskkill /T /F` and then
-   * every process still naming its profile, see {@link killWindowsBrowserTree}), waits
-   * (bounded) until Node has seen the browser exit and none of them is alive, and removes the
-   * temporary profile. What is checked differs on Windows after a clean exit; see
-   * {@link KillOutcome.cleared}. Never hangs: when the bound expires it resolves anyway, with
-   * `cleared: false` and a warning. Idempotent: later calls return the first outcome.
+   * kills it and its process tree (POSIX: its process group; Windows: `taskkill /T /F`, and
+   * only if that fails every process still naming its profile, see
+   * {@link killWindowsBrowserTree}), waits (bounded) until Node has seen the browser exit and
+   * none of them is alive, and removes the temporary profile. What is checked differs on
+   * Windows; see {@link KillOutcome.cleared}. Never hangs: when the bound expires it resolves
+   * anyway, with `cleared: false` and a warning. On Windows a forced kill takes at most about
+   * 8 s after the grace (usually about 0.2 s), plus up to 5 s while the event loop is blocked.
+   * Idempotent: later calls return the first outcome.
    */
   kill(graceMs?: number): Promise<KillOutcome>;
 }
@@ -302,12 +304,17 @@ export interface KillOutcome {
    * - It exited on its own within the grace (the usual close): only the browser process is
    *   checked, as Node sees it; its other processes are not listed (that would start
    *   PowerShell on every close). In the one Windows CI sample checked, none was left.
-   * - It had to be killed: also no process whose command line names the browser's profile
-   *   folder, nor a child of one, is left in a process listing taken after the kills (see
-   *   {@link killWindowsBrowserTree}).
+   * - It had to be killed and `taskkill /PID <browser> /T /F`, run while it still ran,
+   *   succeeded: only the browser process is checked; its children were ended by `taskkill`
+   *   through their parent PID and are not listed (a cold PowerShell start would hold
+   *   `close()` for seconds).
+   * - It had to be killed and `taskkill` failed: also no process whose command line names the
+   *   browser's profile folder, nor a child of one, is left in a process listing taken after
+   *   the kills (see {@link killWindowsBrowserTree}).
    *
-   * `false` when something was still alive at the bound, or (Windows, after a kill) when the
-   * process table could not be read, so the children were not checked.
+   * `false` when something was still alive at the bound, or (Windows, after a failed
+   * `taskkill`) when the process table could not be read in time, so the children were not
+   * checked.
    *
    * Not covered on POSIX: Chrome's `chrome_crashpad_handler` runs in a process group of its own,
    * so neither the group kill nor this check reaches it. It exits by itself within about 2 s of
@@ -333,10 +340,11 @@ export interface KillOutcome {
 export const DEFAULT_KILL_WAIT_MS = 3_000;
 
 /**
- * Set to `1` to have `kill()` on Windows list the browser's processes even after a clean exit
- * and report, as a Node warning with code {@link WINDOWS_CLOSE_DEBUG_WARNING_CODE}, what still
- * named the profile (and end it). Costs one PowerShell run per close (two when something was
- * left).
+ * Set to `1` to have `kill()` on Windows list the browser's processes after every close (also
+ * after a clean exit and after a successful `taskkill`) and report, after a clean exit, as a
+ * Node warning with code {@link WINDOWS_CLOSE_DEBUG_WARNING_CODE}, what still named the profile
+ * (and end it). Costs one PowerShell run per close (two when something was left), which may
+ * take 20 s and more when PowerShell starts cold.
  */
 export const DEBUG_WINDOWS_CLOSE_ENV = 'PRISM_DEBUG_WINDOWS_CLOSE';
 
@@ -1083,6 +1091,17 @@ export const WINDOWS_LIST_TIMEOUT_MS = 5_000;
 /** How long the teardown's blocking `taskkill /T /F` may take. */
 export const WINDOWS_TASKKILL_TIMEOUT_MS = 5_000;
 
+/**
+ * Hard cap, from the start of a forced close (before `taskkill`), on the PowerShell runs that a
+ * forced close makes when `taskkill /T /F` failed: none starts, and none runs, past it. Chosen
+ * so that a forced close (8 s here) plus the driver's `Browser.close` (2 s) and grace (2 s)
+ * stays well inside short test timeouts (the runner bounds fixture teardown by the test's
+ * timeout). A cold PowerShell start can take longer (14.4 s logged on CI); the listing then
+ * fails and `kill()` says so (`cleared: false`). `PRISM_DEBUG_WINDOWS_CLOSE=1` lifts it to the
+ * wait bound + {@link WINDOWS_FIRST_LIST_TIMEOUT_MS}.
+ */
+export const WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS = 8_000;
+
 /** How long one PowerShell run waits for the processes it ended to exit, at most and at least. */
 const WINDOWS_KILL_EXIT_WAIT_MS = 2_000;
 const WINDOWS_KILL_MIN_EXIT_WAIT_MS = 500;
@@ -1438,9 +1457,11 @@ export interface WindowsTreeKillOptions {
   /** Ends the browser process through its handle (`child.kill()`). */
   readonly killBrowser: () => void;
   /**
-   * Also list processes when the browser had already exited on its own, report what still
-   * names its profile (`leftovers`) and end it. Off by default: a clean close then starts no
-   * PowerShell. `kill()` turns it on when `PRISM_DEBUG_WINDOWS_CLOSE=1`.
+   * Always list processes: also when the browser had already exited on its own (report what
+   * still names its profile as `leftovers` and end it) and after a successful `taskkill`; with
+   * the longer bounds of {@link WINDOWS_FIRST_LIST_TIMEOUT_MS}. Off by default: a clean close
+   * then starts no PowerShell, and a forced one only when `taskkill` failed. `kill()` turns it
+   * on when `PRISM_DEBUG_WINDOWS_CLOSE=1`.
    */
   readonly diagnoseCleanExit?: boolean;
   /**
@@ -1460,6 +1481,12 @@ export interface WindowsTreeKillOptions {
   ) => Promise<WindowsScriptResult>;
   /** How long to wait for the browser to go (see {@link stallTolerantClock}). */
   readonly timeoutMs: number;
+  /**
+   * Cap on the PowerShell runs after a failed `taskkill`, from the call. Default
+   * {@link WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS}; tests with real (possibly cold) PowerShell
+   * pass more. Not used when diagnosing.
+   */
+  readonly listBudgetMs?: number;
   /** Real clock, ms. */
   readonly now?: () => number;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -1481,12 +1508,14 @@ export interface WindowsTreeKillOptions {
 export interface WindowsTreeKillResult {
   /**
    * `clean-exit`: the browser had exited on its own, so nothing was killed (and nothing listed
-   * unless diagnosing). `listed`: the browser was killed and the process table read.
-   * `list-failed`: the browser was killed (with `taskkill /T /F` while it ran, and through its
-   * handle) but the table could not be read, so nothing else was checked.
+   * unless diagnosing). `taskkill`: the browser was killed, `taskkill /T /F` (run while it
+   * ran) succeeded, so nothing was listed. `listed`: the browser was killed and the process
+   * table read (`taskkill` failed, or diagnosing). `list-failed`: the browser was killed (with
+   * `taskkill /T /F` while it ran, and through its handle) and a listing was due but the table
+   * could not be read, so nothing else was checked.
    * (A clean exit whose diagnostic listing failed stays `clean-exit`, with `listFailure`.)
    */
-  readonly mode: 'clean-exit' | 'listed' | 'list-failed';
+  readonly mode: 'clean-exit' | 'taskkill' | 'listed' | 'list-failed';
   /** PIDs alive at the end (the browser's while Node has not seen it exit); empty once gone. */
   readonly remaining: readonly number[];
   /**
@@ -1517,26 +1546,36 @@ const SETTLED_KILL_STATUSES: ReadonlySet<string> = new Set(['exited', 'gone', 'r
  *   reports what is left and ends it.
  * - Otherwise, while Node has not seen the browser exit (so its PID is still its own):
  *   `taskkill /PID <browser> /T /F`, which reaches the children through their parent PID, then
- *   end the browser through its handle. Then read the process table (PowerShell, which may
- *   start cold: up to {@link WINDOWS_FIRST_LIST_TIMEOUT_MS}) and, if anything besides the
- *   browser still names the profile ({@link windowsBrowserTreeRows}), end it in a second
- *   PowerShell run that checks each process's creation time against the listing through a
- *   handle it then kills through ({@link windowsKillScript}), waits for it, and lists again;
- *   at most {@link MAX_WINDOWS_KILL_ROUNDS} such runs. What the last listing still shows is
- *   reported as remaining. If the table cannot be read, `taskkill` is all that ended the
- *   children, and nothing was checked (`list-failed`).
+ *   end the browser through its handle. When `taskkill` succeeded, that is all (`taskkill`
+ *   mode): no listing, since a cold PowerShell start (14.4 s logged on CI) would hold
+ *   `close()` past short test timeouts.
+ * - When `taskkill` failed (or when diagnosing), read the process table (PowerShell) and, if
+ *   anything besides the browser still names the profile ({@link windowsBrowserTreeRows}), end
+ *   it in a second PowerShell run that checks each process's creation time against the listing
+ *   through a handle it then kills through ({@link windowsKillScript}), waits for it, and lists
+ *   again; at most {@link MAX_WINDOWS_KILL_ROUNDS} such runs, all within
+ *   {@link WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS} of the start of the forced close. What the last
+ *   listing still shows is reported as remaining. If the table cannot be read in time, nothing
+ *   was checked (`list-failed`).
  * - Last, wait until Node has seen the browser exit, on a {@link stallTolerantClock} so a
  *   blocked event loop does not use up `timeoutMs`, letting pending I/O run before reporting it
  *   alive (its exit event may be queued).
  *
- * No process is ended by a bare PID that may have been reused: `taskkill` gets the browser's
- * PID only while Node holds its handle, and every other kill goes through a handle whose
- * creation time matched the listing.
+ * PID reuse: the browser's PID goes to `taskkill` only while Node holds its handle, and every
+ * PowerShell kill goes through a handle whose creation time matched the listing. But
+ * `taskkill /T` picks the descendants by their recorded parent PID, and nothing documents that
+ * it compares creation times, so assume it does not: a process still running from an earlier,
+ * exited parent that had the same PID as the browser, and that process's own descendants,
+ * would be ended too. Not tested: a PID cannot be made to be reused on purpose. Windows reuses PIDs, so this is possible though unlikely
+ * (`main` had the same exposure before P0-27e, and so has the process-exit hook).
  *
- * Bounds: `taskkill` blocks for at most {@link WINDOWS_TASKKILL_TIMEOUT_MS} (usually about
- * 0.1 s). After it, every PowerShell run gets at most what is left until
- * `timeoutMs` + {@link WINDOWS_FIRST_LIST_TIMEOUT_MS}, and none starts after that, so this
- * resolves at most about `timeoutMs` + 25 s after the call (plus one probe), and never hangs.
+ * Bounds, after the call: `taskkill` blocks for at most {@link WINDOWS_TASKKILL_TIMEOUT_MS}
+ * (usually about 0.1 s); then the wait for the browser, at most `timeoutMs` (3 s in `kill()`).
+ * PowerShell runs, when due, end by {@link WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS} after the
+ * call, and the browser wait does not restart after them. So a forced close resolves within
+ * max(8 s, 5 s + `timeoutMs`) (8 s in `kill()`, about 0.2 s usually), plus up to
+ * {@link MAX_STALL_CREDIT_MS} only while the event loop is blocked, and never hangs. When
+ * diagnosing, runs may take until `timeoutMs` + {@link WINDOWS_FIRST_LIST_TIMEOUT_MS}.
  *
  * @param options - Browser, bound and injectable system calls.
  * @returns How the tree was handled and what was still alive at the end.
@@ -1566,10 +1605,12 @@ export async function killWindowsBrowserTree(
       runWindowsProcessScript({ targets, waitMs, list: true, timeoutMs }));
   const taskkillTree = options.taskkillTree ?? windowsTaskkillTree;
   const yieldIo = options.yieldToIo ?? yieldToIo;
+  const diagnose = options.diagnoseCleanExit === true;
   const cleanExit = browserExited();
-  if (cleanExit && options.diagnoseCleanExit !== true) {
+  if (cleanExit && !diagnose) {
     return { mode: 'clean-exit', remaining: [], stalledMs: 0 };
   }
+  const started = realNow();
   let taskkillFailure: string | undefined;
   if (!cleanExit) {
     // While the browser runs, so /T still finds its children through their parent PID; and
@@ -1581,17 +1622,25 @@ export async function killWindowsBrowserTree(
 
   const clock = stallTolerantClock({ now: realNow });
   const deadline = clock.now() + options.timeoutMs;
-  const hardDeadline = realNow() + options.timeoutMs + WINDOWS_FIRST_LIST_TIMEOUT_MS;
+  // taskkill /T reached the children through their parent PID while the browser ran: listing
+  // too would hold close() on a PowerShell start (seconds when cold). Only diagnosing lists then.
+  const listing = diagnose || taskkillFailure !== undefined;
+  const hardDeadline = diagnose
+    ? realNow() + options.timeoutMs + WINDOWS_FIRST_LIST_TIMEOUT_MS
+    : started + (options.listBudgetMs ?? WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS);
   const terminateFailures = new Map<number, string>();
   let listFailure: string | undefined;
   let listedOnce = false;
   let leftovers: WindowsProcess[] | undefined;
   let remainingTree: number[] = [];
   let targets: WindowsProcess[] = [];
-  for (let round = 0; ; round++) {
+  for (let round = 0; listing; round++) {
     const left = Math.round(hardDeadline - realNow());
     // No time for another run: what the last listing showed is what is left.
-    if (round > 0 && left <= 0) break;
+    if (left <= 0) {
+      if (round === 0) listFailure = 'no time was left to list processes after taskkill';
+      break;
+    }
     const waitMs =
       targets.length === 0
         ? 0
@@ -1645,7 +1694,13 @@ export async function killWindowsBrowserTree(
     });
     if (!browserExited()) await yieldIo();
   }
-  const mode = cleanExit ? 'clean-exit' : listedOnce ? 'listed' : 'list-failed';
+  const mode = cleanExit
+    ? 'clean-exit'
+    : !listing
+      ? 'taskkill'
+      : listedOnce
+        ? 'listed'
+        : 'list-failed';
   return {
     mode,
     remaining: [...(browserExited() ? [] : [browserPid]), ...remainingTree],
@@ -1667,7 +1722,8 @@ export async function killWindowsBrowserTree(
  * @param pid - The browser's PID.
  * @param result - What the teardown saw.
  * @param elapsedMs - How long the teardown took.
- * @returns `cleared: true` when nothing was left and, after a kill, the last listing said so.
+ * @returns `cleared: true` when nothing was left and, after a kill, `taskkill /T /F` succeeded
+ *   or the last listing said so.
  *
  * @internal
  * @example
@@ -1682,7 +1738,8 @@ export function windowsKillOutcome(
   result: WindowsTreeKillResult,
   elapsedMs: number,
 ): KillOutcome {
-  const checked = result.mode === 'clean-exit' || result.listFailure === undefined;
+  const checked =
+    result.mode === 'clean-exit' || result.mode === 'taskkill' || result.listFailure === undefined;
   if (checked && result.remaining.length === 0) return { cleared: true };
   const ms = `${String(Math.round(elapsedMs))} ms after the kill`;
   const stalled =
@@ -1697,6 +1754,10 @@ export function windowsKillOutcome(
     result.taskkillFailure === undefined
       ? 'taskkill /T /F, run while the browser was alive, ended its children'
       : `taskkill /T /F failed too (${result.taskkillFailure})`;
+  const failedTaskkill =
+    result.taskkillFailure === undefined
+      ? ''
+      : `; taskkill /T /F failed (${result.taskkillFailure})`;
   let what: string;
   if (result.mode === 'list-failed') {
     what = `its processes could not be listed (${result.listFailure ?? 'unknown error'}), so they were not checked (${taskkill}); ${
@@ -1708,8 +1769,9 @@ export function windowsKillOutcome(
     what = `browser processes were still alive ${ms}${stalled} (PIDs ${result.remaining.join(', ')})${refused}`;
     if (result.listFailure !== undefined)
       what += `; the last listing failed: ${result.listFailure}`;
+    what += failedTaskkill;
   } else {
-    what = `what was ended exited, but no listing confirmed that nothing else was left (${result.listFailure ?? 'unknown error'})`;
+    what = `what was ended exited, but no listing confirmed that nothing else was left (${result.listFailure ?? 'unknown error'})${failedTaskkill}`;
   }
   return { cleared: false, warning: `Browser ${String(pid)} did not shut down cleanly: ${what}.` };
 }
@@ -1788,6 +1850,7 @@ let exitHookInstalled = false;
  * `undefined`.
  */
 function killTree(child: ChildProcess): string | undefined {
+  // The /T walk has the PID-reuse caveat described at killWindowsBrowserTree.
   if (child.pid === undefined) return undefined;
   const running = child.exitCode === null && child.signalCode === null;
   if (process.platform === 'win32') {
