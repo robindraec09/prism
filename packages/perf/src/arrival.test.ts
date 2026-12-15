@@ -26,7 +26,10 @@ async function run<T>(
     data?: T[];
     stopAfterStart?: boolean;
     stopBeforeRun?: boolean;
+    /** Calls `stop()` once this settles: lets a test stop at a point it controls, not a time. */
+    stopWhen?: Promise<unknown>;
     newClient?: () => HttpClient;
+    now?: () => number;
   } = {},
 ): Promise<IntervalDelta> {
   const metrics = new ThreadMetrics();
@@ -38,10 +41,14 @@ async function run<T>(
     newClient: extra.newClient ?? (() => client),
     data: extra.data,
     metrics,
+    now: extra.now,
   });
   if (extra.stopBeforeRun) ex.stop();
   const done = ex.run();
   if (extra.stopAfterStart) ex.stop();
+  // Stop on rejection too; `finally` would re-raise it as an unhandled rejection.
+  const stop = (): void => ex.stop();
+  void extra.stopWhen?.then(stop, stop);
   await done;
   expect(ex.active).toBe(0);
   expect(ex.queued).toBe(0);
@@ -149,8 +156,13 @@ describe('ArrivalExecutor', () => {
   });
 
   test('stop() before the second arrival is due ends the run without dropping later arrivals', async () => {
-    const d = await run(share(10, 10_000, 1), 10_000, () => undefined, { stopAfterStart: true });
-    // run() starts the arrival at offset 0 at once; the next one is due 100 ms later.
+    // A frozen clock: however slow the machine, no time passes between run() and stop(), so the
+    // next arrival (due 100 ms later) is never due.
+    const d = await run(share(10, 10_000, 1), 10_000, () => undefined, {
+      stopAfterStart: true,
+      now: () => 0,
+    });
+    // run() starts the arrival at offset 0 at once.
     expect(d).toMatchObject({ due: 1, started: 1, completed: 1, dropped: 0 });
   });
 
@@ -185,9 +197,17 @@ describe('ArrivalExecutor', () => {
     const scenarioSignals: AbortSignal[] = [];
     const requestSignals: AbortSignal[] = [];
     const own = new AbortController();
+    // The run is stopped once the third iteration's requests are in flight, not by the clock.
+    // With a duration just long enough for three arrivals, a slow machine (event loop stalled
+    // past the window) ends generation while the one user is still busy: the third arrival is
+    // queued, then dropped when the end timer fires before the setImmediate drain starts it.
+    // The 2 s duration is only a fallback, well under the test timeout: if the third iteration
+    // never starts, the run still ends and the assertions below say what went wrong.
+    let thirdInFlight!: () => void;
+    const stopWhen = new Promise<void>((resolve) => (thirdInFlight = resolve));
     const d = await run(
-      share(1000, 20, 1), // one user runs every iteration
-      20,
+      share(1000, 2_000, 1), // one user runs every iteration
+      2_000,
       async ({ api, signal }) => {
         scenarioSignals.push(signal);
         // Listeners on the iteration's signal must not pile up on the user across iterations.
@@ -202,9 +222,10 @@ describe('ArrivalExecutor', () => {
           await Promise.race([first, Promise.resolve()]);
           return;
         }
+        thirdInFlight();
         await Promise.all([first, second]);
       },
-      { gracefulStopMs: 0, newClient: () => hangingClient(requestSignals) },
+      { gracefulStopMs: 0, stopWhen, newClient: () => hangingClient(requestSignals) },
     );
     expect(d.completed).toBe(2);
     expect(d.interrupted).toBe(1);
