@@ -254,6 +254,9 @@ const SOURCES: Record<string, string> = {
   '@prismtest/core': new URL('../../core/src/index.ts', import.meta.url).href,
   '@prismtest/api': new URL('../../api/src/index.ts', import.meta.url).href,
   '@prismtest/reporter-junit': new URL('../../reporter-junit/src/index.ts', import.meta.url).href,
+  // Without this entry `--reporter html` resolves to reporter-html's dist/, which exists only
+  // after `pnpm build` (CI runs the tests before building), and the CLI exits 2.
+  '@prismtest/reporter-html': new URL('../../reporter-html/src/index.ts', import.meta.url).href,
   // Imported lazily by `prismtest` when a test launches the `web` or `android` platform.
   '@prismtest/web': new URL('../../web/src/index.ts', import.meta.url).href,
   '@prismtest/android': new URL('../../android/src/index.ts', import.meta.url).href,
@@ -391,6 +394,30 @@ function runPrism(
   });
 }
 
+describe('end-to-end source map', () => {
+  // The e2e tests run before `pnpm build` in CI: a workspace package missing from SOURCES would
+  // resolve to its dist/, which does not exist yet, and `prism` would exit 2 (P0-25e CI failure).
+  it('maps every workspace dependency of prismtest to its source', () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as {
+      dependencies: Record<string, string>;
+    };
+    const workspace = Object.keys(manifest.dependencies).filter((name) =>
+      manifest.dependencies[name]?.startsWith('workspace:'),
+    );
+    expect(workspace.filter((name) => !Object.hasOwn(SOURCES, name))).toEqual([]);
+  });
+});
+
+/**
+ * A message for an assertion on a `prism` run: its exit code, stdout and stderr, so a failure in
+ * CI (for example exit code 2 from a config or load error) says why without a rerun.
+ */
+function explain(run: { code: number | null; stdout: string; stderr: string }): string {
+  return `prism exited with ${String(run.code)}.\n--- stdout ---\n${run.stdout}\n--- stderr ---\n${run.stderr}`;
+}
+
 describe('prism binary end to end', () => {
   let dir = '';
   let register = '';
@@ -437,7 +464,9 @@ test('other passes', () => {});
   const prism = (args: string[]) => runPrism(register, join(dir, 'project'), args);
 
   it('runs the project with its prism.config.ts, prints the list report, writes JUnit and exits 1 on a failure', async () => {
-    const { code, stdout } = await prism(['test']);
+    const run = await prism(['test']);
+    const { code, stdout } = run;
+    expect(code, explain(run)).toBe(1);
     expect(stdout).toContain('Running 2 test files with 2 workers');
     expect(stdout).toContain('  ✓ math.test.ts › math @smoke › adds');
     expect(stdout).toContain('  ✘ math.test.ts › divides');
@@ -445,7 +474,6 @@ test('other passes', () => {});
     expect(stdout).toContain('Error: expected 1 / 0 to throw');
     expect(stdout).toContain('--- stdout ---\n    dividing by zero');
     expect(stdout).toMatch(/ {2}1 failed, 2 passed \(/);
-    expect(code).toBe(1);
     const junit = readFileSync(join(dir, 'project', 'out', 'junit.xml'), 'utf8');
     expect(junit).toContain('tests="3"');
   }, 60_000);
@@ -455,26 +483,27 @@ test('other passes', () => {});
     expect(grep.stdout).toContain('✓ math.test.ts › math @smoke › adds');
     expect(grep.stdout).not.toContain('divides');
     expect(grep.stdout).toMatch(/ {2}1 passed \(/);
-    expect(grep.code).toBe(0);
+    expect(grep.code, explain(grep)).toBe(0);
 
     const filtered = await prism(['test', 'other']);
     expect(filtered.stdout).toContain('Running 1 test file with 1 worker');
     expect(filtered.stdout).toMatch(/ {2}1 passed \(/);
-    expect(filtered.code).toBe(0);
+    expect(filtered.code, explain(filtered)).toBe(0);
   }, 60_000);
 
   it('uses only the reporters given with --reporter', async () => {
     await rm(join(dir, 'project', 'out'), { recursive: true, force: true });
-    const { code, stdout } = await prism(['test', '--reporter', 'junit', '--retries', '1']);
+    const run = await prism(['test', '--reporter', 'junit', '--retries', '1']);
+    const { code, stdout } = run;
+    expect(code, explain(run)).toBe(1);
     expect(stdout).not.toContain('Running');
     expect(existsSync(join(dir, 'project', 'out', 'junit.xml'))).toBe(true);
     expect(readFileSync(join(dir, 'project', 'out', 'junit.xml'), 'utf8')).toContain('<rerunError');
-    expect(code).toBe(1);
   }, 60_000);
 
   it('exits 2 with a one-line message for usage and config errors', async () => {
     const workers = await prism(['test', '--workers', '0']);
-    expect(workers.code).toBe(2);
+    expect(workers.code, explain(workers)).toBe(2);
     expect(workers.stderr).toBe(
       'prism: --workers must be a whole number >= 1, but got "0". For example: --workers 2.\n',
     );
@@ -484,7 +513,7 @@ test('other passes', () => {});
     }
 
     const config = await prism(['test', '--config', 'bad.config.mjs']);
-    expect(config.code).toBe(2);
+    expect(config.code, explain(config)).toBe(2);
     expect(config.stderr).toMatch(
       /^prism: Unknown option "retry" in bad\.config\.mjs\. Did you mean "retries"\?/,
     );
@@ -492,22 +521,23 @@ test('other passes', () => {});
 
     // A typo in a driver option of use (launch.md §9.4): caught in the host, before any worker or browser starts.
     const typo = await prism(['test', '--config', 'typo.config.mjs']);
-    expect(typo.code).toBe(2);
+    expect(typo.code, explain(typo)).toBe(2);
     expect(typo.stderr).toMatch(
       /^prism: use\.headles is not an option of platform "web" \(@prismtest\/web\)\. Did you mean "headless"\? Options of @prismtest\/web: executablePath, args, .* This was checked before any worker started, .* If a plugin registers "web" in test files only, register it in prism\.config\.ts too\.\n$/,
     );
     expect(typo.stdout).toBe('');
 
     const reporter = await prism(['test', '--reporter', 'prism-reporter-does-not-exist']);
-    expect(reporter.code).toBe(2);
+    expect(reporter.code, explain(reporter)).toBe(2);
     expect(reporter.stderr).toBe(
       'prism: The reporter "prism-reporter-does-not-exist" needs the package prism-reporter-does-not-exist, which is not installed. Install it with: npm install --save-dev prism-reporter-does-not-exist (or pnpm add -D, yarn add -D).\n',
     );
   }, 60_000);
 
   it('prints the version', async () => {
-    const { code, stdout } = await prism(['--version']);
-    expect(code).toBe(0);
+    const run = await prism(['--version']);
+    const { code, stdout } = run;
+    expect(code, explain(run)).toBe(0);
     expect(stdout).toBe(`${packageInfo().version}\n`);
   }, 30_000);
 });
@@ -590,7 +620,9 @@ test('reports a failed cookie assertion without cookie values', async ({ api }) 
   });
 
   it('runs tests with the api fixture configured by use.api, and masks its token', async () => {
-    const { code, stdout } = await runPrism(register, join(dir, 'project'), ['test']);
+    const run = await runPrism(register, join(dir, 'project'), ['test']);
+    const { code, stdout } = run;
+    expect(code, explain(run)).toBe(1);
     expect(stdout).toContain('✓ orders.test.ts › logs in and waits for the order to be paid');
     expect(stdout).toContain('✘ orders.test.ts › reports a failed API assertion without the token');
     expect(stdout).toMatch(
@@ -598,18 +630,18 @@ test('reports a failed cookie assertion without cookie values', async ({ api }) 
     );
     expect(stdout).toContain('sending ***');
     expect(stdout).not.toContain('e2e-token-4711');
-    expect(code).toBe(1);
   }, 60_000);
 
   it('masks every cookie value, whatever its length, in the list, JUnit and HTML reports (P0-25e)', async () => {
     const project = join(dir, 'project');
-    const { code, stdout } = await runPrism(register, project, [
+    const run = await runPrism(register, project, [
       'test',
       'cookies',
       '--reporter',
       'list,junit,html',
     ]);
-    expect(code).toBe(1);
+    const { code, stdout } = run;
+    expect(code, explain(run)).toBe(1);
     expect(stdout).toContain('✘ cookies.test.ts › reports a failed cookie assertion');
     const junit = readFileSync(join(project, 'test-results', 'junit.xml'), 'utf8');
     const html = readFileSync(join(project, 'test-results', 'report.html'), 'utf8');
@@ -784,7 +816,9 @@ test('closed the browser of the failed test', () => {
     });
 
     it('runs specs with a fresh app per test from prism.config.ts and reports failures', async () => {
-      const { code, stdout, stderr } = await runPrism(register, join(dir, 'project'), ['test']);
+      const run = await runPrism(register, join(dir, 'project'), ['test']);
+      const { code, stdout, stderr } = run;
+      expect(code, explain(run)).toBe(1);
       expect(stderr).toBe('');
       expect(stdout).toContain('✓ shop.test.ts › pays with the app fixture');
       expect(stdout).toContain(
@@ -796,7 +830,6 @@ test('closed the browser of the failed test', () => {
       expect(stdout).toContain('✓ shop.test.ts › closed the browsers of the passed tests');
       expect(stdout).toContain('✓ fail.test.ts › closed the browser of the failed test');
       expect(stdout).toMatch(/ {2}1 failed, 4 passed \(/);
-      expect(code).toBe(1);
     }, 120_000);
   },
 );
