@@ -200,7 +200,16 @@ now far away. So:
   rendered;
 - content of an `auto` element that was rendered once and is now far away is skipped for `find`
   (`checkVisibility`) but keeps its old box, text and `scrollable` in `tree()`, as before
-  P0-06c (`scrollable` is measured for it, as the DOM rects did).
+  P0-06c (`scrollable` is measured for it, as the DOM rects did);
+- skipped `auto` content that was never rendered gets its text (but no box, and `visible:
+  false`) in `tree()` when the browser's own accessibility mode is on, and `find` gives it no
+  text. Chrome turns that mode on when an assistive technology is running (on Windows, a UI
+  Automation client querying its windows is expected to do the same; not verified here), and
+  `--force-renderer-accessibility` turns it on from the start. `chromium.launch({ args:
+  ['--disable-renderer-accessibility'] })` keeps it off; in a headed run that also turns off a
+  real screen reader's access to the page. The driver reads accessibility through the
+  DevTools protocol, which that flag does not affect (P0-27h). Making `find` and `tree()` agree
+  with the mode on is tracked as P0-27k.
 
 Options checked that do not work: the `contentvisibilityautostatechange` event (fires after the
 state changed, and a forced layout such as `DOMSnapshot`'s changes the state first), paint

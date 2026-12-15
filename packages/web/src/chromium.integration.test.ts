@@ -90,6 +90,15 @@ const REDIRECTING = (afterMs: number) => `<!doctype html><title>Leaving</title>
 <button data-testid="leave">Leaving soon</button>
 <script>setTimeout(() => location.replace('/landed'), ${afterMs});</script>`;
 
+/**
+ * A page that replaces itself with /landed only when told to: `leaveIn(ms)` arms the redirect.
+ * A test that must find something on the page before it goes arms it after the find, so the find
+ * never races a timer started at load.
+ */
+const LEAVE_ON_DEMAND = `<!doctype html><title>Leaving</title>
+<button data-testid="leave">Leaving soon</button>
+<script>window.leaveIn = (ms) => setTimeout(() => location.replace('/landed'), ms);</script>`;
+
 /** DOM domain events; any of them arriving means the DOM agent is enabled. */
 const DOM_EVENTS = [
   'DOM.attributeModified',
@@ -134,6 +143,7 @@ const PAGES: Record<string, string> = {
   '/busy': `<!doctype html><title>Busy</title><button data-testid="tick" data-n="0">Tick</button>
 <script>setInterval(() => { const b = document.querySelector('button'); b.dataset.n = String(+b.dataset.n + 1); }, 5);</script>`,
   '/redirect': REDIRECTING(250),
+  '/leave-on-demand': LEAVE_ON_DEMAND,
   '/landed': '<!doctype html><title>Landed</title><p data-testid="landed">Landed</p>',
   // Both report the body's text as the document title, which is the tree root's name.
   '/editable-body': `<!doctype html><title>Editable body</title><body contenteditable="true"><p>Note:</p>
@@ -880,12 +890,54 @@ ${frame}`,
   });
 
   it('reports a redirect during an action’s checks as retryable stale-node', async () => {
-    await session.navigate?.(`${url}redirect`, call());
+    await session.navigate?.(`${url}leave-on-demand`, call());
+    // The ref first, then the redirect. Armed at load (as /redirect does), its 250 ms had to
+    // cover navigate's tail and a testId find; on a stalled runner they took longer and the find
+    // already saw /landed (P0-27h). Armed between the find and the tap, a stall before the tap's
+    // checks start would make it fail on the gone node instead. So it is armed by the tap's own
+    // inspection: right after the driver sends the call that waits out the stability sample
+    // (the only one with `stableMs`), on the same session, so the page runs it once that call
+    // has started its wait. The page then leaves 250 ms into the wait, which is 4 s long so the
+    // redirect has 3.75 s to commit on a stalled runner; the navigation cuts the wait short, so
+    // the test still takes about 300 ms. (4 s, not more: the test's own budget is 5 s.)
     const leave = await ref('leave');
-    const err = await session
-      .tap({ node: leave.ref }, { ...call(), checks: { stableMs: 1_000 } })
-      .catch((e: unknown) => e);
-    expect(err).toMatchObject({ code: 'stale-node', retryable: true });
+    const internals = session as unknown as { cdp: CdpConnection; sessionId: string };
+    const send = internals.cdp.send;
+    let armed: Promise<unknown> | undefined;
+    internals.cdp.send = ((method: string, params?: object, options?: { sessionId?: string }) => {
+      const sent = send.call(internals.cdp, method, params, options);
+      if (
+        armed === undefined &&
+        method === 'Runtime.callFunctionOn' &&
+        options?.sessionId === internals.sessionId &&
+        JSON.stringify(params).includes('"stableMs":4000')
+      ) {
+        armed = send.call(
+          internals.cdp,
+          'Runtime.evaluate',
+          { expression: 'leaveIn(250)' },
+          { sessionId: internals.sessionId, signal: testCalls.signal },
+        );
+      }
+      return sent;
+    }) as typeof send;
+    let err: unknown;
+    try {
+      err = await session
+        .tap({ node: leave.ref }, { ...call(), checks: { stableMs: 4_000 } })
+        .catch((e: unknown) => e);
+    } finally {
+      internals.cdp.send = send;
+    }
+    expect(armed, 'the tap sent no inspection with stableMs 4000').toBeDefined();
+    await armed;
+    // The navigation ended the check itself (not a node already gone before the tap), and core
+    // retries it.
+    expect(err).toMatchObject({
+      code: 'stale-node',
+      retryable: true,
+      message: expect.stringContaining('navigated while the action was being checked') as string,
+    });
   });
 
   it('reports an unreachable server as navigation-failed and a bad URL as invalid-request', async () => {
