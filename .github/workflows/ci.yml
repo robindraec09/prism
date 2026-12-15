@@ -68,6 +68,15 @@ jobs:
       # Needs the build: loads every published package from dist/ through its `exports`, with
       # require() and import() from CommonJS, and typechecks CommonJS and ESM consumers (P0-16).
       - run: pnpm test:dist
+      # Packed-tarball smoke test (P0-30, docs/design/tooling.md): rebuilds from a clean dist/,
+      # packs every published package, checks each tarball's files, installs the tarballs with npm
+      # into a CommonJS and an ESM project outside the workspace and runs the dist checks there.
+      # Linux only: the tarballs do not depend on the OS, and test:dist already loads the same
+      # dist/ on every OS. Both Node versions, because only a real install under node_modules
+      # shows how Node 22.12 (the floor) treats require(esm). About 25 s per job.
+      - name: Test the packed tarballs
+        if: matrix.os == 'ubuntu-latest'
+        run: pnpm test:pack
       # Docs site (P0-14, docs/design/docs-site.md §5): builds the VitePress site and checks it
       # loads nothing from other hosts. Fails on broken page links and includes. One matrix entry
       # is enough: the site does not depend on the OS or the Node.js floor.
