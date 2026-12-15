@@ -16,6 +16,28 @@ import { findChromium } from './launcher.js';
 
 const browserPath = findChromium().path;
 
+/** Start of Chrome's warning when script renders content that content-visibility skips. */
+const RENDER_ACCESS = 'Rendering was performed in a subtree hidden by content-visibility';
+
+/**
+ * Flags for this suite's browser (P0-27h):
+ *
+ * - `WarnOnContentVisibilityRenderAccess` makes Chrome log {@link RENDER_ACCESS}, with the stack
+ *   of the script responsible, whenever page script makes it style or lay out content that
+ *   `content-visibility` skips: a direct check that the finds' page scripts never do.
+ * - `--disable-renderer-accessibility` keeps Blink's own accessibility engine off, whoever asks
+ *   for it. Switched on from outside the test (an assistive technology or a UI Automation client
+ *   querying the browser's windows, as on a Windows runner) it styles content that
+ *   `content-visibility: auto` skips, so `tree()`, which reports the boxes `DOMSnapshot` has,
+ *   changes between two calls without any find (with `--force-renderer-accessibility` the
+ *   skipped heading gets its text in `tree()`). The driver's accessibility queries go through
+ *   the DevTools protocol, which the flag does not affect.
+ */
+const LAUNCH_ARGS = [
+  '--enable-blink-features=WarnOnContentVisibilityRenderAccess',
+  '--disable-renderer-accessibility',
+];
+
 const TORTURE = `<!doctype html>
 <html lang="en"><head><title>Torture</title>
 <style>
@@ -200,6 +222,8 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
   let url: string;
   let session: DriverSession;
   const sent: string[] = [];
+  /** Stack traces of Chrome's render-access warnings (see {@link RENDER_ACCESS}). */
+  const renderAccess: string[] = [];
 
   beforeAll(async () => {
     server = createServer((req, res) => {
@@ -208,7 +232,7 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    session = await chromium.launch({ headless: true });
+    session = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
     // Warm-up, part of setup (as in chromium.integration.test.ts, P0-27): the first navigation
     // starts a renderer for the test server's site and the first tree builds the accessibility
     // tree in it. On a busy Windows runner that cold start pushed the first test past its 5 s
@@ -219,7 +243,14 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     console.info(
       `[find-partial.integration] warm-up (first navigate + tree) took ${Math.round(performance.now() - warmUp)} ms`,
     );
-    const cdp = (session as unknown as { cdp: CdpConnection }).cdp;
+    const internals = session as unknown as { cdp: CdpConnection; sessionId: string };
+    const cdp = internals.cdp;
+    cdp.on('Log.entryAdded', (params, sessionId) => {
+      const entry = params['entry'] as { text?: string; stackTrace?: unknown } | undefined;
+      if (sessionId === internals.sessionId && entry?.text?.includes(RENDER_ACCESS) === true)
+        renderAccess.push(JSON.stringify(entry.stackTrace ?? null));
+    });
+    await cdp.send('Log.enable', {}, { sessionId: internals.sessionId });
     const send = cdp.send.bind(cdp);
     cdp.send = ((method: string, ...rest: unknown[]) => {
       sent.push(method);
@@ -249,6 +280,7 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     );
     const snapshot = await session.tree({ maxNodes: 100_000, include: { raw: true } });
     sent.length = 0;
+    renderAccess.length = 0;
     const all = await find({ kind: 'css', selector: '*' }, { max: 100_000, ancestors: true });
     const doc = await find({ kind: 'xpath', expr: '/' }, { ancestors: true });
     const shadowIds = ['sh-title', 'sh-p', 'fallback', 'deep', 'x-inner', 'x-button', 'open-host'];
@@ -297,8 +329,23 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     for (const result of inShadow) expect(result.total).toBe(1);
     expect(disabled.matches.some((m) => m.node.testId === 'x-off')).toBe(true);
     // None of these finds changed what the page renders (content-visibility stays skipped).
+    // Chrome itself says when page script renders skipped content (with the script's stack): the
+    // page scripts of the finds never do. Log events come before the answer of a later command.
+    expect(renderAccess).toEqual([]);
+    // And both trees agree, skipped section included: no find laid it out by other means either
+    // (DOM.describeNode, Accessibility.getPartialAXTree).
     const again = await session.tree({ maxNodes: 100_000, include: { raw: true } });
-    expect(treeDiff(snapshot.root, again.root)).toEqual([]);
+    expect(
+      treeDiff(snapshot.root, again.root),
+      `render access: ${renderAccess.join(' | ')}`,
+    ).toEqual([]);
+    // The warning is live in this browser: measuring the skipped heading raises it.
+    await internals.cdp.send(
+      'Runtime.evaluate',
+      { expression: "document.querySelector('[data-testid=cv-h]').getBoundingClientRect().top" },
+      { sessionId: internals.sessionId },
+    );
+    expect(renderAccess.length).toBeGreaterThan(0);
     // Unslotted light children are not in the tree, so not found either.
     expect(all.matches.some((m) => m.node.text === 'unslotted')).toBe(false);
     expect(JSON.stringify(all)).not.toContain('hunter2');

@@ -200,7 +200,13 @@ now far away. So:
   rendered;
 - content of an `auto` element that was rendered once and is now far away is skipped for `find`
   (`checkVisibility`) but keeps its old box, text and `scrollable` in `tree()`, as before
-  P0-06c (`scrollable` is measured for it, as the DOM rects did).
+  P0-06c (`scrollable` is measured for it, as the DOM rects did);
+- skipped `auto` content can get text in `tree()` without ever being rendered, and `find` does
+  not give it any. This happens when Chrome's own accessibility engine is on. An assistive
+  technology or a UI Automation client that queries the browser's windows turns it on, and the
+  engine then styles skipped content, which gives `DOMSnapshot` text boxes for it. Launch with
+  `--disable-renderer-accessibility` to keep it off. The driver reads accessibility through the
+  DevTools protocol, which that flag does not affect (P0-27h).
 
 Options checked that do not work: the `contentvisibilityautostatechange` event (fires after the
 state changed, and a forced layout such as `DOMSnapshot`'s changes the state first), paint
