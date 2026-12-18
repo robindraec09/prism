@@ -1,7 +1,7 @@
 import type { HttpClient } from '@prismtest/api';
 import { describe, expect, test, vi } from 'vitest';
 
-import { ArrivalExecutor, arrivalsDue, iterationClient } from './arrival.js';
+import { ArrivalExecutor, arrivalsDue, iterationClient, type RequestSignals } from './arrival.js';
 import type { Scenario } from './define.js';
 import { ThreadMetrics, type IntervalDelta } from './metrics.js';
 import { arrivalOffset, splitModel, type WorkerShare } from './plan.js';
@@ -230,15 +230,21 @@ describe('ArrivalExecutor', () => {
     expect(d.completed).toBe(2);
     expect(d.interrupted).toBe(1);
     expect(new Set(scenarioSignals).size).toBe(scenarioSignals.length);
-    // Every request carried its iteration's signal (the second combined with the scenario's).
+    // Requests without a signal carry the user's (the same for every iteration); the second is
+    // the scenario's own signal combined with the iteration's.
     expect(requestSignals).toHaveLength(6);
+    const userSignal = requestSignals[0];
     for (const [i, signal] of scenarioSignals.entries()) {
-      expect(requestSignals[2 * i]).toBe(signal);
+      expect(requestSignals[2 * i]).toBe(userSignal);
       expect(requestSignals[2 * i + 1]).not.toBe(signal);
+      expect(requestSignals[2 * i + 1]).not.toBe(userSignal);
     }
-    // Interrupting the third iteration aborted its requests in flight, and only its own.
-    expect(scenarioSignals.map((s) => s.aborted)).toEqual([false, false, true]);
-    expect(requestSignals.map((s) => s.aborted)).toEqual([false, false, false, false, true, true]);
+    // Retiring the interrupted user aborted every request it had in flight, also those the two
+    // finished iterations left hanging, and with them the scopes those iterations' own-signal
+    // requests held.
+    expect(scenarioSignals.map((s) => s.aborted)).toEqual([true, true, true]);
+    expect(requestSignals.every((s) => s.aborted)).toBe(true);
+    expect(own.signal.aborted).toBe(false);
   });
 
   test('aborts requests of a scenario that never reads its signal, and only on interrupt', async () => {
@@ -340,14 +346,77 @@ describe('ArrivalExecutor', () => {
     expect(anySources.map((src) => src[0])).toEqual(ownSignals);
     const iterationSignals = [...new Set(anySources.map((src) => src[1]))];
     expect(iterationSignals).toHaveLength(3);
-    // The interrupt aborted the third iteration's signal and the user's, not the earlier
-    // iterations' signals: so their still-pending last attempts (combined with those) still hang
-    // and only the third iteration's last attempt was aborted by the interrupt.
-    expect(iterationSignals.map((s) => s?.aborted)).toEqual([false, false, true]);
+    // The interrupt aborted the user's signal and every scope an own-signal request still in
+    // flight holds: the last attempts of the two finished iterations too, not only the third's.
+    expect(iterationSignals.map((s) => s?.aborted)).toEqual([true, true, true]);
     expect(userSignal?.aborted).toBe(true);
     const lastAttempts = [1, 2, 3].map((k) => requestSignals[k * perIteration - 1]);
-    expect(lastAttempts.map((s) => s?.aborted)).toEqual([false, false, true]);
-    expect(String((lastAttempts[2]?.reason as Error).message)).toMatch(/interrupted/);
+    expect(lastAttempts.map((s) => s?.aborted)).toEqual([true, true, true]);
+    for (const s of lastAttempts)
+      expect(String((s?.reason as Error).message)).toMatch(/interrupted/);
+  });
+
+  test('scopes fire-and-forget own-signal requests to the gap, never the user, and aborts them on interrupt', async () => {
+    // Round 2 (P0-29 review): a request with its own signal sent while no iteration of the user
+    // runs (work an iteration started with setImmediate and left behind) must not be combined with
+    // the user's long-lived signal either, and must still be aborted when the user is retired.
+    const requestSignals: AbortSignal[] = [];
+    const ownSignals: AbortSignal[] = [];
+    const anySources: AbortSignal[][] = [];
+    const sentBetween: boolean[] = [];
+    const realAny = AbortSignal.any.bind(AbortSignal);
+    const spy = vi.spyOn(AbortSignal, 'any').mockImplementation((sources) => {
+      anySources.push([...sources]);
+      return realAny(sources);
+    });
+    const PER_GAP = 5;
+    let iterations = 0;
+    let running = false;
+    let thirdInFlight!: () => void;
+    const stopWhen = new Promise<void>((resolve) => (thirdInFlight = resolve));
+    try {
+      const d = await run(
+        share(20, 2_000, 1), // one user, 50 ms between arrivals: the setImmediate runs in the gap
+        2_000,
+        async (ctx) => {
+          running = true;
+          iterations++;
+          if (iterations < 3) {
+            setImmediate(() => {
+              for (let i = 0; i < PER_GAP; i++) {
+                const own = new AbortController();
+                ownSignals.push(own.signal);
+                sentBetween.push(!running);
+                void ctx.api.get('/ff', { signal: own.signal }).catch(() => undefined);
+              }
+            });
+            running = false;
+            return;
+          }
+          const plain = ctx.api.get('/plain').catch(() => undefined);
+          thirdInFlight();
+          await plain;
+        },
+        { gracefulStopMs: 0, stopWhen, newClient: () => hangingClient(requestSignals) },
+      );
+      expect(d.completed).toBe(2);
+      expect(d.interrupted).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sentBetween).toEqual(new Array(2 * PER_GAP).fill(true));
+    expect(requestSignals).toHaveLength(2 * PER_GAP + 1);
+    const userSignal = requestSignals[2 * PER_GAP] as AbortSignal;
+    // Combined with one scope per gap, never with the user's signal.
+    expect(anySources).toHaveLength(2 * PER_GAP);
+    expect(anySources.map((src) => src[0])).toEqual(ownSignals);
+    expect(anySources.every((src) => src.length === 2 && src[1] !== userSignal)).toBe(true);
+    expect(new Set(anySources.map((src) => src[1])).size).toBe(2);
+    // Retiring the user (third iteration interrupted) aborted all of them, the first gap's too.
+    expect(requestSignals.every((s) => s.aborted)).toBe(true);
+    for (const s of requestSignals)
+      expect(String((s.reason as Error).message)).toMatch(/interrupted/);
+    expect(ownSignals.some((s) => s.aborted)).toBe(false);
   });
 });
 
@@ -390,55 +459,97 @@ describe('arrivalsDue', () => {
 });
 
 describe('iterationClient', () => {
+  /** Signals that count calls: `plain` for requests without a signal, `scope` held by the rest. */
+  function counting(plain: AbortSignal, scope: AbortController) {
+    const calls = { plain: 0, hold: 0, release: 0 };
+    const signals: RequestSignals = {
+      plain: () => (calls.plain++, plain),
+      hold: () => (calls.hold++, scope),
+      release: (s) => {
+        expect(s).toBe(scope);
+        calls.release++;
+      },
+    };
+    return { calls, signals };
+  }
+
   test('passes through cookies and close, and keeps a signal the request already has', async () => {
     const seen: unknown[] = [];
     let closed = 0;
     const base = {
-      request: (_u: unknown, o: unknown) => seen.push(o),
+      request: (_u: unknown, o: unknown) => (seen.push(o), Promise.resolve({})),
       cookies: 'jar',
       close: () => {
         closed++;
         return Promise.resolve();
       },
     } as unknown as HttpClient;
+    const scope = new AbortController();
     const sig = new AbortController().signal;
-    const c = iterationClient(base, () => sig);
-    void c.request('/x', { method: 'PURGE', signal: sig });
-    void c.request('/y');
-    expect(seen).toEqual([{ method: 'PURGE', signal: sig }, { signal: sig }]);
+    const { calls, signals } = counting(sig, scope);
+    const c = iterationClient(base, signals);
+    await c.request('/x', { method: 'PURGE', signal: scope.signal });
+    await c.request('/y');
+    expect(seen).toEqual([{ method: 'PURGE', signal: scope.signal }, { signal: sig }]);
+    expect(calls).toEqual({ plain: 1, hold: 1, release: 1 });
     expect(c.cookies).toBe('jar');
     await c.close();
     expect(closed).toBe(1);
   });
 
-  test('uses `signal` for requests without one and combines own signals with `scoped`', () => {
+  test('uses `plain` for requests without a signal and combines own signals with a held scope', async () => {
     const seen: { signal: AbortSignal }[] = [];
+    const pending: (() => void)[] = [];
     const base = {
-      get: (_u: unknown, o: { signal: AbortSignal }) => seen.push(o),
+      get: (_u: unknown, o: { signal: AbortSignal }) => {
+        seen.push(o);
+        const res = { json: () => Promise.resolve({ ok: 1 }), text: () => Promise.resolve('t') };
+        return new Promise((resolve) => pending.push(() => resolve(res)));
+      },
       extend: () => base,
     } as unknown as HttpClient;
     const fast = new AbortController();
-    const scoped = new AbortController();
-    let fastCalls = 0;
-    let scopedCalls = 0;
-    const c = iterationClient(
-      base,
-      () => (fastCalls++, fast.signal),
-      () => (scopedCalls++, scoped.signal),
-    ).extend({});
+    const scope = new AbortController();
+    const { calls, signals } = counting(fast.signal, scope);
+    const c = iterationClient(base, signals).extend({});
     const own = new AbortController();
-    void c.get('/a');
-    void c.get('/b', { signal: own.signal });
-    void c.get('/c', { signal: scoped.signal });
+    const a = c.get('/a');
+    const b = c.get('/b', { signal: own.signal });
+    const d = c.get('/c', { signal: scope.signal });
     expect(seen[0]?.signal).toBe(fast.signal);
-    expect(seen[2]?.signal).toBe(scoped.signal);
-    // Each request asks for exactly the signal it needs.
-    expect([fastCalls, scopedCalls]).toEqual([1, 2]);
-    // The combined signal follows the own signal and `scoped`, not `signal`.
+    expect(seen[2]?.signal).toBe(scope.signal);
+    // Each request asks for exactly the signal it needs, and holds its scope until it settles.
+    expect(calls).toEqual({ plain: 1, hold: 2, release: 0 });
+    // The combined signal follows the own signal and the scope, not `plain`.
     fast.abort();
     expect(seen[1]?.signal.aborted).toBe(false);
-    scoped.abort(new Error('scoped'));
+    scope.abort(new Error('scoped'));
     expect(seen[1]?.signal.aborted).toBe(true);
     expect((seen[1]?.signal.reason as Error).message).toBe('scoped');
+    for (const settle of pending) settle();
+    await Promise.all([a, b, d]);
+    expect(calls).toEqual({ plain: 1, hold: 2, release: 2 });
+    // The held request's promise keeps json() and text().
+    pending.length = 0;
+    const e = c.get('/e', { signal: own.signal });
+    pending[0]?.();
+    await expect(e.json()).resolves.toEqual({ ok: 1 });
+    await expect(e.text()).resolves.toBe('t');
+  });
+
+  test('releases the scope when a held request rejects, and still rejects', async () => {
+    const base = {
+      get: () => Promise.reject(new Error('refused')),
+      post: () => {
+        throw new Error('bad options');
+      },
+    } as unknown as HttpClient;
+    const scope = new AbortController();
+    const { calls, signals } = counting(new AbortController().signal, scope);
+    const c = iterationClient(base, signals);
+    const own = new AbortController().signal;
+    await expect(c.get('/a', { signal: own })).rejects.toThrow('refused');
+    expect(() => c.post('/b', { signal: own })).toThrow('bad options');
+    expect(calls).toEqual({ plain: 0, hold: 2, release: 2 });
   });
 });

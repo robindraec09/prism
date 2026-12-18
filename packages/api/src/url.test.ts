@@ -4,16 +4,19 @@ import { createHttpClient, type HttpClient } from './index.js';
 import { startTestServer, type Echo, type TestServer } from './test-utils/server.js';
 import { appendQuery, baseUrlParts, encodeParams, resolveAgainst, resolveUrl } from './url.js';
 
+/** `ABSOLUTE_URL` as it was before P0-29 (main b9b1e7a). */
+const ABSOLUTE_URL = /^[a-z][a-z\d+.-]*:\/\//i;
+
 /**
- * `resolveUrl` as it was before P0-29 (main b9b1e7a), kept verbatim as the reference: the
- * current `resolveUrl` delegates to `resolveAgainst`, so comparing those two would compare the
- * new code with itself.
+ * `resolveUrl` as it was before P0-29 (main b9b1e7a), copied verbatim (body, comments and error
+ * messages; only the name and this comment differ) as the reference: the current `resolveUrl`
+ * delegates to `resolveAgainst`, so comparing those two would compare the new code with itself.
  */
 function referenceResolveUrl(input: string | URL, base: URL | undefined): URL {
   let url: URL;
   if (input instanceof URL) {
     url = new URL(input.href);
-  } else if (/^[a-z][a-z\d+.-]*:\/\//i.test(input)) {
+  } else if (ABSOLUTE_URL.test(input)) {
     url = new URL(input);
   } else if (base !== undefined) {
     const prefix = new URL(base.href);
@@ -22,13 +25,20 @@ function referenceResolveUrl(input: string | URL, base: URL | undefined): URL {
     prefix.hash = '';
     url = new URL(`${prefix.href.replace(/\/+$/, '')}/${input.replace(/^\/+/, '')}`);
     if (baseQuery !== '') {
+      // Keep the base URL's query (for example `?api-version=2024-01-01`) ahead of the
+      // path's own. Raw strings are joined so neither part is re-encoded.
       url.search = url.search === '' ? baseQuery : `${baseQuery}&${url.search.slice(1)}`;
     }
   } else {
-    throw new TypeError('relative URL without a base URL');
+    throw new TypeError(
+      `Cannot request the relative URL "${input}" without a base URL. ` +
+        "Pass an absolute URL, or set createHttpClient({ baseURL: 'http://localhost:3000' }).",
+    );
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new TypeError(`Unsupported URL protocol "${url.protocol}".`);
+    throw new TypeError(
+      `Unsupported URL protocol "${url.protocol}". Prism's HTTP engine supports http: and https:.`,
+    );
   }
   return url;
 }

@@ -27,6 +27,24 @@ import { createHttpClient } from '@prismtest/api';
 import { ArrivalExecutor, iterationClient } from '../dist/arrival.js';
 import { ThreadMetrics } from '../dist/metrics.js';
 
+// The engine's hold/release bookkeeping for own-signal requests (a count per held scope).
+function signals(plain, scope) {
+  const held = new Map();
+  return {
+    plain,
+    hold: () => {
+      const s = scope();
+      held.set(s, (held.get(s) ?? 0) + 1);
+      return s;
+    },
+    release: (s) => {
+      const n = held.get(s) ?? 0;
+      if (n > 1) held.set(s, n - 1);
+      else held.delete(s);
+    },
+  };
+}
+
 const { values: a } = parseArgs({
   options: {
     mode: { type: 'string', default: 'closed' },
@@ -138,7 +156,13 @@ const closedRows = {
     const root = rootClient(new ThreadMetrics());
     return () => {
       let signal;
-      const api = iterationClient(root.extend({ cookies: true }), () => signal);
+      const api = iterationClient(
+        root.extend({ cookies: true }),
+        signals(
+          () => signal,
+          () => new AbortController(),
+        ),
+      );
       return () => {
         signal = new AbortController().signal;
         return api.get('/', { name: 'get' });
@@ -151,13 +175,19 @@ const closedRows = {
     const root = rootClient(new ThreadMetrics());
     return () => {
       const user = new AbortController().signal;
-      const api = iterationClient(root.extend({ cookies: true }), () => user);
+      const api = iterationClient(
+        root.extend({ cookies: true }),
+        signals(
+          () => user,
+          () => new AbortController(),
+        ),
+      );
       return () => api.get('/', { name: 'get' });
     };
   },
   // A scenario passing its own signal on every request (an expect() poll: a fresh signal per
-  // attempt): combined with the iteration's lazily created signal (P0-29 review B1), one
-  // iteration per request.
+  // attempt): combined with the iteration's lazily created signal (P0-29 review B1) and held
+  // until it settles (round 2), one iteration per request.
   'user+jar+own-signal': () => {
     const root = rootClient(new ThreadMetrics());
     return () => {
@@ -165,8 +195,10 @@ const closedRows = {
       let iteration;
       const api = iterationClient(
         root.extend({ cookies: true }),
-        () => iteration?.signal ?? user,
-        () => (iteration ??= new AbortController()).signal,
+        signals(
+          () => user,
+          () => (iteration ??= new AbortController()),
+        ),
       );
       return () => {
         iteration = undefined;
