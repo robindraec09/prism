@@ -52,3 +52,13 @@ node packages/perf/bench/engine.mjs --runs 5000x1,5000x2   # <rate>x<workers>
 
 Starts the P0-12 target server (`benchmarks/load-engine/server.ts`) in its own process and runs
 the engine against it.
+
+```sh
+pnpm --filter @prismtest/api --filter @prismtest/perf build
+node packages/perf/bench/request-path.mjs                 # CPU µs per request of each layer
+node packages/perf/bench/request-path.mjs --mode rate     # 5,000/s, engine scheduler vs minimal
+```
+
+`request-path.mjs` runs in one thread against the same target and prints CPU per request (and GC
+pauses) for bare `node:http`, the `@prismtest/api` client, and the engine's per-user path; see
+`docs/design/load-engine.md`, "Engine profile and optimisation (P0-29)".

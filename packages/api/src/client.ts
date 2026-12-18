@@ -17,7 +17,7 @@ import type {
   RequestOptions,
   StreamBody,
 } from './types.js';
-import { appendQuery, resolveUrl } from './url.js';
+import { appendQuery, baseUrlParts, resolveAgainst, resolveUrl } from './url.js';
 
 /**
  * The promise returned by every request method. Await it for the
@@ -167,8 +167,11 @@ function checkMaxBodySize(value: number | undefined, where: string): void {
 const BODY_OPTIONS = ['json', 'body', 'form', 'multipart'] as const;
 
 function checkSingleBody(opts: RequestOptions): void {
-  const set = BODY_OPTIONS.filter((key) => opts[key] !== undefined);
-  if (set.length > 1) {
+  // Counted first: this runs for every request, and almost every request has at most one body.
+  let n = 0;
+  for (const key of BODY_OPTIONS) if (opts[key] !== undefined) n++;
+  if (n > 1) {
+    const set = BODY_OPTIONS.filter((key) => opts[key] !== undefined);
     throw new TypeError(
       `A request can have only one body, but it has ${set.map((key) => `\`${key}\``).join(' and ')}. ` +
         'Use `json` for a value to serialise, `form` for URL-encoded fields, `multipart` for fields and files, ' +
@@ -216,6 +219,8 @@ function buildClient(
   checkMaxBodySize(options.maxBodySize, 'createHttpClient()');
   const baseURL =
     options.baseURL === undefined ? undefined : resolveUrl(options.baseURL, undefined);
+  // Split once: resolving a path then parses one URL per request instead of three.
+  const base = baseURL === undefined ? undefined : baseUrlParts(baseURL);
   const defaultDecompress = options.decompress ?? true;
   // `accept-encoding` is a default header, so middleware sees it and users can override
   // or remove it like any other default.
@@ -273,7 +278,7 @@ function buildClient(
     checkMaxRedirects(opts.maxRedirects, 'Request');
     checkMaxBodySize(opts.maxBodySize, 'Request');
     checkSingleBody(opts);
-    const target = resolveUrl(url, baseURL);
+    const target = resolveAgainst(url, base);
     if (opts.query !== undefined) {
       appendQuery(target, opts.query);
     }

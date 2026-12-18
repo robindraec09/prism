@@ -15,17 +15,45 @@ const ABSOLUTE_URL = /^[a-z][a-z\d+.-]*:\/\//i;
  * @internal
  */
 export function resolveUrl(input: string | URL, base: URL | undefined): URL {
+  return resolveAgainst(input, base === undefined ? undefined : baseUrlParts(base));
+}
+
+/**
+ * A base URL split once into the parts {@link resolveAgainst} joins paths to, so a client does
+ * not re-parse its base URL for every request (P0-29).
+ *
+ * @internal
+ */
+export interface BaseUrlParts {
+  /** The base URL without query, fragment or trailing slashes. */
+  readonly prefix: string;
+  /** The base URL's query (`?a=1`), or `''`. */
+  readonly query: string;
+}
+
+/** @internal Splits a base URL for {@link resolveAgainst}. */
+export function baseUrlParts(base: URL): BaseUrlParts {
+  const prefix = new URL(base.href);
+  const query = prefix.search;
+  prefix.search = '';
+  prefix.hash = '';
+  return { prefix: prefix.href.replace(/\/+$/, ''), query };
+}
+
+/**
+ * {@link resolveUrl} with a base already split by {@link baseUrlParts}; same result.
+ *
+ * @internal
+ */
+export function resolveAgainst(input: string | URL, base: BaseUrlParts | undefined): URL {
   let url: URL;
   if (input instanceof URL) {
     url = new URL(input.href);
   } else if (ABSOLUTE_URL.test(input)) {
     url = new URL(input);
   } else if (base !== undefined) {
-    const prefix = new URL(base.href);
-    const baseQuery = prefix.search;
-    prefix.search = '';
-    prefix.hash = '';
-    url = new URL(`${prefix.href.replace(/\/+$/, '')}/${input.replace(/^\/+/, '')}`);
+    const baseQuery = base.query;
+    url = new URL(`${base.prefix}/${input.replace(/^\/+/, '')}`);
     if (baseQuery !== '') {
       // Keep the base URL's query (for example `?api-version=2024-01-01`) ahead of the
       // path's own. Raw strings are joined so neither part is re-encoded.
