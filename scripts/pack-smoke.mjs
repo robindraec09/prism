@@ -22,7 +22,7 @@
  * Consumer commands run without NODE_PATH and NODE_OPTIONS (and other NODE_* variables but
  * NODE_EXTRA_CA_CERTS), so nothing resolves through global directories or is silenced by flags.
  *
- * Linux, macOS and Windows; CI runs it on Linux.
+ * Written for Linux, macOS and Windows; CI runs it on Linux only, so macOS and Windows are untested.
  *
  * Options: `--keep` keeps the temporary directory and prints its path; `--no-build` packs the
  * existing `dist/` instead of cleaning and rebuilding it (run `pnpm build` first).
@@ -46,6 +46,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { commandLine } from './cmd-line.mjs';
 import { checkTarball, importedPackages, readTarball } from './pack-check.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -114,11 +115,6 @@ function runAsync(command, args, { cwd, env, what }) {
   });
 }
 
-/** @param {string} command @param {string[]} args */
-function commandLine(command, args) {
-  return [command, ...args].map(quoteForCmd).join(' ');
-}
-
 /**
  * Logs a finished command, or throws with its output when it failed.
  *
@@ -138,15 +134,6 @@ function finish(command, args, { cwd, what, started }, result) {
   }
   console.log(`pack-smoke: ${what} (${seconds}s)`);
   return result.stdout;
-}
-
-/**
- * Quotes one argument for a cmd.exe command line when it holds spaces or special characters.
- *
- * @param {string} arg
- */
-function quoteForCmd(arg) {
-  return /[\s"&|<>^()%!]/.test(arg) ? `"${arg.replace(/"/g, '""')}"` : arg;
 }
 
 /** @returns {{ dir: string, name: string }[]} Every package under packages/ with a package.json. */
@@ -582,8 +569,24 @@ async function main() {
     }
     const isolatedDir = (/** @type {string} */ name) =>
       join(temp, 'isolated', name.replace(/[@/]/g, '_'));
-    // The installs are independent: run them side by side, then test one by one.
-    await Promise.all(names.map((name) => installIsolated(isolatedDir(name), name, tarballs)));
+    // The installs are independent: run them side by side, then test one by one. Wait for all of
+    // them even when one fails, so none is still writing to the temporary directory when it is
+    // removed, and report every failure.
+    const installs = await Promise.allSettled(
+      names.map((name) => installIsolated(isolatedDir(name), name, tarballs)),
+    );
+    const failed = installs.flatMap((result) =>
+      result.status === 'rejected' ? [/** @type {unknown} */ (result.reason)] : [],
+    );
+    if (failed.length === 1) throw failed[0];
+    if (failed.length > 1) {
+      throw new SmokeError(
+        `${failed.length} of ${names.length} installs of a package alone failed:\n\n` +
+          failed
+            .map((error) => (error instanceof Error ? error.message : String(error)))
+            .join('\n\n'),
+      );
+    }
     for (const name of names) testIsolated(isolatedDir(name), name, version);
     const seconds = ((Date.now() - started) / 1000).toFixed(1);
     console.log(
@@ -591,7 +594,7 @@ async function main() {
     );
   } finally {
     if (keep) console.log(`pack-smoke: kept ${temp}`);
-    else rmSync(temp, { recursive: true, force: true });
+    else rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 

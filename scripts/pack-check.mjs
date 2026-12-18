@@ -119,18 +119,197 @@ export function manifestTargets(pkg) {
   return targets;
 }
 
-/** Static `import … from` / `export … from` (also the `} from '…'` line of a multi-line one). */
-const STATIC_IMPORT =
-  /^\s*(?:(?:import|export)\b[^'"]*?\bfrom|\}\s*from|import)\s*(['"])([^'"\s]+)\1/;
-/** Dynamic `import('…')` and `require('…')` with a literal specifier. */
-const DYNAMIC_IMPORT = /\b(?:import|require)\(\s*(['"])([^'"\s]+)\1\s*\)/g;
+/**
+ * @typedef {{ type: 'name' | 'punct' | 'string' | 'template' | 'regex' | 'number', value: string, pos: number }} Token
+ * `string` is a quoted string or a template literal without substitutions (its value is the
+ * text, escapes removed); `template` marks the start and end of a template literal with
+ * substitutions, whose expressions are tokenized like any other code.
+ */
+
+/** Keywords after which a `/` starts a regular expression, not a division. */
+const BEFORE_EXPRESSION = new Set([
+  'return',
+  'typeof',
+  'instanceof',
+  'in',
+  'of',
+  'new',
+  'delete',
+  'void',
+  'throw',
+  'case',
+  'do',
+  'else',
+  'yield',
+  'await',
+  'extends',
+]);
+const NAME_START = /[A-Za-z_$#\u0080-￿]/;
+const NAME_PART = /[\w$\u0080-￿]/;
+/** `/// <reference types="…" />`, a triple-slash directive of a declaration file. */
+const REFERENCE_TYPES = /^\/\/\/\s*<reference\s+types\s*=\s*(["'])([^"']*)\1/;
+
+/**
+ * Splits JavaScript or TypeScript declaration text into tokens, dropping comments and keeping
+ * string and template contents out of the code, so text in comments and strings never looks like
+ * an import. Specifiers of `/// <reference types>` directives are returned separately. A `/` is
+ * read as a regular expression after an operator, `(`, `,`, `{`, `}`, `;` or a keyword such as
+ * `return`; if no closing `/` follows on the same line, it is a division after all.
+ *
+ * @param {string} text
+ * @returns {{ tokens: Token[], references: { value: string, pos: number }[] }}
+ */
+function tokenize(text) {
+  /** @type {Token[]} */
+  const tokens = [];
+  /** @type {{ value: string, pos: number }[]} */
+  const references = [];
+  /** One entry per open template substitution `${`: the `{` opened inside it and not closed. */
+  /** @type {number[]} */
+  const substitutions = [];
+  let i = 0;
+
+  /** Reads template text from `i` up to the closing backtick or the next `${`. */
+  const readTemplate = () => {
+    let raw = '';
+    while (i < text.length) {
+      const char = text[i];
+      if (char === '\\') {
+        raw += text[i + 1] ?? '';
+        i += 2;
+      } else if (char === '`') {
+        i += 1;
+        return { raw, open: false };
+      } else if (char === '$' && text[i + 1] === '{') {
+        i += 2;
+        return { raw, open: true };
+      } else {
+        raw += char;
+        i += 1;
+      }
+    }
+    return { raw, open: false };
+  };
+
+  /** Where a regular expression starting at `i` ends, or -1 if it does not end on its line. */
+  const regexEnd = () => {
+    let inClass = false;
+    for (let j = i + 1; j < text.length; j += 1) {
+      const char = text[j];
+      if (char === '\n' || char === '\r') return -1;
+      if (char === '\\') j += 1;
+      else if (char === '[') inClass = true;
+      else if (char === ']') inClass = false;
+      else if (char === '/' && !inClass) {
+        j += 1;
+        while (j < text.length && NAME_PART.test(text[j] ?? '')) j += 1;
+        return j;
+      }
+    }
+    return -1;
+  };
+
+  const regexAllowed = () => {
+    const previous = tokens.at(-1);
+    if (!previous) return true;
+    if (previous.type === 'name') return BEFORE_EXPRESSION.has(previous.value);
+    return previous.type === 'punct' && previous.value !== ')' && previous.value !== ']';
+  };
+
+  while (i < text.length) {
+    const char = /** @type {string} */ (text[i]);
+    const pos = i;
+    if (/\s/.test(char)) {
+      i += 1;
+    } else if (char === '/' && text[i + 1] === '/') {
+      const end = text.indexOf('\n', i);
+      i = end < 0 ? text.length : end;
+      const reference = REFERENCE_TYPES.exec(text.slice(pos, i));
+      if (reference?.[2]) references.push({ value: reference[2], pos });
+    } else if (char === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 2;
+    } else if (char === '"' || char === "'") {
+      let value = '';
+      i += 1;
+      while (i < text.length && text[i] !== char && text[i] !== '\n') {
+        if (text[i] === '\\') {
+          value += text[i + 1] ?? '';
+          i += 2;
+        } else {
+          value += text[i];
+          i += 1;
+        }
+      }
+      i += 1;
+      tokens.push({ type: 'string', value, pos });
+    } else if (char === '`') {
+      i += 1;
+      const part = readTemplate();
+      if (part.open) {
+        tokens.push({ type: 'template', value: '`', pos });
+        substitutions.push(0);
+      } else {
+        tokens.push({ type: 'string', value: part.raw, pos });
+      }
+    } else if (char === '}' && substitutions.at(-1) === 0) {
+      // The end of a `${…}` substitution: back to the template text.
+      substitutions.pop();
+      i += 1;
+      const part = readTemplate();
+      if (part.open) substitutions.push(0);
+      else tokens.push({ type: 'template', value: '`', pos: i - 1 });
+    } else if (char === '/') {
+      const end = regexAllowed() ? regexEnd() : -1;
+      tokens.push(
+        end < 0
+          ? { type: 'punct', value: '/', pos }
+          : { type: 'regex', value: text.slice(pos, end), pos },
+      );
+      i = end < 0 ? i + 1 : end;
+    } else if (NAME_START.test(char)) {
+      i += 1;
+      while (i < text.length && NAME_PART.test(text[i] ?? '')) i += 1;
+      tokens.push({ type: 'name', value: text.slice(pos, i), pos });
+    } else if (/[0-9]/.test(char)) {
+      i += 1;
+      while (i < text.length && /[\w.]/.test(text[i] ?? '')) i += 1;
+      tokens.push({ type: 'number', value: text.slice(pos, i), pos });
+    } else {
+      const value = text.startsWith('...', i) ? '...' : text.startsWith('?.', i) ? '?.' : char;
+      if (substitutions.length > 0) {
+        const last = substitutions.length - 1;
+        if (value === '{') substitutions[last] = (substitutions[last] ?? 0) + 1;
+        if (value === '}') substitutions[last] = (substitutions[last] ?? 0) - 1;
+      }
+      i += value.length;
+      tokens.push({ type: 'punct', value, pos });
+    }
+  }
+  return { tokens, references };
+}
+
 const BUILTINS = new Set(builtinModules);
 
 /**
- * The packages a compiled `.js`, `.cjs`, `.d.ts` or `.d.cts` file imports: bare specifiers of
- * static imports and re-exports, `import()` and `require()`, reduced to the package name
- * (`@scope/name` or `name`). Relative paths and Node.js built-ins are left out, and so are
- * comment lines, where TSDoc examples import the package itself.
+ * The packages a compiled `.js`, `.cjs`, `.d.ts` or `.d.cts` file imports, reduced to the
+ * package name (`@scope/name` or `name`). It tokenizes the file, so imports quoted in comments
+ * (TSDoc examples import the package itself), strings and template text never count, and finds:
+ *
+ * - `import … from '…'`, `import '…'`, `export … from '…'` (several on one line too) and
+ *   `import x = require('…')`;
+ * - `import('…')` and `` import(`…`) `` (with import attributes too), and `typeof import('…')`
+ *   in declarations;
+ * - `require('…')` and `require.resolve('…')`, also after a comment such as `/* @__PURE__ *\/`;
+ * - `createRequire(…)('…')`, `createRequire(…).resolve('…')`, and calls of a name assigned
+ *   `= createRequire(…)`;
+ * - `/// <reference types="…" />`, except `types="node"` (Node.js's own types).
+ *
+ * Left out: relative and absolute paths, `#` subpath imports (the package's own `imports`
+ * field), URLs (`node:`, `data:`, `file:`), Node.js built-ins, and specifiers that are not a
+ * literal (`` import(`${name}`) ``, `require(name)`): those cannot be checked statically.
+ * `declare module '…'` augmentations are not imports and are not reported. A package whose
+ * types come from `@types/<pkg>` is reported as `<pkg>` (none do today).
  *
  * @example
  * ```js
@@ -141,20 +320,74 @@ const BUILTINS = new Set(builtinModules);
  * @returns {string[]} Package names, each once, in order of appearance.
  */
 export function importedPackages(text) {
+  const { tokens, references } = tokenize(text);
+  // `types="node"` names Node.js's own types, which count as built-in like `node:` imports.
+  const found = references.filter((reference) => reference.value !== 'node');
+  const is = (
+    /** @type {number} */ k,
+    /** @type {Token['type']} */ type,
+    /** @type {string} */ value,
+  ) => tokens[k]?.type === type && tokens[k]?.value === value;
+  const isMember = (/** @type {number} */ k) => is(k - 1, 'punct', '.') || is(k - 1, 'punct', '?.');
+  /** A call `(<literal>)` or `(<literal>, …)` starting at token k: the literal, if any. */
+  const literalCall = (/** @type {number} */ k) => {
+    const arg = tokens[k + 1];
+    return is(k, 'punct', '(') &&
+      arg?.type === 'string' &&
+      (is(k + 2, 'punct', ')') || is(k + 2, 'punct', ','))
+      ? arg
+      : undefined;
+  };
+  /** `(<literal>)` or `.resolve(<literal>)` at token k. */
+  const requireCall = (/** @type {number} */ k) =>
+    literalCall(k) ??
+    (is(k, 'punct', '.') && is(k + 1, 'name', 'resolve') ? literalCall(k + 2) : undefined);
+
+  const requireNames = new Set(['require']);
+  tokens.forEach((token, k) => {
+    if (token.type === 'name' && is(k + 1, 'punct', '=') && is(k + 2, 'name', 'createRequire')) {
+      requireNames.add(token.value);
+    }
+  });
+
+  let inDeclaration = false;
+  for (let k = 0; k < tokens.length; k += 1) {
+    const token = /** @type {Token} */ (tokens[k]);
+    if (token.type === 'punct' && token.value === ';') inDeclaration = false;
+    if (token.type !== 'name') continue;
+    const { value } = token;
+    if ((value === 'import' || value === 'export') && !isMember(k)) {
+      const dynamic = value === 'import' ? literalCall(k + 1) : undefined;
+      const bare =
+        value === 'import' && tokens[k + 1]?.type === 'string' ? tokens[k + 1] : undefined;
+      if (dynamic ?? bare) found.push(/** @type {Token} */ (dynamic ?? bare));
+      // `import.meta` and `import(…)` are expressions; anything else starts a declaration.
+      else if (!is(k + 1, 'punct', '.') && !is(k + 1, 'punct', '(')) inDeclaration = true;
+    } else if (value === 'from' && inDeclaration && tokens[k + 1]?.type === 'string') {
+      found.push(/** @type {Token} */ (tokens[k + 1]));
+      inDeclaration = false;
+    } else if (requireNames.has(value) && !isMember(k)) {
+      const arg = requireCall(k + 1);
+      if (arg) found.push(arg);
+    } else if (value === 'createRequire' && is(k + 1, 'punct', '(')) {
+      let depth = 0;
+      let end = k + 1;
+      for (; end < tokens.length; end += 1) {
+        if (is(end, 'punct', '(')) depth += 1;
+        else if (is(end, 'punct', ')') && --depth === 0) break;
+      }
+      const arg = requireCall(end + 1);
+      if (arg) found.push(arg);
+    }
+  }
+
   /** @type {Set<string>} */
   const names = new Set();
-  for (const line of text.split('\n')) {
-    const trimmed = line.trimStart();
-    if (trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.startsWith('//')) continue;
-    const specifiers = [...line.matchAll(DYNAMIC_IMPORT)].map((match) => match[2]);
-    const staticMatch = STATIC_IMPORT.exec(line);
-    if (staticMatch) specifiers.unshift(staticMatch[2]);
-    for (const specifier of specifiers) {
-      if (!specifier || specifier.startsWith('.') || specifier.startsWith('/')) continue;
-      if (specifier.startsWith('node:') || BUILTINS.has(specifier)) continue;
-      const parts = specifier.split('/');
-      names.add(specifier.startsWith('@') ? parts.slice(0, 2).join('/') : String(parts[0]));
-    }
+  for (const { value: specifier } of found.sort((a, b) => a.pos - b.pos)) {
+    if (!specifier || /^[./#]/.test(specifier) || /^[a-z][a-z0-9+.-]*:/i.test(specifier)) continue;
+    if (BUILTINS.has(specifier)) continue;
+    const parts = specifier.split('/');
+    names.add(specifier.startsWith('@') ? parts.slice(0, 2).join('/') : String(parts[0]));
   }
   return [...names];
 }

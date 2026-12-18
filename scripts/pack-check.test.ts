@@ -161,7 +161,7 @@ describe('importedPackages', () => {
     ]);
   });
 
-  it('ignores comment lines and specifiers quoted in strings', () => {
+  it('ignores imports in TSDoc comments, line comments and error-message strings', () => {
     const text = [
       '/**',
       ' * @example',
@@ -171,6 +171,104 @@ describe('importedPackages', () => {
       'throw new Error("call createApiClient() from \'prismtest/api\'.");',
     ].join('\n');
     expect(importedPackages(text)).toEqual([]);
+  });
+
+  // Imports the line-based scanner of the first version missed.
+  it('finds import() of a template literal without substitutions', () => {
+    expect(importedPackages('const m = await import(`left-pad`);')).toEqual(['left-pad']);
+  });
+
+  it('finds require.resolve()', () => {
+    expect(importedPackages("const p = require.resolve('resolved/package.json');")).toEqual([
+      'resolved',
+    ]);
+  });
+
+  it('finds createRequire(…)(…), createRequire(…).resolve(…) and calls of its result', () => {
+    const text = [
+      "import { createRequire } from 'node:module';",
+      "const a = createRequire(import.meta.url)('direct');",
+      "const b = createRequire(new URL('.', import.meta.url)).resolve('resolved');",
+      'const req = createRequire(import.meta.url);',
+      "const c = req('named');",
+    ].join('\n');
+    expect(importedPackages(text)).toEqual(['direct', 'resolved', 'named']);
+  });
+
+  it('finds a require() after a comment on the same line', () => {
+    expect(importedPackages("/* @__PURE__ */ require('pure');\n/** x */ import 'after';")).toEqual([
+      'pure',
+      'after',
+    ]);
+  });
+
+  it('finds every export … from on one line', () => {
+    expect(importedPackages("export * from 'one'; export { b } from 'two';")).toEqual([
+      'one',
+      'two',
+    ]);
+  });
+
+  it('finds /// <reference types> directives', () => {
+    const text = '/// <reference types="node" />\n/// <reference types="referenced" />\n';
+    expect(importedPackages(text)).toEqual(['referenced']);
+  });
+
+  // Text the line-based scanner of the first version took for imports.
+  it('ignores a require() in a comment after code', () => {
+    expect(importedPackages("foo(); // see require('in-comment')")).toEqual([]);
+  });
+
+  it('ignores block comments whose lines do not start with *', () => {
+    const text = ['/*', "import x from 'block';", "  require('block-too');", '*/'].join('\n');
+    expect(importedPackages(text)).toEqual([]);
+  });
+
+  it('ignores import() and require() quoted in string literals', () => {
+    expect(
+      importedPackages(`const s = "run import('dq')"; const t = 'see require("sq")';`),
+    ).toEqual([]);
+  });
+
+  it('ignores imports in template text, but not in its substitutions', () => {
+    const text = [
+      "const doc = `import x from 'tpl'; ${require('in-substitution')} require('tpl-too')`;",
+      "const lazy = import(`${name}`); const nested = `${`${import('deep')}`}`;",
+    ].join('\n');
+    expect(importedPackages(text)).toEqual(['in-substitution', 'deep']);
+  });
+
+  it('ignores # subpath imports and URLs', () => {
+    const text = [
+      "import { x } from '#internal/x';",
+      "const y = require('#y');",
+      "import data from 'data:text/javascript,export default 1';",
+      "const z = import('file:///tmp/z.js');",
+    ].join('\n');
+    expect(importedPackages(text)).toEqual([]);
+  });
+
+  it('reads regular expressions as such, and divisions as divisions', () => {
+    const text = [
+      "const quote = /['\"`]/g; import 'after-regex';",
+      "const half = a / 2 / b; import 'after-division';",
+      "const s = x.replace(/\\/\\*/, ''); require('after-escaped-regex');",
+    ].join('\n');
+    expect(importedPackages(text)).toEqual([
+      'after-regex',
+      'after-division',
+      'after-escaped-regex',
+    ]);
+  });
+
+  it('finds imports in declaration files', () => {
+    const text = [
+      "import type { A } from 'types-a';",
+      "import fs = require('types-b');",
+      "export declare function f(): typeof import('types-c').default;",
+      "declare module 'augmented' {}",
+    ].join('\n');
+    expect(importedPackages(text)).toEqual(['types-a', 'types-b', 'types-c']);
   });
 });
 
