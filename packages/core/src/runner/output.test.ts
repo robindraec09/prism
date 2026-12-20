@@ -71,6 +71,9 @@ describe('MaskingBuffer with cookie pairs', () => {
       '?a=1&sid=7&b',
       'x s3cret sid=7 consent=true;',
       'aaconsent=true;;',
+      'Expected sid=7.',
+      '`sid=7` |sid=7|',
+      'a.sid=7 x',
     ];
     const wrong: string[] = [];
     for (const text of texts) {
@@ -94,12 +97,23 @@ describe('MaskingBuffer with cookie pairs', () => {
     expect(buffer.push('aaaaxsid=7;') + buffer.flush()).toBe('aaaaxsid=7;');
   });
 
-  it('starts afresh after flush(), whose next text goes elsewhere (another test)', () => {
+  it('masks a pair at the start of the text after flush(), whose text goes to another test', () => {
     const r = new SecretRegistry();
     r.addCookie('sid', '7');
     const buffer = new MaskingBuffer(r);
     expect(buffer.push('test one ends with x') + buffer.flush()).toBe('test one ends with x');
     expect(buffer.push('sid=7;') + buffer.flush()).toBe('sid=***;');
+  });
+
+  it('masks a pair split by flush() after its "="', () => {
+    const r = new SecretRegistry();
+    r.addCookie('sid', '7');
+    const buffer = new MaskingBuffer(r);
+    expect(buffer.push('note sid=') + buffer.flush()).toBe('note sid=');
+    expect(buffer.push('7; done\n') + buffer.flush()).toBe('***; done\n');
+    // Split before the "=" too, and with the flush before anything else is pushed.
+    expect(buffer.push('again sid') + buffer.flush()).toBe('again sid');
+    expect(buffer.flush() + buffer.push('=7.') + buffer.flush()).toBe('=***.');
   });
 });
 

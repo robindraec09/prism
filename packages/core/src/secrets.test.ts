@@ -172,6 +172,15 @@ describe('cookie pairs (P0-25e)', () => {
     expect(run.maxLength).toBe('sid=v9999'.length + 2);
   });
 
+  it('masks a pair ending a sentence in an error message and stack', () => {
+    registerCookiePair('sid', '7');
+    const error = new Error('Expected cookie sid=7.');
+    const out = maskSecrets({ message: error.message, stack: error.stack ?? '' });
+    expect(out.message).toBe('Expected cookie sid=***.');
+    expect(out.stack).toContain('Error: Expected cookie sid=***.\n');
+    expect(out.stack).not.toContain('sid=7');
+  });
+
   it('is forgotten by clear()', () => {
     const run = new SecretRegistry();
     run.addCookie('sid', '7');

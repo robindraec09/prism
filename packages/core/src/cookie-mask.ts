@@ -37,10 +37,18 @@ function charTable(chars: string): Uint8Array {
 
 const NAME_TABLE = charTable(NAME_CHARS);
 const VALUE_TABLE = charTable(VALUE_CHARS);
-const AMPERSAND = 38;
 
 function isNameCode(code: number): boolean {
   return code >= 0 && code < 128 && NAME_TABLE[code] === 1;
+}
+
+/** Name characters that are not letters, digits or `_`: a name may start after one. */
+function isNamePunctuation(code: number): boolean {
+  return isNameCode(code) && code !== 95 && !isAlphanumeric(code);
+}
+
+function isAlphanumeric(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
 function isValueChar(char: string): boolean {
@@ -118,63 +126,73 @@ export class CookiePairSet {
 
   /**
    * Replaces the value of every known `name=value` pair in `text` with `***`.
-   * A pair matches only as a whole: its name is the whole run of name
-   * characters before `=` (`xsid=7` is not `sid=7`; after a `&`, the part
-   * after it is tried too, for `?a=1&sid=7`), and the value is not followed
-   * by a value character (`sid=70` is not `sid=7`). The longest matching
+   * The name is read from the run of name characters before `=`: the whole
+   * run (`xsid=7` is not `sid=7`), or else the part after the last
+   * punctuation in it (`?a=1&sid=7`, `` `sid=7` ``, `x.sid=7`, `#sid=7`: the
+   * safe side, so `a.sid=7` is masked too). The value must not go on: it is
+   * followed by the end, or by a character that cannot be part of a value,
+   * or by punctuation (`sid=7.`, `sid=7/`, `` `sid=7` ``) and then one of
+   * those (`sid=70` and `sid=7.5` are not `sid=7`). The longest matching
    * value wins.
    *
    * @param text - Free text.
-   * @param partial - More text may follow (a stream in chunks): a pair at the
-   *   very end is left for the caller to mask once it knows what follows.
-   * @param before - The character that came right before `text` in its
-   *   stream (`''` at the start), so a name at the start of `text` is known to
-   *   be whole or not.
+   * @param options - `partial`: more text may follow (a stream in chunks), so
+   *   a value at the very end is left for the caller to mask once it knows
+   *   what follows (a value followed by trailing punctuation at the end is
+   *   masked at once). `before`: text that came right before `text` and was
+   *   already emitted, read only to find names that start in it (`note sid=`
+   *   then `7;`). `restart`: `text` starts a new piece of output, so a name
+   *   may also begin exactly there, even after a name character in `before`.
    */
-  mask(text: string, partial = false, before = ''): string {
+  mask(text: string, options: MaskOptions = {}): string {
     if (this.#size === 0) return text;
-    const previous = before === '' ? -1 : before.charCodeAt(before.length - 1);
+    const before = options.before ?? '';
+    const partial = options.partial === true;
+    const full = before + text;
+    const offset = before.length;
+    const boundary = options.restart === true && offset > 0 ? offset : -1;
     let out = '';
-    let from = 0;
-    let at = text.indexOf('=');
+    let from = offset;
+    // An `=` at the end of `before` may still have its value in `text`.
+    let at = full.indexOf('=', Math.max(0, offset - 1));
     while (at >= 0) {
       const start = at + 1;
-      const length = this.#match(text, at, partial, previous);
+      const length = this.#match(full, at, partial, boundary);
       if (length > 0) {
-        out += text.slice(from, start) + MASK;
+        out += full.slice(from, start) + MASK;
         from = start + length;
-        at = text.indexOf('=', from);
+        at = full.indexOf('=', from);
       } else {
-        at = text.indexOf('=', start);
+        at = full.indexOf('=', start);
       }
     }
-    return from === 0 ? text : out + text.slice(from);
+    return from === offset ? text : out + full.slice(from);
   }
 
   /**
    * Length of the known value after the `=` at `at`, 0 when there is none.
-   * `previous` is the code of the character before `text` (-1 for none).
+   * `boundary` is where a new piece of output starts (-1 for none).
    */
-  #match(text: string, at: number, partial: boolean, previous: number): number {
+  #match(text: string, at: number, partial: boolean, boundary: number): number {
     // Walk left over name characters, at most one more than the longest name.
     let begin = at;
-    let ampersand = -1;
+    let cut = -1;
     while (begin > 0 && at - begin <= this.#longestName) {
       const code = text.charCodeAt(begin - 1);
       if (!isNameCode(code)) break;
       begin--;
-      if (code === AMPERSAND && ampersand < 0) ampersand = begin;
+      if (cut < 0 && isNamePunctuation(code)) cut = begin + 1;
     }
-    const left = begin > 0 ? text.charCodeAt(begin - 1) : previous;
-    if (!isNameCode(left)) {
+    if (begin === 0 || !isNameCode(text.charCodeAt(begin - 1))) {
       const length = this.#value(text, text.slice(begin, at), at + 1, partial);
       if (length > 0) return length;
     }
-    // After a `&` (a query string), the name is what follows it.
-    if (ampersand < 0 && begin === 0 && previous === AMPERSAND) ampersand = -2;
-    if (ampersand === -1) return 0;
-    const name = text.slice(ampersand === -2 ? 0 : ampersand + 1, at);
-    return name === '' ? 0 : this.#value(text, name, at + 1, partial);
+    for (const from of [cut, boundary]) {
+      if (from <= begin || from >= at) continue;
+      const length = this.#value(text, text.slice(from, at), at + 1, partial);
+      if (length > 0) return length;
+    }
+    return 0;
   }
 
   /** Length of the longest known value of `name` that starts at `start` as a whole value. */
@@ -184,12 +202,39 @@ export class CookiePairSet {
     for (const length of entry.lengths) {
       const end = start + length;
       if (end > text.length || !entry.values.has(text.slice(start, end))) continue;
-      const after = text.charAt(end);
-      if (after === '' ? partial : isValueChar(after)) continue;
-      return length;
+      if (valueEndsAt(text, end, partial)) return length;
     }
     return 0;
   }
+}
+
+/** Options of {@link CookiePairSet.mask}. */
+export interface MaskOptions {
+  readonly partial?: boolean;
+  readonly before?: string;
+  readonly restart?: boolean;
+}
+
+/**
+ * Whether a value ends at `end`: the text ends there (and is not `partial`),
+ * the next character cannot be part of a value, or a run of punctuation
+ * follows (any value character but a letter or a digit: `sid=7.`, `sid=7/`,
+ * `` `sid=7` ``, `|sid=7|`) and then the end or such a character. `sid=7.5`
+ * and `sid=7%20` go on.
+ */
+function valueEndsAt(text: string, end: number, partial: boolean): boolean {
+  if (end === text.length) return !partial;
+  if (!isValueChar(text.charAt(end))) return true;
+  let i = end;
+  while (i < text.length && isTrailing(text.charCodeAt(i))) i++;
+  if (i === end) return false;
+  // Punctuation up to the end of a partial chunk: masked now, the safe side.
+  return i === text.length || !isValueChar(text.charAt(i));
+}
+
+/** A value character that is not a letter or a digit. */
+function isTrailing(code: number): boolean {
+  return code < 128 && VALUE_TABLE[code] === 1 && !isAlphanumeric(code);
 }
 
 /** Inserts `length` into `lengths` (distinct, longest first) unless it is there. */
@@ -226,7 +271,8 @@ export class CookieFindings {
    * Masks what was found in free text that quotes it: each `name=value` pair
    * (see {@link CookiePairSet.mask}), and each value where it is printed as a
    * `value` field (`value: '7'` as `util.inspect` prints it, for example in an
-   * `AssertionError` diff, and `"value":"7"` as JSON does). The field form is
+   * `AssertionError` diff, in any of its quotes and escaped as it escapes, and
+   * `"value":"7"` as JSON does). The field form is
    * masked on any object, cookie or not: a `{ value: '7' }` beside a cookie
    * whose value is `7` is hidden too, which is the safe side. Other
    * occurrences, quoted or not, stay readable.
@@ -236,22 +282,35 @@ export class CookieFindings {
     let out = this.#pairs.mask(text);
     if (!out.includes('value')) return out;
     for (const value of [...this.#values].sort((a, b) => b.length - a.length)) {
-      for (const [before, after] of VALUE_FIELD_FORMS) {
-        const needle = `${before}${value}${after}`;
-        if (out.includes(needle)) out = out.split(needle).join(`${before}${MASK}${after}`);
+      for (const quoted of quotedForms(value)) {
+        const masked = `${quoted.charAt(0)}${MASK}${quoted.charAt(quoted.length - 1)}`;
+        for (const prefix of VALUE_FIELD_PREFIXES) {
+          const needle = prefix + quoted;
+          if (out.includes(needle)) out = out.split(needle).join(prefix + masked);
+        }
       }
     }
     return out;
   }
 }
 
-/** How `util.inspect` and `JSON.stringify` print a cookie object's `value` field. */
-const VALUE_FIELD_FORMS: readonly (readonly [string, string])[] = [
-  ["value: '", "'"],
-  ['value: "', '"'],
-  ['"value":"', '"'],
-  ['"value": "', '"'],
-];
+/** How `util.inspect` and `JSON.stringify` start a `value` field. */
+const VALUE_FIELD_PREFIXES = ['value: ', '"value":', '"value": '];
+
+/**
+ * The ways a value is printed in quotes: as is between `'`, `"` and `` ` ``,
+ * as `util.inspect` prints it (it picks the quote and escapes `\`, quotes and
+ * control characters: `'a\\b'`), and as JSON.
+ */
+function quotedForms(value: string): Set<string> {
+  return new Set([
+    `'${value}'`,
+    `"${value}"`,
+    `\`${value}\``,
+    inspect(value),
+    JSON.stringify(value),
+  ]);
+}
 
 /**
  * Where one `Set-Cookie` value ends and the next begins when several are
@@ -359,22 +418,42 @@ function maskHeaderValue(
   return walk(item, found, seen);
 }
 
-const COOKIE_FIELDS = ['domain', 'path', 'hostOnly', 'expires', 'secure', 'httpOnly', 'sameSite'];
+const COOKIE_FIELDS = [
+  'domain',
+  'path',
+  'url',
+  'hostOnly',
+  'expires',
+  'secure',
+  'httpOnly',
+  'sameSite',
+];
+
+type CookieLike = { name: string; value: string | { value: string } };
 
 /**
- * Whether `value` is a cookie object: a string `name` and `value` plus at
- * least one cookie field (`domain`, `path`, `hostOnly`, `expires`,
- * `secure`, `httpOnly`, `sameSite`). `SessionCookie`s, CDP and BiDi cookies
- * and `@prismtest/api`'s jar cookies all qualify; a `{ name, value }` form
- * field does not.
+ * Whether `value` is a cookie object: a string `name`, a `value` that is a
+ * string or a BiDi `{ type, value }` with a string `value`, plus at least one
+ * cookie field (`domain`, `path`, `url`, `hostOnly`, `expires`, `secure`,
+ * `httpOnly`, `sameSite`). `SessionCookie`s, CDP cookies (also the
+ * `setCookies` form with only a `url`), BiDi cookies and `@prismtest/api`'s
+ * jar cookies all qualify; a `{ name, value }` form field does not.
  */
-function isCookieObject(value: object): value is { name: string; value: string } {
+function isCookieObject(value: object): value is CookieLike {
   const v = value as { name?: unknown; value?: unknown };
+  const inner = v.value;
   return (
     typeof v.name === 'string' &&
-    typeof v.value === 'string' &&
+    (typeof inner === 'string' ||
+      (typeof inner === 'object' &&
+        inner !== null &&
+        typeof (inner as { value?: unknown }).value === 'string')) &&
     COOKIE_FIELDS.some((field) => field in value)
   );
+}
+
+function cookieValue(cookie: CookieLike): string {
+  return typeof cookie.value === 'string' ? cookie.value : cookie.value.value;
 }
 
 /**
@@ -431,22 +510,29 @@ function walk(
     const out: unknown[] = [];
     seen.set(value, out);
     let changed = false;
+    // A [name, value] tuple or a raw header list: even length, a string at every even index.
+    const headerList =
+      items.length % 2 === 0 && items.every((item, i) => i % 2 === 1 || typeof item === 'string');
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       const key = items[i - 1];
-      // A header value after its name: [name, value] tuples and raw header lists. Only a string
-      // with `=` counts, so a list of header names (['cookie', 'accept']) stays readable.
-      out[i] =
-        isCookieHeaderName(key) && typeof item === 'string' && item.includes('=')
-          ? maskCookieHeader(key, item, found)
-          : walk(item, found, seen);
+      // A header value after its name. In a header list every value after a cookie header name
+      // is masked, `=` or not (['cookie', '7']); elsewhere a string with `=`, or a list of
+      // Set-Cookie lines. The safe side: ['cookie', 'accept'] shows as ['cookie', '***'].
+      const isValue =
+        isCookieHeaderName(key) &&
+        ((headerList && i % 2 === 1) ||
+          Array.isArray(item) ||
+          (typeof item === 'string' && item.includes('=')));
+      out[i] = isValue ? maskHeaderValue(key, item, found, seen) : walk(item, found, seen);
       if (out[i] !== item) changed = true;
     }
     return settle(value, out, changed, seen);
   }
   if (isCookieObject(value)) {
-    found?.add(value.name, value.value);
-    if (value.value === MASK) {
+    const raw = cookieValue(value);
+    found?.add(value.name, raw);
+    if (raw === MASK) {
       seen.set(value, value);
       return value;
     }
@@ -454,7 +540,8 @@ function walk(
     for (const [key, item] of Object.entries(value)) copy[key] = item;
     // Class instances keep their fields as own properties or getters; read the ones that matter.
     copy['name'] = value.name;
-    copy['value'] = MASK;
+    // A BiDi network.Cookie keeps its value as { type: 'string' | 'base64', value }.
+    copy['value'] = typeof value.value === 'string' ? MASK : { ...value.value, value: MASK };
     for (const field of COOKIE_FIELDS) {
       const item = (value as Record<string, unknown>)[field];
       if (!(field in copy) && item !== undefined) copy[field] = item;

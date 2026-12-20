@@ -1,4 +1,4 @@
-import { CookiePairSet } from './cookie-mask.js';
+import { CookiePairSet, type MaskOptions } from './cookie-mask.js';
 
 const MASK = '***';
 
@@ -86,16 +86,18 @@ export class SecretRegistry {
    * {@link maskSecrets}). With `partial`, text may continue after each
    * string (a chunk of a stream), so a cookie pair at its very end is not
    * masked yet: whether `sid=7` is the cookie depends on what follows.
-   * `before` is the character that came right before a chunk, so a name at
-   * its start is known to be whole (`x` + `sid=7` is `xsid=7`).
+   * `before` is text already emitted right before a chunk, so a name at its
+   * start is known to be whole (`x` + `sid=7` is `xsid=7`) and a pair split
+   * after its `=` is still found; `restart` marks a chunk that starts a new
+   * piece of output (see `CookiePairSet.mask`).
    */
-  mask<T>(value: T, partial = false, before = ''): T {
+  mask<T>(value: T, options: MaskOptions = {}): T {
     if (this.ordered.length === 0 && this.cookiePairs.size === 0) return value;
     const ordered = this.ordered;
     const pairs = this.cookiePairs;
     const maskOne = (text: string): string => {
       const out = maskString(text, ordered);
-      return pairs.size === 0 ? out : pairs.mask(out, partial, before);
+      return pairs.size === 0 ? out : pairs.mask(out, options);
     };
     return walk(value, maskOne, new WeakMap()) as T;
   }

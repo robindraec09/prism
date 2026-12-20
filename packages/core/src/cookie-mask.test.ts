@@ -49,15 +49,49 @@ describe('CookiePairSet.mask', () => {
     expect(pairs.mask('/p?a=1&xsid=7')).toBe('/p?a=1&xsid=7');
   });
 
-  it('takes the character before the text into account', () => {
-    expect(pairs.mask('sid=7;', false, 'x')).toBe('sid=7;');
-    expect(pairs.mask('sid=7;', false, ' ')).toBe('sid=***;');
-    expect(pairs.mask('sid=7;', false, '&')).toBe('sid=***;');
+  it('masks a value followed by trailing punctuation', () => {
+    for (const [text, masked] of [
+      ['Expected cookie sid=7.', 'Expected cookie sid=***.'],
+      ['sid=7.\n', 'sid=***.\n'],
+      ['sid=7/', 'sid=***/'],
+      ['sid=7=', 'sid=***='],
+      ['go to /p?sid=7?', 'go to /p?sid=***?'],
+      ['sid=7: ok, sid=7!) sid=7..."', 'sid=***: ok, sid=***!) sid=***..."'],
+      ['`sid=7` |sid=7| sid=7_', '`sid=***` |sid=***| sid=***_'],
+    ]) {
+      expect(pairs.mask(text as string)).toBe(masked);
+    }
+    // Punctuation inside a longer value is part of it.
+    for (const text of ['sid=7.5', 'sid=7/x', 'sid=7=a', 'sid=7.:x', 'sid=7%20', 'sid=7-b']) {
+      expect(pairs.mask(text)).toBe(text);
+    }
   });
 
-  it('leaves a pair at the end of a partial chunk for later', () => {
-    expect(pairs.mask('a sid=7', true)).toBe('a sid=7');
-    expect(pairs.mask('a sid=7;', true)).toBe('a sid=***;');
+  it('reads the name after punctuation that is also a name character', () => {
+    for (const p of ['`', '|', '#', '*', '-', '+', '!', '~', '^', '.', '$', '%']) {
+      expect(pairs.mask(`${p}sid=7${p === '.' ? ';' : p}`), p).toMatch(/^.sid=\*\*\*/);
+    }
+    expect(pairs.mask('x.sid=7 a.b-sid=7')).toBe('x.sid=*** a.b-sid=***');
+    // Letters, digits and `_` before the name still make it a longer name.
+    expect(pairs.mask('xsid=7 1sid=7 _sid=7')).toBe('xsid=7 1sid=7 _sid=7');
+  });
+
+  it('reads the text emitted before, and a restart after a flush', () => {
+    expect(pairs.mask('sid=7;', { before: 'x' })).toBe('sid=7;');
+    expect(pairs.mask('sid=7;', { before: ' ' })).toBe('sid=***;');
+    expect(pairs.mask('sid=7;', { before: 'a=1&' })).toBe('sid=***;');
+    // A pair cut after its `=`: the name is in the text before.
+    expect(pairs.mask('7; x', { before: 'note sid=' })).toBe('***; x');
+    expect(pairs.mask('=7; x', { before: 'note sid' })).toBe('=***; x');
+    // A new piece of output: a name may start right there.
+    expect(pairs.mask('sid=7;', { before: 'x', restart: true })).toBe('sid=***;');
+  });
+
+  it('leaves a value at the very end of a partial chunk for later', () => {
+    expect(pairs.mask('a sid=7', { partial: true })).toBe('a sid=7');
+    expect(pairs.mask('a sid=7;', { partial: true })).toBe('a sid=***;');
+    // Trailing punctuation at the end: masked now (it may go on as sid=7.5: the safe side).
+    expect(pairs.mask('a sid=7.', { partial: true })).toBe('a sid=***.');
   });
 
   it("accepts only names it can find in text: token characters without '", () => {
@@ -274,6 +308,7 @@ describe('maskCookieData', () => {
         ],
         raw: ['Host', 'x', 'Cookie', 'tk=a1b', 'Accept', '*/*'],
         names: ['accept', 'cookie', 'set-cookie', 'host'],
+        odd: ['cookie', 'accept', 'x'],
       }),
     ).toEqual({
       tuples: [
@@ -282,9 +317,52 @@ describe('maskCookieData', () => {
         ['accept', 'sid=7'],
       ],
       raw: ['Host', 'x', 'Cookie', 'tk=***', 'Accept', '*/*'],
-      // A list of header names is not a list of headers: nothing after a name has a "=".
-      names: ['accept', 'cookie', 'set-cookie', 'host'],
+      // Looks like a header list: the value after set-cookie is masked (the safe side).
+      names: ['accept', 'cookie', 'set-cookie', '***'],
+      // Not a header list (odd length): only a value with "=" counts.
+      odd: ['cookie', 'accept', 'x'],
     });
+  });
+
+  it('masks header values without "=" and Set-Cookie lists in tuples and raw lists', () => {
+    expect(maskCookieData([['cookie', '7']])).toEqual([['cookie', '***']]);
+    expect(maskCookieData(['Cookie', '7', 'Host', 'x'])).toEqual(['Cookie', '***', 'Host', 'x']);
+    expect(maskCookieData(['cookie', 'accept'])).toEqual(['cookie', '***']);
+    // Object.entries(res.headers): a Set-Cookie list as the tuple's value.
+    expect(
+      maskCookieData(Object.entries({ 'set-cookie': ['sid=7; Path=/', 'tk=a1b'], via: 'x' })),
+    ).toEqual([
+      ['set-cookie', ['sid=***; Path=/', 'tk=***']],
+      ['via', 'x'],
+    ]);
+    expect(maskCookieData(['Set-Cookie', ['sid=7']])).toEqual(['Set-Cookie', ['sid=***']]);
+    expect(maskCookieData(['x', 'Set-Cookie', ['sid=7']])).toEqual([
+      'x',
+      'Set-Cookie',
+      ['sid=***'],
+    ]);
+  });
+
+  it('masks BiDi cookies and CDP cookies that only have a url', () => {
+    const found = new CookieFindings();
+    expect(
+      maskCookieData(
+        [
+          {
+            name: 'sid',
+            value: { type: 'string', value: '7' },
+            domain: 'localhost',
+            size: 4,
+          },
+          { name: 'tk', value: 'a1b', url: 'http://localhost/' },
+        ],
+        found,
+      ),
+    ).toEqual([
+      { name: 'sid', value: { type: 'string', value: '***' }, domain: 'localhost', size: 4 },
+      { name: 'tk', value: '***', url: 'http://localhost/' },
+    ]);
+    expect(found.maskText("value: '7' tk=a1b")).toBe("value: '***' tk=***");
   });
 
   it('walks objects under a cookie key that are not header strings', () => {
@@ -335,6 +413,21 @@ describe('CookieFindings.maskText', () => {
     found.add('sid', '7');
     expect(found.maskText('{ id: 3, value: \'7\' } { value: "7" } {"value": "7"} \'7\'')).toBe(
       '{ id: 3, value: \'***\' } { value: "***" } {"value": "***"} \'7\'',
+    );
+  });
+
+  it('masks value fields in backticks and as util.inspect escapes them', () => {
+    const found = new CookieFindings();
+    for (const value of ['7', 'a\\b', `it's"x`, "it's"]) found.add('c', value);
+    const text = [
+      'value: `7`',
+      `value: ${inspect('a\\b')}`,
+      `value: ${inspect(`it's"x`)}`,
+      `value: ${inspect("it's")}`,
+      `"value":${JSON.stringify('a\\b')}`,
+    ].join(' ');
+    expect(found.maskText(text)).toBe(
+      'value: `***` value: \'***\' value: `***` value: "***" "value":"***"',
     );
   });
 
