@@ -210,7 +210,7 @@ P0 blocks v1.0; P1 should ship in v1.x; P2 is stretch.
 | UI speed | Native find + tap median < 300 ms on emulator/simulator; web action < 50 ms locally |
 | API speed | Prism adds < 5 ms per request |
 | Load engine | ≥ 5,000 req/s and 5,000 virtual users from one 8-core machine (simple HTTP) |
-| Measurement accuracy | < 1 ms overhead on reported p95; warn when the load machine saturates |
+| Measurement accuracy | < 1 ms overhead on reported p95, measured on the 8-core reference machine with the target on a separate host (smaller machines are not held to it); warn when the load machine saturates |
 | Startup | Session < 5 s on booted emulator/simulator; < 2 s for a browser |
 | Stability | < 1% flaky runs over 100 consecutive CI runs |
 | Host platforms | macOS, Linux, Windows for web, Android, API, load; macOS only for iOS |
