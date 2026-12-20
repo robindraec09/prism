@@ -830,6 +830,9 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         case 'secret':
           secrets.add(message.text);
           return;
+        case 'cookie':
+          secrets.addCookie(message.name, message.value);
+          return;
         case 'fileCollected': {
           if (state === undefined || state.tests !== undefined) return;
           state.tests = new Map(message.tests.map((t) => [t.index, newEntry(state, t)] as const));

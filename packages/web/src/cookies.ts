@@ -6,6 +6,7 @@ import { domainToASCII } from 'node:url';
 
 import {
   checkSessionCookie,
+  hideCookieValueInInspect,
   isHostOnlyCookie,
   type CookieSameSite,
   type SessionCookie,
@@ -83,6 +84,9 @@ const SAME_SITE: ReadonlySet<string> = new Set(['Strict', 'Lax', 'None']);
  * A CDP cookie as a `SessionCookie`. Chrome reports a domain cookie's domain with a leading
  * dot; on `localhost` it stores a domain cookie as host-only, so it comes back that way.
  *
+ * `console.log` and `util.inspect` of the result show its value as `***` (core's
+ * `hideCookieValueInInspect`, P0-25e); code and `JSON.stringify` see the real value.
+ *
  * @param cookie - From `Storage.getCookies`.
  * @returns The plain cookie, `expires` in epoch milliseconds.
  *
@@ -98,7 +102,8 @@ export function fromCdpCookie(cookie: CdpCookie): SessionCookie {
     cookie.session === true || !(cookie.expires >= 0)
       ? undefined
       : Math.round(cookie.expires * 1000);
-  return {
+  // console.log of a cookie getCookies() returned shows its value as *** (P0-25e).
+  return hideCookieValueInInspect({
     name: cookie.name,
     value: cookie.value,
     domain: domainCookie ? cookie.domain.slice(1) : cookie.domain,
@@ -110,7 +115,7 @@ export function fromCdpCookie(cookie: CdpCookie): SessionCookie {
     ...(cookie.sameSite !== undefined && SAME_SITE.has(cookie.sameSite)
       ? { sameSite: cookie.sameSite as CookieSameSite }
       : {}),
-  };
+  });
 }
 
 /**

@@ -16,7 +16,8 @@
 
 export { formatDuration } from './format-duration.js';
 export { SECRET_URL_PARAM_NAMES, SECRET_URL_PARAM_WORDS, maskUrl } from './mask-url.js';
-export { MIN_SECRET_LENGTH, maskSecrets, registerSecret } from './secrets.js';
+export { MIN_SECRET_LENGTH, maskSecrets, registerCookiePair, registerSecret } from './secrets.js';
+export { hideCookieValueInInspect, maskCookieData, maskCookieHeader } from './cookie-mask.js';
 
 export * from './runner/index.js';
 

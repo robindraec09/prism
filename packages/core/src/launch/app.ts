@@ -237,10 +237,12 @@ export interface App {
    * that signs in with a bearer token has no cookie session to share) and
    * when a cookie cannot be stored as given (`SameSite=None` or a
    * `__Secure-`/`__Host-` name without `secure`, for example); then no
-   * cookie of the session is set. Errors never show cookie values, and the
-   * values that are plausibly secrets (16 characters or more, or 8 or more
-   * under a secret-looking name such as `sid` or `session`) are registered as secrets (core's `registerCookieSecrets`), so a
-   * later failure or report shows them as `***`. Rejects with `unsupported`, before setting
+   * cookie of the session is set. Errors never show cookie values, and every
+   * value is registered with core's `registerCookieSecrets`, so a later
+   * failure or report shows it as `***` whatever its length: values that are
+   * plausibly secrets (16 characters or more, or 8 or more under a
+   * secret-looking name such as `sid` or `session`) anywhere, shorter ones
+   * where they follow their name (`consent=***`). Rejects with `unsupported`, before setting
    * anything, when the driver cannot set cookies (native apps, until WebView
    * cookies are supported) or when `navigate` is a URL and the driver cannot
    * navigate.
