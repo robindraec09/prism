@@ -18,7 +18,10 @@
     "skipLibCheck": true,
 
     "declaration": true,
-    "declarationMap": true,
-    "sourceMap": true
+    // Published packages ship dist/ only (P0-30, docs/design/tooling.md "Packed-tarball smoke
+    // test"): source maps carry their sources inline, and there are no declaration maps, which
+    // would point at src/*.ts files that are not in the tarball.
+    "sourceMap": true,
+    "inlineSources": true
   }
 }

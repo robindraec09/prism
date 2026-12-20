@@ -4,6 +4,8 @@
 // This file is CommonJS on purpose. It loads every published package the way a consumer
 // does, through node_modules and the package's `exports`: with require() (the `require`
 // condition, dist/index.cjs) and with import() (the `import` condition, dist/index.js).
+// smoke.test.mjs does the same from an ES module. scripts/pack-smoke.mjs (P0-30) runs both
+// again in temporary projects that install the packed tarballs.
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
@@ -11,16 +13,7 @@ const { dirname, join, sep } = require('node:path');
 const { describe, it } = require('node:test');
 
 /** Each published package and one runtime export to compare between require and import. */
-const PACKAGES = {
-  '@prismtest/core': 'launch',
-  '@prismtest/api': 'createHttpClient',
-  '@prismtest/perf': 'runLoadTest',
-  '@prismtest/web': 'chromium',
-  '@prismtest/android': 'Adb',
-  '@prismtest/reporter-html': 'htmlReporter',
-  '@prismtest/reporter-junit': 'junitReporter',
-  prismtest: 'defineConfig',
-};
+const PACKAGES = require('./packages.cjs');
 
 const distFile = (name) => ['', 'dist', name].join(sep);
 
