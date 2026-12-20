@@ -429,7 +429,10 @@ const COOKIE_FIELDS = [
   'sameSite',
 ];
 
-type CookieLike = { name: string; value: string | { value: string } };
+interface CookieLike {
+  name: string;
+  value: string | { value: string };
+}
 
 /**
  * Whether `value` is a cookie object: a string `name`, a `value` that is a
@@ -543,7 +546,7 @@ function walk(
     // A BiDi network.Cookie keeps its value as { type: 'string' | 'base64', value }.
     copy['value'] = typeof value.value === 'string' ? MASK : { ...value.value, value: MASK };
     for (const field of COOKIE_FIELDS) {
-      const item = (value as Record<string, unknown>)[field];
+      const item = (value as unknown as Record<string, unknown>)[field];
       if (!(field in copy) && item !== undefined) copy[field] = item;
     }
     seen.set(value, copy);
