@@ -24,8 +24,9 @@ import { pathToFileURL } from 'node:url';
 
 /**
  * Rewrites the relative `.js` specifiers in a `.d.ts` file to `.cjs`, so the copy saved as
- * `.d.cts` imports the other `.d.cts` files. Comment lines (TSDoc examples) are left as is;
- * the declaration map comment is kept, pointing at the `.d.ts.map` (the lines match).
+ * `.d.cts` imports the other `.d.cts` files. Comment lines (TSDoc examples) are left as is.
+ * There is no declaration map to point at: the build emits none (P0-30, they would point at
+ * `src/`, which is not published).
  *
  * @example
  * ```js
