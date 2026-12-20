@@ -151,7 +151,7 @@ Estimates assume no AI-agent speed-up; re-estimate at the end of phase 0.
 - [x] P0-30 (PR #75): choose `inlineSources` or shipping `src/` with declaration maps. (Decided 2026-12-21: keep `inlineSources`; revisit before 1.0 if users ask for go-to-definition into TypeScript source.)
 - [x] P0-25e (PR #76): confirm the 10,000 cookie-pair cap and the documented masking limits; decide whether `hideCookieValueInInspect` becomes public. (Decided 2026-12-21: cap and limits accepted; a one-time warning and a setting for the cap are P0-32, masking cookies printed as JSON text is P0-33; `hideCookieValueInInspect` stays `@internal` until the plugin API (B-08) needs it.)
 - [x] Merge #73 (roadmap), #75 (P0-30), #74 (P0-29), #76 (P0-25e) and the weekly PR #77. (Merged 2026-12-20.)
-- [ ] Proposed PRD wording (PRD changes are human-only): state that the PERF-5 < 1 ms p95 engine-overhead target is measured on an 8-core machine with the target on a separate host (decision of 2026-12-21).
+- [x] PRD wording: the < 1 ms p95 engine-overhead target (non-functional "Measurement accuracy", PERF-5) is measured on the 8-core reference machine with the target on a separate host. (Made at the maintainer's request on 2026-12-21: PR #80 and the living PRD Doc.)
 - [ ] Plan phase 1 (agents can draft it with `plan-phase`) and re-estimate the phases (line 16). As of 2026-12-21 the agent-only phase 0 work left is P0-06d, P0-18a, P0-26b, P0-27i, P0-27j, P0-27k (approved), P0-32 and P0-33 (approved 2026-12-21), P0-25c and P0-31 (awaiting approval); the gate (P0-10, P0-21, P0-22, P0-23) needs humans and is on hold by the maintainer's decision of 2026-12-15.
 
 ## Log
