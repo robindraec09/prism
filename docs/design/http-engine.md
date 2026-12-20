@@ -197,6 +197,8 @@ Decompressing costs about 40 µs of client CPU per 10 KiB response here (about 4
 
 For 1 KiB bodies the modes are within noise of each other and of bare `node:http`. For 64 KiB bodies discard is about 10 % faster than `buffer` (no chunk array, no `Buffer.concat`, nothing left for the GC) and close to bare `node:http` buffering. For compressed responses discard also skips decompression, about 2.2× the request rate of `buffer`. Results from a dedicated 8-core machine (P0-12's harness, once `packages/perf` uses this engine in P0-26) are still needed for PERF-5 sign-off.
 
+**P0-29 (load engine profile).** Two hot spots of this engine showed up under load and were removed without changing behaviour: a client now splits its base URL once and joins each request path with one URL parse instead of three (`baseUrlParts` / `resolveAgainst` in `url.ts`), and the transport passes `node:http` an options object (protocol, hostname, port, path, `auth`) instead of the `URL`, which made Node copy every URL property and merge it with the options per request. Same-process A/B on the 2-vCPU container, 8 in flight, median of 11 rounds, two runs: `get()` in discard mode went from +9.9 / +10.8 µs over bare `node:http` to +6.1 / +5.0 µs. Details and the engine-level numbers: `load-engine.md`, "Engine profile and optimisation (P0-29)".
+
 ## 7. Secret masking
 
 - `maskHeaders`, `maskUrl` and `serializeRequest` are exported for logging middleware and reporters.

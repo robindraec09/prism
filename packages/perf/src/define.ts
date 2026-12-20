@@ -74,7 +74,11 @@ export interface ScenarioContext<TData> {
   readonly vu: VirtualUser;
   /** This user's row of `data`: `data[(vu.id - 1) % data.length]`, or `undefined` without data. */
   readonly data: TData | undefined;
-  /** Aborted when the iteration is interrupted (graceful stop elapsed or the run was stopped). */
+  /**
+   * Aborted when the iteration is interrupted (graceful stop elapsed or the run was stopped), or
+   * when a later iteration of the same user is interrupted while requests that passed their own
+   * signal in this iteration are still in flight: an interrupted user's requests are all aborted.
+   */
   readonly signal: AbortSignal;
   /** Think time: waits `duration`, rejecting early if `signal` aborts. */
   sleep(duration: Duration): Promise<void>;

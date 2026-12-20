@@ -2,7 +2,106 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { createHttpClient, type HttpClient } from './index.js';
 import { startTestServer, type Echo, type TestServer } from './test-utils/server.js';
-import { appendQuery, encodeParams } from './url.js';
+import { appendQuery, baseUrlParts, encodeParams, resolveAgainst, resolveUrl } from './url.js';
+
+/** `ABSOLUTE_URL` as it was before P0-29 (main b9b1e7a). */
+const ABSOLUTE_URL = /^[a-z][a-z\d+.-]*:\/\//i;
+
+/**
+ * `resolveUrl` as it was before P0-29 (main b9b1e7a), copied verbatim (body, comments and error
+ * messages; only the name and this comment differ) as the reference: the current `resolveUrl`
+ * delegates to `resolveAgainst`, so comparing those two would compare the new code with itself.
+ */
+function referenceResolveUrl(input: string | URL, base: URL | undefined): URL {
+  let url: URL;
+  if (input instanceof URL) {
+    url = new URL(input.href);
+  } else if (ABSOLUTE_URL.test(input)) {
+    url = new URL(input);
+  } else if (base !== undefined) {
+    const prefix = new URL(base.href);
+    const baseQuery = prefix.search;
+    prefix.search = '';
+    prefix.hash = '';
+    url = new URL(`${prefix.href.replace(/\/+$/, '')}/${input.replace(/^\/+/, '')}`);
+    if (baseQuery !== '') {
+      // Keep the base URL's query (for example `?api-version=2024-01-01`) ahead of the
+      // path's own. Raw strings are joined so neither part is re-encoded.
+      url.search = url.search === '' ? baseQuery : `${baseQuery}&${url.search.slice(1)}`;
+    }
+  } else {
+    throw new TypeError(
+      `Cannot request the relative URL "${input}" without a base URL. ` +
+        "Pass an absolute URL, or set createHttpClient({ baseURL: 'http://localhost:3000' }).",
+    );
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new TypeError(
+      `Unsupported URL protocol "${url.protocol}". Prism's HTTP engine supports http: and https:.`,
+    );
+  }
+  return url;
+}
+
+describe('resolveAgainst (base split once per client)', () => {
+  it('gives the same URL as the pre-P0-29 resolveUrl for every kind of base and input', () => {
+    const bases = [
+      'http://h',
+      'http://h/',
+      'http://h/api',
+      'http://h/api/v1///',
+      'http://h/api?api-version=1&x=%20',
+      'https://u:p@h:8443/a/b/?q=1#frag',
+      'http://[::1]:3000/x',
+    ];
+    const inputs = [
+      '/users',
+      'users',
+      '//users/1?page=2',
+      '',
+      'files:batchDelete',
+      'http://other.test/abs?y=1',
+      new URL('https://other.test/u?z=2#f'),
+      '/q?b=2&c=%2F',
+    ];
+    for (const b of bases) {
+      const base = new URL(b);
+      const parts = baseUrlParts(base);
+      for (const input of inputs) {
+        const want = referenceResolveUrl(input, base).href;
+        expect(resolveAgainst(input, parts).href).toBe(want);
+        expect(resolveUrl(input, base).href).toBe(want);
+      }
+    }
+    // A few spelled out, so a change to the reference copy cannot hide a change of behaviour.
+    const v1 = new URL('http://h/api/v1///');
+    expect(resolveAgainst('/users', baseUrlParts(v1)).href).toBe('http://h/api/v1/users');
+    const q = new URL('http://h/api?api-version=1&x=%20');
+    expect(resolveAgainst('/q?b=2&c=%2F', baseUrlParts(q)).href).toBe(
+      'http://h/api/q?api-version=1&x=%20&b=2&c=%2F',
+    );
+    const cred = new URL('https://u:p@h:8443/a/b/?q=1#frag');
+    expect(resolveAgainst('users', baseUrlParts(cred)).href).toBe(
+      'https://u:p@h:8443/a/b/users?q=1',
+    );
+    expect(resolveAgainst('', baseUrlParts(new URL('http://[::1]:3000/x'))).href).toBe(
+      'http://[::1]:3000/x/',
+    );
+    expect(resolveAgainst(new URL('https://other.test/u?z=2#f'), baseUrlParts(v1)).href).toBe(
+      'https://other.test/u?z=2#f',
+    );
+    // The joining rules themselves (the split must not change them).
+    const api = baseUrlParts(new URL('http://h/api/v1/?k=1'));
+    expect(resolveAgainst('//users?page=2', api).href).toBe('http://h/api/v1/users?k=1&page=2');
+    expect(resolveAgainst('files:batchDelete', api).href).toBe(
+      'http://h/api/v1/files:batchDelete?k=1',
+    );
+    expect(() => resolveAgainst('/x', undefined)).toThrow(TypeError);
+    expect(() => resolveAgainst('ftp://h/x', baseUrlParts(new URL('http://h')))).toThrow(
+      /Unsupported URL protocol/,
+    );
+  });
+});
 
 describe('appendQuery', () => {
   // Regression (P0-24): `url.searchParams.append` re-serialised the existing query, so
