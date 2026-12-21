@@ -463,6 +463,8 @@ describe('Windows PowerShell script (recorded output)', () => {
     expect(script).not.toMatch(/Stop-Process -Id|taskkill|\.Kill\(/);
     expect(script.indexOf("'K' +")).toBeLessThan(script.indexOf('Get-CimInstance'));
     expect(script).toContain("'T' + (ConvertTo-Json -InputObject $rows -Compress)");
+    // An exited process that someone still holds a handle to stays listed, with no threads.
+    expect(script).toContain('Where-Object { $_.ThreadCount -ne 0 }');
     // Fails in Constrained Language Mode, so it is not there (review S5).
     expect(script).not.toContain('OutputEncoding');
 
