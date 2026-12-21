@@ -70,12 +70,14 @@ recorded parent is the browser's PID and it was created while that PID was the b
 (between just before the launch and Node's sight of the browser's exit, each widened by 50 ms
 for clock granularity), or if its parent is a live process of the tree and it was created
 after that parent. Each is ended through a handle whose creation time matched the snapshot,
-opened with only the rights that needs (terminate, limited query, synchronize: Chrome's
-sandboxed processes refuse more, so `Get-Process` cannot open them); then the walk waits for them (up to 2 s), closes
-their handles, snapshots again (up to three passes), and reports what its last snapshot still
-shows. A process that refuses to be ended because it is already exiting (Chrome's job object
-ends its sandboxed processes once the browser has gone), or that cannot be opened at all, is
-waited for: the walk snapshots again until it has left, within the same 2 s. `close()` reports the browser cleared only when Node has
+opened with only the rights that needs (terminate, limited query, synchronize); then the walk
+waits on those handles for them to exit (up to 2 s), closes the handles, snapshots again (up to
+three passes), and reports what its last snapshot still shows. A process that refuses to be
+ended because it is already exiting (Chrome's job object ends its sandboxed processes once the
+browser has gone), or that cannot be opened at all, is waited for: the walk snapshots again
+until it has left, within the same 2 s. (`Get-Process`, which the walk used before, reports
+such exiting processes as gone or exited while they still have threads, so it was no proof
+that they had left.) `close()` reports the browser cleared only when Node has
 seen it exit and that last snapshot shows nothing of its tree. A process that has exited but
 that some program still holds a handle to stays in Windows' process table with no threads; it
 is not running, so it does not count.
@@ -134,10 +136,11 @@ the listing fail (usually at once): `close()` still ends the browser through its
 resolves with `cleared: false` and a `PRISM_BROWSER_SHUTDOWN` warning that the processes could
 not be checked, and nothing hangs. Under Constrained Language Mode the walk can neither emit
 its native call nor use reflection: it reads the table through `Get-CimInstance` (slower when
-WMI starts cold) and opens processes with `Get-Process`, which asks for full access. A
-process that refuses that (Chrome's sandboxed ones) is not ended there; it is waited for, and
-Chrome's job object ends those once the browser has gone. Both are covered by Windows CI
-tests, with real Chrome. The scripts are passed with `-EncodedCommand`, to which
+WMI starts cold) and opens processes with `Get-Process`, which asks for full access. A process
+it cannot open is not ended there, and one it reports exited may still be exiting: both are
+waited for until they have left (Chrome's job object ends its sandboxed processes once the
+browser has gone). Both the walk and the fallback listing under this mode are covered by
+Windows CI tests with real Chrome. The scripts are passed with `-EncodedCommand`, to which
 the PowerShell execution policy does not apply, so `ExecutionPolicy` settings do not block
 them.
 
@@ -156,8 +159,8 @@ WMI is too slow to answer within the budget), and nothing hangs. To avoid the em
 altogether, set `PRISM_WINDOWS_PROCESS_SNAPSHOT=cim` (any case; other values are ignored with
 a `PRISM_WINDOWS_PROCESS_SNAPSHOT` warning): the walk then reads the table with
 `Get-CimInstance` and opens processes through .NET Framework's own `kernel32` declarations
-(`OpenProcess`, `GetProcessTimes`, `TerminateProcess`, found by reflection), so it still ends
-Chrome's sandboxed processes. It is slower, especially on a cold start, and is followed by a
+(`OpenProcess`, `GetProcessTimes`, `TerminateProcess`, found by reflection), with the same
+limited rights and waits as the native walk. It is slower, especially on a cold start, and is followed by a
 listing by profile folder, since CIM gives creation times in local time, which can be an
 hour off around a daylight-saving change. That still calls `OpenProcess` and
 `TerminateProcess` on other processes, which some products may watch too. A helper that needs

@@ -654,7 +654,7 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(script).toContain('$forceCim = $false');
     expect(script).toContain("@('NtQuerySystemInformation', 'ntdll.dll', [int]");
     // Kills open each process with only PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION
-    // and SYNCHRONIZE (0x101001): Chrome's sandboxed processes refuse more.
+    // and SYNCHRONIZE (0x101001), and are waited on through those handles.
     expect(script).toContain('$nt::OpenProcess(1052673, $false, [int]$id)');
     expect(script).toContain('$nt::GetProcessTimes($h, [ref]$c');
     expect(script).toContain('$nt::TerminateProcess($h, 1)');
@@ -2506,8 +2506,8 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     }
   }, 120_000);
 
-  // Real Chrome, not stand-ins (P0-27n): Chrome's sandboxed processes refuse the full access
-  // that Get-Process asks for, and its children keep exiting after the browser has gone. Covers
+  // Real Chrome, not stand-ins (P0-27n): Chrome's children run sandboxed and keep exiting after
+  // the browser has gone, which Get-Process reports as gone or exited too early. Covers
   // the CIM snapshot opt-out, Constrained Language Mode and the profile-listing fallback. In
   // this block, after the warm-up above, so no other WMI cold start or file competes with it.
   describe.runIf(chromePath !== undefined)('with real Chrome (P0-27n)', () => {
@@ -2778,7 +2778,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       const { browser, cdp, children } = await launch();
       try {
         // Ends the browser, as the teardown does before the fallback runs; its job object then
-        // ends the sandboxed children, which may refuse Get-Process while they exit.
+        // ends the sandboxed children, which Get-Process may report exited while they exit.
         process.kill(browser.pid ?? -1);
         const out = await underClm(windowsKillScript(children, 2_000, true));
         const { killed, processes, handles } = parseWindowsKillOutput(out);

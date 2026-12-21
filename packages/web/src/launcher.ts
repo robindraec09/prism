@@ -872,9 +872,12 @@ const WINDOWS_LIST_LINES = [
 
 /**
  * Access rights the teardown asks for when it opens a process to end: `PROCESS_TERMINATE |
- * PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE` (0x101001). Chrome's sandboxed processes
- * refuse the full access that `Get-Process` asks for (`$p.Handle`), and then cannot be ended
- * through it (Windows CI, P0-27j); they grant these.
+ * PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE` (0x101001): only what ending a process and
+ * waiting for it needs, rather than the full access that `Get-Process` asks for
+ * (`$p.Handle`). Windows CI (P0-27n) showed `Get-Process` opening a live sandboxed Chrome
+ * renderer with full access, but reporting Chrome's exiting children as gone or exited while
+ * they still had threads (P0-27j, P0-27n), so it is no proof that they have left; these
+ * handles are waited on until the process object is signalled.
  */
 const LIMITED_PROCESS_ACCESS = 1_052_673;
 
@@ -888,13 +891,14 @@ const LIMITED_PROCESS_ACCESS = 1_052_673;
  * - `framework`: otherwise, in Full Language Mode, through the declarations .NET Framework
  *   itself ships for its `Process` class (`Microsoft.Win32.NativeMethods` in `System.dll`, read
  *   by reflection): nothing is emitted, so the `PRISM_WINDOWS_PROCESS_SNAPSHOT=cim` opt-out
- *   and the profile-listing fallback still get handles that Chrome's sandboxed processes grant.
+ *   and the profile-listing fallback get the same handles as the native walk.
  *   Windows PowerShell 5.1 always runs on .NET Framework 4.x, whose `System.dll` has kept these
  *   members since 2.0; if they cannot be found, `get-process` is used;
  * - `get-process`: under Constrained Language Mode, which allows neither: `Get-Process` and
- *   `$p.Handle`, which asks for full access. A process that refuses it is not ended; the
- *   scripts wait for it instead (Chrome's job object ends its sandboxed processes once the
- *   browser has gone).
+ *   `$p.Handle`, which asks for full access. A process it cannot open is not ended, and one it
+ *   reports exited may still be exiting (`HasExited` is true once the exit code is set): the
+ *   scripts wait for both until they have left (Chrome's job object ends its sandboxed
+ *   processes once the browser has gone).
  *
  * Sets `$hk` to the kind. Expects `$nt` (or `$null`). Handles from `Open-Proc` are closed with
  * `Close-Proc`.
@@ -2030,8 +2034,8 @@ export function windowsTreeKillScript(
     '  $nheld = @{}',
     '  foreach ($r in $tree) {',
     "    $s = 'gone'",
-    // Open with only the rights needed (native or framework): Chrome's sandboxed processes
-    // refuse the broad access that Get-Process (GetProcessById) asks for (Windows CI).
+    // Open with only the rights needed (native or framework), and wait on the handle itself:
+    // Get-Process reports exiting processes as exited or gone too early (Windows CI).
     "    if ($hk -ne 'get-process') {",
     '      $h = $null',
     '      try {',
