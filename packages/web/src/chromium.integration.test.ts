@@ -1518,7 +1518,10 @@ ${frame}`,
   }, 60_000);
 
   it('kill() without Browser.close waits until no process of the browser is left', async () => {
-    // The launcher's SIGKILL path on its own: nothing asks the browser to quit first.
+    // The launcher's kill path on its own, without Browser.close. Closing the CDP pipe below
+    // does ask Chrome to quit, so by the time kill(0) decides, the browser process may have
+    // exited on its own with its children still running (P0-27m, seen on Windows): either way
+    // kill() must not report cleared while any of them is left.
     if (browserPath === undefined) throw new Error('unreachable: the suite needs a browser');
     const browser = await launchBrowserProcess({
       executablePath: browserPath,

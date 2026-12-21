@@ -952,17 +952,73 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     return os;
   };
 
-  it('starts nothing when the browser exited on its own within the grace', async () => {
+  it('after a clean exit, kills nothing through the PID and lists once to confirm nothing is left', async () => {
     const os = fakeWindows(dir);
     os.browser.exited = true;
     os.add(77, 1, 'svchost.exe');
-    expect(await killWindowsBrowserTree(os.options())).toEqual({
-      mode: 'clean-exit',
-      remaining: [],
-      stalledMs: 0,
+    const result = await killWindowsBrowserTree(os.options());
+    expect(result).toEqual({ mode: 'clean-exit', remaining: [], stalledMs: 0 });
+    // No taskkill: the browser's PID may belong to another program by now.
+    expect(os.events).toEqual(['run']);
+    // Within the teardown budget, not the 20 s a cold start may need.
+    expect(os.runs[0]?.timeoutMs).toBe(WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS);
+    expect(windowsKillOutcome(9400, result, os.time)).toEqual({ cleared: true });
+  });
+
+  it('does not report a clean exit cleared while its children still run (P0-27m)', async () => {
+    // PR #79's Windows run: the browser process exited on its own (its CDP pipe was closed),
+    // and its network service, GPU process and renderers were still alive. kill() said
+    // cleared without looking.
+    const os = fakeWindows(dir);
+    os.browser.exited = true;
+    os.add(1072, 9400, chrome('utility --utility-sub-type=network.mojom.NetworkService'));
+    os.add(4984, 9400, chrome('gpu-process'));
+    os.add(10008, 9400, chrome('renderer'));
+    os.add(77, 1, 'svchost.exe');
+    const result = await killWindowsBrowserTree(os.options());
+    expect(os.events).toEqual(['run', 'run 1072,4984,10008']);
+    expect(os.reports[1]).toEqual([
+      { pid: 1072, status: 'exited' },
+      { pid: 4984, status: 'exited' },
+      { pid: 10008, status: 'exited' },
+    ]);
+    expect(result).toEqual({ mode: 'clean-exit', remaining: [], stalledMs: 0 });
+    expect(windowsKillOutcome(9400, result, os.time)).toEqual({ cleared: true });
+    expect(os.procs.get(77)?.alive).toBe(true);
+    expect(os.browser.killedByHandle).toBe(0);
+  });
+
+  it('after a clean exit, reports what it could not end, and never cleared without a listing (P0-27m)', async () => {
+    const stuck = fakeWindows(dir);
+    stuck.browser.exited = true;
+    stuck.add(10528, 9400, chrome('renderer'), { immortal: true });
+    const left = await killWindowsBrowserTree(stuck.options());
+    expect(left).toMatchObject({ mode: 'clean-exit', remaining: [10528] });
+    expect(windowsKillOutcome(9400, left, 3_010)).toEqual({
+      cleared: false,
+      warning:
+        'Browser 9400 did not shut down cleanly: browser processes were still alive 3010 ms after it exited on its own (PIDs 10528).',
     });
-    // No taskkill either: the browser's PID may belong to another program by now.
-    expect(os.events).toEqual([]);
+
+    const unlisted = fakeWindows(dir);
+    unlisted.browser.exited = true;
+    unlisted.add(10528, 9400, chrome('renderer'));
+    unlisted.failListings();
+    const unchecked = await killWindowsBrowserTree(unlisted.options());
+    expect(unchecked).toMatchObject({ mode: 'clean-exit', remaining: [] });
+    expect(windowsKillOutcome(9400, unchecked, 900)).toEqual({
+      cleared: false,
+      warning:
+        'Browser 9400 did not shut down cleanly: the browser process exited on its own, but its other processes could not be listed (Windows PowerShell (Get-CimInstance Win32_Process) exited with 1, after 0 ms), so they were not checked.',
+    });
+
+    // A cold PowerShell start that misses the budget is a failed listing too.
+    const cold = fakeWindows(dir);
+    cold.browser.exited = true;
+    cold.runsTake(() => 14_400);
+    const late = await killWindowsBrowserTree(cold.options());
+    expect(cold.runs.map((r) => r.timeoutMs)).toEqual([WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS]);
+    expect(windowsKillOutcome(9400, late, cold.time)).toMatchObject({ cleared: false });
   });
 
   it('on request, checks a clean exit for leftovers, reports them and ends them (checked)', async () => {
@@ -1275,10 +1331,22 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
 });
 
 describe('windowsKillOutcome', () => {
-  it('is cleared when nothing was left and, after a kill, a listing said so', () => {
+  it('is cleared when nothing was left and a listing said so, or taskkill /T ran while the browser did', () => {
     expect(
       windowsKillOutcome(9400, { mode: 'clean-exit', remaining: [], stalledMs: 0 }, 0),
     ).toEqual({ cleared: true });
+    // A clean exit whose listing failed: its children were not checked (P0-27m).
+    expect(
+      windowsKillOutcome(
+        9400,
+        { mode: 'clean-exit', remaining: [], listFailure: 'timed out', stalledMs: 0 },
+        0,
+      ),
+    ).toEqual({
+      cleared: false,
+      warning:
+        'Browser 9400 did not shut down cleanly: the browser process exited on its own, but its other processes could not be listed (timed out), so they were not checked.',
+    });
     expect(windowsKillOutcome(9400, { mode: 'listed', remaining: [], stalledMs: 0 }, 12)).toEqual({
       cleared: true,
     });
@@ -1440,6 +1508,37 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       expect(result.leftovers?.map((row) => row.pid).sort()).toEqual([...children].sort());
       expect(result.remaining).toEqual([]);
       const after = await list('after');
+      expect(windowsBrowserTree(after.processes ?? [], dir)).toEqual([]);
+    } finally {
+      await cleanUp(dir);
+    }
+  }, 120_000);
+
+  it('checks a clean exit without being asked: ends what is left, then reports cleared (P0-27m)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
+    try {
+      const { browser, exited, children } = await startBrowser(dir, false);
+      await exited;
+      expect(children.every(alive)).toBe(true);
+      const started = performance.now();
+      const result = await killWindowsBrowserTree({
+        browserPid: browser.pid ?? -1,
+        userDataDir: dir,
+        browserExited: () => true,
+        killBrowser: () => undefined,
+        timeoutMs: 3_000,
+        // Real PowerShell may start cold on a busy runner; the budget is under test in the
+        // fake-Windows tests, not here.
+        listBudgetMs: 60_000,
+      });
+      const elapsedMs = Math.round(performance.now() - started);
+      console.log(
+        `[launcher] clean exit, checked: ${JSON.stringify(result)} in ${String(elapsedMs)} ms`,
+      );
+      expect(result).toMatchObject({ mode: 'clean-exit', remaining: [] });
+      expect(windowsKillOutcome(browser.pid ?? -1, result, elapsedMs)).toEqual({ cleared: true });
+      expect(children.some(alive)).toBe(false);
+      const after = await list('after a checked clean exit');
       expect(windowsBrowserTree(after.processes ?? [], dir)).toEqual([]);
     } finally {
       await cleanUp(dir);
