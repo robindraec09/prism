@@ -9,6 +9,7 @@ import {
   hideCookieValueInInspect,
   maskCookieData,
   maskCookieHeader,
+  maskJsonCookieValues,
 } from './cookie-mask.js';
 import { serializeError } from './runner/serialize.js';
 
@@ -126,6 +127,107 @@ describe('CookiePairSet.mask', () => {
     expect(performance.now() - start).toBeLessThan(1_000);
     expect(masked).not.toMatch(/=v\d/);
     expect(values.mask('sid=v9999; sid=v10000')).toBe('sid=***; sid=v10000');
+  });
+});
+
+describe('cookies printed as JSON text (P0-33)', () => {
+  const pairs = pairSet(['sid', '7'], ['consent', 'true']);
+  const known = (name: string): boolean => name === 'sid' || name === 'consent';
+
+  it('masks the value of a compact JSON cookie object whose name is a known cookie name', () => {
+    expect(pairs.mask('got {"name":"sid","value":"7"} back')).toBe(
+      'got {"name":"sid","value":"***"} back',
+    );
+    // Any value of a known name: one past the cap, or set after the pair was registered.
+    expect(pairs.mask('{"name":"sid","value":"8","domain":"localhost","path":"/"}')).toBe(
+      '{"name":"sid","value":"***","domain":"localhost","path":"/"}',
+    );
+    // Either member order, and a CDP cookie list as JSON.stringify prints it.
+    expect(pairs.mask('{"value":"7","name":"sid"}')).toBe('{"value":"***","name":"sid"}');
+    const list = JSON.stringify([
+      { name: 'sid', value: '7', httpOnly: true },
+      { name: 'consent', value: 'true' },
+    ]);
+    expect(pairs.mask(list)).toBe(
+      '[{"name":"sid","value":"***","httpOnly":true},{"name":"consent","value":"***"}]',
+    );
+  });
+
+  it('masks pretty-printed JSON, and the string of a BiDi value object', () => {
+    const pretty = JSON.stringify(
+      { cookies: [{ name: 'sid', value: '7', domain: 'localhost' }], note: 'value' },
+      null,
+      2,
+    );
+    expect(pairs.mask(pretty)).toBe(pretty.replace('"value": "7"', '"value": "***"'));
+    expect(pairs.mask(`{\n\t"name" : "sid" ,\r\n\t"value" :\t"7"\n}`)).toBe(
+      `{\n\t"name" : "sid" ,\r\n\t"value" :\t"***"\n}`,
+    );
+    const bidi = JSON.stringify({ name: 'sid', value: { type: 'string', value: '7' } }, null, 2);
+    expect(pairs.mask(bidi)).not.toContain('"7"');
+    expect(pairs.mask(bidi)).toContain('"type": "string"');
+  });
+
+  it('masks values with escapes whole, and leaves other objects, keys and members alone', () => {
+    expect(pairs.mask(JSON.stringify({ name: 'sid', value: 'a"b\\c' }))).toBe(
+      '{"name":"sid","value":"***"}',
+    );
+    const others = [
+      // Not a known cookie name.
+      '{"name":"theme","value":"dark"}',
+      // `name` is a key of a nested object, or a value under another key.
+      '{"user":{"name":"sid"},"value":"7"}',
+      '{"label":"name","value":"7","title":"sid"}',
+      // A value that is not a string; a name in an array.
+      '{"name":"sid","value":7}',
+      '["name","sid","value","7"]',
+      // Keys must be written exactly.
+      '{"Name":"sid","Value":"7"}',
+    ];
+    for (const text of others) expect(pairs.mask(text)).toBe(text);
+    expect(pairs.mask('{"name":"sid","value":"***"}')).toBe('{"name":"sid","value":"***"}');
+  });
+
+  it('reads JSON inside free text: quotes and braces in prose, and broken JSON, do not hide it', () => {
+    expect(pairs.mask('he said "hi, then {"name":"sid","value":"7"}')).toBe(
+      'he said "hi, then {"name":"sid","value":"***"}',
+    );
+    // A string that runs into a line break was not JSON: the scan starts over after it.
+    expect(pairs.mask('fn() { "open\n{"name":"sid","value":"7"}')).toBe(
+      'fn() { "open\n{"name":"sid","value":"***"}',
+    );
+    expect(pairs.mask('} ] {"name":"sid","value":"7"} } {"name":"sid","value":"8"}')).toBe(
+      '} ] {"name":"sid","value":"***"} } {"name":"sid","value":"***"}',
+    );
+    // An object cut off at the end of the text still has its value masked once both are seen.
+    expect(pairs.mask('{"name":"sid","value":"7","dom')).toBe('{"name":"sid","value":"***","dom');
+    // util.inspect's form is not JSON: still a documented limit (runner.md §7).
+    expect(pairs.mask("{ name: 'sid', value: '7' }")).toBe("{ name: 'sid', value: '7' }");
+  });
+
+  it('needs both keys in the text, and a known name', () => {
+    expect(maskJsonCookieValues('{"name":"sid"}', known)).toBe('{"name":"sid"}');
+    expect(maskJsonCookieValues('{"value":"7"}', known)).toBe('{"value":"7"}');
+    expect(maskJsonCookieValues('{"name":"sid","value":"7"}', () => false)).toBe(
+      '{"name":"sid","value":"7"}',
+    );
+    expect(new CookiePairSet().mask('{"name":"sid","value":"7"}')).toBe(
+      '{"name":"sid","value":"7"}',
+    );
+  });
+
+  it('masks 1 MB of JSON cookie lines with 10,000 names in bounded time', () => {
+    const names = new CookiePairSet();
+    for (let i = 0; i < 10_000; i++) names.add(`c${i}`, `v${i}`);
+    const line = (i: number) =>
+      `[vu ${i}] ${JSON.stringify({ name: `c${i % 10_000}`, value: `x${i}`, path: '/' })}\n`;
+    const text = Array.from({ length: 20_000 }, (_, i) => line(i)).join('');
+    expect(text.length).toBeGreaterThan(1_000_000);
+    const start = performance.now();
+    const masked = names.mask(text);
+    // A few milliseconds; the bound leaves room for slow CI machines.
+    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(masked).not.toMatch(/"value":"x\d/);
   });
 });
 

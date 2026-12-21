@@ -48,6 +48,22 @@ describe('MaskingBuffer', () => {
 });
 
 describe('MaskingBuffer with cookie pairs', () => {
+  it('masks a cookie printed as JSON in one write, compact or pretty-printed (P0-33)', () => {
+    const r = new SecretRegistry();
+    r.addCookie('sid', '7');
+    const buffer = new MaskingBuffer(r);
+    const cookie = { name: 'sid', value: '7', path: '/' };
+    const out = [
+      buffer.push(`${JSON.stringify(cookie)}\n`),
+      buffer.push(`${JSON.stringify([cookie], null, 2)}\n`),
+      buffer.flush(),
+    ].join('');
+    expect(out).toBe(
+      '{"name":"sid","value":"***","path":"/"}\n' +
+        '[\n  {\n    "name": "sid",\n    "value": "***",\n    "path": "/"\n  }\n]\n',
+    );
+  });
+
   it('masks a short cookie pair split across chunks, and not a longer value', () => {
     const r = new SecretRegistry();
     r.addCookie('sid', '7');
