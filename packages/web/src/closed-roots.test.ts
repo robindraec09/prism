@@ -233,13 +233,13 @@ describe('ClosedRootCache.hasClosedRoot', () => {
 describe('ClosedRootCache.noteFrame', () => {
   it('reads the whole DOM and reports nothing while a child frame loads', async () => {
     const cache = new ClosedRootCache('OWN');
-    cache.noteFrame('Page.frameStartedLoading', 'OWN');
-    cache.noteFrame('Page.frameStartedLoading', 'CHILD');
+    cache.noteFrame('Page.frameStartedLoading', { frameId: 'OWN' });
+    cache.noteFrame('Page.frameStartedLoading', { frameId: 'CHILD' });
     const io = fakeIo({ checks: [added('g1', 'el-1'), full('g2'), added('g3')] });
     expect(await cache.hasClosedRoot(io)).toBe(false);
     expect(io.wholeReads).toBe(1);
     expect(io.sent.some((c) => c.method === 'DOM.describeNode')).toBe(false);
-    cache.noteFrame('Page.frameStoppedLoading', 'CHILD');
+    cache.noteFrame('Page.frameStoppedLoading', { frameId: 'CHILD' });
     await cache.hasClosedRoot(io);
     await cache.hasClosedRoot(io);
     // The check made while the frame loaded is not reported; the next full read is.
@@ -247,10 +247,53 @@ describe('ClosedRootCache.noteFrame', () => {
     expect(cache.stats).toEqual({ whole: 2, incremental: 1, described: 0 });
   });
 
+  it('follows each child frame’s latest event, and forgets all on a main-frame commit', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const loading = async (): Promise<boolean> => {
+      const io = fakeIo({ checks: [added('g')] });
+      await cache.hasClosedRoot(io);
+      return io.wholeReads === 1;
+    };
+    // A frame that comes into the page's process when its document commits.
+    cache.noteFrame('Page.frameAttached', { frameId: 'A' });
+    expect(await loading()).toBe(true);
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'A', name: 'DOMContentLoaded' });
+    expect(await loading()).toBe(false);
+    cache.noteFrame('Page.frameNavigated', { frame: { id: 'A', parentId: 'OWN' } });
+    expect(await loading()).toBe(true);
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'A', name: 'load' });
+    expect(await loading()).toBe(true);
+    cache.noteFrame('Page.frameStoppedLoading', { frameId: 'A' });
+    expect(await loading()).toBe(false);
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'B', name: 'init' });
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'OWN', name: 'init' });
+    expect(await loading()).toBe(true);
+    // The main frame commits a new document: B gets no other event.
+    cache.noteFrame('Page.frameNavigated', { frame: { id: 'OWN' } });
+    expect(await loading()).toBe(false);
+  });
+
+  it('ends a frame only from the session that reported it last (a process swap)', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const io = (): ReturnType<typeof fakeIo> => fakeIo({ checks: [added('g')] });
+    cache.noteFrame('Page.frameAttached', { frameId: 'F' }, 'OLD');
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'F', name: 'init' }, 'NEW');
+    cache.noteFrame('Page.frameDetached', { frameId: 'F', reason: 'swap' }, 'OLD');
+    cache.noteFrame('Page.frameStoppedLoading', { frameId: 'F' }, 'OLD');
+    cache.forgetSession('OLD');
+    const still = io();
+    await cache.hasClosedRoot(still);
+    expect(still.wholeReads).toBe(1);
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'F', name: 'DOMContentLoaded' }, 'NEW');
+    const done = io();
+    await cache.hasClosedRoot(done);
+    expect(done.wholeReads).toBe(0);
+  });
+
   it('forgets a frame that is detached while it loads', async () => {
     const cache = new ClosedRootCache('OWN');
-    cache.noteFrame('Page.frameStartedLoading', 'CHILD');
-    cache.noteFrame('Page.frameDetached', 'CHILD');
+    cache.noteFrame('Page.frameStartedLoading', { frameId: 'CHILD' });
+    cache.noteFrame('Page.frameDetached', { frameId: 'CHILD' });
     const io = fakeIo({ checks: [added('g1')] });
     await cache.hasClosedRoot(io);
     expect(io.wholeReads).toBe(0);
@@ -268,12 +311,18 @@ describe('installClosedRootCheck', () => {
     expect(cache).toBeDefined();
     expect(transport.sent.map((c) => [c.method, c.sessionId, c.params['worldName']])).toEqual([
       ['Target.setDiscoverTargets', undefined, undefined],
+      ['Target.setAutoAttach', 'S1', undefined],
       ['Page.addScriptToEvaluateOnNewDocument', 'S1', 'prism'],
       ['Page.addScriptToEvaluateOnNewDocument', 'S1', undefined],
     ]);
-    expect(transport.sent[1]?.params['source']).toBe(closedRootWorldSource(cache?.secret ?? ''));
-    expect(transport.sent[2]?.params['source']).toBe(closedRootHookSource(cache?.secret ?? ''));
-    expect(transport.sent[2]?.params['runImmediately']).toBeUndefined();
+    expect(transport.sent[1]?.params).toEqual({
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+    expect(transport.sent[2]?.params['source']).toBe(closedRootWorldSource(cache?.secret ?? ''));
+    expect(transport.sent[3]?.params['source']).toBe(closedRootHookSource(cache?.secret ?? ''));
+    expect(transport.sent[3]?.params['runImmediately']).toBeUndefined();
 
     transport.emit('Target.targetCreated', { targetInfo: { targetId: 'OWN', type: 'page' } });
     transport.emit('Target.targetCreated', {
@@ -292,6 +341,53 @@ describe('installClosedRootCheck', () => {
 
     transport.emit('Target.targetInfoChanged', { targetInfo: { targetId: 'P', type: 'page' } });
     expect(cache?.disabled).toMatch(/page target appeared \(P\)/);
+  });
+
+  it('sets up frame targets before resuming them, counts them as loading, and lets workers go', async () => {
+    const transport = new FakeTransport();
+    const cache = await installClosedRootCheck(new CdpConnection(transport), target, [], signal);
+    const loading = async (): Promise<boolean> => {
+      const io = fakeIo({ checks: [added('g')] });
+      await cache?.hasClosedRoot(io);
+      return io.wholeReads === 1;
+    };
+    transport.sent.length = 0;
+    transport.emit(
+      'Target.attachedToTarget',
+      { sessionId: 'C1', targetInfo: { targetId: 'F1', type: 'iframe' } },
+      'S1',
+    );
+    transport.emit(
+      'Target.attachedToTarget',
+      { sessionId: 'W1', targetInfo: { targetId: 'W', type: 'worker' } },
+      'S1',
+    );
+    // Another page's frames are not this session's.
+    transport.emit(
+      'Target.attachedToTarget',
+      { sessionId: 'X1', targetInfo: { targetId: 'FX', type: 'iframe' } },
+      'OTHER',
+    );
+    await transport.untilAnswered((c) => c.method === 'Target.detachFromTarget');
+    await transport.untilAnswered(
+      (c) => c.method === 'Runtime.runIfWaitingForDebugger' && c.sessionId === 'C1',
+    );
+    const c1 = transport.sent.filter((c) => c.sessionId === 'C1').map((c) => c.method);
+    expect(c1).toEqual([
+      'Page.enable',
+      'Page.setLifecycleEventsEnabled',
+      'Target.setAutoAttach',
+      'Runtime.runIfWaitingForDebugger',
+    ]);
+    expect(transport.sent.some((c) => c.sessionId === 'X1')).toBe(false);
+    expect(await loading()).toBe(true);
+    // The child's own lifecycle event, then a frame its own child session reported.
+    transport.emit('Page.lifecycleEvent', { frameId: 'F1', name: 'DOMContentLoaded' }, 'C1');
+    expect(await loading()).toBe(false);
+    transport.emit('Page.frameStartedLoading', { frameId: 'F2' }, 'C1');
+    expect(await loading()).toBe(true);
+    transport.emit('Target.detachedFromTarget', { sessionId: 'C1' });
+    expect(await loading()).toBe(false);
   });
 
   it('stays off with launch flags that may load extensions', async () => {

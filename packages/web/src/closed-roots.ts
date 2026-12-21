@@ -366,8 +366,11 @@ export class ClosedRootCache {
   readonly stats = { whole: 0, incremental: 0, described: 0 };
   private disabledReason: string | undefined;
   private report: { gen: string; closed: boolean } | undefined;
-  /** Child frames of the page between `Page.frameStartedLoading` and its stop or detach. */
-  private readonly loadingFrames = new Set<string>();
+  /**
+   * Child frames whose document may be parsing ({@link noteFrame}), with the CDP session
+   * that reported them (`''` for the page's own session).
+   */
+  private readonly loadingFrames = new Map<string, string>();
 
   /**
    * @param ownTargetId - The session's page target, which {@link noteTarget} ignores.
@@ -406,21 +409,73 @@ export class ClosedRootCache {
   }
 
   /**
-   * Notes a frame event of the page session. While a child frame loads, its HTML parser can
-   * attach a declarative root to a node it inserted and page script moved into the page, with
-   * no mutation record in the page; so no check counts until it stopped (or was detached).
-   * Frames inside shadow trees are included, unlike `window.frames`. The started event comes
-   * before the frame's document commits, so before the answer to any command that could see
-   * its nodes.
+   * Notes a frame event of the page session. While a child frame's document is being parsed,
+   * its HTML parser can attach a declarative root to a node it inserted and page script moved
+   * into the page, with no mutation record in the page; so no check counts while any child
+   * frame may be parsing. Frames inside shadow trees and nested frames are included, unlike
+   * `window.frames`.
    *
-   * @param method - `Page.frameStartedLoading`, `Page.frameStoppedLoading` or
-   *   `Page.frameDetached`.
-   * @param frameId - The frame of the event.
+   * Each child frame's state is that of its latest event:
+   *
+   * - parsing may start: `Page.frameAttached`, `Page.frameStartedLoading`, `Page.frameNavigated`
+   *   and the `init` and `commit` lifecycle events. A frame that was cross-site and navigates to
+   *   the page's site loads in another process at first, whose events this session never gets,
+   *   and comes into the page's process when the new document commits: `frameAttached`, `init`
+   *   and `frameNavigated` then arrive here, before any of its nodes can be reached;
+   * - parsing is over: the `DOMContentLoaded` lifecycle event, `Page.frameStoppedLoading`, and
+   *   `Page.frameDetached` (removed, or moved to another process, where it is cross-site).
+   *
+   * A main-frame commit (`Page.frameNavigated` without `parentId`) forgets every child frame:
+   * the old document's frames are gone, and a frame still loading then gets no other event.
+   *
+   * Out-of-process frames are separate targets whose events never reach the page's session.
+   * One of the page's origin can sit inside a cross-site frame (A > B > A) and be reached by
+   * page script, so the installer auto-attaches to every frame target, paused until its
+   * events are on, and passes their events here with their session. Such a frame counts as
+   * loading from the moment it is attached ({@link forgetSession} drops it on detach). A frame
+   * belongs to the session whose event about it started its loading last; only that session's
+   * events end it.
+   *
+   * @param method - The event's method.
+   * @param params - The event's parameters.
+   * @param session - The child target's session; `''` (default) for the page's own.
    */
-  noteFrame(method: string, frameId: unknown): void {
-    if (typeof frameId !== 'string' || frameId === this.ownTargetId) return;
-    if (method === 'Page.frameStartedLoading') this.loadingFrames.add(frameId);
-    else this.loadingFrames.delete(frameId);
+  noteFrame(method: string, params: Record<string, unknown>, session = ''): void {
+    if (method === 'Page.frameNavigated') {
+      const frame = params['frame'] as { id?: unknown; parentId?: unknown } | undefined;
+      if (session === '' && frame?.parentId === undefined) {
+        if (frame?.id === this.ownTargetId) this.loadingFrames.clear();
+        return;
+      }
+      if (typeof frame?.id === 'string') this.loadingFrames.set(frame.id, session);
+      return;
+    }
+    const frameId = params['frameId'];
+    if (typeof frameId !== 'string' || (session === '' && frameId === this.ownTargetId)) return;
+    const name = method === 'Page.lifecycleEvent' ? params['name'] : undefined;
+    const starts =
+      method === 'Page.frameAttached' ||
+      method === 'Page.frameStartedLoading' ||
+      name === 'init' ||
+      name === 'commit';
+    const ends =
+      method === 'Page.frameStoppedLoading' ||
+      method === 'Page.frameDetached' ||
+      name === 'DOMContentLoaded';
+    if (starts) this.loadingFrames.set(frameId, session);
+    // Only from the session that reported the frame last: when a frame moves to another
+    // process, the old one's detach (reason `swap`) or stop can arrive after the new one's
+    // start.
+    else if (ends && this.loadingFrames.get(frameId) === session) {
+      this.loadingFrames.delete(frameId);
+    }
+  }
+
+  /** Forgets the frames a child target's session reported, once it is detached. */
+  forgetSession(session: string): void {
+    for (const [frameId, owner] of this.loadingFrames) {
+      if (owner === session) this.loadingFrames.delete(frameId);
+    }
   }
 
   /**
@@ -494,7 +549,9 @@ export class ClosedRootCache {
 /**
  * Sets up the incremental check for a page target, before its first navigation: target
  * discovery (so a popup or another tab stops the check, see {@link ClosedRootCache.noteTarget}),
- * the page's frame-loading events ({@link ClosedRootCache.noteFrame}; `Page.enable` follows)
+ * the frame events of the page and of every frame target, which it auto-attaches to, paused
+ * until their events are on ({@link ClosedRootCache.noteFrame}; the page's `Page.enable`
+ * follows),
  * and the two scripts, isolated world first so its listeners exist when the hook says hello.
  * Documents that exist already never ran the scripts, so they keep the whole-DOM read.
  *
@@ -528,19 +585,60 @@ export async function installClosedRootCheck(
   };
   cdp.on('Target.targetCreated', note);
   cdp.on('Target.targetInfoChanged', note);
+  // Lifecycle events need `Page.setLifecycleEventsEnabled`, which the launcher sends with
+  // `Page.enable` after this.
+  const children = new Set<string>();
+  const ours = (sessionId: string | undefined): boolean =>
+    sessionId === target.sessionId || (sessionId !== undefined && children.has(sessionId));
   for (const method of [
+    'Page.frameAttached',
     'Page.frameStartedLoading',
+    'Page.frameNavigated',
+    'Page.lifecycleEvent',
     'Page.frameStoppedLoading',
     'Page.frameDetached',
   ]) {
     cdp.on(method, (params, sessionId) => {
-      if (sessionId === target.sessionId) cache.noteFrame(method, params['frameId']);
+      if (ours(sessionId)) {
+        cache.noteFrame(method, params, sessionId === target.sessionId ? '' : sessionId);
+      }
     });
   }
+  // Frame targets (out-of-process frames, and frames under them), paused at start until their
+  // frame events are on and they auto-attach their own children. Other targets go on at once.
+  const autoAttach = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+  const ignore = (): undefined => undefined;
+  cdp.on('Target.attachedToTarget', (params, parent) => {
+    const child = params['sessionId'];
+    const info = params['targetInfo'] as { targetId?: unknown; type?: unknown } | undefined;
+    if (!ours(parent) || typeof child !== 'string') return;
+    const resume = (): Promise<unknown> =>
+      cdp.send('Runtime.runIfWaitingForDebugger', {}, { sessionId: child }).catch(ignore);
+    if (info?.type !== 'iframe') {
+      void resume().then(() =>
+        cdp.send('Target.detachFromTarget', { sessionId: child }).catch(ignore),
+      );
+      return;
+    }
+    children.add(child);
+    cache.noteFrame('Page.frameAttached', { frameId: info.targetId }, child);
+    void Promise.all([
+      cdp.send('Page.enable', {}, { sessionId: child }),
+      cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }, { sessionId: child }),
+      cdp.send('Target.setAutoAttach', autoAttach, { sessionId: child }),
+    ])
+      .catch(ignore)
+      .finally(() => void resume());
+  });
+  cdp.on('Target.detachedFromTarget', (params) => {
+    const child = params['sessionId'];
+    if (typeof child === 'string' && children.delete(child)) cache.forgetSession(child);
+  });
   const page = { sessionId: target.sessionId, signal };
   try {
     await cdp.send('Target.setDiscoverTargets', { discover: true }, { signal });
     await Promise.all([
+      cdp.send('Target.setAutoAttach', autoAttach, page),
       cdp.send(
         'Page.addScriptToEvaluateOnNewDocument',
         { source: closedRootWorldSource(cache.secret), worldName: target.worldName },

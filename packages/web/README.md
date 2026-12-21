@@ -484,13 +484,43 @@ exact as before P0-06d:
 | A closed attach, or an attach out of sight | The hook marked the document dirty |
 | `document.readyState` is `loading` (a check then never counts) | The HTML parser attaches declarative roots (at the template's start tag) after it inserted the host, without a mutation record |
 | A `stream*HTML*` method (`streamAppendHTMLUnsafe` and friends) ran, for the rest of the document | The streaming parser attaches declarative roots after it inserted the host, without a record (Chrome 158). The hook wraps every `stream*` method of the DOM prototypes and taints the documents it can reach |
-| A child frame (at any depth, also inside shadow trees) is loading: between `Page.frameStartedLoading` and its `frameStoppedLoading` or `frameDetached`; a check then never counts | That frame's parser can attach a declarative root to a node page script moved into the page; the page's `readyState` does not show it. The started event comes before the frame's document commits |
+| A child frame may be parsing (see "Frames" below); a check then never counts | That frame's parser can attach a declarative root to a node page script moved into the page; the page's `readyState` does not show it |
 | For the rest of the document: `document.open`, `write` or `writeln` on another document starts a parser (that document is not loading, or has no browsing context), or `window.open` runs | A script-opened parser in a frame's document, or in a removed frame's document, which can still parse declarative roots, attaches roots to the nodes it inserted wherever they are. No CDP event shows such parsers. `window.open` is a page-side tripwire before the popup target appears |
 | More than 512 added elements, or more than 64 outermost added subtrees, since the last find | The page added too much to describe it piece by piece |
 | The isolated listener is gone (`document.open()` erases listeners) | A probe event at each check finds out; the listeners are added again |
 | A document that existed before the scripts were installed (the launcher's initial `about:blank`) | Page script may hold the original `attachShadow` |
 | For the rest of the session: another page target appears (`Target.setDiscoverTargets`), such as a popup with or without an opener, or another tab | Its realms never ran the hook, and `window.opener` or a named target lets them reach the page. In Chrome 158 the popup's `targetCreated` event arrives before the answer to the command that opened it, so the check after it already reads the whole DOM |
-| For the whole session: launch flags that may load extensions (any mentioning extensions, except `--disable-extensions`), or scripts that could not be installed | Extensions' isolated worlds never run the hook |
+| For the whole session: launch flags that may load extensions, or scripts that could not be installed | Extensions' isolated worlds never run the hook. The flag test is deliberately broad: any flag that mentions extensions counts, and only the exact `--disable-extensions` (already a launcher default) is exempt |
+
+**Frames.** The driver follows every child frame from CDP events, because page script cannot:
+
+- `window.frames` leaves out iframes inside shadow trees;
+- a frame's contexts are made lazily, so a frame with no script of its own never runs the
+  isolated-world script while it parses. A first version that had each frame register itself
+  with the top document missed a same-origin frame loading from the network.
+
+How it works:
+
+- **Which sessions.** The launcher's page session auto-attaches to frame targets
+  (`Target.setAutoAttach`, `waitForDebuggerOnStart`), and each child session auto-attaches to
+  its own frame targets. A frame target stays paused until frame and lifecycle events are on
+  in its session, and it counts as parsing from the moment it is attached. This covers a frame
+  of the page's origin inside a cross-site frame (A > B > A), which is a target of its own
+  that page script can reach through `frames[0].frames[0]`. Other auto-attached targets
+  (workers) are resumed and detached at once.
+- **When a frame may be parsing.** Each frame's state is that of its latest event:
+  - may be parsing: `Page.frameAttached`, `Page.frameStartedLoading`, a child
+    `Page.frameNavigated`, or the `init` and `commit` lifecycle events;
+  - done: the `DOMContentLoaded` lifecycle event, `Page.frameStoppedLoading`, or
+    `Page.frameDetached`.
+
+  A frame belongs to the session that last started it. Only that session's events end it,
+  because when a frame moves between processes, the old process's `frameDetached` (reason
+  `swap`) or stop can arrive after the new one's start. A cross-site frame that navigates to
+  the page's site therefore counts from the moment it commits in the page's process
+  (`frameAttached`, `init`, `frameNavigated`).
+- **Clearing.** A main-frame commit forgets every frame: a frame still loading in the old
+  document gets no other event. A detached child session forgets its frames.
 
 Declarative roots made by `setHTMLUnsafe`, `appendHTMLUnsafe` and `Document.parseHTMLUnsafe`
 are attached in a fragment before it is inserted, so the insertion's record covers them.
@@ -514,18 +544,26 @@ find to count it:
 - a find while the document is loading;
 - a host inserted by a frame's parser and moved into the page:
   - while the frame loads from the network;
+  - while a cross-site frame loads after navigating to the page's site;
+  - while a frame of the page's origin inside a cross-site frame loads;
   - by a script-opened parser in the frame's document;
   - by a script-opened parser in a removed frame's document;
 - `Object.prototype` getters and `Proxy` traps added by the page (`bubbles`, `get`);
 - stack-trace access to the hook (`Error.prepareStackTrace`);
 - many added subtrees (both limits);
 - the initial `about:blank`;
-- a popup's realm (the cache then stays off).
+- a popup's realm (the cache then stays off);
+- a page that navigated away while a frame was loading, and a page whose src-less, `srcdoc`,
+  same-origin and cross-site frames have loaded (both must become clean again).
 
 Each rule was also checked by breaking it on purpose. Each of these makes its test fail when
 removed:
 
-- the loading rule and the frame-loading rule;
+- the loading rule;
+- frame tracking: auto-attach, session ownership, the main-commit clear, and keeping to round
+  1's three events (started, stopped, detached) each fail a frame test. `frameAttached`, `init`
+  and child `frameNavigated` each cover the cross-site-to-same-site case on their own, so
+  removing just one of them fails nothing;
 - the parser-start taint;
 - the stream hook and the attach hook;
 - the popup rule;
@@ -559,7 +597,10 @@ Three rules are defence in depth that no test can tell apart:
 - Memory held between finds, per document:
   - up to 512 added elements, kept alive until the next find even if the page removed them;
   - the observer's registrations on open shadow roots;
-  - the frame IDs of loading frames, per session.
+  - the IDs of frames that may be parsing, and the frame targets' sessions, per browser
+    session.
+- Each cross-site frame now costs a few CDP commands when it is attached, and while any frame
+  loads (ads included), `testId` finds read the whole DOM.
 
 A tap costs one or two 16.7 ms frames: input events are delivered on the next frame, so a
 short `find` before it often fits in the same frame.

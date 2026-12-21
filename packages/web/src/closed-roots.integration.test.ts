@@ -128,6 +128,11 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
         res.end(`${BASE}<iframe id="sf" src="/slowframe"></iframe>`);
         return;
       }
+      if (path === '/mid') {
+        // Served from the other site: a frame of the page's origin inside a cross-site frame.
+        res.end(`<!doctype html><p>mid</p><iframe src="${base}/slowframe"></iframe>`);
+        return;
+      }
       if (path === '/inner') {
         res.end('<!doctype html><p>frame</p>');
         return;
@@ -422,6 +427,86 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
       'the frame to load',
     );
     expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('never counts a check while a cross-site frame loads after navigating to the page’s site', async () => {
+    // While cross-site, the frame loads in another process; its navigation to the page's site
+    // starts there, and the frame comes into the page's process only when the document commits.
+    await session.navigate?.(`${base}/?cross-to-same`);
+    await evaluate(
+      session,
+      `new Promise((resolve) => { const f = document.createElement('iframe'); f.id = 'xf'; f.onload = () => resolve(1); f.src = '${other}/inner'; document.body.append(f); })`,
+    );
+    await primeClean(session);
+    await evaluate(session, `document.getElementById('xf').src = '${base}/slowframe'; 1`);
+    await until(
+      session,
+      `(() => { try { return document.getElementById('xf').contentDocument?.getElementById('fh') != null; } catch { return false; } })()`,
+      'the frame parser to insert #fh',
+    );
+    await evaluate(
+      session,
+      `document.getElementById('spare').append(document.getElementById('xf').contentDocument.getElementById('fh')); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(0);
+    expect(await count(session, 'inner')).toBe(0);
+    for (const res of held.splice(0))
+      res.end('<template shadowrootmode="closed"><b data-testid="inner">in</b></template></div>');
+    await until(
+      session,
+      `document.getElementById('xf').contentDocument.readyState === 'complete'`,
+      'the frame to load',
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('never counts a check while a frame of the page’s origin inside a cross-site frame loads', async () => {
+    // A > B > A: the inner frame is a target of its own, whose events never reach the page's
+    // session, and page script reaches its document through frames[0].frames[0].
+    await session.navigate?.(`${base}/?nested`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `{ const f = document.createElement('iframe'); f.src = '${other}/mid'; document.body.append(f); } 1`,
+    );
+    const inner = `(() => { try { return frames[0].frames[0].document; } catch { return null; } })()`;
+    await until(
+      session,
+      `${inner}?.getElementById('fh') != null`,
+      'the nested frame parser to insert #fh',
+    );
+    await evaluate(
+      session,
+      `document.getElementById('spare').append(${inner}.getElementById('fh')); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(0);
+    expect(await count(session, 'inner')).toBe(0);
+    for (const res of held.splice(0))
+      res.end('<template shadowrootmode="closed"><b data-testid="inner">in</b></template></div>');
+    await until(session, `${inner}?.readyState === 'complete'`, 'the nested frame to load');
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('forgets frames that were loading when the page navigated away', async () => {
+    const { cdp, sessionId } = internals(session);
+    await cdp.send('Page.navigate', { url: `${base}/withslow` }, { sessionId });
+    await until(
+      session,
+      `document.getElementById('sf')?.contentDocument?.getElementById('fh') != null`,
+      'the frame parser to insert #fh',
+    );
+    await session.navigate?.(`${base}/?after-stale`);
+    for (const res of held.splice(0)) res.end('</div>');
+    await primeClean(session);
+  });
+
+  it('becomes clean with frames that have loaded: src-less, srcdoc, same-origin and cross-site', async () => {
+    await session.navigate?.(`${base}/?frames-loaded`);
+    await evaluate(
+      session,
+      `new Promise((resolve) => { const a = document.createElement('iframe'); const b = document.createElement('iframe'); b.srcdoc = '<p>x</p>'; const c = document.createElement('iframe'); c.src = '/inner'; const d = document.createElement('iframe'); d.src = '${other}/inner'; let n = 0; const done = () => { if (++n === 3) resolve(1); }; b.onload = done; c.onload = done; d.onload = done; document.body.append(a, b, c, d); })`,
+    );
+    await primeClean(session);
   });
 
   it('sees a parser in a removed frame’s document, which has no browsing context', async () => {
