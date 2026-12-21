@@ -106,10 +106,12 @@ describe('hasClosedShadowRoot', () => {
 });
 
 describe('mayLoadExtensions', () => {
-  it('flags any extension flag', () => {
+  it('flags extension flags other than --disable-extensions', () => {
     expect(mayLoadExtensions(['--load-extension=/x'])).toBe(true);
     expect(mayLoadExtensions(['--disable-extensions-except=/x'])).toBe(true);
     expect(mayLoadExtensions(['--mute-audio', '--disable-renderer-accessibility'])).toBe(false);
+    // The launcher's own default turns extensions off; passing it again must not stop the check.
+    expect(mayLoadExtensions(['--disable-extensions'])).toBe(false);
   });
 });
 
@@ -228,6 +230,33 @@ describe('ClosedRootCache.hasClosedRoot', () => {
   });
 });
 
+describe('ClosedRootCache.noteFrame', () => {
+  it('reads the whole DOM and reports nothing while a child frame loads', async () => {
+    const cache = new ClosedRootCache('OWN');
+    cache.noteFrame('Page.frameStartedLoading', 'OWN');
+    cache.noteFrame('Page.frameStartedLoading', 'CHILD');
+    const io = fakeIo({ checks: [added('g1', 'el-1'), full('g2'), added('g3')] });
+    expect(await cache.hasClosedRoot(io)).toBe(false);
+    expect(io.wholeReads).toBe(1);
+    expect(io.sent.some((c) => c.method === 'DOM.describeNode')).toBe(false);
+    cache.noteFrame('Page.frameStoppedLoading', 'CHILD');
+    await cache.hasClosedRoot(io);
+    await cache.hasClosedRoot(io);
+    // The check made while the frame loaded is not reported; the next full read is.
+    expect(reports(io)).toEqual([null, null, { gen: 'g2', closed: false }]);
+    expect(cache.stats).toEqual({ whole: 2, incremental: 1, described: 0 });
+  });
+
+  it('forgets a frame that is detached while it loads', async () => {
+    const cache = new ClosedRootCache('OWN');
+    cache.noteFrame('Page.frameStartedLoading', 'CHILD');
+    cache.noteFrame('Page.frameDetached', 'CHILD');
+    const io = fakeIo({ checks: [added('g1')] });
+    await cache.hasClosedRoot(io);
+    expect(io.wholeReads).toBe(0);
+  });
+});
+
 describe('installClosedRootCheck', () => {
   const signal = new AbortController().signal;
   const target = { targetId: 'OWN', sessionId: 'S1', worldName: 'prism' };
@@ -251,6 +280,16 @@ describe('installClosedRootCheck', () => {
       targetInfo: { targetId: 'W', type: 'service_worker' },
     });
     expect(cache?.disabled).toBeUndefined();
+    // Frame events of another session do not count; the page session's do.
+    transport.emit('Page.frameStartedLoading', { frameId: 'F' }, 'OTHER');
+    const quiet = fakeIo({ checks: [added('g1')] });
+    await cache?.hasClosedRoot(quiet);
+    expect(quiet.wholeReads).toBe(0);
+    transport.emit('Page.frameStartedLoading', { frameId: 'F' }, 'S1');
+    const loading = fakeIo({ checks: [added('g2')] });
+    await cache?.hasClosedRoot(loading);
+    expect(loading.wholeReads).toBe(1);
+
     transport.emit('Target.targetInfoChanged', { targetInfo: { targetId: 'P', type: 'page' } });
     expect(cache?.disabled).toMatch(/page target appeared \(P\)/);
   });

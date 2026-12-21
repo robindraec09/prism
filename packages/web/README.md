@@ -444,7 +444,8 @@ cannot be sure. The code is in `src/closed-roots.ts`.
 - Before the first navigation, the launcher installs two scripts with
   `Page.addScriptToEvaluateOnNewDocument` (no `runImmediately`). They run in every new
   document of the tab, in every frame (`about:blank`, `srcdoc` and sandboxed frames too),
-  before page script:
+  before page script. A frame's contexts are made lazily, but always before any script can
+  use the frame's realm:
   - one in the driver's isolated world (`prism`), which holds the document's state;
   - a hook in the main world.
 - The hook wraps `Element.prototype.attachShadow` in a `Proxy`. After each attach it
@@ -453,6 +454,14 @@ cannot be sure. The code is in `src/closed-roots.ts`.
   document reaches the main document's listener. The isolated world decides from the host: an
   open root (`host.shadowRoot` in the isolated world) is observed at once; any other attach
   (closed, or out of sight) marks the document dirty.
+- The hook is written so page script running later cannot break it or slip past it:
+  - it runs in strict mode, so `Error.prepareStackTrace` call sites give no hook function or
+    receiver;
+  - it captures every built-in it uses at call time while it installs;
+  - the objects it hands to the engine (the `Proxy` handlers, the `Event` init dictionary,
+    property descriptors) have a `null` prototype, so a getter or a trap added to
+    `Object.prototype` (`get`, `bubbles`) can neither stop its events nor expose the
+    unwrapped method.
 - The isolated world runs a `MutationObserver` (child lists, subtree) on the document and on
   every open shadow root. A document observer does not see inside shadow roots. Open roots are
   found by the hook, by walking every added subtree, and by walking the whole document at each
@@ -475,11 +484,13 @@ exact as before P0-06d:
 | A closed attach, or an attach out of sight | The hook marked the document dirty |
 | `document.readyState` is `loading` (a check then never counts) | The HTML parser attaches declarative roots (at the template's start tag) after it inserted the host, without a mutation record |
 | A `stream*HTML*` method (`streamAppendHTMLUnsafe` and friends) ran, for the rest of the document | The streaming parser attaches declarative roots after it inserted the host, without a record (Chrome 158). The hook wraps every `stream*` method of the DOM prototypes and taints the documents it can reach |
+| A child frame (at any depth, also inside shadow trees) is loading: between `Page.frameStartedLoading` and its `frameStoppedLoading` or `frameDetached`; a check then never counts | That frame's parser can attach a declarative root to a node page script moved into the page; the page's `readyState` does not show it. The started event comes before the frame's document commits |
+| For the rest of the document: `document.open`, `write` or `writeln` on another document starts a parser (that document is not loading, or has no browsing context), or `window.open` runs | A script-opened parser in a frame's document, or in a removed frame's document, which can still parse declarative roots, attaches roots to the nodes it inserted wherever they are. No CDP event shows such parsers. `window.open` is a page-side tripwire before the popup target appears |
 | More than 512 added elements, or more than 64 outermost added subtrees, since the last find | The page added too much to describe it piece by piece |
 | The isolated listener is gone (`document.open()` erases listeners) | A probe event at each check finds out; the listeners are added again |
 | A document that existed before the scripts were installed (the launcher's initial `about:blank`) | Page script may hold the original `attachShadow` |
 | For the rest of the session: another page target appears (`Target.setDiscoverTargets`), such as a popup with or without an opener, or another tab | Its realms never ran the hook, and `window.opener` or a named target lets them reach the page. In Chrome 158 the popup's `targetCreated` event arrives before the answer to the command that opened it, so the check after it already reads the whole DOM |
-| For the whole session: launch flags that mention extensions, or scripts that could not be installed | Extensions' isolated worlds never run the hook |
+| For the whole session: launch flags that may load extensions (any mentioning extensions, except `--disable-extensions`), or scripts that could not be installed | Extensions' isolated worlds never run the hook |
 
 Declarative roots made by `setHTMLUnsafe`, `appendHTMLUnsafe` and `Document.parseHTMLUnsafe`
 are attached in a fragment before it is inserted, so the insertion's record covers them.
@@ -501,20 +512,35 @@ find to count it:
   frame that navigated to the page's site;
 - `document.open()` with a declarative root, and with an attach through a frame realm;
 - a find while the document is loading;
+- a host inserted by a frame's parser and moved into the page:
+  - while the frame loads from the network;
+  - by a script-opened parser in the frame's document;
+  - by a script-opened parser in a removed frame's document;
+- `Object.prototype` getters and `Proxy` traps added by the page (`bubbles`, `get`);
+- stack-trace access to the hook (`Error.prepareStackTrace`);
 - many added subtrees (both limits);
 - the initial `about:blank`;
 - a popup's realm (the cache then stays off).
 
-Each rule was also checked by breaking it on purpose: the loading rule, the stream hook, the
-popup rule, the attach hook, the three ways open roots are observed, and the overflow limit
-each make their test fail when removed. Two rules are defence in depth that no test can tell
-apart:
+Each rule was also checked by breaking it on purpose. Each of these makes its test fail when
+removed:
+
+- the loading rule and the frame-loading rule;
+- the parser-start taint;
+- the stream hook and the attach hook;
+- the popup rule;
+- the three ways open roots are observed;
+- the overflow limit;
+- the `null` prototypes and strict mode.
+
+Three rules are defence in depth that no test can tell apart:
 
 - `document.open()`: the document's mutation observer keeps working, so the records of the
   rewritten content already cover what the erased listener misses;
 - the hook's hello: the isolated world ignores a document where its script ran but the hook did
   not. That can only happen if a navigation commits between the two install commands, or where
-  page script cannot run at all.
+  page script cannot run at all;
+- the `window.open` tripwire: the popup's target event already arrives first.
 
 **Limits.**
 
@@ -530,6 +556,10 @@ apart:
   - other DevTools clients attached to the same browser.
 - Android WebViews reuse the CDP attach code without the launcher, so they keep the
   whole-DOM read.
+- Memory held between finds, per document:
+  - up to 512 added elements, kept alive until the next find even if the page removed them;
+  - the observer's registrations on open shadow roots;
+  - the frame IDs of loading frames, per session.
 
 A tap costs one or two 16.7 ms frames: input events are delivered on the next frame, so a
 short `find` before it often fits in the same frame.

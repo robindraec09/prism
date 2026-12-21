@@ -51,6 +51,19 @@ function cache(session: ChromiumSession): ClosedRootCache {
   return closedRoots;
 }
 
+/**
+ * Polls a page expression until it is `true`, at most 500 times 10 ms apart, so a page that
+ * never gets there fails with what was awaited instead of hanging until the test's timeout.
+ */
+async function until(session: ChromiumSession, expression: string, what: string): Promise<void> {
+  for (let attempt = 0; attempt < 500; attempt++) {
+    const value = await evaluate(session, expression).catch(() => false);
+    if (value === true) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`gave up waiting for ${what} (${expression})`);
+}
+
 /** Total matches of a `testId` find. */
 async function count(session: ChromiumSession, value: string): Promise<number> {
   return (await session.find({ kind: 'testId', value })).total;
@@ -103,6 +116,16 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
         // record.
         res.write(`<!doctype html><div id="h">`);
         held.push(res);
+        return;
+      }
+      if (path === '/slowframe') {
+        // A same-origin frame whose parser has inserted #fh when its body stops.
+        res.write(`<!doctype html><div id="fh">`);
+        held.push(res);
+        return;
+      }
+      if (path === '/withslow') {
+        res.end(`${BASE}<iframe id="sf" src="/slowframe"></iframe>`);
         return;
       }
       if (path === '/inner') {
@@ -240,8 +263,10 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
     await primeClean(session);
     await evaluate(
       session,
-      `(async () => { window.w = document.getElementById('spare').streamAppendHTMLUnsafe().getWriter(); await w.write('<span id="s">'); await new Promise((r) => setTimeout(r, 20)); return document.getElementById('s') !== null; })()`,
+      `(async () => { window.w = document.getElementById('spare').streamAppendHTMLUnsafe().getWriter(); await w.write('<span id="s">'); return 1; })()`,
     );
+    // The streaming parser has inserted the host before the template arrives.
+    await until(session, `document.getElementById('s') !== null`, 'the streamed host');
     expect(await count(session, 'inner')).toBe(0);
     await evaluate(
       session,
@@ -344,13 +369,7 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
     const { cdp, sessionId } = internals(session);
     // Not session.navigate: it waits for the load event, which the held body delays.
     await cdp.send('Page.navigate', { url: `${base}/loading` }, { sessionId });
-    for (;;) {
-      const ready = await evaluate(session, `document.getElementById('h') !== null`).catch(
-        () => false,
-      );
-      if (ready === true) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await until(session, `document.getElementById('h') !== null`, 'the parser to insert #h');
     // The root is not attached yet: the template has not arrived.
     expect(await count(session, 'inner')).toBe(0);
     expect(await count(session, 'inner')).toBe(0);
@@ -358,11 +377,103 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
       res.end(
         '<template shadowrootmode="closed"><b data-testid="inner">in</b></template></div><p>after</p>',
       );
-    for (;;) {
-      if ((await evaluate(session, 'document.readyState')) === 'complete') break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    await until(session, `document.readyState === 'complete'`, 'the page to load');
     expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('never counts a check while a script-opened frame document is parsing', async () => {
+    // A host the frame's parser inserted, moved into the page, then given a declarative root
+    // by the same parser: no record in the page, and the page itself is not loading.
+    await session.navigate?.(`${base}/?frame-write`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `{ const f = document.createElement('iframe'); document.body.append(f); window.d = f.contentDocument; d.open(); d.write('<div id="x">'); document.getElementById('spare').append(d.getElementById('x')); } 1`,
+    );
+    expect(await count(session, 'inner')).toBe(0);
+    expect(await count(session, 'inner')).toBe(0);
+    await evaluate(
+      session,
+      `d.write('<template shadowrootmode="closed"><b data-testid="inner">in</b></template></div>'); d.close(); document.getElementById('x').ownerDocument === document`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('never counts a check while a same-origin frame is loading from the network', async () => {
+    const { cdp, sessionId } = internals(session);
+    // Not session.navigate: the page's load event waits for the held frame.
+    await cdp.send('Page.navigate', { url: `${base}/withslow` }, { sessionId });
+    await until(
+      session,
+      `document.readyState !== 'loading' && document.getElementById('sf').contentDocument?.getElementById('fh') != null`,
+      'the frame parser to insert #fh',
+    );
+    await evaluate(
+      session,
+      `document.getElementById('spare').append(document.getElementById('sf').contentDocument.getElementById('fh')); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(0);
+    expect(await count(session, 'inner')).toBe(0);
+    for (const res of held.splice(0))
+      res.end('<template shadowrootmode="closed"><b data-testid="inner">in</b></template></div>');
+    await until(
+      session,
+      `document.getElementById('sf').contentDocument.readyState === 'complete'`,
+      'the frame to load',
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('sees a parser in a removed frame’s document, which has no browsing context', async () => {
+    await session.navigate?.(`${base}/?removed-frame`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `{ const f = document.createElement('iframe'); document.body.append(f); window.d = f.contentDocument; f.remove(); } 1`,
+    );
+    // The removed frame's document is dropped from the frames the check follows.
+    expect(await count(session, 'inner')).toBe(0);
+    await evaluate(
+      session,
+      `d.open(); d.write('<div id="x">'); document.getElementById('spare').append(d.getElementById('x')); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(0);
+    await evaluate(
+      session,
+      `d.write('<template shadowrootmode="closed"><b data-testid="inner">in</b></template></div>'); d.close(); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('is not stopped by getters or Proxy traps page script puts on Object.prototype', async () => {
+    // A throwing getter for an Event init member, while the root is attached.
+    await session.navigate?.(`${base}/?bubbles`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `{ Object.defineProperty(Object.prototype, 'bubbles', { get() { throw new Error('no'); }, configurable: true }); try { const root = document.getElementById('host').attachShadow({ mode: 'closed' }); ${FILL} } finally { delete Object.prototype.bubbles; } } 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+
+    // A get trap inherited by the wrapper's handler would break the method and hand page
+    // script the unwrapped one.
+    await session.navigate?.(`${base}/?get-trap`);
+    await primeClean(session);
+    const leaked = await evaluate(
+      session,
+      `{ Object.defineProperty(Object.prototype, 'get', { value(target, key, receiver) { window.leaked = target; return Reflect.get(target, key, receiver); }, configurable: true, writable: true }); let root; try { const host = document.getElementById('host'); root = host.attachShadow.call(host, { mode: 'closed' }); void Element.prototype.attachShadow.name; void Element.prototype.streamAppendHTMLUnsafe?.length; } finally { delete Object.prototype.get; } ${FILL} window.leaked === undefined }`,
+    );
+    expect(leaked).toBe(true);
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('gives page script no hook function or receiver through stack traces', async () => {
+    await session.navigate?.(`${base}/?stack`);
+    const seen = await evaluate(
+      session,
+      `{ const found = []; Error.prepareStackTrace = (error, sites) => { for (const site of sites) { const fn = site.getFunction(); if (fn !== undefined) found.push(String(fn)); if (site.getThis() !== undefined && site.getThis() !== window) found.push('this'); } return ''; }; try { document.createElement('input').attachShadow({ mode: 'closed' }); } catch (e) { void e.stack; } finally { delete Error.prepareStackTrace; } JSON.stringify(found.filter((f) => f.includes('apply(target, self, args)') || f === 'this')) }`,
+    );
+    expect(seen).toBe('[]');
   });
 });
 

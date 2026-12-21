@@ -55,18 +55,36 @@ const SAFE_TARGET_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The main-world hook. Wraps `Element.prototype.attachShadow` in a `Proxy` (keeps `name` and
- * `length`) that, after a successful attach, dispatches `<secret>a` (composed) on the host,
- * and every `stream*` method of the DOM prototypes (`streamAppendHTMLUnsafe` and friends) to
- * dispatch `<secret>s` on the documents it may reach before it runs: the streaming parser
- * attaches declarative shadow roots after it inserted their host, without a mutation record.
- * Finally dispatches `<secret>h` on its own document, so the isolated world knows the hook ran
- * before page script.
+ * The main-world hook, in strict mode (so `Error.prepareStackTrace` call sites give page script
+ * neither its functions nor their `this`). Every built-in it uses at call time is captured
+ * when it runs, before page script, and every object it hands to the engine has a `null`
+ * prototype, so getters or traps page script adds to `Object.prototype` later can neither
+ * break the wrapped methods nor stop or reach around their events. It wraps, each in a `Proxy`
+ * (keeps `name` and `length`):
+ *
+ * - `Element.prototype.attachShadow`: after a successful attach, dispatches `<secret>a`
+ *   (composed) on the host;
+ * - every `stream*` method of the DOM prototypes (`streamAppendHTMLUnsafe` and friends), which
+ *   attach declarative shadow roots after they inserted their host, without a mutation record:
+ *   before it runs, dispatches `<secret>s` on the documents it may reach;
+ * - `Document.prototype.open`, `write` and `writeln` on any document but the top one, when
+ *   they may start a script-created parser (the document is not loading, or has no browsing
+ *   context: a removed frame's document still parses declarative roots): the same
+ *   `<secret>s`. That parser can attach a declarative root to a node page script moved into
+ *   the page. The top document's own parser shows in its `readyState`, and a frame's network
+ *   parser in the driver's frame events;
+ * - `window.open`: the same `<secret>s`, before the popup exists (the driver also stops the
+ *   check for the session when the popup target appears).
+ *
+ * The documents it may reach are the target's, its own, and the top document of the moment it
+ * ran (a removed frame has no `top` any more). Finally it dispatches `<secret>h` on its own
+ * document, so the isolated world knows the hook ran before page script.
  *
  * @param secret - The per-session event-type prefix; page script cannot read this source.
  */
 export function closedRootHookSource(secret: string): string {
   return String.raw`(() => {
+  'use strict';
   const S = ${JSON.stringify(secret)};
   const apply = Reflect.apply;
   const define = Object.defineProperty;
@@ -76,15 +94,21 @@ export function closedRootHookSource(secret: string): string {
   const dispatch = EventTarget.prototype.dispatchEvent;
   const Ev = Event;
   const P = Proxy;
+  const INIT = { __proto__: null, composed: true };
   const ownerDocument = describe(Node.prototype, 'ownerDocument').get;
+  const defaultView = describe(Document.prototype, 'defaultView').get;
+  const readyState = describe(Document.prototype, 'readyState').get;
   const own = document;
+  let topDocument = null;
+  try { topDocument = top.document; } catch {}
   const tell = (target, kind) => {
-    try { apply(dispatch, target, [new Ev(S + kind, { composed: true })]); } catch {}
+    try { apply(dispatch, target, [new Ev(S + kind, INIT)]); } catch {}
   };
   const wrap = (owner, name, before, after) => {
     const d = describe(owner, name);
     if (d === undefined || typeof d.value !== 'function') return;
     d.value = new P(d.value, {
+      __proto__: null,
       apply(target, self, args) {
         if (before !== undefined) before(self);
         const out = apply(target, self, args);
@@ -92,25 +116,39 @@ export function closedRootHookSource(secret: string): string {
         return out;
       },
     });
-    define(owner, name, d);
+    define(owner, name, { __proto__: null, value: d.value, writable: d.writable,
+      enumerable: d.enumerable, configurable: d.configurable });
   };
   wrap(Element.prototype, 'attachShadow', undefined, (host) => tell(host, 'a'));
-  const streamed = (self) => {
+  const taint = (self) => {
     let doc = null;
     try { doc = apply(ownerDocument, self, []); } catch {}
-    tell(doc === null ? self : doc, 's');
+    if (doc === null && self !== null && self !== undefined) tell(self, 's');
+    else if (doc !== null) tell(doc, 's');
     tell(own, 's');
-    try { tell(top.document, 's'); } catch {}
+    if (topDocument !== null) tell(topDocument, 's');
   };
   const owners = [Node, Element, ShadowRoot, DocumentFragment, Document, Range];
   for (const ctor of owners) {
     if (typeof ctor !== 'function') continue;
     for (const owner of [ctor.prototype, ctor]) {
       for (const name of names(owner)) {
-        if (apply(test, /^stream/i, [name])) wrap(owner, name, streamed, undefined);
+        if (apply(test, /^stream/i, [name])) wrap(owner, name, taint, undefined);
       }
     }
   }
+  const parserStart = (self) => {
+    if (self === topDocument) return;
+    let view = null;
+    let state = 'complete';
+    try {
+      view = apply(defaultView, self, []);
+      state = apply(readyState, self, []);
+    } catch { return; }
+    if (view === null || state !== 'loading') taint(self);
+  };
+  for (const name of ['open', 'write', 'writeln']) wrap(Document.prototype, name, parserStart, undefined);
+  wrap(window, 'open', taint, undefined);
   tell(own, 'h');
 })();`;
 }
@@ -120,8 +158,10 @@ export function closedRootHookSource(secret: string): string {
  * through {@link CLOSED_ROOT_CHECK_SOURCE} before each `testId` find. `check` answers:
  *
  * - `{ mode: 'full', gen }` (a string): read the whole DOM. `gen` is `null` when that read
- *   cannot make the document clean (the hook did not run before page script, the document is
- *   loading, or a streaming HTML method ran);
+ *   cannot make the document clean: the hook did not run before page script, or a parser may
+ *   still attach declarative roots (the document is loading, or the hook reported a streaming
+ *   method, a script-opened parser in another document, or a popup). Frames loading from the
+ *   network are the driver's to track ({@link ClosedRootCache.noteFrame});
  * - `{ mode: 'added', gen }`: the document was clean at the last check and nothing seen since
  *   can have added a closed root, except the subtrees inserted since then; those come as the
  *   array's other items (an array `[json, ...elements]`; a plain string when there are none).
@@ -207,7 +247,7 @@ export function closedRootWorldSource(secret: string): string {
     const clean = pending !== null && report !== null && typeof report === 'object' &&
       report.gen === pending && report.closed === false;
     pending = null;
-    const settled = doc.readyState !== 'loading' && !streamed;
+    const settled = !streamed && doc.readyState !== 'loading';
     if (clean && settled && observing) {
       collect(observer.takeRecords());
       if (!overflow) {
@@ -230,7 +270,12 @@ export function closedRootWorldSource(secret: string): string {
     if (settled) pending = token + ':' + ++counter;
     return JSON.stringify({ mode: 'full', gen: pending });
   };
-  Object.defineProperty(globalThis, ${JSON.stringify(WORLD_GLOBAL)}, { value: { check } });
+  // Configurable: a frame's initial about:blank Window is reused by the same-origin document
+  // that replaces it, and that document's run of this script must replace the state.
+  Object.defineProperty(globalThis, ${JSON.stringify(WORLD_GLOBAL)}, {
+    value: { check },
+    configurable: true,
+  });
 })();`;
 }
 
@@ -275,11 +320,11 @@ export function hasClosedShadowRoot(root: DescribedNode): boolean {
  * @example
  * ```ts
  * mayLoadExtensions(['--load-extension=/x']); // true
- * mayLoadExtensions(['--mute-audio']); // false
+ * mayLoadExtensions(['--mute-audio', '--disable-extensions']); // false
  * ```
  */
 export function mayLoadExtensions(args: readonly string[]): boolean {
-  return args.some((arg) => /extension/i.test(arg));
+  return args.some((arg) => /extension/i.test(arg) && arg !== '--disable-extensions');
 }
 
 /** What {@link ClosedRootCache.hasClosedRoot} needs from the session, bound to one call. */
@@ -321,6 +366,8 @@ export class ClosedRootCache {
   readonly stats = { whole: 0, incremental: 0, described: 0 };
   private disabledReason: string | undefined;
   private report: { gen: string; closed: boolean } | undefined;
+  /** Child frames of the page between `Page.frameStartedLoading` and its stop or detach. */
+  private readonly loadingFrames = new Set<string>();
 
   /**
    * @param ownTargetId - The session's page target, which {@link noteTarget} ignores.
@@ -356,6 +403,24 @@ export class ClosedRootCache {
     if (!SAFE_TARGET_TYPES.has(type)) {
       this.disable(`a ${type} target appeared (${String(info.targetId)})`);
     }
+  }
+
+  /**
+   * Notes a frame event of the page session. While a child frame loads, its HTML parser can
+   * attach a declarative root to a node it inserted and page script moved into the page, with
+   * no mutation record in the page; so no check counts until it stopped (or was detached).
+   * Frames inside shadow trees are included, unlike `window.frames`. The started event comes
+   * before the frame's document commits, so before the answer to any command that could see
+   * its nodes.
+   *
+   * @param method - `Page.frameStartedLoading`, `Page.frameStoppedLoading` or
+   *   `Page.frameDetached`.
+   * @param frameId - The frame of the event.
+   */
+  noteFrame(method: string, frameId: unknown): void {
+    if (typeof frameId !== 'string' || frameId === this.ownTargetId) return;
+    if (method === 'Page.frameStartedLoading') this.loadingFrames.add(frameId);
+    else this.loadingFrames.delete(frameId);
   }
 
   /**
@@ -398,8 +463,10 @@ export class ClosedRootCache {
     } else {
       return whole();
     }
+    // Read after the answer, so every frame that started loading before the check counts.
+    const framesLoading = this.loadingFrames.size > 0;
     let closed: boolean;
-    if (head.mode === 'full') {
+    if (head.mode === 'full' || framesLoading) {
       closed = await whole();
     } else {
       this.stats.incremental++;
@@ -417,7 +484,7 @@ export class ClosedRootCache {
       // A target that appeared while the page was asked may have attached a root unseen.
       if (this.disabledReason !== undefined) return whole();
     }
-    if (head.gen !== null && this.disabledReason === undefined) {
+    if (head.gen !== null && !framesLoading && this.disabledReason === undefined) {
       this.report = { gen: head.gen, closed };
     }
     return closed;
@@ -426,7 +493,8 @@ export class ClosedRootCache {
 
 /**
  * Sets up the incremental check for a page target, before its first navigation: target
- * discovery (so a popup or another tab stops the check, see {@link ClosedRootCache.noteTarget})
+ * discovery (so a popup or another tab stops the check, see {@link ClosedRootCache.noteTarget}),
+ * the page's frame-loading events ({@link ClosedRootCache.noteFrame}; `Page.enable` follows)
  * and the two scripts, isolated world first so its listeners exist when the hook says hello.
  * Documents that exist already never ran the scripts, so they keep the whole-DOM read.
  *
@@ -460,6 +528,15 @@ export async function installClosedRootCheck(
   };
   cdp.on('Target.targetCreated', note);
   cdp.on('Target.targetInfoChanged', note);
+  for (const method of [
+    'Page.frameStartedLoading',
+    'Page.frameStoppedLoading',
+    'Page.frameDetached',
+  ]) {
+    cdp.on(method, (params, sessionId) => {
+      if (sessionId === target.sessionId) cache.noteFrame(method, params['frameId']);
+    });
+  }
   const page = { sessionId: target.sessionId, signal };
   try {
     await cdp.send('Target.setDiscoverTargets', { discover: true }, { signal });
