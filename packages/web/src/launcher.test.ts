@@ -592,6 +592,8 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(script).toContain('$nt::OpenProcess(1052673, $false, [int]$r.p)');
     expect(script).toContain('$nt::GetProcessTimes($h, [ref]$c');
     expect(script).toContain('$nt::TerminateProcess($h, 1)');
+    // A process already exiting refuses TerminateProcess: it is waited for, not given up on.
+    expect(script).toContain("$s = 'terminating'");
     // Constrained Language Mode refuses [pscustomobject] casts.
     expect(script).not.toContain('[pscustomobject]');
     // An exited process held open by someone has no threads: skipped.
