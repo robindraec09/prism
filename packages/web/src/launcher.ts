@@ -1118,8 +1118,10 @@ export function windowsKillScript(
     '  foreach ($i in @($hh.Keys)) { try { Close-Proc $hh[$i] } catch {} }',
     '}',
     // What could not be opened (or looked gone) may still be exiting: wait, up to the deadline,
-    // until no process with its PID and creation time has threads left.
-    "$wait = @(for ($i = 0; $i -lt $ids.Length; $i++) { if ($times[$i] -gt 0 -and ($k[$i].s -eq 'gone' -or $k[$i].s -like 'error: *')) { $i } })",
+    // until no process with its PID and creation time has threads left. So may what
+    // Get-Process saw exit: .NET Framework's HasExited is true once the exit code is set, while
+    // the process may still have threads (Windows CI, P0-27n).
+    "$wait = @(for ($i = 0; $i -lt $ids.Length; $i++) { if ($times[$i] -gt 0 -and ($k[$i].s -eq 'gone' -or $k[$i].s -like 'error: *' -or ($hk -eq 'get-process' -and $k[$i].s -eq 'exited'))) { $i } })",
     'while ($wait.Count -gt 0) {',
     "  $f = 'ProcessId=' + (@($wait | ForEach-Object { $ids[$_] }) -join ' OR ProcessId=')",
     '  $live = @{}',
@@ -2093,9 +2095,11 @@ export function windowsTreeKillScript(
     '  }',
     // A process this pass could not open (or that looked gone) and still in the tree may be
     // exiting (Chrome's job object ends its sandboxed processes once the browser has gone):
-    // snapshot again until it has left, or the wait runs out, before the next pass.
+    // snapshot again until it has left, or the wait runs out, before the next pass. So may one
+    // that Get-Process saw exit: .NET Framework's HasExited is true once the exit code is set,
+    // while the process may still have threads (Windows CI, P0-27n).
     '  $unheld = @{}',
-    "  foreach ($r in $tree) { $s = $k[[string]$r.p]; if ($s -eq 'gone' -or $s -like 'error: *') { $unheld[$r.p] = $true } }",
+    "  foreach ($r in $tree) { $s = $k[[string]$r.p]; if ($s -eq 'gone' -or $s -like 'error: *' -or ($hk -eq 'get-process' -and $s -eq 'exited')) { $unheld[$r.p] = $true } }",
     '  while ($unheld.Count -gt 0 -and (Get-Date) -lt $deadline) {',
     '    $still = @(Get-Tree @(Get-Snap) | Where-Object { $null -ne $unheld[$_.p] })',
     '    if ($still.Count -eq 0) { break }',

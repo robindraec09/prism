@@ -2672,6 +2672,26 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     it('the CIM walk ends a live browser’s sandboxed renderer through limited-rights handles', async () => {
       const { browser, cdp, launchedAtMs, children } = await launch();
       try {
+        // Evidence for the docs, logged, not asserted: whether Get-Process can open a live
+        // sandboxed renderer with the full access `$p.Handle` asks for.
+        const renderer = children.find(isRenderer);
+        const probe = await runCommandAsync(
+          `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+          [
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-EncodedCommand',
+            Buffer.from(
+              `try { $p = Get-Process -Id ${String(renderer?.pid ?? 0)} -ErrorAction Stop; $null = $p.Handle; 'PROBE opened ' + $p.StartTime.ToFileTimeUtc() } catch { 'PROBE ' + $_.Exception.Message }`,
+              'utf16le',
+            ).toString('base64'),
+          ],
+          30_000,
+        );
+        console.log(
+          `[windows-teardown] Get-Process on live renderer ${String(renderer?.pid)}: ${probe.stdout.trim()}`,
+        );
         // An upper bound of now: the walk leaves the browser itself running, so its children
         // are not exiting on their own; each must be opened and ended by the walk.
         const walk = await runWindowsTreeKill(
@@ -2687,7 +2707,13 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         console.log(`[windows-teardown] CIM walk of a live browser: ${JSON.stringify(walk)}`);
         expect(walk).toMatchObject({ snapshot: 'cim', handles: 'framework', remaining: [] });
         expect(walk.failure).toBeUndefined();
-        for (const r of children.filter(isRenderer)) {
+        // Chrome replaces spare renderers on its own, so the walk's snapshot may not show every
+        // renderer the listing did; each one it shows must have been ended, and at least one.
+        const seen = children.filter(
+          (r) => isRenderer(r) && walk.killed.some((k) => k.pid === r.pid),
+        );
+        expect(seen.length).toBeGreaterThan(0);
+        for (const r of seen) {
           expect(walk.killed.find((k) => k.pid === r.pid)?.status).toBe('exited');
         }
         expect(walk.killed.filter((k) => k.status.startsWith('error'))).toEqual([]);
@@ -2711,9 +2737,12 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         );
         expect(run.failure).toBeUndefined();
         expect(run.handles).toBe('framework');
-        for (const r of children.filter(isRenderer)) {
-          expect(run.killed?.find((k) => k.pid === r.pid)?.status).toBe('exited');
-        }
+        // A spare renderer Chrome ended on its own meanwhile is `gone`; every other one was
+        // opened and ended, and at least one.
+        const renderers = children.filter(isRenderer);
+        const statuses = renderers.map((r) => run.killed?.find((k) => k.pid === r.pid)?.status);
+        expect(statuses.filter((st) => st === 'exited').length).toBeGreaterThan(0);
+        expect(statuses.filter((st) => st !== 'exited' && st !== 'gone')).toEqual([]);
         expect(run.killed?.filter((k) => k.status.startsWith('error'))).toEqual([]);
         expect(stillRunning(children, run.processes ?? [])).toEqual([]);
       } finally {
