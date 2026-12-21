@@ -311,6 +311,10 @@ export class ArrivalExecutor<TData> {
     for (; this.next < this.dueCount; this.next++) {
       this.arrive(this.t0 + arrivalOffset(share, this.next));
     }
+    // A user whose iteration ended in this event-loop turn is idle, but the drain it scheduled
+    // runs only on the next turn, after generation has ended (P0-26b): start the queue on idle
+    // users now, so only arrivals that find every user busy are dropped.
+    this.startQueued();
     this.generating = false;
     for (; this.qHead < this.queue.length; this.qHead++) {
       metrics.iterationDropped((stopAt - (this.queue[this.qHead] ?? stopAt)) * 1000);
@@ -456,14 +460,20 @@ export class ArrivalExecutor<TData> {
 
   private readonly drain = (): void => {
     this.drainImmediate = undefined;
-    while (this.generating && this.qHead < this.queue.length) {
-      const vu = this.idle.pop();
-      if (vu === undefined) break;
-      this.start(vu, this.queue[this.qHead++] ?? this.now(), true);
-    }
+    if (!this.generating) return; // generation's end started or dropped the queue
+    this.startQueued();
     if (this.qHead > 4096 && this.qHead * 2 > this.queue.length) {
       this.queue.splice(0, this.qHead);
       this.qHead = 0;
     }
   };
+
+  /** Starts queued arrivals, oldest first, on idle users until one of them runs out. */
+  private startQueued(): void {
+    while (this.qHead < this.queue.length) {
+      const vu = this.idle.pop();
+      if (vu === undefined) break;
+      this.start(vu, this.queue[this.qHead++] ?? this.now(), true);
+    }
+  }
 }
