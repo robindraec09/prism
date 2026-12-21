@@ -308,10 +308,10 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
   };
   /**
    * When an object the scan is in (the innermost first, or the object a BiDi value object
-   * belongs to) has a known `name` and no masked value yet, masks the string of the first
-   * `"value": "…"` member that starts within {@link VALUE_LOOKAHEAD} characters of `at` and
-   * is not already `***`. Other `"value"` matches in the window (in a comment, or a BiDi
-   * `"value": {` whose own `"value"` follows) are skipped. Bounded: the window is fixed, the
+   * belongs to) has a known `name` and no masked value yet, masks the string of every
+   * `"value": "…"` that starts within {@link VALUE_LOOKAHEAD} characters of `at`: the scan
+   * cannot tell one in a comment from the real member, so it masks both (the safe side). A
+   * BiDi `"value": {` is passed over and its own `"value"` masked. Bounded: the window is fixed, the
    * stack is at most {@link MAX_JSON_DEPTH} deep, and the scan stops at the first string
    * that does not end, so a run of failures stays linear. It ignores object boundaries: a
    * `"value"` of a later object in the window is masked too (the safe side).
@@ -326,7 +326,10 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
     }
     if (cookie === undefined) return;
     const window = text.slice(at, at + VALUE_LOOKAHEAD);
+    // End of the last string masked: a match inside it is not a member of its own.
+    let after = at;
     for (let key = window.indexOf('"value"'); key >= 0; key = window.indexOf('"value"', key + 1)) {
+      if (at + key < after) continue;
       let k = at + key + 7;
       while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
       if (text.charCodeAt(k) !== 58 /* : */) continue;
@@ -335,10 +338,11 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
       if (text.charCodeAt(k) !== 34) continue;
       const end = jsonStringEnd(text, k + 1);
       if (end < 0) return; // A string that does not end: nothing after it is a member.
+      after = end + 1;
       if (text.slice(k + 1, end) === MASK) continue;
+      // Every match: the scan cannot tell a comment from the real member, so mask both.
       spans.push(k + 1, end);
       cookie.masked = true;
-      return;
     }
   };
   // Where the last string read started (or the `{` of the outermost object, before any):

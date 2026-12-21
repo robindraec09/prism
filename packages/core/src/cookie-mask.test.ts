@@ -310,6 +310,15 @@ describe('cookies printed as JSON text (P0-33)', () => {
       expect(pairs.mask(text)).toContain(masked);
       expect(pairs.mask(text)).not.toContain('"7"');
     }
+    // A "value" in a comment, or in an unrelated object, before the real member: every match
+    // in the window is masked, so the real value is too (re-review 3 of #87).
+    for (const text of [
+      '{"name":"sid", // was "value": "x"\n "value":"7"}',
+      '{"name":"sid", /* "value":"old" */ "value":"7"}',
+      '{"name":"sid","list":[{"name":"theme" # "value":"dark"}],"value":"7"}',
+    ]) {
+      expect(pairs.mask(text)).not.toMatch(/"(x|old|dark|7)"/);
+    }
     // The safe side: the window ignores object boundaries, so a later object's value goes too.
     expect(pairs.mask('{"name":"sid" #} {"name":"theme","value":"dark"}')).toBe(
       '{"name":"sid" #} {"name":"theme","value":"***"}',
