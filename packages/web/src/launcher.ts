@@ -781,12 +781,17 @@ const SAME_PROCESS_TOLERANCE_US = 1_000;
  * could be missed as a child ({@link windowsBrowserTree}), or not be ended by
  * {@link windowsKillScript} (reported as `reused`); it is never taken for another process.
  *
+ * Processes with no threads left are skipped: Windows keeps an exited process in the table
+ * while any program holds a handle to it (a "zombie"), and such a process is not running.
+ *
  * The output encoding is left alone: setting `[Console]::OutputEncoding` fails in Constrained
  * Language Mode, and the part of a command line that is matched (the profile folder's name,
  * `prism-chromium-XXXXXX`) is ASCII; other characters may come out as `?`.
  */
 const WINDOWS_LIST_LINES = [
-  '$rows = @(Get-CimInstance -ClassName Win32_Process | ForEach-Object {',
+  // An exited process stays in the table while anyone holds a handle to it, with no threads
+  // left: it is not running, so it is not listed.
+  '$rows = @(Get-CimInstance -ClassName Win32_Process | Where-Object { $_.ThreadCount -ne 0 } | ForEach-Object {',
   '  $c = $_.CreationDate',
   '  [pscustomobject]@{ p = $_.ProcessId; pp = $_.ParentProcessId;',
   '    t = $(if ($c) { [math]::Floor(($c.ToFileTimeUtc() - 116444736000000000) / 10) } else { 0 });',
