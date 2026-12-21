@@ -298,18 +298,27 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
               // not count.
               //
               // It also reports every blur of the input, with where focus went as far as the
-              // frame can tell, so a test that finds focus gone later can name the cause.
+              // frame can tell, so a test that finds focus gone later can name the cause, and
+              // every focus-related event it sees to the top page's focus timeline (P0-27i).
               `<!doctype html><input id="far-inner" style="width:200px;height:40px">
 <script>
   const input = document.getElementById('far-inner');
   let pressed = false;
   let focusedInPress = false;
-  input.addEventListener('focus', () => { if (pressed) focusedInPress = true; });
+  const note = (what) => top.postMessage({ timeline: Date.now() + ' frame ' + what + ' (frame hasFocus=' + document.hasFocus() + ')' }, '*');
+  note('loaded');
+  addEventListener('focus', (e) => { if (e.target === window) note('window focus'); });
+  addEventListener('blur', (e) => { if (e.target === window) note('window blur'); });
+  addEventListener('pagehide', () => note('pagehide'));
+  document.addEventListener('visibilitychange', () => note('visibility ' + document.visibilityState));
+  input.addEventListener('focus', () => { if (pressed) focusedInPress = true; note('input focus' + (pressed ? ' (in press)' : '')); });
   input.addEventListener('blur', (e) => {
     const to = e.relatedTarget === null ? 'null' : e.relatedTarget.tagName;
+    note('input blur, relatedTarget=' + to);
     top.postMessage({ blur: 'input blurred: relatedTarget=' + to + ', frame hasFocus=' + document.hasFocus() + ', during press=' + pressed }, '*');
   });
   input.addEventListener('mousedown', () => {
+    note('input mousedown');
     pressed = true;
     focusedInPress = false;
     setTimeout(() => {
@@ -324,15 +333,34 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
               // sticks: a later answer from the frame (a tap the test retried) cannot hide it.
               // 'frame-blur' shows the frame's last blur report, with which element of the top
               // page had focus when it arrived ('none' until the input loses focus).
+              // 'focus-timeline' lists, with wall-clock times (shared by both processes), every
+              // focus-related event of the top page and of the frame (P0-27i): window focus and
+              // blur, focusin/focusout, visibility, pagehide, the frame's load, mousedown and its
+              // input's focus and blur. Its first entry is the top page's own start.
               `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
 <p data-testid="frame-blur" style="position:absolute;top:340px">none</p>
+<p data-testid="focus-timeline" style="position:absolute;top:380px;font-size:8px;width:100%;overflow-wrap:anywhere">none</p>
 <script>
+  const timeline = [];
+  const note = (entry) => { timeline.push(entry); document.querySelector('[data-testid=focus-timeline]').textContent = timeline.join(' | '); };
+  const describe = (t) => t === null ? 'null' : t === window ? 'window' : t.nodeType === 9 ? 'document' : (t.tagName || String(t)) + (t.dataset && t.dataset.testid ? '[' + t.dataset.testid + ']' : '');
+  const here = (what) => note(Date.now() + ' top ' + what + ' (top hasFocus=' + document.hasFocus() + ', activeElement=' + describe(document.activeElement) + ')');
+  here('loaded');
+  addEventListener('focus', (e) => { if (e.target === window) here('window focus'); });
+  addEventListener('blur', (e) => { if (e.target === window) here('window blur'); });
+  document.addEventListener('focusin', (e) => here('focusin ' + describe(e.target)));
+  document.addEventListener('focusout', (e) => here('focusout ' + describe(e.target) + ' to ' + describe(e.relatedTarget)));
+  document.addEventListener('visibilitychange', () => here('visibility ' + document.visibilityState));
   const state = (text) => { const p = document.querySelector('[data-testid=frame-state]'); if (p.textContent !== 'parent-pressed') p.textContent = text; };
   const blurred = (text) => {
     const active = document.activeElement === null ? 'null' : document.activeElement.tagName;
     document.querySelector('[data-testid=frame-blur]').textContent = text + '; top page then: activeElement=' + active + ', hasFocus=' + document.hasFocus();
   };
-  addEventListener('message', (e) => { if (typeof e.data === 'object' && e.data !== null && 'blur' in e.data) blurred(String(e.data.blur)); else state(String(e.data)); });
+  addEventListener('message', (e) => {
+    if (typeof e.data === 'object' && e.data !== null && 'timeline' in e.data) note(String(e.data.timeline));
+    else if (typeof e.data === 'object' && e.data !== null && 'blur' in e.data) blurred(String(e.data.blur));
+    else state(String(e.data));
+  });
   ${pressedHere};
 </script>
 ${frame}`,
@@ -436,6 +464,65 @@ ${frame}`,
 
   async function textOf(testId: string, deadline?: number): Promise<string | null> {
     return (await ref(testId, deadline)).node.text;
+  }
+
+  /**
+   * Records the CDP commands the driver sends from now until `stop()`, as
+   * `<Date.now()> <session> <method>` lines, where the session is `page` (this session's page),
+   * `browser` (no session) or `child <id>` (any other, such as an out-of-process frame's own
+   * session, P0-06d), together with `Target.attachedToTarget`/`detachedFromTarget` events (with
+   * the target's type), so a focus timeline (P0-27i) can be lined up with what the driver did,
+   * including when a frame was paused and resumed. The page's timeline uses the same wall
+   * clock. Nothing else changes.
+   */
+  function recordDriverCalls(): { stop: () => string[] } {
+    const internals = session as unknown as { cdp: CdpConnection; sessionId: string };
+    const send = internals.cdp.send;
+    const lines: string[] = [];
+    const tag = (sessionId: string | undefined): string =>
+      sessionId === undefined
+        ? 'browser'
+        : sessionId === internals.sessionId
+          ? 'page'
+          : `child ${sessionId.slice(0, 8)}`;
+    internals.cdp.send = ((method: string, params?: object, options?: { sessionId?: string }) => {
+      lines.push(`${Date.now()} ${tag(options?.sessionId)} ${method}`);
+      return send.call(internals.cdp, method, params, options);
+    }) as typeof send;
+    const offs = ['Target.attachedToTarget', 'Target.detachedFromTarget'].map((event) =>
+      internals.cdp.on(event, (params, sessionId) => {
+        const child = typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+        const info = params['targetInfo'] as { type?: unknown } | undefined;
+        const type = typeof info?.type === 'string' ? ` ${info.type}` : '';
+        lines.push(
+          `${Date.now()} ${tag(sessionId)} event ${event} child ${child.slice(0, 8)}${type}`,
+        );
+      }),
+    );
+    return {
+      stop: () => {
+        internals.cdp.send = send;
+        for (const off of offs) off();
+        return lines;
+      },
+    };
+  }
+
+  /**
+   * The focus timeline of the cross-origin frame pages (see the fixture) merged with the
+   * driver's commands, in time order, one entry per line; `unreadable: …` if it cannot be read.
+   */
+  async function focusTimeline(calls: readonly string[], deadline: number): Promise<string> {
+    let page: string[];
+    try {
+      page = (await textOf('focus-timeline', deadline))?.split(' | ') ?? [];
+    } catch (e) {
+      page = [`unreadable: ${String(e)}`];
+    }
+    const at = (line: string): number => Number(/^\d+/.exec(line)?.[0] ?? Number.NaN);
+    const merged = [...page, ...calls.map((c) => c.replace(/^(\d+) /, '$1 driver '))];
+    merged.sort((a, b) => (at(a) || 0) - (at(b) || 0));
+    return merged.join('\n');
   }
 
   /**
@@ -781,24 +868,47 @@ ${frame}`,
       // here, with room for those retries; every call and wait in it ends by `end`, before the
       // test's timeout, so a hang fails at the step that hung rather than as a bare timeout.
       const end = Date.now() + FRAME_STEP_MS;
-      await session.navigate?.(`${url}xframe`, call(end));
-      const refused = await tapFrame({ x: 100, y: 20 }, end);
-      if (refused > 0)
-        console.info(`[chromium.integration] frame tap refused ${refused}x (not taking input yet)`);
-      expect(await pressAnswer(end)).toBe('focused');
+      const driverCalls = recordDriverCalls();
+      let answer: string | null;
+      let cross: unknown;
+      let calls: string[];
+      try {
+        await session.navigate?.(`${url}xframe`, call(end));
+        const refused = await tapFrame({ x: 100, y: 20 }, end);
+        if (refused > 0)
+          console.info(
+            `[chromium.integration] frame tap refused ${refused}x (not taking input yet)`,
+          );
+        answer = await pressAnswer(end);
+        if (answer === 'focused') {
+          cross = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
+        }
+      } finally {
+        calls = driverCalls.stop();
+      }
+      if (answer !== 'focused') {
+        expect(answer, `focus timeline:\n${await focusTimeline(calls, end)}`).toBe('focused');
+      }
       // Residual risk (P0-27g): a focus change relayed from another process can take focus out
       // of the frame right after the press focused it. The fixture's answer does not hide that
       // (it was focused by the press), but then focus is no longer in the frame and `type` would
       // fail here with `element-not-found`/`nothing-focused` instead. A real user's tap-then-type
       // into a fresh cross-origin frame could hit the same, so it is not papered over: the
-      // assertion names the frame's last blur report (where focus went), so a failure here says
-      // what took focus away. Not yet understood which focus change that is; tracked as P0-27i in
-      // docs/ROADMAP.md.
-      const cross = await session.type?.(undefined, 'x', call(end)).catch((e: unknown) => e);
+      // assertion names the frame's last blur report (where focus went) and the focus timeline
+      // of both documents, merged with the driver's commands since the navigation, so a failure
+      // here says what took focus away. Which focus change that is has not been reproduced off
+      // macOS CI (P0-27i); the README of this package ("Focus leaving a fresh cross-origin
+      // frame") says how to read the timeline.
       const blur = isPrismError(cross, 'unsupported')
         ? 'not read'
         : await textOf('frame-blur', end).catch((e: unknown) => `unreadable: ${String(e)}`);
-      expect(cross, `type after the frame tap; frame's last blur report: ${blur}`).toMatchObject({
+      const timeline = isPrismError(cross, 'unsupported')
+        ? 'not read'
+        : await focusTimeline(calls, end);
+      expect(
+        cross,
+        `type after the frame tap; frame's last blur report: ${blur}; focus timeline:\n${timeline}`,
+      ).toMatchObject({
         code: 'unsupported',
         retryable: false,
         details: { feature: 'cross-origin-frame' },
@@ -827,12 +937,29 @@ ${frame}`,
         const end = Date.now() + FRAME_STEP_MS;
         // Alternately the frame itself and the frame inside a same-origin frame.
         const page = i % 2 === 0 ? 'xframe' : 'xframe/nested';
-        await session.navigate?.(`${url}${page}?${i}`, call(end));
-        const refused = await tapFrame({ x: 100, y: 20 }, end);
-        refusals += refused;
-        if (refused > 0) refusedFirst++;
-        const answer = `${page}: ${String(await pressAnswer(end))}`;
+        const driverCalls = recordDriverCalls();
+        let pressed: string | null;
+        let calls: string[];
+        try {
+          await session.navigate?.(`${url}${page}?${i}`, call(end));
+          const refused = await tapFrame({ x: 100, y: 20 }, end);
+          refusals += refused;
+          if (refused > 0) refusedFirst++;
+          pressed = await pressAnswer(end);
+        } finally {
+          calls = driverCalls.stop();
+        }
+        const answer = `${page}: ${String(pressed)}`;
         answers[answer] = (answers[answer] ?? 0) + 1;
+        // P0-27i: whether focus already left the frame's input after the press. Not asserted
+        // (the P0-27c test asserts it once, through `type`); logged with the whole timeline so
+        // CI gathers evidence from every fresh frame. One read, after the answer.
+        const timeline = await focusTimeline(calls, end);
+        if (pressed !== 'focused' || / frame input blur/.test(timeline)) {
+          console.info(
+            `[chromium.integration] P0-27i: ${answer}, focus timeline (iteration ${i}):\n${timeline}`,
+          );
+        }
       }
       // Logged, so CI shows how often a fresh frame was not taking input within the driver's 1 s.
       console.info(
