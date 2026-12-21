@@ -517,7 +517,9 @@ The integration tests record what is needed to tell. The `/xframe` fixtures keep
 timeline of both documents: window focus and blur, `focusin`/`focusout`, visibility,
 `pagehide`, the frame's load, `mousedown` and its input's focus and blur, each with its
 `document.hasFocus()`. The tests merge it with the driver's CDP commands since the navigation,
-by wall-clock time. The P0-27c test fails with it in the message. The P0-27a loop logs it
+by wall-clock time, each tagged with its session (`page`, `browser`, or `child <id>` for a
+frame's own session), along with frame targets attaching and detaching. The P0-27c test fails
+with it in the message. The P0-27a loop logs it
 (`[chromium.integration] P0-27i: …`) whenever a fresh frame's input loses focus after its press,
 or the press answer is not `focused`, without failing. Reading a failure:
 
@@ -527,6 +529,10 @@ or the press answer is not `focused`, without failing. Reading a failure:
 | `top window blur` with `top hasFocus=false`, then `frame input blur` | The whole page lost focus (another window or tab) | Find what opened or activated another window in the run |
 | a driver command, then `top focusin <element>` and `frame input blur` | The driver or the test moved focus | Fix that command |
 | `frame pagehide` or a second `frame loaded` | The frame navigated or reloaded | Find what navigated it |
+
+In `/xframe/nested` the same-origin `srcdoc` frame between the two records nothing itself:
+focus moving into it shows only as `top focusin IFRAME`, which is not the "driver or test
+moved focus" row unless a driver command comes right before it.
 
 ## Scripts
 

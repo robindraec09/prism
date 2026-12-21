@@ -339,7 +339,7 @@ describe.skipIf(browserPath === undefined)('Chromium over CDP (real browser)', (
               // input's focus and blur. Its first entry is the top page's own start.
               `<!doctype html><title>Cross-origin frame</title><p data-testid="frame-state" style="position:absolute;top:300px">none</p>
 <p data-testid="frame-blur" style="position:absolute;top:340px">none</p>
-<p data-testid="focus-timeline" style="position:absolute;top:380px;font-size:8px;width:2000px">none</p>
+<p data-testid="focus-timeline" style="position:absolute;top:380px;font-size:8px;width:100%;overflow-wrap:anywhere">none</p>
 <script>
   const timeline = [];
   const note = (entry) => { timeline.push(entry); document.querySelector('[data-testid=focus-timeline]').textContent = timeline.join(' | '); };
@@ -467,21 +467,42 @@ ${frame}`,
   }
 
   /**
-   * Records the CDP commands the driver sends on this session from now until `stop()`, as
-   * `<Date.now()> <method>` lines, so a focus timeline (P0-27i) can be lined up with what the
-   * driver did: the page's timeline uses the same wall clock. Nothing else changes.
+   * Records the CDP commands the driver sends from now until `stop()`, as
+   * `<Date.now()> <session> <method>` lines, where the session is `page` (this session's page),
+   * `browser` (no session) or `child <id>` (any other, such as an out-of-process frame's own
+   * session, P0-06d), together with `Target.attachedToTarget`/`detachedFromTarget` events (with
+   * the target's type), so a focus timeline (P0-27i) can be lined up with what the driver did,
+   * including when a frame was paused and resumed. The page's timeline uses the same wall
+   * clock. Nothing else changes.
    */
   function recordDriverCalls(): { stop: () => string[] } {
     const internals = session as unknown as { cdp: CdpConnection; sessionId: string };
     const send = internals.cdp.send;
     const lines: string[] = [];
+    const tag = (sessionId: string | undefined): string =>
+      sessionId === undefined
+        ? 'browser'
+        : sessionId === internals.sessionId
+          ? 'page'
+          : `child ${sessionId.slice(0, 8)}`;
     internals.cdp.send = ((method: string, params?: object, options?: { sessionId?: string }) => {
-      if (options?.sessionId === internals.sessionId) lines.push(`${Date.now()} ${method}`);
+      lines.push(`${Date.now()} ${tag(options?.sessionId)} ${method}`);
       return send.call(internals.cdp, method, params, options);
     }) as typeof send;
+    const offs = ['Target.attachedToTarget', 'Target.detachedFromTarget'].map((event) =>
+      internals.cdp.on(event, (params, sessionId) => {
+        const child = typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+        const info = params['targetInfo'] as { type?: unknown } | undefined;
+        const type = typeof info?.type === 'string' ? ` ${info.type}` : '';
+        lines.push(
+          `${Date.now()} ${tag(sessionId)} event ${event} child ${child.slice(0, 8)}${type}`,
+        );
+      }),
+    );
     return {
       stop: () => {
         internals.cdp.send = send;
+        for (const off of offs) off();
         return lines;
       },
     };
