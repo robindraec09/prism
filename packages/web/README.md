@@ -559,11 +559,21 @@ How it works:
   of the page's origin inside a cross-site frame (A > B > A), which is a target of its own
   that page script can reach through `frames[0].frames[0]`. Other auto-attached targets
   (workers) are resumed and detached at once.
+- **The auto-attach setting is pinned.** `Target.setAutoAttach` replaces a session's whole
+  setting. Any other code that calls it on the page session or on a frame target's session
+  (WEB-4 frame or worker support, for example) must send `autoAttach: true`,
+  `waitForDebuggerOnStart: true` and `flatten: true`, and no `filter` (see the limits below).
+  Without `waitForDebuggerOnStart`, frame targets run before their frame events are on, and
+  the check can miss a parser.
 - **When a frame may be parsing.** Each frame's state is that of its latest event:
   - may be parsing: `Page.frameAttached`, `Page.frameStartedLoading`, a child
     `Page.frameNavigated`, or the `init` and `commit` lifecycle events;
-  - done: the `DOMContentLoaded` lifecycle event, `Page.frameStoppedLoading`, or
-    `Page.frameDetached`.
+  - done: the `DOMContentLoaded` lifecycle event of the frame's latest document,
+    `Page.frameStoppedLoading`, or `Page.frameDetached`. The latest document is the
+    `loaderId` that the frame's latest `init`, `commit` or `frameNavigated` named (P0-27o), so
+    a late `DOMContentLoaded` from the frame's previous document does not end it. An event
+    without a `loaderId` keeps the one its session named last; a `DOMContentLoaded` without
+    one ends the frame.
 
   A frame belongs to the session that last started it. Only that session's events end it,
   because when a frame moves between processes, the old process's `frameDetached` (reason
@@ -653,6 +663,9 @@ Three rules are defence in depth that no test can tell apart:
   worklets are attached too, and resumed and let go at once, so each starts one round trip
   later than without the check. A `Target.setAutoAttach` filter that leaves them out does not
   work: in Chrome 158 a worker the filter excludes still waits for a debugger and never runs.
+  The 2 s bound is a Node timer, and the setup and resume are sent from Node, so while the
+  test's own Node event loop is blocked (a long synchronous computation), new frames and
+  workers in the page wait for it.
 - Memory held between finds, per document:
   - up to 512 added elements, kept alive until the next find even if the page removed them;
   - the observer's registrations on open shadow roots;
