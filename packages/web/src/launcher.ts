@@ -286,6 +286,14 @@ export interface BrowserProcess {
    * Idempotent: later calls return the first outcome.
    */
   kill(graceMs?: number): Promise<KillOutcome>;
+  /**
+   * After `kill()` on Windows: one line saying which teardown path ran (`clean-exit`,
+   * `walked`, `listed`, `list-failed`), what was left and how long it took, for logs and
+   * test diagnostics. `undefined` before `kill()` has finished, and on POSIX.
+   *
+   * @internal
+   */
+  teardownReport(): string | undefined;
 }
 
 /**
@@ -2231,6 +2239,32 @@ export function windowsKillOutcome(
 }
 
 /**
+ * One line naming the Windows teardown path that ran and what it saw, for
+ * {@link BrowserProcess.teardownReport}.
+ *
+ * @param result - What {@link killWindowsBrowserTree} saw.
+ * @param elapsedMs - How long it took.
+ * @returns The line.
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import { windowsTeardownReport } from './launcher.js'; // internal module
+ *
+ * windowsTeardownReport({ mode: 'clean-exit', remaining: [], stalledMs: 0 }, 640.2);
+ * // 'mode clean-exit, remaining none, in 640 ms'
+ * ```
+ */
+export function windowsTeardownReport(result: WindowsTreeKillResult, elapsedMs: number): string {
+  const { mode, remaining, stalledMs, leftovers: _leftovers, ...rest } = result;
+  const extra = Object.entries(rest)
+    .filter(([, v]) => v !== undefined)
+    .map(([k, v]) => `, ${k} ${Array.isArray(v) ? v.join('; ') : String(v)}`)
+    .join('');
+  return `mode ${mode}, remaining ${remaining.length === 0 ? 'none' : remaining.join(', ')}${extra}, in ${String(Math.round(elapsedMs))} ms${stalledMs > 0 ? ` (${String(stalledMs)} ms stalled)` : ''}`;
+}
+
+/**
  * Describes what `PRISM_DEBUG_WINDOWS_CLOSE=1` found after a clean exit, for a Node warning
  * with code `PRISM_WINDOWS_CLOSE_DEBUG`; `undefined` when it did not look.
  *
@@ -2454,6 +2488,7 @@ export async function launchBrowserProcess(
     return posixGroupAliveAsync(pid, { signal: 'SIGKILL' });
   };
   let killing: Promise<KillOutcome> | undefined;
+  let teardown: string | undefined;
   return {
     pid: child.pid,
     executablePath: options.executablePath,
@@ -2461,6 +2496,7 @@ export async function launchBrowserProcess(
     transport,
     exited,
     stderrTail: () => stderr.trim().split('\n').slice(-15).join('\n'),
+    teardownReport: () => teardown,
     kill(graceMs = 2_000) {
       killing ??= (async () => {
         let timer: NodeJS.Timeout | undefined;
@@ -2488,6 +2524,7 @@ export async function launchBrowserProcess(
             diagnoseCleanExit: diagnose,
           });
           const elapsedMs = monotonicNow() - started;
+          teardown = windowsTeardownReport(result, elapsedMs);
           await removeProfile();
           const report = diagnose ? windowsCleanExitReport(pid, result, elapsedMs) : undefined;
           if (report !== undefined) {

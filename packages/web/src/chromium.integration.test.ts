@@ -1541,6 +1541,10 @@ ${frame}`,
       expect(liveProcessesInGroup(pid).length).toBeGreaterThan(1);
     }
     const outcome = await browser.kill(0);
+    // Names the teardown path, so a failure here says which one ran (P0-27m review).
+    if (process.platform === 'win32') {
+      console.log(`[chromium.integration] kill(0): ${String(browser.teardownReport())}`);
+    }
     expect(outcome).toEqual({ cleared: true });
     if (process.platform !== 'win32') expect(liveProcessesInGroup(pid)).toEqual([]);
     else expect(await windowsLeftovers('after a kill', browser.userDataDir)).toEqual([]);
