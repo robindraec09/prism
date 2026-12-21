@@ -34,6 +34,12 @@ const WORLD_GLOBAL = '__prismClosedRoots';
  */
 export const ADDED_RAW_LIMIT = 512;
 
+/**
+ * How long a new frame target stays paused at most while the driver turns on its frame events
+ * (`installClosedRootCheck`); it is resumed after this even if the answers have not come.
+ */
+export const FRAME_SETUP_LIMIT_MS = 2_000;
+
 /** Added subtrees (after dropping those inside another) described one by one at most. */
 export const ADDED_DESCRIBE_LIMIT = 64;
 
@@ -583,6 +589,10 @@ export async function installClosedRootCheck(
 ): Promise<ClosedRootCache | undefined> {
   if (mayLoadExtensions(args)) return undefined;
   const cache = new ClosedRootCache(target.targetId);
+  // The handlers below stay for the life of the connection: each launch has a connection of its
+  // own, used by one session. A mode that shares one connection between sessions must remove
+  // them when a session ends (`cdp.on` returns the remover), or they pile up and a sibling's
+  // targets turn this session's check off.
   const note = (params: Record<string, unknown>): void => {
     const info = params['targetInfo'];
     cache.noteTarget(typeof info === 'object' && info !== null ? info : {});
@@ -609,7 +619,10 @@ export async function installClosedRootCheck(
     });
   }
   // Frame targets (out-of-process frames, and frames under them), paused at start until their
-  // frame events are on and they auto-attach their own children. Other targets go on at once.
+  // frame events are on and they auto-attach their own children. Other targets (the page's
+  // workers and worklets) are resumed and let go at once, one round trip after they start. No
+  // `filter` keeps them out: in Chrome 158 a worker that a filter excludes still waits for the
+  // debugger, and nothing can resume it, so it never runs (the integration test checks this).
   const autoAttach = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
   const ignore = (): undefined => undefined;
   cdp.on('Target.attachedToTarget', (params, parent) => {
@@ -626,13 +639,26 @@ export async function installClosedRootCheck(
     }
     children.add(child);
     cache.noteFrame('Page.frameAttached', { frameId: info.targetId }, child);
-    void Promise.all([
-      cdp.send('Page.enable', {}, { sessionId: child }),
-      cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }, { sessionId: child }),
-      cdp.send('Target.setAutoAttach', autoAttach, { sessionId: child }),
+    // Resumed once set up, or after FRAME_SETUP_LIMIT_MS whatever the answers, so a frame never
+    // stays paused on a stalled connection. Until its events arrive it counts as loading (above),
+    // so a check meanwhile reads the whole DOM.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void Promise.race([
+      Promise.all([
+        cdp.send('Page.enable', {}, { sessionId: child }),
+        cdp.send('Page.setLifecycleEventsEnabled', { enabled: true }, { sessionId: child }),
+        cdp.send('Target.setAutoAttach', autoAttach, { sessionId: child }),
+      ]),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, FRAME_SETUP_LIMIT_MS);
+        timer.unref?.();
+      }),
     ])
       .catch(ignore)
-      .finally(() => void resume());
+      .finally(() => {
+        clearTimeout(timer);
+        void resume();
+      });
   });
   cdp.on('Target.detachedFromTarget', (params) => {
     const child = params['sessionId'];

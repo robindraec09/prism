@@ -594,6 +594,14 @@ Three rules are defence in depth that no test can tell apart:
   - other DevTools clients attached to the same browser.
 - Android WebViews reuse the CDP attach code without the launcher, so they keep the
   whole-DOM read.
+- Any other `page` target turns the check off for the rest of the session, including pages
+  Chrome prerenders (speculation rules) or keeps for a prerender: on sites that prerender,
+  every `testId` find goes back to the whole-DOM read (about 90 ms on 8,000 nodes).
+- Out-of-process frames are paused when they start, until the driver has turned on their frame
+  events (one round trip; at most 2 s if the browser does not answer). The page's workers and
+  worklets are attached too, and resumed and let go at once, so each starts one round trip
+  later than without the check. A `Target.setAutoAttach` filter that leaves them out does not
+  work: in Chrome 158 a worker the filter excludes still waits for a debugger and never runs.
 - Memory held between finds, per document:
   - up to 512 added elements, kept alive until the next find even if the page removed them;
   - the observer's registrations on open shadow roots;

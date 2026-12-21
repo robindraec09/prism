@@ -109,6 +109,11 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
   beforeAll(async () => {
     server = createServer((req, res) => {
       const path = (req.url ?? '/').split('?')[0] ?? '/';
+      if (path === '/worker.js') {
+        res.writeHead(200, { 'content-type': 'text/javascript' });
+        res.end('postMessage("worker ran")');
+        return;
+      }
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       if (path === '/loading') {
         // The parser has inserted #h when the body stops. The rest holds a declarative
@@ -171,6 +176,17 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
     expect(after.whole - stats.whole).toBe(1);
     expect(after.incremental - stats.incremental).toBe(2);
     expect(after.described - stats.described).toBe(0);
+  });
+
+  it("lets the page's workers run: they are attached, resumed and let go at once", async () => {
+    // A target filter that leaves workers out would keep them paused for good in Chrome 158.
+    await session.navigate?.(`${base}/?worker`);
+    const answer = await evaluate(
+      session,
+      `new Promise((resolve) => { const w = new Worker('/worker.js'); w.onmessage = (e) => resolve(e.data); w.onerror = (e) => resolve('error ' + e.message); setTimeout(() => resolve('no answer in 5 s'), 5000); })`,
+    );
+    expect(answer).toBe('worker ran');
+    expect(await count(session, 'row')).toBe(50);
   });
 
   it('describes only the subtrees added since the last check', async () => {

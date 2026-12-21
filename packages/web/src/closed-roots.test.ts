@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { CdpConnection } from './cdp/connection.js';
 import {
   CLOSED_ROOT_CHECK_SOURCE,
   ClosedRootCache,
+  FRAME_SETUP_LIMIT_MS,
   closedRootHookSource,
   closedRootWorldSource,
   hasClosedShadowRoot,
@@ -324,6 +325,7 @@ describe('installClosedRootCheck', () => {
       ['Page.addScriptToEvaluateOnNewDocument', 'S1', 'prism'],
       ['Page.addScriptToEvaluateOnNewDocument', 'S1', undefined],
     ]);
+    // No target filter: Chrome would leave filtered-out workers paused for good.
     expect(transport.sent[1]?.params).toEqual({
       autoAttach: true,
       waitForDebuggerOnStart: true,
@@ -350,6 +352,31 @@ describe('installClosedRootCheck', () => {
 
     transport.emit('Target.targetInfoChanged', { targetInfo: { targetId: 'P', type: 'page' } });
     expect(cache?.disabled).toMatch(/page target appeared \(P\)/);
+  });
+
+  it('resumes a frame target whose setup is never answered, after FRAME_SETUP_LIMIT_MS', async () => {
+    const transport = new FakeTransport();
+    const cache = await installClosedRootCheck(new CdpConnection(transport), target, [], signal);
+    expect(cache).toBeDefined();
+    transport.held.add('Page.enable');
+    vi.useFakeTimers();
+    try {
+      transport.emit(
+        'Target.attachedToTarget',
+        { sessionId: 'C1', targetInfo: { targetId: 'F1', type: 'iframe' } },
+        'S1',
+      );
+      const resumed = (): boolean =>
+        transport.sent.some(
+          (c) => c.sessionId === 'C1' && c.method === 'Runtime.runIfWaitingForDebugger',
+        );
+      await vi.advanceTimersByTimeAsync(FRAME_SETUP_LIMIT_MS - 1);
+      expect(resumed()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(resumed()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('sets up frame targets before resuming them, counts them as loading, and lets workers go', async () => {
