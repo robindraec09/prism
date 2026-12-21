@@ -177,4 +177,20 @@ describe('validateSchema', () => {
       /^The schema could not be used: Unresolved \$ref "other\.json#\/x"\..* Only references inside the schema/,
     );
   });
+
+  it('decodes property names the validator percent-encodes (spaces, braces, %)', () => {
+    const schema = {
+      properties: {
+        'gift wrap': { type: 'boolean' },
+        '{x}': { type: 'string' },
+        '50%': { type: 'number' },
+      },
+      additionalProperties: false,
+    };
+    expect(
+      validateSchema({ 'gift wrap': 'yes', '{x}': 1, '50%': 'half' }, schema).errors.map(
+        (e) => `${e.path} ${e.keyword}`,
+      ),
+    ).toEqual(["$['gift wrap'] type", "$['{x}'] type", "$['50%'] type"]);
+  });
 });
