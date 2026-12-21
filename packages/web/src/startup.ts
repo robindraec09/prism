@@ -46,7 +46,7 @@ export interface InstallationSnapshot {
   readonly frameworkVersions?: readonly string[];
 }
 
-const APP_BUNDLE = /^(.*\.app)\/Contents\/MacOS\/[^/]+$/;
+const APP_BUNDLE = /^(.*\.app)[\\/]Contents[\\/]MacOS[\\/][^\\/]+$/;
 
 function identity(path: string): FileIdentity | undefined {
   try {

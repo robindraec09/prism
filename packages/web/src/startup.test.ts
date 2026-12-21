@@ -54,7 +54,7 @@ describe('installation snapshots (P0-27p)', () => {
     expect(before.frameworkVersions).toEqual(['143.0.1']);
     expect(installationChange(before, snapshotInstallation(exe))).toBeUndefined();
 
-    const app = exe.replace(/\/Contents\/MacOS\/[^/]+$/, '');
+    const app = exe.replace(/[\\/]Contents[\\/]MacOS[\\/][^\\/]+$/, '');
     await mkdir(
       join(app, 'Contents', 'Frameworks', 'Fake Framework.framework', 'Versions', '144.0.2'),
     );
