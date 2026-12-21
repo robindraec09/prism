@@ -1961,7 +1961,8 @@ export function windowsTreeSelectionScript(
  *    Constrained Language Mode). It waits for them (`waitMs` in all, with the browsers), also
  *    for a process that refused to be ended because it was already exiting, and closes their
  *    handles. A process it could not open, or found gone, is waited for by snapshotting again
- *    until it has left the tree (or the wait runs out), since it may still be exiting. Then it
+ *    until no row has its PID and creation time (or the wait runs out), since it may still be
+ *    exiting; one that could not be opened and has left by then is reported `gone`. Then it
  *    snapshots again, up to {@link WINDOWS_WALK_ROUNDS} passes; a process started meanwhile is
  *    caught by the next pass.
  * 4. It prints one line `W{n, h, b, k, l}`: snapshot kind, handle kind, browser statuses, the
@@ -2103,12 +2104,18 @@ export function windowsTreeKillScript(
     // that Get-Process saw exit: .NET Framework's HasExited is true once the exit code is set,
     // while the process may still have threads (Windows CI, P0-27n).
     '  $unheld = @{}',
-    "  foreach ($r in $tree) { $s = $k[[string]$r.p]; if ($s -eq 'gone' -or $s -like 'error: *' -or ($hk -eq 'get-process' -and $s -eq 'exited')) { $unheld[$r.p] = $true } }",
+    "  foreach ($r in $tree) { $s = $k[[string]$r.p]; if ($s -eq 'gone' -or $s -like 'error: *' -or ($hk -eq 'get-process' -and $s -eq 'exited')) { $unheld[$r.p] = $r.t } }",
+    // Running means: a row with the same PID and creation time, with threads, in a snapshot.
+    '  $polled = $null',
     '  while ($unheld.Count -gt 0 -and (Get-Date) -lt $deadline) {',
-    '    $still = @(Get-Tree @(Get-Snap) | Where-Object { $null -ne $unheld[$_.p] })',
-    '    if ($still.Count -eq 0) { break }',
+    '    $polled = @{}',
+    '    foreach ($x in @(Get-Snap)) { $t = $unheld[$x.p]; if ($null -ne $t -and $x.t -eq $t) { $polled[$x.p] = $true } }',
+    '    if ($polled.Count -eq 0) { break }',
     '    Start-Sleep -Milliseconds 50',
     '  }',
+    // One that could not be opened and has since exited is gone, not an error (it exited
+    // between the snapshot and OpenProcess).
+    "  if ($null -ne $polled) { foreach ($q in @($unheld.Keys)) { if ($null -eq $polled[$q] -and $k[[string]$q] -like 'error: *') { $k[[string]$q] = 'gone' } } }",
     '}',
     "$n = $(if ($null -eq $nt) { 'cim' } else { 'native' })",
     // Hashtables, not [pscustomobject] casts, which Constrained Language Mode refuses.

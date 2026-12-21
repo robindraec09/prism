@@ -672,8 +672,10 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(script).toContain('$null = $nt::CloseHandle($h)');
     // What a pass could not open, or found gone, is waited for by snapshot (P0-27n).
     expect(script).toContain(
-      '$still = @(Get-Tree @(Get-Snap) | Where-Object { $null -ne $unheld[$_.p] })',
+      'foreach ($x in @(Get-Snap)) { $t = $unheld[$x.p]; if ($null -ne $t -and $x.t -eq $t) { $polled[$x.p] = $true } }',
     );
+    // One that could not be opened and has left since is reported gone, not as an error.
+    expect(script).toContain("$k[[string]$q] -like 'error: *') { $k[[string]$q] = 'gone' }");
     expect(script).toContain('h = $hk;');
     // Constrained Language Mode refuses [pscustomobject] casts.
     expect(script).not.toContain('[pscustomobject]');
