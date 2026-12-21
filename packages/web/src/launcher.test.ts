@@ -2208,7 +2208,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
           "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'",
           "'M' + $ExecutionContext.SessionState.LanguageMode",
           // Says which line CLM refused, if any (stderr is CLIXML, and cut to 2000 characters).
-          "try { Invoke-Expression $src } catch { 'E' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.PositionMessage }",
+          "try { Invoke-Expression $src } catch { 'E' + $_.Exception.Message + ' @ ' + $_.ScriptStackTrace + ' @ ' + $_.InvocationInfo.PositionMessage }",
         ].join('\n'),
       );
       console.log(

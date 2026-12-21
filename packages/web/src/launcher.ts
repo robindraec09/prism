@@ -1490,7 +1490,9 @@ export interface WindowsTreeWalkResult {
  * P/Invoke method emitted at run time (`DefinePInvokeMethod`, no compiler, unlike `Add-Type`),
  * which reads the kernel's process list in a few milliseconds. The record layout (creation
  * time at byte 32; PID and parent PID at 80 and 88 in a 64-bit process, 68 and 72 in a 32-bit
- * one) has been stable since Windows Vista. Where that cannot be set up (Constrained Language
+ * one) has been stable since Windows Vista. Rows with no threads (offset 4) are skipped: Windows
+ * keeps an exited process in the table while anyone holds a handle to it, and it is not
+ * running. Where that cannot be set up (Constrained Language
  * Mode), `Get-CimInstance Win32_Process`, which is slow when WMI starts cold.
  */
 const WINDOWS_SNAPSHOT_LINES = [
@@ -1502,10 +1504,13 @@ const WINDOWS_SNAPSHOT_LINES = [
   '  $m.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)',
   '  $nt = $tb.CreateType()',
   '} catch { $nt = $null } }',
-  'function Get-Us($d) { [long][math]::Floor(($d.ToFileTimeUtc() - 116444736000000000) / 10) }',
+  // µs since the Unix epoch, by integer arithmetic (no [math], which Constrained Language Mode
+  // may refuse).
+  'function Get-Us($d) { $v = $d.ToFileTimeUtc() - 116444736000000000; [long](($v - ($v % 10)) / 10) }',
   'function Get-Snap {',
   '  if ($null -eq $nt) {',
   '    foreach ($r in @(Get-CimInstance -ClassName Win32_Process)) {',
+  '      if ($r.ThreadCount -eq 0) { continue }',
   '      $c = $r.CreationDate',
   '      [pscustomobject]@{ p = [long]$r.ProcessId; pp = [long]$r.ParentProcessId; t = $(if ($c) { Get-Us $c } else { [long]0 }) }',
   '    }',
@@ -1525,10 +1530,12 @@ const WINDOWS_SNAPSHOT_LINES = [
   '      $off = 0',
   '      while ($true) {',
   '        $ft = [System.Runtime.InteropServices.Marshal]::ReadInt64($buf, $off + 32)',
+  '        if ([System.Runtime.InteropServices.Marshal]::ReadInt32($buf, $off + 4) -gt 0) {',
   '        $rows.Add([pscustomobject]@{',
   '          p = [System.Runtime.InteropServices.Marshal]::ReadIntPtr($buf, $off + $pidAt).ToInt64()',
   '          pp = [System.Runtime.InteropServices.Marshal]::ReadIntPtr($buf, $off + $ppidAt).ToInt64()',
-  '          t = $(if ($ft -gt 116444736000000000) { [long][math]::Floor(($ft - 116444736000000000) / 10) } else { [long]0 }) })',
+  '          t = $(if ($ft -gt 116444736000000000) { $v = $ft - 116444736000000000; [long](($v - ($v % 10)) / 10) } else { [long]0 }) })',
+  '        }',
   '        $next = [System.Runtime.InteropServices.Marshal]::ReadInt32($buf, $off)',
   '        if ($next -le 0) { break }',
   '        $off += $next',
@@ -1551,7 +1558,7 @@ const WINDOWS_TREE_LINES = [
   'function Get-Tree($rows) {',
   '  $born = @{}',
   '  foreach ($r in $rows) {',
-  '    if ($r.t -gt 0 -and $roots.ContainsKey($r.pp) -and -not $roots.ContainsKey($r.p)) {',
+  '    if ($r.t -gt 0 -and $null -ne $roots[$r.pp] -and $null -eq $roots[$r.p]) {',
   '      $w = $roots[$r.pp]',
   '      if ($r.t -ge $w[0] -and ($w[1] -le 0 -or $r.t -le $w[1])) { $born[$r.p] = $r.t }',
   '    }',
@@ -1559,10 +1566,10 @@ const WINDOWS_TREE_LINES = [
   '  do {',
   '    $grew = $false',
   '    foreach ($r in $rows) {',
-  '      if ($r.t -gt 0 -and -not $roots.ContainsKey($r.p) -and -not $born.ContainsKey($r.p) -and $born.ContainsKey($r.pp) -and $r.t -ge $born[$r.pp]) { $born[$r.p] = $r.t; $grew = $true }',
+  '      if ($r.t -gt 0 -and $null -eq $roots[$r.p] -and $null -eq $born[$r.p] -and $null -ne $born[$r.pp] -and $r.t -ge $born[$r.pp]) { $born[$r.p] = $r.t; $grew = $true }',
   '    }',
   '  } while ($grew)',
-  '  foreach ($r in $rows) { if ($born.ContainsKey($r.p)) { $r } }',
+  '  foreach ($r in $rows) { if ($null -ne $born[$r.p]) { $r } }',
   '}',
 ];
 
@@ -1688,7 +1695,8 @@ export function windowsTreeKillScript(
     "$ErrorActionPreference = 'Stop'",
     ...rootLines(roots),
     `$forceCim = $${req.forceCim === true ? 'true' : 'false'}`,
-    `$deadline = (Get-Date).AddMilliseconds(${String(Math.max(0, waitMs))})`,
+    // A cast, not a method call (Constrained Language Mode): ticks of 100 ns.
+    `$deadline = (Get-Date) + [timespan][long]${String(Math.max(0, waitMs) * 10_000)}`,
     ...WINDOWS_SNAPSHOT_LINES,
     ...WINDOWS_TREE_LINES,
     '$bk = @{}',
@@ -1726,7 +1734,8 @@ export function windowsTreeKillScript(
     '      try {',
     '        $null = $p.Handle',
     '        $pinned = $true',
-    `        if ([math]::Abs((Get-Us $p.StartTime) - $r.t) -gt ${tol}) { $s = 'reused' }`,
+    `        $dt = (Get-Us $p.StartTime) - $r.t`,
+    `        if ($dt -gt ${tol} -or $dt -lt -${tol}) { $s = 'reused' }`,
     "        elseif ($p.HasExited) { $s = 'gone' }",
     "        else { Stop-Process -InputObject $p -Force; $held[$r.p] = $p; $s = 'alive' }",
     '      } catch {',
