@@ -10,6 +10,7 @@ import {
   maskCookieData,
   maskCookieHeader,
 } from './cookie-mask.js';
+import { doublingRatio } from './growth.test-helper.js';
 import { serializeError } from './runner/serialize.js';
 
 function pairSet(...pairs: [string, string][]): CookiePairSet {
@@ -109,11 +110,19 @@ describe('CookiePairSet.mask', () => {
 
   it('adds 10,000 values of one name and masks 1 MB with 10,000 names in bounded time', () => {
     // Before P0-25e's review fixes: about 2 s to add, and about 10 s to mask (quadratic).
-    // Now both take a few milliseconds; the bounds leave room for slow CI machines.
+    // Now both take a few milliseconds. Adding is checked by how it grows (P0-34): a fixed
+    // bound tight enough to matter failed when a shared CI runner stalled.
+    const addValues = (n: number): CookiePairSet => {
+      const set = new CookiePairSet();
+      for (let i = 0; i < n; i++) set.add('sid', `v${i}`);
+      return set;
+    };
     let start = performance.now();
-    const values = new CookiePairSet();
-    for (let i = 0; i < 10_000; i++) values.add('sid', `v${i}`);
-    expect(performance.now() - start).toBeLessThan(250);
+    const values = addValues(10_000);
+    // Generous: half the old 2 s, so the quadratic code fails here at once.
+    expect(performance.now() - start).toBeLessThan(1_000);
+    // Linear: doubling the values about doubles the time (quadratic: about 4x).
+    expect(doublingRatio(addValues, 10_000)).toBeLessThan(3);
 
     const names = new CookiePairSet();
     for (let i = 0; i < 10_000; i++) names.add(`c${i}`, `v${i}`);
