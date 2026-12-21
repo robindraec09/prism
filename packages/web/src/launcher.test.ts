@@ -457,7 +457,7 @@ describe('Windows PowerShell script (recorded output)', () => {
     );
     expect(script).toContain('$ids = [long[]]@(9412,9413)');
     expect(script).toContain('$times = [long[]]@(1765700000123456,1765700000223456)');
-    expect(script).toContain('(Get-Date).AddMilliseconds(2000)');
+    expect(script).toContain('$deadline = (Get-Date) + [timespan][long]20000000');
     // The handle is opened first, so StartTime, Stop-Process and HasExited all act on the
     // process it opened, whatever happens to the PID meanwhile (review B2).
     const handle = script.indexOf('$null = $p.Handle');
@@ -586,7 +586,17 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(script).toContain('$roots[[long]9400] = @([long]1765700000000000, [long]0)');
     expect(script).toContain('$order = @([long]9400)');
     expect(script).toContain('$forceCim = $false');
-    expect(script).toContain("DefinePInvokeMethod('NtQuerySystemInformation', 'ntdll.dll'");
+    expect(script).toContain("@('NtQuerySystemInformation', 'ntdll.dll', [int]");
+    // Kills open each process with only PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION
+    // and SYNCHRONIZE (0x101001): Chrome's sandboxed processes refuse more.
+    expect(script).toContain('$nt::OpenProcess(1052673, $false, [int]$r.p)');
+    expect(script).toContain('$nt::GetProcessTimes($h, [ref]$c');
+    expect(script).toContain('$nt::TerminateProcess($h, 1)');
+    // Constrained Language Mode refuses [pscustomobject] casts.
+    expect(script).not.toContain('[pscustomobject]');
+    // An exited process held open by someone has no threads: skipped.
+    expect(script).toContain('if ($r.ThreadCount -eq 0) { continue }');
+    expect(script).toContain('ReadInt32($buf, $off + 4) -gt 0');
     expect(script).toContain('PreserveSig');
     // Constrained Language Mode (or the opt-out): no emitted method, so CIM.
     expect(script).toContain('if (-not $forceCim) { try {');
@@ -632,7 +642,7 @@ describe('Windows tree walk script (recorded output)', () => {
     ]);
     expect(script).toContain('function Get-Tree($rows) {');
     expect(script).toContain(
-      '$rows = @([pscustomobject]@{ p = [long]9412; pp = [long]9400; t = [long]1765700000000100 })',
+      '$rows = @(@{ p = [long]9412; pp = [long]9400; t = [long]1765700000000100 })',
     );
     expect(script).not.toMatch(/Stop-Process|Get-Snap/);
     expect(() =>

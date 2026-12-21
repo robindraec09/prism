@@ -69,10 +69,13 @@ emitted at run time, no compiler) instead of WMI. A process belongs to the tree 
 recorded parent is the browser's PID and it was created while that PID was the browser's
 (between just before the launch and Node's sight of the browser's exit, each widened by 50 ms
 for clock granularity), or if its parent is a live process of the tree and it was created
-after that parent. Each is ended through a handle whose creation time matched the snapshot;
-then the walk waits for them (up to 2 s), snapshots again (up to three passes), and reports
+after that parent. Each is ended through a handle whose creation time matched the snapshot,
+opened with only the rights that needs (terminate, limited query, synchronize: Chrome's
+sandboxed processes refuse more, so `Get-Process` cannot open them); then the walk waits for them (up to 2 s), snapshots again (up to three passes), and reports
 what its last snapshot still shows. `close()` reports the browser cleared only when Node has
-seen it exit and that last snapshot shows nothing of its tree.
+seen it exit and that last snapshot shows nothing of its tree. A process that has exited but
+that some program still holds a handle to stays in Windows' process table with no threads; it
+is not running, so it does not count.
 
 - If the browser exits on its own within the grace (the usual case after `Browser.close`, or
   once its CDP pipe is closed), its exit proves nothing about its other processes: Chrome's
@@ -92,7 +95,9 @@ seen it exit and that last snapshot shows nothing of its tree.
   `--user-data-dir` to every child), or was started by such a process, is ended by a second
   PowerShell run, which opens each process, checks that its creation time matches the listing
   and ends it through that same handle. It then waits for the processes to exit and lists
-  again, at most two such runs.
+  again, at most two such runs. That second run opens processes with `Get-Process`, which
+  cannot open Chrome's sandboxed processes: what it cannot end is reported as left
+  (`cleared: false`), never as cleared.
 
 Set `PRISM_DEBUG_WINDOWS_CLOSE=1` to also list by profile folder after every close (with
 longer bounds) and, after a clean exit, get a warning with code `PRISM_WINDOWS_CLOSE_DEBUG`
