@@ -19,29 +19,35 @@ import {
   parsePsGroupMembers,
   parseWindowsKillOutput,
   parseWindowsProcessList,
+  parseWindowsTreeKillOutput,
   posixGroupAlive,
   posixGroupAliveAsync,
   psLiveGroupMembers,
   psLiveGroupMembersAsync,
   runCommandAsync,
   runWindowsProcessScript,
+  runWindowsTreeKill,
   stallTolerantClock,
   waitUntilGone,
+  WINDOWS_CLOCK_SLACK_MS,
   WINDOWS_FIRST_LIST_TIMEOUT_MS,
   WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS,
   WINDOWS_LIST_TIMEOUT_MS,
-  WINDOWS_TASKKILL_TIMEOUT_MS,
+  WINDOWS_TREE_WALK_TIMEOUT_MS,
   windowsBrowserTree,
   windowsBrowserTreeRows,
   windowsCleanExitReport,
   windowsKillOutcome,
   windowsKillScript,
+  windowsTreeKillScript,
   type RunCommandAsync,
   type WindowsKillReport,
   type WindowsKillTarget,
   type WindowsListing,
   type WindowsProcess,
   type WindowsTreeKillOptions,
+  type WindowsTreeWalkRequest,
+  type WindowsTreeWalkResult,
 } from './launcher.js';
 
 describe('findChromium', () => {
@@ -560,6 +566,108 @@ describe('Windows PowerShell script (recorded output)', () => {
   });
 });
 
+describe('Windows tree walk script (recorded output)', () => {
+  const req: WindowsTreeWalkRequest = {
+    browserPid: 9400,
+    notBeforeUs: 1_765_700_000_000_000,
+    waitMs: 2_000,
+  };
+
+  it('snapshots natively, ends the browser first through its handle, and walks by creation time', () => {
+    const script = windowsTreeKillScript(req);
+    expect(script).toContain('$P = [long]9400');
+    expect(script).toContain('$low = [long]1765700000000000');
+    // No upper bound: Node holds the browser's handle during a blocking walk.
+    expect(script).toContain('$high = [long]0');
+    expect(script).toContain("DefinePInvokeMethod('NtQuerySystemInformation', 'ntdll.dll'");
+    expect(script).toContain('PreserveSig');
+    // Constrained Language Mode: no emitted method, so fall back to CIM.
+    expect(script).toContain('Get-CimInstance -ClassName Win32_Process');
+    // A child of the browser must have been created in its window; of another, after it.
+    expect(script).toContain(
+      '$r.pp -eq $P -and $r.t -gt 0 -and $r.t -ge $low -and ($high -le 0 -or $r.t -le $high)',
+    );
+    expect(script).toContain('$r.t -ge $born[$r.pp]');
+    // Every kill goes through a handle whose creation time matched the snapshot.
+    expect(script).toContain('Stop-Process -InputObject $b -Force');
+    expect(script).toContain('Stop-Process -InputObject $p -Force');
+    expect(script.indexOf('Stop-Process -InputObject $b')).toBeLessThan(
+      script.indexOf('Stop-Process -InputObject $p'),
+    );
+    expect(script).not.toMatch(/Stop-Process -Id|taskkill|\.Kill\(/);
+    expect(script).toContain("'W' + (ConvertTo-Json -InputObject $out -Compress -Depth 4)");
+
+    const after = windowsTreeKillScript({ ...req, notAfterUs: 1_765_700_009_000_000 }, 1);
+    expect(after).toContain('$high = [long]1765700009000000');
+    expect(after).toContain('$round -ge 1');
+    expect(() => windowsTreeKillScript({ ...req, notBeforeUs: 1.5 })).toThrow(TypeError);
+    expect(() => windowsTreeKillScript({ ...req, browserPid: Number.NaN })).toThrow(TypeError);
+  });
+
+  it('parses the W line, also when ConvertTo-Json unwrapped one-element arrays', () => {
+    expect(
+      parseWindowsTreeKillOutput(
+        '\uFEFFW{"n":"native","b":"exited","k":[{"p":9412,"s":"exited"},{"p":9413,"s":"error: Access is denied."}],"l":[9413]}\r\n',
+      ),
+    ).toEqual({
+      snapshot: 'native',
+      browser: 'exited',
+      killed: [
+        { pid: 9412, status: 'exited' },
+        { pid: 9413, status: 'error: Access is denied.' },
+      ],
+      remaining: [9413],
+    });
+    expect(
+      parseWindowsTreeKillOutput('W{"n":"cim","b":"gone","k":{"p":9412,"s":"exited"},"l":9413}'),
+    ).toEqual({
+      snapshot: 'cim',
+      browser: 'gone',
+      killed: [{ pid: 9412, status: 'exited' }],
+      remaining: [9413],
+    });
+    expect(parseWindowsTreeKillOutput('W{"n":"native","b":"gone","k":[],"l":[]}')).toEqual({
+      snapshot: 'native',
+      browser: 'gone',
+      killed: [],
+      remaining: [],
+    });
+    expect(parseWindowsTreeKillOutput('')).toBeUndefined();
+    expect(parseWindowsTreeKillOutput('W{not json')).toBeUndefined();
+    expect(parseWindowsTreeKillOutput('W{"l":"x"}')).toBeUndefined();
+  });
+
+  it('runs Windows PowerShell with the encoded script, and says why a walk did not report', async () => {
+    const calls: { file: string; args: readonly string[]; timeoutMs: number }[] = [];
+    const ok: RunCommandAsync = (file, args, timeoutMs) => {
+      calls.push({ file, args, timeoutMs });
+      return Promise.resolve({
+        stdout: 'W{"n":"native","b":"gone","k":[],"l":[]}\r\n',
+        stderr: '',
+      });
+    };
+    const walked: WindowsTreeWalkResult = await runWindowsTreeKill(req, 8_000, ok);
+    expect(walked).toMatchObject({ snapshot: 'native', killed: [], remaining: [] });
+    expect(walked.failure).toBeUndefined();
+    expect(calls[0]?.file).toMatch(/\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/);
+    expect(calls[0]?.timeoutMs).toBe(8_000);
+    const encoded = calls[0]?.args[calls[0].args.length - 1] ?? '';
+    expect(Buffer.from(encoded, 'base64').toString('utf16le')).toBe(windowsTreeKillScript(req));
+
+    const blocked: RunCommandAsync = () =>
+      Promise.resolve({
+        stdout: '',
+        stderr: 'Program blocked by group policy',
+        error: 'exited with 1',
+      });
+    const failed = await runWindowsTreeKill(req, 8_000, blocked);
+    expect(failed.failure).toMatch(
+      /^the tree walk \(Windows PowerShell\) exited with 1, after \d+ ms; stderr: Program blocked by group policy$/,
+    );
+    expect(failed.remaining).toEqual([]);
+  });
+});
+
 describe('runCommandAsync (real processes)', () => {
   it('closes stdin, so a command that reads stdin to its end still exits (review B1)', async () => {
     // With stdin left as an open pipe (what execFile does), this command would wait for it
@@ -714,7 +822,7 @@ describe('windowsBrowserTree', () => {
 });
 
 /**
- * A fake Windows: a process table, what `taskkill /T /F` and the PowerShell kill-and-list
+ * A fake Windows: a process table, what the tree walk and the PowerShell kill-and-list
  * script do to it (checking creation times like the script does), and when Node sees the
  * browser exit, all driven by the test.
  */
@@ -729,7 +837,10 @@ function fakeWindows(dir: string) {
     refuse?: string;
   }
   let time = 0;
-  let created = 1_000;
+  // Creation times in µs since the epoch: the fake browser launched at 100 s (wall clock), and
+  // everything the tests add is created after that unless they say otherwise.
+  const launchedAtMs = 100_000;
+  let created = launchedAtMs * 1_000 + 1_000;
   const procs = new Map<number, Proc>();
   const browser = {
     exited: false,
@@ -739,6 +850,8 @@ function fakeWindows(dir: string) {
     /** The exit event is queued: Node sees it only once pending I/O runs. */
     exitOnYield: false,
     terminating: false,
+    /** `Date.now()` when Node saw the exit (ms); far after every creation time by default. */
+    exitSeenAtMs: 1_000_000,
   };
   const events: string[] = [];
   const terminated: number[] = [];
@@ -748,12 +861,99 @@ function fakeWindows(dir: string) {
   let beforeRun: ((n: number) => void) | undefined;
   let failListing = false;
   let runDurationMs = (_n: number) => 0;
-  let taskkillResult: string | undefined;
-  let taskkillMs = 0;
+  let walkResult: string | undefined;
+  let walkMs = 0;
+  let beforeWalkRound: ((round: number) => void) | undefined;
+  const walks: { req: WindowsTreeWalkRequest; timeoutMs: number; at: number }[] = [];
   /** Extra time each sleep takes (the event loop was blocked), by sleep number from 1. */
   let stall: (n: number) => number = () => 0;
   let sleeps = 0;
   let yields = 0;
+  /** What the tree walk does (see windowsTreeKillScript), on this fake table. */
+  const walk = (req: WindowsTreeWalkRequest, timeoutMs: number): WindowsTreeWalkResult => {
+    walks.push({ req, timeoutMs, at: time });
+    if (walkMs > timeoutMs) {
+      time += timeoutMs;
+      return {
+        killed: [],
+        remaining: [],
+        elapsedMs: timeoutMs,
+        failure: `the tree walk (Windows PowerShell) timed out after ${String(timeoutMs)} ms`,
+      };
+    }
+    time += walkMs;
+    if (walkResult !== undefined) {
+      return { killed: [], remaining: [], elapsedMs: walkMs, failure: walkResult };
+    }
+    const P = req.browserPid;
+    let low = req.notBeforeUs;
+    const high = req.notAfterUs ?? 0;
+    let browserStatus = 'gone';
+    if (high <= 0) {
+      const b = procs.get(P);
+      if (b?.alive === true) {
+        if (b.createdUs < low - 1_000) browserStatus = 'unverified';
+        else {
+          low = b.createdUs;
+          end(b);
+          browser.terminating = true;
+          browserStatus = 'alive';
+        }
+      }
+    }
+    const tree = (): Proc[] => {
+      const rows = [...procs.values()].filter((p) => p.alive);
+      const born = new Map<number, number>();
+      for (const r of rows) {
+        if (r.pid !== P && r.ppid === P && r.createdUs > 0 && r.createdUs >= low) {
+          if (high <= 0 || r.createdUs <= high) born.set(r.pid, r.createdUs);
+        }
+      }
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const r of rows) {
+          const parent = born.get(r.ppid);
+          if (r.pid === P || born.has(r.pid) || parent === undefined) continue;
+          if (r.createdUs > 0 && r.createdUs >= parent) {
+            born.set(r.pid, r.createdUs);
+            grew = true;
+          }
+        }
+      }
+      return rows.filter((r) => born.has(r.pid));
+    };
+    const killed = new Map<number, string>();
+    let remaining: number[] = [];
+    for (let round = 0; ; round++) {
+      beforeWalkRound?.(round);
+      const members = tree();
+      if (members.length === 0 || round >= 3) {
+        remaining = members.map((r) => r.pid);
+        break;
+      }
+      const ended: Proc[] = [];
+      for (const r of members) {
+        if (r.refuse !== undefined) killed.set(r.pid, `error: ${r.refuse}`);
+        else {
+          end(r);
+          ended.push(r);
+          killed.set(r.pid, 'alive');
+        }
+      }
+      for (let waited = 0; waited < req.waitMs && ended.some((r) => r.alive); waited += 20) {
+        time += 20;
+        step();
+      }
+      for (const r of ended) if (!r.alive) killed.set(r.pid, 'exited');
+    }
+    return {
+      snapshot: 'native',
+      browser: browserStatus,
+      killed: [...killed].map(([pid, status]) => ({ pid, status })),
+      remaining,
+      elapsedMs: walkMs,
+    };
+  };
   const add = (pid: number, ppid: number, commandLine: string, extra: Partial<Proc> = {}) => {
     procs.set(pid, {
       pid,
@@ -787,8 +987,10 @@ function fakeWindows(dir: string) {
     events,
     terminated,
     runs,
+    walks,
     reports,
     add,
+    launchedAtMs,
     get time() {
       return time;
     },
@@ -805,12 +1007,16 @@ function fakeWindows(dir: string) {
     runsTake(fn: (n: number) => number) {
       runDurationMs = fn;
     },
-    taskkillFails(why: string) {
-      taskkillResult = why;
+    walkFails(why: string) {
+      walkResult = why;
     },
-    /** How long each taskkill blocks (fake time). */
-    taskkillTakes(ms: number) {
-      taskkillMs = ms;
+    /** How long each tree walk takes (fake time); past its timeout it fails as timed out. */
+    walkTakes(ms: number) {
+      walkMs = ms;
+    },
+    /** Runs before each kill pass of a tree walk (round counts from 0). */
+    onWalkRound(fn: (round: number) => void) {
+      beforeWalkRound = fn;
     },
     stallSleeps(fn: (n: number) => number) {
       stall = fn;
@@ -828,24 +1034,15 @@ function fakeWindows(dir: string) {
           const p = procs.get(9400);
           if (p !== undefined && p.alive) p.dyingProbes ||= 1;
         },
-        taskkillTree: (pid) => {
-          events.push(`taskkill ${String(pid)}`);
-          time += taskkillMs;
-          if (taskkillResult !== undefined) return taskkillResult;
-          // What /T does: the process and, through their parent PID, its descendants.
-          const tree = new Set([pid]);
-          for (let grew = true; grew; ) {
-            grew = false;
-            for (const p of procs.values()) {
-              if (p.alive && !tree.has(p.pid) && tree.has(p.ppid)) {
-                tree.add(p.pid);
-                grew = true;
-              }
-            }
-          }
-          for (const p of procs.values()) if (tree.has(p.pid) && p.alive) end(p);
-          if (tree.has(9400)) browser.terminating = true;
-          return undefined;
+        launchedAtMs,
+        exitSeenAtMs: () => (browser.exited ? browser.exitSeenAtMs : undefined),
+        walkTreeBlocking: (req, walkTimeoutMs) => {
+          events.push('walk');
+          return walk(req, walkTimeoutMs);
+        },
+        walkTree: (req, walkTimeoutMs) => {
+          events.push('walk after exit');
+          return Promise.resolve(walk(req, walkTimeoutMs));
         },
         killAndList: (targets, waitMs, runTimeoutMs) => {
           events.push(
@@ -941,14 +1138,14 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
   };
   /**
    * A hung browser and a process of its tree that /T cannot reach (its parent is gone), with
-   * taskkill failing, so the teardown falls back to listing.
+   * the walk failing, so the teardown falls back to listing.
    */
   const withOrphan = (extra: Parameters<ReturnType<typeof fakeWindows>['add']>[3] = {}) => {
     const os = fakeWindows(dir);
     os.add(9400, 6520, `chrome.exe --user-data-dir=${dir}`);
     os.add(9412, 7777, chrome('utility'), extra);
     os.add(77, 1, 'svchost.exe');
-    os.taskkillFails('exited with 255');
+    os.walkFails('exited with 255');
     return os;
   };
 
@@ -957,11 +1154,23 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     os.browser.exited = true;
     os.add(77, 1, 'svchost.exe');
     const result = await killWindowsBrowserTree(os.options());
-    expect(result).toEqual({ mode: 'clean-exit', remaining: [], stalledMs: 0 });
-    // No taskkill: the browser's PID may belong to another program by now.
-    expect(os.events).toEqual(['run']);
+    expect(result).toEqual({
+      mode: 'clean-exit',
+      remaining: [],
+      walkSnapshot: 'native',
+      stalledMs: 0,
+    });
+    // Not blocking, and bounded to the window in which the PID was the browser's: it may
+    // belong to another program by now.
+    expect(os.events).toEqual(['walk after exit']);
+    expect(os.walks[0]?.req).toEqual({
+      browserPid: 9400,
+      notBeforeUs: (os.launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+      notAfterUs: (os.browser.exitSeenAtMs + WINDOWS_CLOCK_SLACK_MS) * 1_000,
+      waitMs: 2_000,
+    });
     // Within the teardown budget, not the 20 s a cold start may need.
-    expect(os.runs[0]?.timeoutMs).toBe(WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS);
+    expect(os.walks[0]?.timeoutMs).toBe(WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS);
     expect(windowsKillOutcome(9400, result, os.time)).toEqual({ cleared: true });
   });
 
@@ -976,13 +1185,14 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     os.add(10008, 9400, chrome('renderer'));
     os.add(77, 1, 'svchost.exe');
     const result = await killWindowsBrowserTree(os.options());
-    expect(os.events).toEqual(['run', 'run 1072,4984,10008']);
-    expect(os.reports[1]).toEqual([
-      { pid: 1072, status: 'exited' },
-      { pid: 4984, status: 'exited' },
-      { pid: 10008, status: 'exited' },
-    ]);
-    expect(result).toEqual({ mode: 'clean-exit', remaining: [], stalledMs: 0 });
+    expect(os.events).toEqual(['walk after exit']);
+    expect(os.terminated).toEqual([1072, 4984, 10008]);
+    expect(result).toEqual({
+      mode: 'clean-exit',
+      remaining: [],
+      walkSnapshot: 'native',
+      stalledMs: 0,
+    });
     expect(windowsKillOutcome(9400, result, os.time)).toEqual({ cleared: true });
     expect(os.procs.get(77)?.alive).toBe(true);
     expect(os.browser.killedByHandle).toBe(0);
@@ -1003,6 +1213,7 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     const unlisted = fakeWindows(dir);
     unlisted.browser.exited = true;
     unlisted.add(10528, 9400, chrome('renderer'));
+    unlisted.walkFails('exited with 1');
     unlisted.failListings();
     const unchecked = await killWindowsBrowserTree(unlisted.options());
     expect(unchecked).toMatchObject({ mode: 'clean-exit', remaining: [] });
@@ -1012,12 +1223,14 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
         'Browser 9400 did not shut down cleanly: the browser process exited on its own, but its other processes could not be listed (Windows PowerShell (Get-CimInstance Win32_Process) exited with 1, after 0 ms), so they were not checked.',
     });
 
-    // A cold PowerShell start that misses the budget is a failed listing too.
+    // A cold PowerShell start that misses the budget leaves no time to list either.
     const cold = fakeWindows(dir);
     cold.browser.exited = true;
-    cold.runsTake(() => 14_400);
+    cold.walkTakes(14_400);
     const late = await killWindowsBrowserTree(cold.options());
-    expect(cold.runs.map((r) => r.timeoutMs)).toEqual([WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS]);
+    expect(cold.walks.map((r) => r.timeoutMs)).toEqual([WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS]);
+    expect(cold.runs).toEqual([]);
+    expect(late.listFailure).toBe('no time was left to list processes after the tree walk');
     expect(windowsKillOutcome(9400, late, cold.time)).toMatchObject({ cleared: false });
   });
 
@@ -1046,22 +1259,88 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     expect(clean.events).toEqual(['run']);
   });
 
-  it('runs taskkill /T while the hung browser runs, then its handle, and lists nothing (review S1)', async () => {
+  it('walks the tree, blocking, while the hung browser runs, then its handle, and lists nothing (P0-27j)', async () => {
     const os = hung();
     const result = await killWindowsBrowserTree(os.options());
-    expect(result).toEqual({ mode: 'taskkill', remaining: [], stalledMs: 0 });
-    expect(os.events).toEqual(['taskkill 9400', 'killBrowser']);
+    expect(result).toEqual({ mode: 'walked', remaining: [], walkSnapshot: 'native', stalledMs: 0 });
+    expect(os.events).toEqual(['walk', 'killBrowser']);
+    // The browser first, so it cannot start or restart children, then its tree.
     expect(os.terminated).toEqual([9400, 9412, 9413]);
+    // No upper bound: Node holds the browser's handle for the whole (blocking) walk.
+    expect(os.walks[0]?.req.notAfterUs).toBeUndefined();
+    expect(os.walks[0]?.timeoutMs).toBe(WINDOWS_TREE_WALK_TIMEOUT_MS);
     expect(os.runs).toEqual([]);
     expect(windowsKillOutcome(9400, result, os.time)).toEqual({ cleared: true });
   });
 
-  it('after a successful taskkill, does not reach orphans unless diagnosing (documented limit)', async () => {
+  it('never ends what an earlier owner of the browser PID left running (P0-27j)', async () => {
+    // taskkill /T took every process whose recorded parent PID was the browser's: also one
+    // started, before the browser existed, by an earlier process that had that PID.
+    const os = fakeWindows(dir);
+    os.add(5555, 9400, 'backup.exe', { createdUs: os.launchedAtMs * 1_000 - 3_600_000_000 });
+    os.add(5556, 5555, 'backup-worker.exe');
+    os.add(9400, 6520, `chrome.exe --user-data-dir=${dir}`);
+    os.add(9412, 9400, chrome('renderer'));
+    const result = await killWindowsBrowserTree(os.options());
+    expect(result).toMatchObject({ mode: 'walked', remaining: [] });
+    expect(os.terminated).toEqual([9400, 9412]);
+    expect(os.procs.get(5555)?.alive).toBe(true);
+    expect(os.procs.get(5556)?.alive).toBe(true);
+    expect(windowsKillOutcome(9400, result, os.time)).toEqual({ cleared: true });
+  });
+
+  it('after a clean exit, leaves alone what a later owner of the PID started (P0-27j)', async () => {
+    const os = fakeWindows(dir);
+    os.add(9412, 9400, chrome('network'));
+    os.browser.exited = true;
+    os.browser.exitSeenAtMs = os.launchedAtMs + 5_000;
+    // Windows gave PID 9400 to another program, which started a child of its own.
+    const later = (os.launchedAtMs + 60_000) * 1_000;
+    os.add(9400, 700, 'notepad.exe', { createdUs: later });
+    os.add(9450, 9400, 'notepad-helper.exe', { createdUs: later + 10 });
+    const result = await killWindowsBrowserTree(os.options());
+    expect(result).toMatchObject({ mode: 'clean-exit', remaining: [] });
+    expect(os.terminated).toEqual([9412]);
+    expect(os.procs.get(9400)?.alive).toBe(true);
+    expect(os.procs.get(9450)?.alive).toBe(true);
+  });
+
+  it('reaches grandchildren through a live parent, and catches a child started during the walk', async () => {
+    const os = hung();
+    os.add(9420, 9412, chrome('utility'));
+    // 9413 started a child before its own PID was 9413's: not its child (PID reuse).
+    os.add(9421, 9413, 'other.exe', { createdUs: os.launchedAtMs * 1_000 + 500 });
+    os.onWalkRound((round) => {
+      // Started by the browser before it died, after the first snapshot.
+      if (round === 0) os.add(9430, 9400, chrome('renderer'));
+    });
+    const result = await killWindowsBrowserTree(os.options());
+    expect(result).toMatchObject({ mode: 'walked', remaining: [] });
+    expect(os.terminated).toEqual([9400, 9412, 9413, 9420, 9430]);
+    expect(os.procs.get(9421)?.alive).toBe(true);
+  });
+
+  it('reports what its last snapshot still shows, and what it may not end (P0-27j)', async () => {
+    const os = hung();
+    os.add(9414, 9400, chrome('renderer'), { refuse: 'Access is denied.' });
+    const result = await killWindowsBrowserTree(os.options(500));
+    expect(result).toMatchObject({
+      mode: 'walked',
+      remaining: [9414],
+      terminateFailures: ['9414: Access is denied.'],
+    });
+    expect(os.runs).toEqual([]);
+    expect(windowsKillOutcome(9400, result, 500).warning).toBe(
+      'Browser 9400 did not shut down cleanly: browser processes were still alive 500 ms after the kill (PIDs 9414); could not end 9414: Access is denied..',
+    );
+  });
+
+  it('after a successful walk, does not reach orphans of other parents unless diagnosing (documented limit)', async () => {
     const quiet = fakeWindows(dir);
     quiet.add(9400, 6520, `chrome.exe --user-data-dir=${dir}`);
     quiet.add(9412, 7777, chrome('utility'));
     const result = await killWindowsBrowserTree(quiet.options());
-    expect(result).toMatchObject({ mode: 'taskkill', remaining: [] });
+    expect(result).toMatchObject({ mode: 'walked', remaining: [] });
     expect(quiet.procs.get(9412)?.alive).toBe(true);
 
     const debug = fakeWindows(dir);
@@ -1069,22 +1348,22 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     debug.add(9412, 7777, chrome('utility'));
     const diagnosed = await killWindowsBrowserTree({ ...debug.options(), diagnoseCleanExit: true });
     expect(diagnosed).toMatchObject({ mode: 'listed', remaining: [] });
-    expect(debug.events).toEqual(['taskkill 9400', 'killBrowser', 'run', 'run 9412']);
+    expect(debug.events).toEqual(['walk', 'killBrowser', 'run', 'run 9412']);
     expect(debug.procs.get(9412)?.alive).toBe(false);
     // Diagnosing may wait out a cold PowerShell start.
     expect(debug.runs[0]?.timeoutMs).toBe(WINDOWS_FIRST_LIST_TIMEOUT_MS);
   });
 
-  it('when taskkill fails, lists and ends the children, each checked against the listing', async () => {
+  it('when the walk fails, lists and ends the children, each checked against the listing', async () => {
     const os = hung();
-    os.taskkillFails('exited with 128');
+    os.walkFails('exited with 128');
     const result = await killWindowsBrowserTree(os.options());
     expect(result).toMatchObject({
       mode: 'listed',
       remaining: [],
-      taskkillFailure: 'exited with 128',
+      walkFailure: 'exited with 128',
     });
-    expect(os.events).toEqual(['taskkill 9400', 'killBrowser', 'run', 'run 9412,9413']);
+    expect(os.events).toEqual(['walk', 'killBrowser', 'run', 'run 9412,9413']);
     expect(os.browser.killedByHandle).toBe(1);
     expect(os.procs.get(9412)?.alive).toBe(false);
     expect(os.procs.get(9413)?.alive).toBe(false);
@@ -1093,27 +1372,27 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     expect(windowsKillOutcome(9400, result, os.time)).toEqual({ cleared: true });
   });
 
-  it('says so when taskkill and the listing both fail, and still ends the browser through its handle', async () => {
+  it('says so when the walk and the listing both fail, and still ends the browser through its handle', async () => {
     const os = hung();
-    os.taskkillFails('exited with 255');
+    os.walkFails('exited with 255');
     os.failListings();
     const result = await killWindowsBrowserTree(os.options());
     expect(result).toMatchObject({
       mode: 'list-failed',
       remaining: [],
-      taskkillFailure: 'exited with 255',
+      walkFailure: 'exited with 255',
     });
     expect(os.browser.killedByHandle).toBe(1);
     expect(windowsKillOutcome(9400, result, 900).warning).toMatch(
-      /so they were not checked \(taskkill \/T \/F failed too \(exited with 255\)\); the browser process itself exited\.$/,
+      /so they were not checked \(the tree walk failed too \(exited with 255\)\); the browser process itself exited\.$/,
     );
   });
 
-  it('ends what taskkill cannot reach, checking each against the listing, then lists again', async () => {
+  it('ends what the walk cannot reach, checking each against the listing, then lists again', async () => {
     const os = withOrphan();
     const result = await killWindowsBrowserTree(os.options());
     expect(result).toMatchObject({ mode: 'listed', remaining: [] });
-    expect(os.events).toEqual(['taskkill 9400', 'killBrowser', 'run', 'run 9412']);
+    expect(os.events).toEqual(['walk', 'killBrowser', 'run', 'run 9412']);
     // The kill carries the creation time the listing showed.
     expect(os.runs[1]?.targets).toEqual([
       {
@@ -1162,7 +1441,7 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     expect(result).toMatchObject({ mode: 'listed', remaining: [9412] });
     expect(os.events.slice(2)).toEqual(['run', 'run 9412', 'run 9412']);
     expect(windowsKillOutcome(9400, result, 3_012).warning).toBe(
-      'Browser 9400 did not shut down cleanly: browser processes were still alive 3012 ms after the kill (PIDs 9412); taskkill /T /F failed (exited with 255).',
+      'Browser 9400 did not shut down cleanly: browser processes were still alive 3012 ms after the kill (PIDs 9412); the tree walk failed (exited with 255).',
     );
   });
 
@@ -1175,14 +1454,14 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
       terminateFailures: ['9412: Access is denied.'],
     });
     expect(windowsKillOutcome(9400, result, 500).warning).toMatch(
-      /\(PIDs 9412\); could not end 9412: Access is denied\.; taskkill \/T \/F failed \(exited with 255\)\.$/,
+      /\(PIDs 9412\); could not end 9412: Access is denied\.; the tree walk failed \(exited with 255\)\.$/,
     );
   });
 
   it('does not end a process without a creation time, and reports it (review nit)', async () => {
     const os = withOrphan({ createdUs: 0 });
     const result = await killWindowsBrowserTree(os.options());
-    expect(os.events).toEqual(['taskkill 9400', 'killBrowser', 'run']);
+    expect(os.events).toEqual(['walk', 'killBrowser', 'run']);
     expect(result).toMatchObject({
       remaining: [9412],
       terminateFailures: ['9412: no creation time, so not ended'],
@@ -1209,13 +1488,13 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     expect(windowsKillOutcome(9400, result, options.now())).toMatchObject({ cleared: false });
   });
 
-  it('starts no run after the budget, counted from before taskkill, and caps each one (review S1)', async () => {
+  it('starts no run after the budget, counted from before the walk, and caps each one (review S1)', async () => {
     const os = withOrphan({ immortal: true });
-    os.taskkillTakes(WINDOWS_TASKKILL_TIMEOUT_MS);
+    os.walkTakes(WINDOWS_TREE_WALK_TIMEOUT_MS);
     os.runsTake(() => 2_000);
     const options = os.options(3_000);
     const result = await killWindowsBrowserTree(options);
-    // 8 s budget - 5 s of taskkill = 3 s for the first run; then what is left, at most.
+    // 8 s budget - 5 s of walk = 3 s for the first run; then what is left, at most.
     expect(os.runs[0]?.timeoutMs).toBe(WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS - 5_000);
     for (const run of os.runs) {
       expect(run.at + run.timeoutMs).toBeLessThanOrEqual(WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS);
@@ -1224,16 +1503,16 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     expect(result.remaining).toEqual([9412]);
   });
 
-  it('resolves within taskkill + the wait bound when taskkill works but the browser hangs (review S1)', async () => {
+  it('resolves within the walk + the wait bound when the walk works but the browser hangs (review S1)', async () => {
     const os = hung();
-    os.taskkillTakes(WINDOWS_TASKKILL_TIMEOUT_MS);
+    os.walkTakes(WINDOWS_TREE_WALK_TIMEOUT_MS);
     os.browser.exitAfterProbes = Number.POSITIVE_INFINITY;
     const options = os.options(3_000);
     const result = await killWindowsBrowserTree(options);
-    expect(result).toMatchObject({ mode: 'taskkill', remaining: [9400] });
+    expect(result).toMatchObject({ mode: 'walked', remaining: [9400] });
     expect(os.runs).toEqual([]);
-    expect(options.now()).toBeGreaterThanOrEqual(WINDOWS_TASKKILL_TIMEOUT_MS + 3_000);
-    expect(options.now()).toBeLessThanOrEqual(WINDOWS_TASKKILL_TIMEOUT_MS + 3_050);
+    expect(options.now()).toBeGreaterThanOrEqual(WINDOWS_TREE_WALK_TIMEOUT_MS + 3_000);
+    expect(options.now()).toBeLessThanOrEqual(WINDOWS_TREE_WALK_TIMEOUT_MS + 3_050);
     expect(windowsKillOutcome(9400, result, options.now()).warning).toMatch(
       /still alive 8\d{3} ms after the kill \(PIDs 9400\)\.$/,
     );
@@ -1262,7 +1541,7 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     expect(windowsKillOutcome(9400, exitedOnly, 900)).toEqual({
       cleared: false,
       warning:
-        'Browser 9400 did not shut down cleanly: what was ended exited, but no listing confirmed that nothing else was left (Windows PowerShell (Get-CimInstance Win32_Process) exited with 1, after 0 ms); taskkill /T /F failed (exited with 255).',
+        'Browser 9400 did not shut down cleanly: what was ended exited, but no listing confirmed that nothing else was left (Windows PowerShell (Get-CimInstance Win32_Process) exited with 1, after 0 ms); the tree walk failed (exited with 255).',
     });
   });
 
@@ -1271,7 +1550,7 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     os.browser.exitAfterProbes = Number.POSITIVE_INFINITY;
     const options = os.options(100);
     expect(await killWindowsBrowserTree(options)).toMatchObject({
-      mode: 'taskkill',
+      mode: 'walked',
       remaining: [9400],
     });
     expect(options.now()).toBeLessThan(200);
@@ -1314,10 +1593,10 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     );
   });
 
-  it('reports a hung browser that never exits when taskkill and the listing fail too', async () => {
+  it('reports a hung browser that never exits when the walk and the listing fail too', async () => {
     const os = fakeWindows(dir);
     os.browser.exitAfterProbes = Number.POSITIVE_INFINITY;
-    os.taskkillFails('exited with 1');
+    os.walkFails('exited with 1');
     os.failListings();
     const options = os.options(3_000);
     const result = await killWindowsBrowserTree(options);
@@ -1331,7 +1610,7 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
 });
 
 describe('windowsKillOutcome', () => {
-  it('is cleared when nothing was left and a listing said so, or taskkill /T ran while the browser did', () => {
+  it('is cleared when nothing was left and a walk or a listing said so', () => {
     expect(
       windowsKillOutcome(9400, { mode: 'clean-exit', remaining: [], stalledMs: 0 }, 0),
     ).toEqual({ cleared: true });
@@ -1350,12 +1629,12 @@ describe('windowsKillOutcome', () => {
     expect(windowsKillOutcome(9400, { mode: 'listed', remaining: [], stalledMs: 0 }, 12)).toEqual({
       cleared: true,
     });
-    // taskkill /T /F succeeded while the browser ran: nothing listed, and that is enough.
-    expect(windowsKillOutcome(9400, { mode: 'taskkill', remaining: [], stalledMs: 0 }, 9)).toEqual({
+    // The walk's last snapshot showed nothing: no listing needed.
+    expect(windowsKillOutcome(9400, { mode: 'walked', remaining: [], stalledMs: 0 }, 9)).toEqual({
       cleared: true,
     });
     expect(
-      windowsKillOutcome(9400, { mode: 'taskkill', remaining: [9400], stalledMs: 0 }, 3004),
+      windowsKillOutcome(9400, { mode: 'walked', remaining: [9400], stalledMs: 0 }, 3004),
     ).toEqual({
       cleared: false,
       warning:
@@ -1376,7 +1655,7 @@ describe('windowsKillOutcome', () => {
     expect(unlisted).toEqual({
       cleared: false,
       warning:
-        'Browser 9400 did not shut down cleanly: its processes could not be listed (timed out), so they were not checked (taskkill /T /F, run while the browser was alive, ended its children); the browser process itself exited.',
+        'Browser 9400 did not shut down cleanly: its processes could not be listed (timed out), so they were not checked (the tree walk, run while the browser was alive, ended its children); the browser process itself exited.',
     });
   });
 });
@@ -1455,12 +1734,19 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
 
   /** Starts the stand-in browser; resolves with it and its children's PIDs once both run. */
   const startBrowser = async (dir: string, stay: boolean) => {
+    const launchedAtMs = Date.now();
     const browser = spawn(
       process.execPath,
       ['-e', browserCode(stay), '--', `--user-data-dir=${dir}`],
       { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true },
     );
-    const exited = new Promise((resolve) => browser.once('exit', resolve));
+    let seenMs: number | undefined;
+    const exited = new Promise((resolve) =>
+      browser.once('exit', () => {
+        seenMs = Date.now();
+        resolve(undefined);
+      }),
+    );
     const children = await new Promise<number[]>((resolve, reject) => {
       let out = '';
       browser.stdout.on('data', (chunk: Buffer) => {
@@ -1470,7 +1756,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       browser.once('error', reject);
     });
     expect(children.every(alive)).toBe(true);
-    return { browser, exited, children };
+    return { browser, exited, children, launchedAtMs, exitSeenAtMs: () => seenMs };
   };
   /** Ends what a fresh listing still shows under this profile, checked like the teardown. */
   const cleanUp = async (dir: string) => {
@@ -1485,7 +1771,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
   it('finds and ends the orphans of an exited browser by their profile folder', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
     try {
-      const { browser, exited, children } = await startBrowser(dir, false);
+      const { browser, exited, children, launchedAtMs } = await startBrowser(dir, false);
       await exited;
 
       const before = await list('before');
@@ -1498,6 +1784,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         userDataDir: dir,
         browserExited: () => true,
         killBrowser: () => undefined,
+        launchedAtMs,
         diagnoseCleanExit: true,
         timeoutMs: 3_000,
       });
@@ -1517,7 +1804,10 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
   it('checks a clean exit without being asked: ends what is left, then reports cleared (P0-27m)', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
     try {
-      const { browser, exited, children } = await startBrowser(dir, false);
+      const { browser, exited, children, launchedAtMs, exitSeenAtMs } = await startBrowser(
+        dir,
+        false,
+      );
       await exited;
       expect(children.every(alive)).toBe(true);
       const started = performance.now();
@@ -1526,6 +1816,8 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         userDataDir: dir,
         browserExited: () => true,
         killBrowser: () => undefined,
+        launchedAtMs,
+        exitSeenAtMs,
         timeoutMs: 3_000,
         // Real PowerShell may start cold on a busy runner; the budget is under test in the
         // fake-Windows tests, not here.
@@ -1535,7 +1827,9 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       console.log(
         `[launcher] clean exit, checked: ${JSON.stringify(result)} in ${String(elapsedMs)} ms`,
       );
-      expect(result).toMatchObject({ mode: 'clean-exit', remaining: [] });
+      // Found by the native snapshot's walk, not by a listing (P0-27j).
+      expect(result).toMatchObject({ mode: 'clean-exit', remaining: [], walkSnapshot: 'native' });
+      expect(result.walkFailure).toBeUndefined();
       expect(windowsKillOutcome(browser.pid ?? -1, result, elapsedMs)).toEqual({ cleared: true });
       expect(children.some(alive)).toBe(false);
       const after = await list('after a checked clean exit');
@@ -1545,40 +1839,89 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     }
   }, 120_000);
 
-  it('ends a hung browser and its children: with taskkill alone, or by listing when taskkill fails (review S1)', async () => {
-    for (const taskkillFails of [false, true]) {
+  it('ends a hung browser and its children: with the tree walk alone, or by listing when it fails (P0-27j)', async () => {
+    for (const walkFails of [false, true]) {
       const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
       try {
-        const { browser, children } = await startBrowser(dir, true);
+        const { browser, children, launchedAtMs } = await startBrowser(dir, true);
         const started = performance.now();
         const result = await killWindowsBrowserTree({
           browserPid: browser.pid ?? -1,
           userDataDir: dir,
           browserExited: () => browser.exitCode !== null || browser.signalCode !== null,
           killBrowser: () => browser.kill(),
+          launchedAtMs,
           timeoutMs: 3_000,
           // Real PowerShell may start cold on a busy runner; the budget is what is under test
           // in the fake-Windows tests, not here.
           listBudgetMs: 60_000,
-          // A failing taskkill that ends nothing, so only the listing can reach the children.
-          ...(taskkillFails ? { taskkillTree: () => 'turned off by the test' } : {}),
+          // A walk that ends nothing, so only the listing can reach the children.
+          ...(walkFails
+            ? {
+                walkTreeBlocking: () => ({
+                  killed: [],
+                  remaining: [],
+                  elapsedMs: 0,
+                  failure: 'turned off by the test',
+                }),
+              }
+            : {}),
         });
         const elapsedMs = Math.round(performance.now() - started);
         console.log(
-          `[launcher] hung browser (taskkill ${taskkillFails ? 'fails' : 'works'}): ${JSON.stringify(result)} in ${String(elapsedMs)} ms`,
+          `[launcher] hung browser (walk ${walkFails ? 'fails' : 'works'}): ${JSON.stringify(result)} in ${String(elapsedMs)} ms`,
         );
-        expect(result.mode).toBe(taskkillFails ? 'listed' : 'taskkill');
+        expect(result.mode).toBe(walkFails ? 'listed' : 'walked');
+        if (!walkFails) expect(result.walkSnapshot).toBe('native');
         expect(result.remaining).toEqual([]);
-        // taskkill alone: no PowerShell, so well inside the forced-close bound.
-        if (!taskkillFails) expect(elapsedMs).toBeLessThan(WINDOWS_TASKKILL_TIMEOUT_MS + 3_000);
-        const after = await list(
-          `after a hung browser, taskkill ${taskkillFails ? 'failed' : 'worked'}`,
-        );
+        // The walk alone: one PowerShell run, well inside the forced-close bound.
+        if (!walkFails) expect(elapsedMs).toBeLessThan(WINDOWS_TREE_WALK_TIMEOUT_MS + 3_000);
+        const after = await list(`after a hung browser, walk ${walkFails ? 'failed' : 'worked'}`);
         expect(windowsBrowserTree(after.processes ?? [], dir)).toEqual([]);
         expect(children.some(alive)).toBe(false);
       } finally {
         await cleanUp(dir);
       }
+    }
+  }, 120_000);
+
+  it('leaves alone processes created under the browser PID outside its window (P0-27j)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
+    try {
+      const { browser, exited, children, launchedAtMs, exitSeenAtMs } = await startBrowser(
+        dir,
+        false,
+      );
+      await exited;
+      const pid = browser.pid ?? -1;
+      const seenMs = exitSeenAtMs() ?? Date.now();
+      // As if the browser had been launched (in an hour) after its children were created: to
+      // the walk they are what an earlier owner of the PID left running.
+      const laterUs = (Date.now() + 3_600_000) * 1_000;
+      const outside = await runWindowsTreeKill(
+        { browserPid: pid, notBeforeUs: laterUs, notAfterUs: laterUs + 1, waitMs: 500 },
+        30_000,
+      );
+      console.log(`[launcher] walk outside the window: ${JSON.stringify(outside)}`);
+      expect(outside).toMatchObject({ snapshot: 'native', killed: [], remaining: [] });
+      expect(children.every(alive)).toBe(true);
+      // The real window: both are ended, and the last snapshot shows nothing left.
+      const inside = await runWindowsTreeKill(
+        {
+          browserPid: pid,
+          notBeforeUs: (launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+          notAfterUs: (seenMs + WINDOWS_CLOCK_SLACK_MS) * 1_000,
+          waitMs: 2_000,
+        },
+        30_000,
+      );
+      console.log(`[launcher] walk inside the window: ${JSON.stringify(inside)}`);
+      expect(inside).toMatchObject({ snapshot: 'native', remaining: [] });
+      expect(inside.killed.map((k) => k.pid).sort()).toEqual([...children].sort());
+      expect(inside.killed.every((k) => k.status === 'exited')).toBe(true);
+      expect(children.some(alive)).toBe(false);
+    } finally {
+      await cleanUp(dir);
     }
   }, 120_000);
 
