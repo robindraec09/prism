@@ -1370,6 +1370,12 @@ export function windowsBrowserTree(
  */
 export const WINDOWS_CLOCK_SLACK_MS = 50;
 
+/**
+ * How far (ms) the wall clock may drift from the monotonic one between a browser's launch and
+ * its teardown before the teardown stops trusting the walk's creation-time window alone.
+ */
+export const WINDOWS_CLOCK_STEP_MS = 1_000;
+
 /** How many kill passes one tree walk makes, at most, before its last snapshot. */
 const WINDOWS_WALK_ROUNDS = 3;
 
@@ -1406,7 +1412,43 @@ export interface WindowsTreeWalkRequest {
   readonly notAfterUs?: number;
   /** How long to wait, in all, for the ended processes to exit. */
   readonly waitMs: number;
+  /**
+   * More browsers to end in the same run, each with its own window (the process-exit hook
+   * ends every live browser in one PowerShell run).
+   */
+  readonly others?: readonly WindowsTreeRoot[];
+  /**
+   * Read the process table with `Get-CimInstance` only, not the native call (see
+   * {@link WINDOWS_SNAPSHOT_ENV}).
+   */
+  readonly forceCim?: boolean;
 }
+
+/**
+ * One browser of a tree walk: its PID and the window in which that PID was its (see
+ * {@link WindowsTreeWalkRequest}).
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import type { WindowsTreeRoot } from './launcher.js'; // internal module
+ *
+ * const root: WindowsTreeRoot = { pid: 9400, notBeforeUs: 1_765_700_000_000_000 };
+ * ```
+ */
+export interface WindowsTreeRoot {
+  readonly pid: number;
+  readonly notBeforeUs: number;
+  readonly notAfterUs?: number;
+}
+
+/**
+ * Set to `cim` to have the Windows tree walk read the process table with
+ * `Get-CimInstance Win32_Process` instead of its native call (`NtQuerySystemInformation`
+ * through a P/Invoke method emitted at run time). For machines where antivirus or EDR
+ * software flags or blocks that pattern; slower, especially when WMI starts cold.
+ */
+export const WINDOWS_SNAPSHOT_ENV = 'PRISM_WINDOWS_PROCESS_SNAPSHOT';
 
 /**
  * What a tree walk did, and what its last snapshot still showed.
@@ -1422,8 +1464,10 @@ export interface WindowsTreeWalkRequest {
 export interface WindowsTreeWalkResult {
   /** How the process table was read: `native` (one system call) or `cim` (fallback). */
   readonly snapshot?: 'native' | 'cim';
-  /** What the walk did with the browser itself ({@link WindowsKillReport} statuses). */
+  /** What the walk did with the (first) browser itself ({@link WindowsKillReport} statuses). */
   readonly browser?: string;
+  /** What the walk did with each browser, in request order. */
+  readonly browsers?: readonly WindowsKillReport[];
   /** One report per process of the tree that the walk tried to end. */
   readonly killed: readonly WindowsKillReport[];
   /** PIDs of the tree alive in the walk's last snapshot; empty when nothing was left. */
@@ -1446,13 +1490,13 @@ export interface WindowsTreeWalkResult {
  */
 const WINDOWS_SNAPSHOT_LINES = [
   '$nt = $null',
-  'try {',
+  'if (-not $forceCim) { try {',
   "  $ab = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object System.Reflection.AssemblyName 'PrismSnap'), [System.Reflection.Emit.AssemblyBuilderAccess]::Run)",
   "  $tb = $ab.DefineDynamicModule('PrismSnap').DefineType('PrismSnap.Nt', [System.Reflection.TypeAttributes]'Public, Class, Abstract, Sealed')",
   "  $m = $tb.DefinePInvokeMethod('NtQuerySystemInformation', 'ntdll.dll', [System.Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [System.Reflection.CallingConventions]::Standard, [int], [Type[]]@([int], [IntPtr], [int], [int].MakeByRefType()), [System.Runtime.InteropServices.CallingConvention]::Winapi, [System.Runtime.InteropServices.CharSet]::Unicode)",
   '  $m.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)',
   '  $nt = $tb.CreateType()',
-  '} catch { $nt = $null }',
+  '} catch { $nt = $null } }',
   'function Get-Us($d) { [long][math]::Floor(($d.ToFileTimeUtc() - 116444736000000000) / 10) }',
   'function Get-Snap {',
   '  if ($null -eq $nt) {',
@@ -1491,34 +1535,131 @@ const WINDOWS_SNAPSHOT_LINES = [
 ];
 
 /**
+ * The PowerShell lines that define `Get-Tree($rows)`: the rows of a snapshot that belong to
+ * the trees of the browsers in `$roots` (PID → `@(low, high)`, µs; `high` 0 for none). A row
+ * belongs if its recorded parent is a browser's PID and it was created within that browser's
+ * window, or if its parent is a row already taken (so alive in the same snapshot) and it was
+ * created no earlier than that parent (a PID is not reused while its process runs). Browsers
+ * themselves and rows with an unknown creation time are never taken.
+ */
+const WINDOWS_TREE_LINES = [
+  'function Get-Tree($rows) {',
+  '  $born = @{}',
+  '  foreach ($r in $rows) {',
+  '    if ($r.t -gt 0 -and $roots.ContainsKey($r.pp) -and -not $roots.ContainsKey($r.p)) {',
+  '      $w = $roots[$r.pp]',
+  '      if ($r.t -ge $w[0] -and ($w[1] -le 0 -or $r.t -le $w[1])) { $born[$r.p] = $r.t }',
+  '    }',
+  '  }',
+  '  do {',
+  '    $grew = $false',
+  '    foreach ($r in $rows) {',
+  '      if ($r.t -gt 0 -and -not $roots.ContainsKey($r.p) -and -not $born.ContainsKey($r.p) -and $born.ContainsKey($r.pp) -and $r.t -ge $born[$r.pp]) { $born[$r.p] = $r.t; $grew = $true }',
+  '    }',
+  '  } while ($grew)',
+  '  foreach ($r in $rows) { if ($born.ContainsKey($r.p)) { $r } }',
+  '}',
+];
+
+/** The roots of a walk request, checked: PIDs and bounds must be safe integers. */
+function treeRoots(req: WindowsTreeWalkRequest): WindowsTreeRoot[] {
+  const roots: WindowsTreeRoot[] = [
+    {
+      pid: req.browserPid,
+      notBeforeUs: req.notBeforeUs,
+      ...(req.notAfterUs === undefined ? {} : { notAfterUs: req.notAfterUs }),
+    },
+    ...(req.others ?? []),
+  ];
+  for (const r of roots) {
+    for (const n of [r.pid, r.notBeforeUs, r.notAfterUs ?? 0]) {
+      if (!Number.isSafeInteger(n)) throw new TypeError(`not a tree to walk: ${JSON.stringify(r)}`);
+    }
+  }
+  return roots;
+}
+
+/** PowerShell lines that set `$roots` (and `$order`) for {@link WINDOWS_TREE_LINES}. */
+function rootLines(roots: readonly WindowsTreeRoot[]): string[] {
+  return [
+    '$roots = @{}',
+    ...roots.map(
+      (r) =>
+        `$roots[[long]${String(r.pid)}] = @([long]${String(r.notBeforeUs)}, [long]${String(r.notAfterUs ?? 0)})`,
+    ),
+    `$order = @(${roots.map((r) => `[long]${String(r.pid)}`).join(', ')})`,
+  ];
+}
+
+/**
+ * A PowerShell script that runs only `Get-Tree` ({@link WINDOWS_TREE_LINES}, the selection
+ * that {@link windowsTreeKillScript} uses) on the given rows and prints `S[…]`, the PIDs it
+ * took. Ends nothing; lets Windows tests check the real selection on fixture rows.
+ *
+ * @param req - The browser and its window, as for the walk.
+ * @param rows - The snapshot to select from.
+ * @returns The script.
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import { windowsTreeSelectionScript } from './launcher.js'; // internal module
+ *
+ * windowsTreeSelectionScript({ browserPid: 9400, notBeforeUs: 100, waitMs: 0 }, [{ pid: 9412, ppid: 9400, createdUs: 200, commandLine: undefined }]);
+ * ```
+ */
+export function windowsTreeSelectionScript(
+  req: WindowsTreeWalkRequest,
+  rows: readonly WindowsProcess[],
+): string {
+  for (const r of rows) {
+    for (const n of [r.pid, r.ppid, r.createdUs]) {
+      if (!Number.isSafeInteger(n)) throw new TypeError(`not a row: ${JSON.stringify(r)}`);
+    }
+  }
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    ...rootLines(treeRoots(req)),
+    ...WINDOWS_TREE_LINES,
+    `$rows = @(${rows
+      .map(
+        (r) =>
+          `[pscustomobject]@{ p = [long]${String(r.pid)}; pp = [long]${String(r.ppid)}; t = [long]${String(r.createdUs)} }`,
+      )
+      .join(', ')})`,
+    "'S' + (ConvertTo-Json -InputObject @(@(Get-Tree $rows) | ForEach-Object { $_.p }) -Compress)",
+  ].join('\n');
+}
+
+/**
  * A PowerShell script that ends a browser's process tree, choosing the processes by a
  * creation-time-checked walk instead of `taskkill /T`'s bare parent PIDs, and reports what its
- * last snapshot still shows.
+ * last snapshot still shows. It can end several browsers' trees at once (`others`).
  *
- * 1. Unless `notAfterUs` is set, it opens the browser by its PID, takes its creation time
- *    (which then bounds its children from below) and ends it through that handle, first, so it
- *    cannot start new children or restart killed ones.
- * 2. It snapshots the process table ({@link WINDOWS_SNAPSHOT_LINES}) and walks it: a process
- *    belongs to the tree if its recorded parent is the browser's PID and it was created within
- *    `[notBeforeUs, notAfterUs]` (that PID was the browser's then), or if its parent is a tree
- *    process alive in the same snapshot and it was created no earlier than that parent (a PID
- *    is not reused while its process runs). A process with an unknown creation time is never
- *    taken. A process of an earlier owner of the browser's PID, created before the browser, is
- *    left alone; that is what `taskkill /T` cannot promise.
- * 3. It ends each tree process through a handle whose creation time matched the snapshot
- *    (as {@link windowsKillScript} does), waits for them (`waitMs` in all, with the browser),
+ * 1. For each browser without `notAfterUs`, it opens the browser by its PID, takes its
+ *    creation time (which then bounds its children from below) and ends it through that
+ *    handle, first, so it cannot start new children or restart killed ones. A browser whose
+ *    creation time is before its window is reported `unverified` and not ended.
+ * 2. It snapshots the process table ({@link WINDOWS_SNAPSHOT_LINES}) and selects the trees
+ *    ({@link WINDOWS_TREE_LINES}): a child of a browser's PID created within
+ *    `[notBeforeUs, notAfterUs]` (that PID was the browser's then), or a child of a selected
+ *    process alive in the same snapshot created no earlier than it. A process of an earlier
+ *    owner of the browser's PID, created before the browser, is left alone; that is what
+ *    `taskkill /T` cannot promise.
+ * 3. It ends each selected process through a handle whose creation time matched the snapshot
+ *    (as {@link windowsKillScript} does), waits for them (`waitMs` in all, with the browsers),
  *    and snapshots again, up to {@link WINDOWS_WALK_ROUNDS} passes; a process started
  *    meanwhile is caught by the next pass.
- * 4. It prints one line `W{n, b, k, l}`: snapshot kind, browser status, the kill reports and
- *    the PIDs the last snapshot still showed in the tree ({@link parseWindowsTreeKillOutput}).
+ * 4. It prints one line `W{n, b, k, l}`: snapshot kind, browser statuses, the kill reports and
+ *    the PIDs the last snapshot still showed in the trees ({@link parseWindowsTreeKillOutput}).
  *
  * Not reached: a process whose parent in the tree had already exited when it was looked at,
- * other than the browser (Chrome starts all of its processes from the browser process).
+ * other than a browser (Chrome starts all of its processes from the browser process).
  *
- * @param req - The browser, the creation-time window and the wait.
+ * @param req - The browser(s), the creation-time windows, the wait and the snapshot kind.
  * @param rounds - Kill passes before the last snapshot.
  * @returns The script, for `powershell.exe -EncodedCommand`.
- * @throws TypeError for a PID or bound that is not a safe integer.
+ * @throws TypeError for a PID, bound or wait that is not a safe integer.
  *
  * @internal
  * @example
@@ -1532,47 +1673,39 @@ export function windowsTreeKillScript(
   req: WindowsTreeWalkRequest,
   rounds = WINDOWS_WALK_ROUNDS,
 ): string {
-  const high = req.notAfterUs ?? 0;
-  for (const n of [req.browserPid, req.notBeforeUs, high]) {
-    if (!Number.isSafeInteger(n)) throw new TypeError(`not a tree to walk: ${JSON.stringify(req)}`);
+  const roots = treeRoots(req);
+  const waitMs = Math.round(req.waitMs);
+  if (!Number.isSafeInteger(waitMs) || !Number.isSafeInteger(rounds)) {
+    throw new TypeError(`not a wait or round count: ${String(req.waitMs)}, ${String(rounds)}`);
   }
   const tol = String(SAME_PROCESS_TOLERANCE_US);
   return [
     "$ErrorActionPreference = 'Stop'",
-    `$P = [long]${String(req.browserPid)}`,
-    `$low = [long]${String(req.notBeforeUs)}`,
-    `$high = [long]${String(high)}`,
-    `$deadline = (Get-Date).AddMilliseconds(${String(Math.max(0, Math.round(req.waitMs)))})`,
+    ...rootLines(roots),
+    `$forceCim = $${req.forceCim === true ? 'true' : 'false'}`,
+    `$deadline = (Get-Date).AddMilliseconds(${String(Math.max(0, waitMs))})`,
     ...WINDOWS_SNAPSHOT_LINES,
-    'function Get-Tree($rows) {',
-    '  $born = @{}',
-    '  foreach ($r in $rows) {',
-    '    if ($r.p -ne $P -and $r.pp -eq $P -and $r.t -gt 0 -and $r.t -ge $low -and ($high -le 0 -or $r.t -le $high)) { $born[$r.p] = $r.t }',
-    '  }',
-    '  do {',
-    '    $grew = $false',
-    '    foreach ($r in $rows) {',
-    '      if ($r.p -ne $P -and -not $born.ContainsKey($r.p) -and $born.ContainsKey($r.pp) -and $r.t -gt 0 -and $r.t -ge $born[$r.pp]) { $born[$r.p] = $r.t; $grew = $true }',
-    '    }',
-    '  } while ($grew)',
-    '  foreach ($r in $rows) { if ($born.ContainsKey($r.p)) { $r } }',
-    '}',
-    "$bs = 'gone'",
-    '$b = $null',
-    'if ($high -le 0) {',
-    '  $b = Get-Process -Id $P -ErrorAction SilentlyContinue',
-    '  if ($null -ne $b) {',
-    '    try {',
-    '      $null = $b.Handle',
-    '      $bt = Get-Us $b.StartTime',
-    `      if ($bt -lt $low - ${tol}) { $bs = 'unverified'; $b = $null }`,
-    "      elseif ($b.HasExited) { $low = $bt; $bs = 'gone' }",
-    "      else { $low = $bt; Stop-Process -InputObject $b -Force; $bs = 'alive' }",
-    '    } catch {',
-    "      $bs = 'error: ' + $_.Exception.Message",
-    '      $b = $null',
+    ...WINDOWS_TREE_LINES,
+    '$bk = [ordered]@{}',
+    '$bh = @{}',
+    'foreach ($P in $order) {',
+    "  $bs = 'gone'",
+    '  $w = $roots[$P]',
+    '  if ($w[1] -le 0) {',
+    '    $b = Get-Process -Id $P -ErrorAction SilentlyContinue',
+    '    if ($null -ne $b) {',
+    '      try {',
+    '        $null = $b.Handle',
+    '        $bt = Get-Us $b.StartTime',
+    `        if ($bt -lt $w[0] - ${tol}) { $bs = 'unverified' }`,
+    "        elseif ($b.HasExited) { $w[0] = $bt; $bs = 'gone' }",
+    "        else { $w[0] = $bt; Stop-Process -InputObject $b -Force; $bh[$P] = $b; $bs = 'alive' }",
+    '      } catch {',
+    "        $bs = 'error: ' + $_.Exception.Message",
+    '      }',
     '    }',
     '  }',
+    '  $bk[[string]$P] = $bs',
     '}',
     '$k = [ordered]@{}',
     '$held = @{}',
@@ -1604,14 +1737,15 @@ export function windowsTreeKillScript(
     '      while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
     "      if ($p.HasExited) { $k[[string]$q] = 'exited'; $held.Remove($q) }",
     '    }',
-    '    if ($null -ne $b) {',
+    '    foreach ($q in @($bh.Keys)) {',
+    '      $b = $bh[$q]',
     '      while (-not $b.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
-    "      if ($b.HasExited) { $bs = 'exited' }",
+    "      if ($b.HasExited) { $bk[[string]$q] = 'exited'; $bh.Remove($q) }",
     '    }',
     '  } catch {}',
     '}',
     "$n = $(if ($null -eq $nt) { 'cim' } else { 'native' })",
-    '$out = [pscustomobject]@{ n = $n; b = $bs; k = @($k.Keys | ForEach-Object { [pscustomobject]@{ p = [long]$_; s = $k[$_] } }); l = @($left) }',
+    '$out = [pscustomobject]@{ n = $n; b = @($bk.Keys | ForEach-Object { [pscustomobject]@{ p = [long]$_; s = $bk[$_] } }); k = @($k.Keys | ForEach-Object { [pscustomobject]@{ p = [long]$_; s = $k[$_] } }); l = @($left) }',
     "'W' + (ConvertTo-Json -InputObject $out -Compress -Depth 4)",
   ].join('\n');
 }
@@ -1627,8 +1761,9 @@ export function windowsTreeKillScript(
  * ```ts
  * import { parseWindowsTreeKillOutput } from './launcher.js'; // internal module
  *
- * parseWindowsTreeKillOutput('W{"n":"native","b":"exited","k":[{"p":9412,"s":"exited"}],"l":[]}\r\n');
- * // { snapshot: 'native', browser: 'exited', killed: [{ pid: 9412, status: 'exited' }], remaining: [] }
+ * parseWindowsTreeKillOutput('W{"n":"native","b":[{"p":9400,"s":"exited"}],"k":[{"p":9412,"s":"exited"}],"l":[]}\r\n');
+ * // { snapshot: 'native', browser: 'exited', browsers: [{ pid: 9400, status: 'exited' }],
+ * //   killed: [{ pid: 9412, status: 'exited' }], remaining: [] }
  * ```
  */
 export function parseWindowsTreeKillOutput(
@@ -1649,14 +1784,19 @@ export function parseWindowsTreeKillOutput(
     if (!Array.isArray(l) && l !== undefined && l !== null && typeof l !== 'number') {
       return undefined;
     }
-    const killed = list(k).flatMap((row) => {
-      if (typeof row !== 'object' || row === null) return [];
-      const { p, s } = row as Record<string, unknown>;
-      return typeof p === 'number' && typeof s === 'string' ? [{ pid: p, status: s }] : [];
-    });
+    const reports = (v: unknown): WindowsKillReport[] =>
+      list(v).flatMap((row) => {
+        if (typeof row !== 'object' || row === null) return [];
+        const { p, s } = row as Record<string, unknown>;
+        return typeof p === 'number' && typeof s === 'string' ? [{ pid: p, status: s }] : [];
+      });
+    const killed = reports(k);
+    const browsers = typeof b === 'string' ? undefined : reports(b);
+    const first = typeof b === 'string' ? b : browsers?.[0]?.status;
     return {
       ...(n === 'native' || n === 'cim' ? { snapshot: n } : {}),
-      ...(typeof b === 'string' ? { browser: b } : {}),
+      ...(first === undefined ? {} : { browser: first }),
+      ...(browsers === undefined || browsers.length === 0 ? {} : { browsers }),
       killed,
       remaining: list(l).filter((pid): pid is number => typeof pid === 'number'),
     };
@@ -1871,6 +2011,15 @@ export interface WindowsTreeKillOptions {
   /** Wall clock, ms, for when `exitSeenAtMs` has no answer. Default `Date.now`. */
   readonly wallNow?: () => number;
   /**
+   * The monotonic clock (`now`) just before the browser was spawned. With it, a system clock
+   * step since the launch (wall and monotonic time apart by more than
+   * {@link WINDOWS_CLOCK_STEP_MS}) makes the teardown also list by profile folder, since the
+   * walk's creation-time window comes from the wall clock.
+   */
+  readonly launchedAtMonotonicMs?: number;
+  /** Have the walk read the table with `Get-CimInstance` only ({@link WINDOWS_SNAPSHOT_ENV}). */
+  readonly forceCimSnapshot?: boolean;
+  /**
    * Instead of the tree walk, list by profile folder: after a clean exit (to report what the
    * first listing showed as `leftovers`), and also after a successful forced walk, with the
    * longer bounds of {@link WINDOWS_FIRST_LIST_TIMEOUT_MS}. `kill()` turns it on when
@@ -1948,6 +2097,12 @@ export interface WindowsTreeKillResult {
   readonly walkFailure?: string;
   /** How the tree walk read the process table, when it reported. */
   readonly walkSnapshot?: 'native' | 'cim';
+  /**
+   * Set when the wall clock moved against the monotonic one by more than
+   * {@link WINDOWS_CLOCK_STEP_MS} since the launch (ms, wall minus monotonic): the walk's window
+   * may be off, so the profile listing ran too.
+   */
+  readonly clockStepMs?: number;
   /** `diagnoseCleanExit` only: what still named the profile after the browser exited on its own. */
   readonly leftovers?: readonly WindowsProcess[];
   /** Processes that could not be ended: `pid: why` (access denied, no creation time). */
@@ -1994,10 +2149,17 @@ const SETTLED_KILL_STATUSES: ReadonlySet<string> = new Set(['exited', 'gone', 'r
  * walk never takes a process created under the browser's PID outside the window in which
  * that PID was the browser's (P0-27j; before, `taskkill /T` picked descendants by parent PID
  * alone and could end what an earlier owner of the PID had left running). Not tested with a
- * real reused PID: one cannot be made to be reused on purpose; the fakes cover it. The window
- * comes from Node's wall clock and the kernel's creation times, so a system clock step during
- * the session can make the walk miss a child (it is then reported only if a later snapshot
- * still sees it under a live parent) or, by up to the step, widen the window.
+ * real reused PID: one cannot be made to be reused on purpose. The selection itself
+ * (`Get-Tree`) runs on fixture rows in a Windows CI test ({@link windowsTreeSelectionScript}),
+ * and on real processes with windows that end before or start after them. The window comes
+ * from Node's wall clock and the kernel's creation times, so a system clock step during the
+ * session could make the walk miss a child or, by up to the step, widen the window; when
+ * `launchedAtMonotonicMs` shows the wall clock moved more than {@link WINDOWS_CLOCK_STEP_MS}
+ * against the monotonic one, the profile listing runs too (`clockStepMs`).
+ *
+ * A walk that did not end a still-running browser itself (`unverified`, `error: …`) counts as
+ * not reported: the profile listing runs, since the browser may have started a child after
+ * the walk's last snapshot.
  *
  * Bounds, after the call: the blocking walk takes at most {@link WINDOWS_TREE_WALK_TIMEOUT_MS}
  * (a PowerShell start and a few snapshots, usually well under 1 s); then the wait for the
@@ -2048,13 +2210,20 @@ export async function killWindowsBrowserTree(
     ? realNow() + options.timeoutMs + WINDOWS_FIRST_LIST_TIMEOUT_MS
     : started + (options.listBudgetMs ?? WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS);
   const notBeforeUs = Math.round((options.launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000);
+  const cim = options.forceCimSnapshot === true ? { forceCim: true } : {};
   let walk: WindowsTreeWalkResult | undefined;
   if (!cleanExit) {
     // Blocking, so Node keeps the browser's handle, and its PID, until the walk is done.
     walk = walkTreeBlocking(
-      { browserPid, notBeforeUs, waitMs: WINDOWS_WALK_EXIT_WAIT_MS },
+      { browserPid, notBeforeUs, waitMs: WINDOWS_WALK_EXIT_WAIT_MS, ...cim },
       WINDOWS_TREE_WALK_TIMEOUT_MS,
     );
+    // A browser the walk did not end itself (not verified as ours, or refused) may have
+    // started a child after the walk's last snapshot: that walk does not count as a check.
+    const b = walk.browser;
+    if (walk.failure === undefined && (b === 'unverified' || b?.startsWith('error: ') === true)) {
+      walk = { ...walk, failure: `the tree walk did not end the browser (${b})` };
+    }
     // Through the handle: harmless if the walk already ended it, needed if it failed.
     options.killBrowser();
   } else if (!diagnose) {
@@ -2065,18 +2234,29 @@ export async function killWindowsBrowserTree(
         notBeforeUs,
         notAfterUs: Math.round((seenMs + WINDOWS_CLOCK_SLACK_MS) * 1_000),
         waitMs: WINDOWS_WALK_EXIT_WAIT_MS,
+        ...cim,
       },
       Math.max(1, Math.min(WINDOWS_FIRST_LIST_TIMEOUT_MS, Math.round(hardDeadline - realNow()))),
     );
   }
   const walkFailure = walk?.failure;
   const walked = walk !== undefined && walkFailure === undefined;
+  // The walk's window comes from the wall clock: after a clock step, cross-check by profile.
+  const clockStepMs =
+    options.launchedAtMonotonicMs === undefined
+      ? 0
+      : Math.round(
+          (options.wallNow ?? Date.now)() -
+            options.launchedAtMs -
+            (realNow() - options.launchedAtMonotonicMs),
+        );
+  const clockStepped = Math.abs(clockStepMs) > WINDOWS_CLOCK_STEP_MS;
 
   const clock = stallTolerantClock({ now: realNow });
   const deadline = clock.now() + options.timeoutMs;
   // A walk that reported has checked the tree with its last snapshot: listing too would hold
   // close() on another PowerShell run. Only diagnosing lists then.
-  const listing = diagnose || !walked;
+  const listing = diagnose || !walked || clockStepped;
   const terminateFailures = new Map<number, string>();
   let listFailure: string | undefined;
   let listedOnce = false;
@@ -2166,6 +2346,7 @@ export async function killWindowsBrowserTree(
     ...(listFailure === undefined ? {} : { listFailure }),
     ...(walkFailure === undefined ? {} : { walkFailure }),
     ...(walk?.snapshot === undefined ? {} : { walkSnapshot: walk.snapshot }),
+    ...(clockStepped ? { clockStepMs } : {}),
     ...(leftovers === undefined ? {} : { leftovers }),
     ...(terminateFailures.size === 0
       ? {}
@@ -2332,32 +2513,82 @@ const liveProfiles = new Set<string>();
 let exitHookInstalled = false;
 
 /**
- * Kills the browser and everything it started, without waiting: the POSIX path of `kill()` and
- * the process-exit hook, where only synchronous work runs. On Windows only the hook uses it
- * (`kill()` uses {@link killWindowsBrowserTree}): a blocking tree walk
- * ({@link runWindowsTreeKillSync}, no wait for exits), run only while Node has not seen the
- * browser exit. Returns why the tree may survive (Windows, the walk failed), or `undefined`.
+ * A browser the Windows process-exit hook must end: its PID, whether Node has seen it exit,
+ * when it was launched and how to end it through its handle.
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import type { ExitHookBrowser } from './launcher.js'; // internal module
+ *
+ * const b: ExitHookBrowser = { pid: 9400, running: true, launchedAtMs: Date.now(), kill: () => undefined };
+ * ```
  */
-function killTree(child: ChildProcess, launchedAtMs: number): string | undefined {
+export interface ExitHookBrowser {
+  readonly pid: number | undefined;
+  readonly running: boolean;
+  readonly launchedAtMs: number;
+  readonly kill: () => void;
+}
+
+/**
+ * The Windows half of the process-exit hook: ends every browser Node has not seen exit, and
+ * their trees, in one blocking tree walk (one PowerShell run, no wait for exits, bounded by
+ * {@link WINDOWS_TREE_WALK_TIMEOUT_MS} in all, however many browsers there are), then ends each
+ * browser through its handle too.
+ *
+ * @param browsers - The live browsers.
+ * @param walk - The blocking walk. Default {@link runWindowsTreeKillSync}.
+ * @returns Why the trees may survive (the walk failed), or `undefined`.
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import { endWindowsBrowsersAtExit } from './launcher.js'; // internal module
+ *
+ * endWindowsBrowsersAtExit([{ pid: 9400, running: true, launchedAtMs, kill: () => child.kill() }]);
+ * ```
+ */
+export function endWindowsBrowsersAtExit(
+  browsers: readonly ExitHookBrowser[],
+  walk: (
+    req: WindowsTreeWalkRequest,
+    timeoutMs: number,
+  ) => WindowsTreeWalkResult = runWindowsTreeKillSync,
+): string | undefined {
+  const running = browsers.filter(
+    (b): b is ExitHookBrowser & { pid: number } => b.running && b.pid !== undefined,
+  );
+  const [first, ...rest] = running.map((b) => ({
+    pid: b.pid,
+    notBeforeUs: Math.round((b.launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000),
+  }));
+  if (first === undefined) return undefined;
+  const result = walk(
+    {
+      browserPid: first.pid,
+      notBeforeUs: first.notBeforeUs,
+      waitMs: 0,
+      ...(rest.length === 0 ? {} : { others: rest }),
+      ...(process.env[WINDOWS_SNAPSHOT_ENV] === 'cim' ? { forceCim: true } : {}),
+    },
+    WINDOWS_TREE_WALK_TIMEOUT_MS,
+  );
+  for (const b of running) b.kill();
+  return result.failure === undefined
+    ? undefined
+    : `${result.failure}, so only the browser processes themselves were killed`;
+}
+
+/**
+ * Kills the browser and everything it started, without waiting (POSIX): the path of `kill()`
+ * and of the process-exit hook, where only synchronous work runs. The browser leads its own
+ * process group, which gets SIGKILL. (Windows: {@link killWindowsBrowserTree} and
+ * {@link endWindowsBrowsersAtExit}.)
+ */
+function killTree(child: ChildProcess): undefined {
   if (child.pid === undefined) return undefined;
   const running = child.exitCode === null && child.signalCode === null;
-  if (process.platform === 'win32') {
-    if (running) {
-      const walk = runWindowsTreeKillSync(
-        {
-          browserPid: child.pid,
-          notBeforeUs: Math.round((launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000),
-          waitMs: 0,
-        },
-        WINDOWS_TREE_WALK_TIMEOUT_MS,
-      );
-      child.kill();
-      if (walk.failure !== undefined) {
-        return `${walk.failure}, so only the browser process itself was killed`;
-      }
-    }
-    return undefined;
-  }
   try {
     // The browser leads its own process group (spawned detached), so this also reaches
     // renderers, the GPU process and the zygote, even if the browser itself already exited.
@@ -2382,7 +2613,18 @@ function installExitHook(): void {
   // Last resort if the test process exits without closing its sessions. Only synchronous
   // work runs in an 'exit' handler.
   process.once('exit', () => {
-    for (const [child, launchedAtMs] of live) killTree(child, launchedAtMs);
+    if (process.platform === 'win32') {
+      endWindowsBrowsersAtExit(
+        [...live].map(([child, launchedAtMs]) => ({
+          pid: child.pid,
+          running: child.exitCode === null && child.signalCode === null,
+          launchedAtMs,
+          kill: () => child.kill(),
+        })),
+      );
+    } else {
+      for (const child of live.keys()) killTree(child);
+    }
     for (const dir of liveProfiles) {
       try {
         rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
@@ -2425,6 +2667,7 @@ export async function launchBrowserProcess(
   });
   // Bounds the creation times of the browser's processes from below (Windows tree walk).
   const launchedAtMs = Date.now();
+  const launchedAtMonotonicMs = monotonicNow();
   const child = spawn(options.executablePath, args, {
     stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
@@ -2520,6 +2763,8 @@ export async function launchBrowserProcess(
             killBrowser: () => child.kill(),
             launchedAtMs,
             exitSeenAtMs: () => exitSeenAtMs,
+            launchedAtMonotonicMs,
+            forceCimSnapshot: process.env[WINDOWS_SNAPSHOT_ENV] === 'cim',
             timeoutMs: killWaitMs,
             diagnoseCleanExit: diagnose,
           });
@@ -2533,7 +2778,7 @@ export async function launchBrowserProcess(
           return windowsKillOutcome(pid, result, elapsedMs);
         }
         transport.close();
-        const partial = killTree(child, launchedAtMs);
+        const partial: string | undefined = killTree(child);
         // SIGKILL only starts the teardown: renderers, the GPU process and the zygote may
         // still be running when the call returns, so wait for the group to empty.
         // `!hasExited()` also keeps the wait going until Node has reaped the browser, so

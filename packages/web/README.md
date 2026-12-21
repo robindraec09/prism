@@ -103,7 +103,8 @@ recorded parent PID alone, so a process still running from an earlier, exited ow
 browser's PID could have been ended. The walk leaves such a process alone, since it was created
 before the browser. Two limits remain. The window comes from Node's wall clock and the
 kernel's creation times, so a system clock step during the session can shift it by up to the
-step. And a process whose parent in the tree (other than the browser) had already exited when
+step; when the wall clock has moved more than 1 s against Node's monotonic clock since the
+launch, `close()` also lists by profile folder. And a process whose parent in the tree (other than the browser) had already exited when
 it was looked at is not reached; Chrome starts all of its processes from the browser process.
 
 **Timing on Windows.** A close makes one PowerShell run: well under 1 s when PowerShell starts
@@ -121,9 +122,22 @@ once start one PowerShell each.
 the listing fail (usually at once): `close()` still ends the browser through its handle and
 resolves with `cleared: false` and a `PRISM_BROWSER_SHUTDOWN` warning that the processes could
 not be checked, and nothing hangs. Under Constrained Language Mode the walk cannot emit its
-native call and reads the table through `Get-CimInstance` instead (slower; not tested). The
-scripts are passed with `-EncodedCommand`, to which the PowerShell execution policy does not
-apply, so `ExecutionPolicy` settings do not block them.
+native call and reads the table through `Get-CimInstance` instead (slower when WMI starts
+cold; covered by a Windows CI test). The scripts are passed with `-EncodedCommand`, to which
+the PowerShell execution policy does not apply, so `ExecutionPolicy` settings do not block
+them.
+
+**Antivirus and EDR (Windows).** The walk runs a hidden `powershell.exe -EncodedCommand` that
+emits a P/Invoke method into `ntdll.dll` at run time, once per `close()`. Security products
+(AMSI, EDR) watch for exactly that pattern, so on a managed machine a close may raise a
+security alert, or AMSI may block the script ("This script contains malicious content and has
+been blocked by your antivirus software"). Prism only reads the process table this way and
+ends the browser's own processes. When the script is blocked, the walk prints no result,
+`close()` falls back to the `Get-CimInstance` listing by profile folder (slower, and
+`cleared: false` with a warning if WMI is too slow to answer within the budget), and nothing
+hangs. To avoid the pattern altogether, set `PRISM_WINDOWS_PROCESS_SNAPSHOT=cim`: the walk
+then reads the table with `Get-CimInstance` only, which is slower, especially on a cold
+start. A helper that needs no emitted P/Invoke is a possible follow-up.
 
 If the bound expires, or (Windows) neither the walk nor the listing could read the process
 table, so the children were not checked, `close()` still resolves, so it never hangs, and emits a Node
@@ -131,8 +145,9 @@ process warning with code `PRISM_BROWSER_SHUTDOWN` (exported as `SHUTDOWN_WARNIN
 naming what was left (PIDs).
 Warnings print to stderr by default and can be observed with `process.on('warning')`.
 The process-exit hook that kills browsers a test run forgot to close cannot wait (only
-synchronous work runs at exit), so it only sends the kill (on Windows, through a blocking tree
-walk that does not wait for exits, or through the browser's handle alone if the walk fails).
+synchronous work runs at exit), so it only sends the kill. On Windows that is one blocking tree
+walk for all the browsers still running (one PowerShell run, at most 5 s in all, not waiting
+for exits), then each browser through its handle (alone, if the walk fails).
 
 **Limit: Chrome's crash handler (Linux, macOS).** `chrome_crashpad_handler` runs in a process group of its own,
 so `close()` neither kills nor waits for it; it exits by itself within about 2 s of the

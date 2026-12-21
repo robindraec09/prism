@@ -41,6 +41,10 @@ import {
   windowsKillScript,
   windowsTeardownReport,
   windowsTreeKillScript,
+  windowsTreeSelectionScript,
+  endWindowsBrowsersAtExit,
+  WINDOWS_CLOCK_STEP_MS,
+  WINDOWS_SNAPSHOT_ENV,
   type RunCommandAsync,
   type WindowsKillReport,
   type WindowsKillTarget,
@@ -576,19 +580,17 @@ describe('Windows tree walk script (recorded output)', () => {
 
   it('snapshots natively, ends the browser first through its handle, and walks by creation time', () => {
     const script = windowsTreeKillScript(req);
-    expect(script).toContain('$P = [long]9400');
-    expect(script).toContain('$low = [long]1765700000000000');
     // No upper bound: Node holds the browser's handle during a blocking walk.
-    expect(script).toContain('$high = [long]0');
+    expect(script).toContain('$roots[[long]9400] = @([long]1765700000000000, [long]0)');
+    expect(script).toContain('$order = @([long]9400)');
+    expect(script).toContain('$forceCim = $false');
     expect(script).toContain("DefinePInvokeMethod('NtQuerySystemInformation', 'ntdll.dll'");
     expect(script).toContain('PreserveSig');
-    // Constrained Language Mode: no emitted method, so fall back to CIM.
+    // Constrained Language Mode (or the opt-out): no emitted method, so CIM.
+    expect(script).toContain('if (-not $forceCim) { try {');
     expect(script).toContain('Get-CimInstance -ClassName Win32_Process');
-    // A child of the browser must have been created in its window; of another, after it.
-    expect(script).toContain(
-      '$r.pp -eq $P -and $r.t -gt 0 -and $r.t -ge $low -and ($high -le 0 -or $r.t -le $high)',
-    );
-    expect(script).toContain('$r.t -ge $born[$r.pp]');
+    // Get-Tree's rules themselves run on Windows CI (windowsTreeSelectionScript tests).
+    expect(script).toContain('function Get-Tree($rows) {');
     // Every kill goes through a handle whose creation time matched the snapshot.
     expect(script).toContain('Stop-Process -InputObject $b -Force');
     expect(script).toContain('Stop-Process -InputObject $p -Force');
@@ -598,11 +600,42 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(script).not.toMatch(/Stop-Process -Id|taskkill|\.Kill\(/);
     expect(script).toContain("'W' + (ConvertTo-Json -InputObject $out -Compress -Depth 4)");
 
-    const after = windowsTreeKillScript({ ...req, notAfterUs: 1_765_700_009_000_000 }, 1);
-    expect(after).toContain('$high = [long]1765700009000000');
+    const after = windowsTreeKillScript(
+      {
+        ...req,
+        notAfterUs: 1_765_700_009_000_000,
+        others: [{ pid: 9500, notBeforeUs: 1_765_700_001_000_000 }],
+        forceCim: true,
+      },
+      1,
+    );
+    expect(after).toContain(
+      '$roots[[long]9400] = @([long]1765700000000000, [long]1765700009000000)',
+    );
+    expect(after).toContain('$roots[[long]9500] = @([long]1765700001000000, [long]0)');
+    expect(after).toContain('$order = @([long]9400, [long]9500)');
+    expect(after).toContain('$forceCim = $true');
     expect(after).toContain('$round -ge 1');
     expect(() => windowsTreeKillScript({ ...req, notBeforeUs: 1.5 })).toThrow(TypeError);
     expect(() => windowsTreeKillScript({ ...req, browserPid: Number.NaN })).toThrow(TypeError);
+    expect(() => windowsTreeKillScript({ ...req, waitMs: Number.NaN })).toThrow(TypeError);
+    expect(() => windowsTreeKillScript({ ...req, others: [{ pid: 1, notBeforeUs: 0.5 }] })).toThrow(
+      TypeError,
+    );
+  });
+
+  it('builds a selection-only script around the same Get-Tree, for Windows tests', () => {
+    const script = windowsTreeSelectionScript(req, [
+      { pid: 9412, ppid: 9400, createdUs: 1_765_700_000_000_100, commandLine: undefined },
+    ]);
+    expect(script).toContain('function Get-Tree($rows) {');
+    expect(script).toContain(
+      '$rows = @([pscustomobject]@{ p = [long]9412; pp = [long]9400; t = [long]1765700000000100 })',
+    );
+    expect(script).not.toMatch(/Stop-Process|Get-Snap/);
+    expect(() =>
+      windowsTreeSelectionScript(req, [{ pid: 1.5, ppid: 1, createdUs: 1, commandLine: '' }]),
+    ).toThrow(TypeError);
   });
 
   it('parses the W line, also when ConvertTo-Json unwrapped one-element arrays', () => {
@@ -636,6 +669,23 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(parseWindowsTreeKillOutput('')).toBeUndefined();
     expect(parseWindowsTreeKillOutput('W{not json')).toBeUndefined();
     expect(parseWindowsTreeKillOutput('W{"l":"x"}')).toBeUndefined();
+  });
+
+  it('reads per-browser statuses', () => {
+    expect(
+      parseWindowsTreeKillOutput(
+        'W{"n":"native","b":[{"p":9400,"s":"unverified"},{"p":9500,"s":"exited"}],"k":[],"l":[]}',
+      ),
+    ).toEqual({
+      snapshot: 'native',
+      browser: 'unverified',
+      browsers: [
+        { pid: 9400, status: 'unverified' },
+        { pid: 9500, status: 'exited' },
+      ],
+      killed: [],
+      remaining: [],
+    });
   });
 
   it('runs Windows PowerShell with the encoded script, and says why a walk did not report', async () => {
@@ -948,7 +998,7 @@ function fakeWindows(dir: string) {
       for (const r of ended) if (!r.alive) killed.set(r.pid, 'exited');
     }
     return {
-      snapshot: 'native',
+      snapshot: req.forceCim === true ? 'cim' : 'native',
       browser: browserStatus,
       killed: [...killed].map(([pid, status]) => ({ pid, status })),
       remaining,
@@ -1336,6 +1386,77 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     );
   });
 
+  it('does not count a walk that did not end the browser itself as a check (review nit)', async () => {
+    // A browser whose creation time is before its window: the walk does not take it for ours,
+    // so it does not end it, and it could start a child after the walk's last snapshot.
+    const os = fakeWindows(dir);
+    os.add(9400, 6520, `chrome.exe --user-data-dir=${dir}`, {
+      createdUs: os.launchedAtMs * 1_000 - 3_600_000_000,
+    });
+    os.add(9412, 9400, chrome('renderer'));
+    const result = await killWindowsBrowserTree(os.options());
+    expect(result).toMatchObject({
+      mode: 'listed',
+      remaining: [],
+      walkFailure: 'the tree walk did not end the browser (unverified)',
+    });
+    // The walk still ended the browser's child; the listing ran to check what it could not.
+    expect(os.terminated).toEqual([9412]);
+    expect(os.events).toEqual(['walk', 'killBrowser', 'run']);
+  });
+
+  it('falls back to the profile listing when antivirus blocks the walk (review)', async () => {
+    const amsi =
+      'This script contains malicious content and has been blocked by your antivirus software.';
+    const blocked = await runWindowsTreeKill(
+      { browserPid: 9400, notBeforeUs: 0, notAfterUs: 1, waitMs: 0 },
+      8_000,
+      () => Promise.resolve({ stdout: '', stderr: amsi, error: 'exited with 1' }),
+    );
+    expect(blocked.failure).toContain(amsi);
+    const os = fakeWindows(dir);
+    os.browser.exited = true;
+    os.add(9412, 9400, chrome('renderer'));
+    const result = await killWindowsBrowserTree({
+      ...os.options(),
+      walkTree: () => Promise.resolve(blocked),
+    });
+    expect(result).toMatchObject({ mode: 'clean-exit', remaining: [] });
+    expect(result.walkFailure).toContain('blocked by your antivirus software');
+    expect(os.events).toEqual(['run', 'run 9412']);
+    expect(windowsKillOutcome(9400, result, 900)).toEqual({ cleared: true });
+  });
+
+  it('asks the walk for a CIM snapshot when told to (PRISM_WINDOWS_PROCESS_SNAPSHOT=cim)', async () => {
+    const os = hung();
+    const result = await killWindowsBrowserTree({ ...os.options(), forceCimSnapshot: true });
+    expect(os.walks[0]?.req.forceCim).toBe(true);
+    expect(result).toMatchObject({ mode: 'walked', remaining: [], walkSnapshot: 'cim' });
+    expect(WINDOWS_SNAPSHOT_ENV).toBe('PRISM_WINDOWS_PROCESS_SNAPSHOT');
+  });
+
+  it('also lists by profile folder after a system clock step since the launch (review nit)', async () => {
+    const os = hung();
+    os.add(9420, 7777, chrome('utility'));
+    // The fake's monotonic clock starts at 0 at the launch; the wall clock jumped 90 s ahead.
+    const result = await killWindowsBrowserTree({
+      ...os.options(),
+      launchedAtMonotonicMs: 0,
+      wallNow: () => os.launchedAtMs + os.time + 90_000,
+    });
+    expect(result).toMatchObject({ mode: 'listed', remaining: [], clockStepMs: 90_000 });
+    expect(os.events).toEqual(['walk', 'killBrowser', 'run', 'run 9420']);
+
+    const steady = hung();
+    const fine = await killWindowsBrowserTree({
+      ...steady.options(),
+      launchedAtMonotonicMs: 0,
+      wallNow: () => steady.launchedAtMs + steady.time + WINDOWS_CLOCK_STEP_MS - 1,
+    });
+    expect(fine.mode).toBe('walked');
+    expect(steady.runs).toEqual([]);
+  });
+
   it('after a successful walk, does not reach orphans of other parents unless diagnosing (documented limit)', async () => {
     const quiet = fakeWindows(dir);
     quiet.add(9400, 6520, `chrome.exe --user-data-dir=${dir}`);
@@ -1607,6 +1728,58 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     expect(windowsKillOutcome(9400, result, 3_001).warning).toMatch(
       /could not be listed \(Windows PowerShell .*exited with 1, after 0 ms\), so they were not checked \(.*\); the browser process itself was still alive 3001 ms after the kill\.$/,
     );
+  });
+});
+
+describe('endWindowsBrowsersAtExit', () => {
+  it('ends every live browser in one blocking walk, then each through its handle (review)', () => {
+    const calls: { req: WindowsTreeWalkRequest; timeoutMs: number }[] = [];
+    const killed: number[] = [];
+    const browser = (pid: number | undefined, running: boolean, launchedAtMs: number) => ({
+      pid,
+      running,
+      launchedAtMs,
+      kill: () => killed.push(pid ?? -1),
+    });
+    const why = endWindowsBrowsersAtExit(
+      [browser(9400, true, 100_000), browser(9500, false, 100_500), browser(9600, true, 101_000)],
+      (req, timeoutMs) => {
+        calls.push({ req, timeoutMs });
+        return { killed: [], remaining: [], elapsedMs: 600 };
+      },
+    );
+    expect(why).toBeUndefined();
+    expect(calls).toEqual([
+      {
+        req: {
+          browserPid: 9400,
+          notBeforeUs: (100_000 - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+          waitMs: 0,
+          others: [{ pid: 9600, notBeforeUs: (101_000 - WINDOWS_CLOCK_SLACK_MS) * 1_000 }],
+        },
+        timeoutMs: WINDOWS_TREE_WALK_TIMEOUT_MS,
+      },
+    ]);
+    expect(killed).toEqual([9400, 9600]);
+
+    expect(
+      endWindowsBrowsersAtExit([browser(9400, true, 1)], () => ({
+        killed: [],
+        remaining: [],
+        elapsedMs: 5_000,
+        failure: 'the tree walk (Windows PowerShell) timed out after 5000 ms',
+      })),
+    ).toBe(
+      'the tree walk (Windows PowerShell) timed out after 5000 ms, so only the browser processes themselves were killed',
+    );
+    let walked = false;
+    expect(
+      endWindowsBrowsersAtExit([browser(9400, false, 1)], () => {
+        walked = true;
+        return { killed: [], remaining: [], elapsedMs: 0 };
+      }),
+    ).toBeUndefined();
+    expect(walked).toBe(false);
   });
 });
 
@@ -1905,6 +2078,146 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       } finally {
         await cleanUp(dir);
       }
+    }
+  }, 120_000);
+
+  /** Runs a script with Windows PowerShell, as the teardown does. */
+  const powershell = (script: string) =>
+    runCommandAsync(
+      `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+      [
+        '-NoLogo',
+        '-NoProfile',
+        '-NonInteractive',
+        '-EncodedCommand',
+        Buffer.from(script, 'utf16le').toString('base64'),
+      ],
+      30_000,
+    );
+
+  it('selects by creation time with the real Get-Tree (review B1)', async () => {
+    const row = (pid: number, ppid: number, createdUs: number) => ({
+      pid,
+      ppid,
+      createdUs,
+      commandLine: undefined,
+    });
+    const script = windowsTreeSelectionScript(
+      {
+        browserPid: 9400,
+        notBeforeUs: 1_000,
+        notAfterUs: 5_000,
+        waitMs: 0,
+        others: [{ pid: 9500, notBeforeUs: 1_000 }],
+      },
+      [
+        row(9400, 600, 1_000), // the browser itself
+        row(101, 9400, 900), // created before the window: an earlier owner's
+        row(102, 9400, 2_000), // the browser's
+        row(103, 9400, 6_000), // created after the window: a later owner's
+        row(104, 102, 2_500), // a child of a live child
+        row(105, 102, 1_500), // older than its parent: its parent PID was reused
+        row(106, 103, 7_000), // a child of a later owner's process
+        row(107, 9400, 0), // no creation time
+        row(108, 104, 3_000), // a grandchild of a live child
+        row(201, 9500, 50), // before the second browser's window
+        row(202, 9500, 9_999_999), // the second browser's (no upper bound)
+        row(9500, 102, 3_000), // a browser is never taken as a child
+      ],
+    );
+    const out = await powershell(script);
+    console.log(`[launcher] Get-Tree on fixture rows: ${out.stdout.trim()} ${out.stderr.trim()}`);
+    const line = out.stdout.split(/\r?\n/).find((l) => l.startsWith('S'));
+    expect(line).toBeDefined();
+    const picked = JSON.parse(line?.slice(1) ?? 'null') as number[] | number;
+    expect((Array.isArray(picked) ? picked : [picked]).sort((a, b) => a - b)).toEqual([
+      102, 104, 108, 202,
+    ]);
+  }, 60_000);
+
+  it('ends nothing created after the upper bound, and ends the tree with a CIM snapshot when told to (review B1)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
+    try {
+      const { browser, exited, children, launchedAtMs, exitSeenAtMs } = await startBrowser(
+        dir,
+        false,
+      );
+      await exited;
+      const pid = browser.pid ?? -1;
+      const listing = await list('children creation times');
+      const created = windowsBrowserTreeRows(listing.processes ?? [], dir).map((r) => r.createdUs);
+      expect(created).toHaveLength(2);
+      // A window that ends before the children were created: to the walk they were started
+      // by a later owner of the browser's PID.
+      const before = await runWindowsTreeKill(
+        {
+          browserPid: pid,
+          notBeforeUs: (launchedAtMs - 60_000) * 1_000,
+          notAfterUs: Math.min(...created) - 1,
+          waitMs: 500,
+        },
+        30_000,
+      );
+      console.log(
+        `[launcher] walk with the upper bound before the children: ${JSON.stringify(before)}`,
+      );
+      expect(before).toMatchObject({ snapshot: 'native', killed: [], remaining: [] });
+      expect(children.every(alive)).toBe(true);
+      // The opt-out (PRISM_WINDOWS_PROCESS_SNAPSHOT=cim): same walk, read through CIM.
+      const cim = await runWindowsTreeKill(
+        {
+          browserPid: pid,
+          notBeforeUs: (launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+          notAfterUs: ((exitSeenAtMs() ?? Date.now()) + WINDOWS_CLOCK_SLACK_MS) * 1_000,
+          waitMs: 2_000,
+          forceCim: true,
+        },
+        30_000,
+      );
+      console.log(`[launcher] walk with a CIM snapshot: ${JSON.stringify(cim)}`);
+      expect(cim).toMatchObject({ snapshot: 'cim', remaining: [] });
+      expect(cim.killed.map((k) => k.pid).sort()).toEqual([...children].sort());
+      expect(children.some(alive)).toBe(false);
+    } finally {
+      await cleanUp(dir);
+    }
+  }, 120_000);
+
+  it('walks under Constrained Language Mode, through CIM (review)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
+    try {
+      const { browser, exited, children, launchedAtMs, exitSeenAtMs } = await startBrowser(
+        dir,
+        false,
+      );
+      await exited;
+      const walk = windowsTreeKillScript({
+        browserPid: browser.pid ?? -1,
+        notBeforeUs: (launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+        notAfterUs: ((exitSeenAtMs() ?? Date.now()) + WINDOWS_CLOCK_SLACK_MS) * 1_000,
+        waitMs: 2_000,
+      });
+      expect(walk).not.toMatch(/^'@/m);
+      const out = await powershell(
+        [
+          "$src = @'",
+          walk,
+          "'@",
+          "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'",
+          "'M' + $ExecutionContext.SessionState.LanguageMode",
+          'Invoke-Expression $src',
+        ].join('\n'),
+      );
+      console.log(
+        `[launcher] walk under CLM: ${out.stdout.trim()} ${out.stderr.trim().slice(-300)}`,
+      );
+      expect(out.stdout).toContain('MConstrainedLanguage');
+      const result = parseWindowsTreeKillOutput(out.stdout);
+      expect(result).toMatchObject({ snapshot: 'cim', remaining: [] });
+      expect(result?.killed.map((k) => k.pid).sort()).toEqual([...children].sort());
+      expect(children.some(alive)).toBe(false);
+    } finally {
+      await cleanUp(dir);
     }
   }, 120_000);
 
