@@ -2205,11 +2205,16 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
           "'@",
           "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'",
           "'M' + $ExecutionContext.SessionState.LanguageMode",
-          'Invoke-Expression $src',
+          // Says which line CLM refused, if any (stderr is CLIXML, and cut to 2000 characters).
+          "try { Invoke-Expression $src } catch { 'E' + $_.Exception.Message + ' @ ' + $_.InvocationInfo.PositionMessage }",
         ].join('\n'),
       );
       console.log(
-        `[launcher] walk under CLM: ${out.stdout.trim()} ${out.stderr.trim().slice(-300)}`,
+        `[launcher] walk under CLM: ${out.stdout.trim()} | stderr: ${out.stderr
+          .replace(/_x000D__x000A_/g, ' ')
+          .replace(/<[^>]*>/g, '')
+          .replace(/\s+/g, ' ')
+          .trim()}`,
       );
       expect(out.stdout).toContain('MConstrainedLanguage');
       const result = parseWindowsTreeKillOutput(out.stdout);

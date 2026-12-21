@@ -1686,7 +1686,7 @@ export function windowsTreeKillScript(
     `$deadline = (Get-Date).AddMilliseconds(${String(Math.max(0, waitMs))})`,
     ...WINDOWS_SNAPSHOT_LINES,
     ...WINDOWS_TREE_LINES,
-    '$bk = [ordered]@{}',
+    '$bk = @{}',
     '$bh = @{}',
     'foreach ($P in $order) {',
     "  $bs = 'gone'",
@@ -1707,7 +1707,7 @@ export function windowsTreeKillScript(
     '  }',
     '  $bk[[string]$P] = $bs',
     '}',
-    '$k = [ordered]@{}',
+    '$k = @{}',
     '$held = @{}',
     '$left = @()',
     'for ($round = 0; ; $round++) {',
@@ -1734,18 +1734,19 @@ export function windowsTreeKillScript(
     '  try {',
     '    foreach ($q in @($held.Keys)) {',
     '      $p = $held[$q]',
+    "      if ($k[[string]$q] -ne 'alive') { continue }",
     '      while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
-    "      if ($p.HasExited) { $k[[string]$q] = 'exited'; $held.Remove($q) }",
+    "      if ($p.HasExited) { $k[[string]$q] = 'exited' }",
     '    }',
     '    foreach ($q in @($bh.Keys)) {',
     '      $b = $bh[$q]',
     '      while (-not $b.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
-    "      if ($b.HasExited) { $bk[[string]$q] = 'exited'; $bh.Remove($q) }",
+    "      if ($b.HasExited) { $bk[[string]$q] = 'exited' }",
     '    }',
     '  } catch {}',
     '}',
     "$n = $(if ($null -eq $nt) { 'cim' } else { 'native' })",
-    '$out = [pscustomobject]@{ n = $n; b = @($bk.Keys | ForEach-Object { [pscustomobject]@{ p = [long]$_; s = $bk[$_] } }); k = @($k.Keys | ForEach-Object { [pscustomobject]@{ p = [long]$_; s = $k[$_] } }); l = @($left) }',
+    '$out = [pscustomobject]@{ n = $n; b = @($order | ForEach-Object { [pscustomobject]@{ p = [long]$_; s = $bk[[string]$_] } }); k = @($k.Keys | ForEach-Object { [pscustomobject]@{ p = [long]$_; s = $k[$_] } }); l = @($left) }',
     "'W' + (ConvertTo-Json -InputObject $out -Compress -Depth 4)",
   ].join('\n');
 }
@@ -2098,6 +2099,11 @@ export interface WindowsTreeKillResult {
   /** How the tree walk read the process table, when it reported. */
   readonly walkSnapshot?: 'native' | 'cim';
   /**
+   * When the walk reported something left: the browser's walk status and each remaining
+   * process's last walk status (`pid: status`), for diagnosis.
+   */
+  readonly walkStatuses?: readonly string[];
+  /**
    * Set when the wall clock moved against the monotonic one by more than
    * {@link WINDOWS_CLOCK_STEP_MS} since the launch (ms, wall minus monotonic): the walk's window
    * may be off, so the profile listing ran too.
@@ -2346,6 +2352,17 @@ export async function killWindowsBrowserTree(
     ...(listFailure === undefined ? {} : { listFailure }),
     ...(walkFailure === undefined ? {} : { walkFailure }),
     ...(walk?.snapshot === undefined ? {} : { walkSnapshot: walk.snapshot }),
+    ...(walk !== undefined && walk.remaining.length > 0
+      ? {
+          walkStatuses: [
+            `browser: ${walk.browser ?? '?'}`,
+            ...walk.remaining.map(
+              (pid) =>
+                `${String(pid)}: ${walk?.killed.find((k) => k.pid === pid)?.status ?? 'not tried'}`,
+            ),
+          ],
+        }
+      : {}),
     ...(clockStepped ? { clockStepMs } : {}),
     ...(leftovers === undefined ? {} : { leftovers }),
     ...(terminateFailures.size === 0
