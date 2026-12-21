@@ -466,6 +466,30 @@ export interface RunConfig {
    */
   readonly secrets?: readonly string[];
   /**
+   * The most cookie `name=value` pairs each test worker keeps for masking;
+   * the host, which masks raw output for all of them, keeps this many times
+   * the number of workers. Every cookie value is masked in
+   * reports; a cookie that is not a likely secret is masked where it follows
+   * its name (`sid=***`), which needs its pair registered (runner.md §7).
+   * Past the cap, new pairs are masked only where they are structured data
+   * (cookie objects, `Cookie` and `Set-Cookie` headers), and the run emits
+   * one Node.js warning with code `PRISM_COOKIE_PAIR_CAP`
+   * (`COOKIE_PAIR_CAP_WARNING_CODE`). Raise it when tests register many
+   * distinct cookies; memory grows with it. A whole number >= 1. Default:
+   * 10,000.
+   *
+   * Not applied to `runLoadTest` yet: its virtual users run in worker threads
+   * whose registries keep the default cap and do not warn (runner.md §7).
+   *
+   * @example
+   * ```ts
+   * import { runTests } from '@prismtest/core';
+   *
+   * await runTests({ testDir: 'tests', maxCookiePairs: 50_000 });
+   * ```
+   */
+  readonly maxCookiePairs?: number;
+  /**
    * Extra Node.js flags for the worker processes, after the host's own flags
    * (inspector flags excepted).
    */

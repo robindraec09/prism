@@ -76,6 +76,14 @@ export interface PrismConfig {
   readonly reporters?: readonly ReporterSpec[];
   /** Text to mask in every report. `undefined` and empty entries are dropped. */
   readonly secrets?: readonly (string | undefined)[];
+  /**
+   * The most cookie `name=value` pairs each test worker keeps for masking.
+   * Past it, new cookies are masked only in cookie objects and headers, and
+   * the run warns once (`PRISM_COOKIE_PAIR_CAP`). Raise it when tests
+   * register many distinct cookies. Not applied to load tests
+   * (`runLoadTest`) yet. Default: 10 000.
+   */
+  readonly maxCookiePairs?: number;
   /** Extra Node.js flags for the worker processes. */
   readonly execArgv?: readonly string[];
   /** How long a worker may block its event loop before it is killed, in ms. */
@@ -254,6 +262,7 @@ const CHECKS: Readonly<Record<keyof PrismConfig, Check>> = {
       bad(where, name, 'an array of strings', v, 'For example: secrets: [process.env.API_TOKEN].');
     }
   },
+  maxCookiePairs: whole(1, '50_000'),
   execArgv: strings,
   use: (v, name, where) => {
     try {

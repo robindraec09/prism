@@ -102,6 +102,12 @@ export class CookiePairSet {
     return true;
   }
 
+  /** Whether {@link add} would add the pair: a valid name and value, not known yet. */
+  accepts(name: string, value: string): boolean {
+    if (value === '' || value === MASK || !isPairName(name)) return false;
+    return this.#names.get(name)?.values.has(value) !== true;
+  }
+
   /** Number of pairs. */
   get size(): number {
     return this.#size;

@@ -17,6 +17,8 @@ export interface WorkerConfig {
   /** `RunConfig.use`, checked by the host. */
   readonly use?: LaunchConfig;
   readonly secrets: readonly string[];
+  /** `RunConfig.maxCookiePairs`, checked by the host. */
+  readonly maxCookiePairs: number;
   /** `RunConfig.grep`, compiled and checked by the host. */
   readonly grep?: { readonly source: string; readonly flags: string };
   /** How often to send `alive`; 0 for never. */
@@ -65,6 +67,8 @@ export type WorkerMessage =
   | { readonly type: 'secret'; readonly text: string }
   /** A cookie registered in the worker (`registerCookiePair`), so the host masks its `name=value` too. */
   | { readonly type: 'cookie'; readonly name: string; readonly value: string }
+  /** The worker's registry refused a new cookie pair: it holds `maxCookiePairs`. Sent once. */
+  | { readonly type: 'cookieCap' }
   | {
       readonly type: 'fileCollected';
       readonly file: string;

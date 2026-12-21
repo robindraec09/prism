@@ -7,7 +7,12 @@ import { PrismError } from '../driver/errors.js';
 import { formatDuration } from '../format-duration.js';
 import { checkLaunchConfig } from '../launch/launch.js';
 import { checkLaunchOptions, launchSecrets } from '../launch/options.js';
-import { SecretRegistry } from '../secrets.js';
+import {
+  COOKIE_PAIR_CAP_WARNING_CODE,
+  cookiePairCapWarning,
+  DEFAULT_MAX_COOKIE_PAIRS,
+  SecretRegistry,
+} from '../secrets.js';
 import { checkTimeout } from '../wait/config.js';
 import {
   DEFAULT_TEST_IGNORE,
@@ -361,6 +366,24 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   // Secrets of this run only: config.secrets plus what workers register while running.
   const secrets = new SecretRegistry();
   for (const secret of config.secrets ?? []) secrets.add(secret);
+  const maxCookiePairs = checkWhole(
+    config.maxCookiePairs ?? DEFAULT_MAX_COOKIE_PAIRS,
+    'maxCookiePairs',
+    1,
+    'For example maxCookiePairs: 50_000 when tests register more cookies.',
+  );
+  // The host holds the pairs of every worker, so it keeps the cap of each of them.
+  secrets.setMaxCookiePairs(maxCookiePairs * maxWorkers);
+  // Once per run, whether the host's registry (all workers' pairs) or a worker's reaches the cap.
+  let cookieCapWarned = false;
+  const warnCookieCap = (): void => {
+    if (cookieCapWarned) return;
+    cookieCapWarned = true;
+    process.emitWarning(cookiePairCapWarning(maxCookiePairs, maxWorkers), {
+      code: COOKIE_PAIR_CAP_WARNING_CODE,
+    });
+  };
+  secrets.onCookieCapReached(warnCookieCap);
   // Credentials in use.baseUrl and secret-named use.app.env values (launch.md §5).
   for (const secret of config.use === undefined ? [] : launchSecrets(config.use)) {
     secrets.add(secret);
@@ -738,6 +761,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         timeoutMs,
         retries,
         secrets: config.secrets ?? [],
+        maxCookiePairs,
         heartbeatMs,
         ...(grep === undefined ? {} : { grep: { source: grep.source, flags: grep.flags } }),
         ...(config.actionTimeoutMs === undefined
@@ -832,6 +856,9 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
           return;
         case 'cookie':
           secrets.addCookie(message.name, message.value);
+          return;
+        case 'cookieCap':
+          warnCookieCap();
           return;
         case 'fileCollected': {
           if (state === undefined || state.tests !== undefined) return;
