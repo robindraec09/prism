@@ -217,11 +217,17 @@ export class CookiePairSet {
   }
 }
 
+/**
+ * What a {@link JsonFrame} expects next: a key (or the end of an object), the
+ * `:` after a key, a value (or the end of an array), the rest of a number or
+ * literal, or what follows a value (`,` or the end).
+ */
+type JsonExpect = 'key' | 'colon' | 'value' | 'bare' | 'after';
+
 /** An object or array that {@link maskJsonCookieValues} is inside. */
 interface JsonFrame {
   readonly array: boolean;
-  /** After the `:` of a member, before its `,`. */
-  afterColon: boolean;
+  expect: JsonExpect;
   /** The member's key, when it is `name` or `value`. */
   key: 'name' | 'value' | undefined;
   /** The string of the object's `name` member. */
@@ -232,6 +238,9 @@ interface JsonFrame {
   readonly owner: JsonFrame | undefined;
 }
 
+/** Deepest nesting {@link maskJsonCookieValues} follows; deeper text is not read as JSON. */
+const MAX_JSON_DEPTH = 64;
+
 /**
  * Masks the `value` of every JSON object in `text` whose `name` is a known
  * cookie name (P0-33): `{"name":"sid","value":"7"}`, compact or
@@ -239,14 +248,18 @@ interface JsonFrame {
  * `{"name":"sid","value":"***"}`, whatever the value; so does the string
  * `value` of a BiDi value object (`"value":{"type":"string","value":"7"}`).
  * Free text around the JSON is fine. Only string members count, with the
- * keys written exactly `"name"` and `"value"`. Costs one `includes` per text, and a scan from the
- * first `{` only when both keys occur.
+ * keys written exactly `"name"` and `"value"`. Costs one `includes` per
+ * text, and a scan from the first `{` only when both keys occur.
  *
- * The scan is lenient, since the text is not JSON as a whole: outside an
- * object every character but `{` is skipped, so quotes in prose do not
- * matter; inside one, strings are read with their escapes, and a raw line
- * break in a string (which JSON never has) means it was not JSON: the scan
- * forgets the objects it is in and goes on.
+ * The text is not JSON as a whole, so the scan only follows what is shaped
+ * like JSON: a `{` opens an object only when the next character that is not
+ * white space is `"` or `}` (so `{ msg: 'say "hi' }` from `util.inspect` is
+ * skipped), and inside one every token must be where JSON puts it (a key, a
+ * `:`, a value, a `,`). On anything else, a raw line break in a string
+ * included (JSON never has one), the scan drops the objects it is in and
+ * starts again right after the last string it read, or after the character
+ * it stopped at, looking for the next `{`. So a stray quote cannot swallow
+ * a later object. It follows at most 64 levels of nesting.
  *
  * @internal
  */
@@ -254,64 +267,107 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
   if (!text.includes('"value"') || !text.includes('"name"')) return text;
   const spans: number[] = [];
   const stack: JsonFrame[] = [];
-  const frame = (array: boolean, owner?: JsonFrame): JsonFrame => ({
-    array,
-    afterColon: false,
-    key: undefined,
-    name: undefined,
-    values: [],
-    owner,
-  });
   const settle = (f: JsonFrame): void => {
     if (f.name === undefined || f.values.length === 0 || !isName(f.name)) return;
     spans.push(...f.values);
     f.values = [];
   };
+  /** Whether the `{` at `at` starts a JSON object: `"` or `}` follows, after white space. */
+  const opensObject = (at: number): boolean => {
+    let k = at + 1;
+    while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
+    const next = text.charCodeAt(k);
+    return next === 34 || next === 125;
+  };
+  /** Opens an object or array at `at` in `parent`, or returns `false` (too deep, or not JSON). */
+  const open = (at: number, parent: JsonFrame | undefined): boolean => {
+    const array = text.charCodeAt(at) === 91;
+    if (stack.length >= MAX_JSON_DEPTH || (!array && !opensObject(at))) return false;
+    if (parent !== undefined) parent.expect = 'after';
+    const owner = !array && parent?.key === 'value' && !parent.array ? parent : undefined;
+    stack.push({
+      array,
+      expect: array ? 'value' : 'key',
+      key: undefined,
+      name: undefined,
+      values: [],
+      owner,
+    });
+    return true;
+  };
+  // Where the last string read started (or the `{` of the outermost object, before any):
+  // a scan that goes wrong starts again right after it.
+  let lastString = -1;
   let i = text.indexOf('{');
   while (i >= 0 && i < text.length) {
     const top = stack[stack.length - 1];
     if (top === undefined) {
-      // Outside any object only a `{` matters.
+      // Outside any object only a `{` that opens a JSON object matters.
       if (text.charCodeAt(i) !== 123) i = text.indexOf('{', i);
       if (i < 0) break;
-      stack.push(frame(false));
+      if (open(i, undefined)) lastString = i;
       i++;
       continue;
     }
     const code = text.charCodeAt(i);
-    if (code === 123 /* { */ || code === 91 /* [ */) {
-      const owns = code === 123 && !top.array && top.afterColon && top.key === 'value';
-      stack.push(frame(code === 91, owns ? top : undefined));
-    } else if (code === 125 /* } */ || code === 93 /* ] */) {
-      if (top.array === (code === 93)) stack.pop();
-    } else if (code === 58 /* : */) {
-      top.afterColon = true;
-    } else if (code === 44 /* , */) {
-      top.afterColon = false;
-      top.key = undefined;
+    let ok = true;
+    if (isJsonSpace(code)) {
+      if (top.expect === 'bare') top.expect = 'after';
     } else if (code === 34 /* " */) {
       const end = jsonStringEnd(text, i + 1);
-      if (end < 0) {
-        // A line break or the end of the text inside a string: not JSON. Start over after it.
-        stack.length = 0;
-        const at = text.indexOf('\n', i + 1);
-        i = at < 0 ? -1 : text.indexOf('{', at);
-        continue;
-      }
-      if (!top.array) {
+      if (end === -2) break; // The text ends inside a string.
+      lastString = i;
+      if (end < 0 || (top.expect !== 'key' && top.expect !== 'value')) {
+        ok = false;
+      } else if (top.expect === 'key') {
         const content = text.slice(i + 1, end);
-        if (!top.afterColon) {
-          top.key = content === 'name' || content === 'value' ? content : undefined;
-        } else if (top.key === 'name') {
-          top.name = content;
-          settle(top);
-        } else if (top.key === 'value') {
-          const cookie = top.owner ?? top;
-          if (content !== MASK) cookie.values.push(i + 1, end);
-          settle(cookie);
+        top.key = content === 'name' || content === 'value' ? content : undefined;
+        top.expect = 'colon';
+        i = end;
+      } else {
+        if (!top.array && top.key !== undefined) {
+          const content = text.slice(i + 1, end);
+          if (top.key === 'name') {
+            top.name = content;
+            settle(top);
+          } else {
+            const cookie = top.owner ?? top;
+            if (content !== MASK) cookie.values.push(i + 1, end);
+            settle(cookie);
+          }
         }
+        top.expect = 'after';
+        i = end;
       }
-      i = end;
+    } else if (code === 58 /* : */) {
+      ok = top.expect === 'colon';
+      top.expect = 'value';
+    } else if (code === 44 /* , */) {
+      ok = top.expect === 'after' || top.expect === 'bare';
+      top.expect = top.array ? 'value' : 'key';
+      top.key = undefined;
+    } else if (code === 125 /* } */ || code === 93 /* ] */) {
+      const array = code === 93;
+      ok =
+        top.array === array &&
+        (top.expect === 'after' ||
+          top.expect === 'bare' ||
+          (array ? top.expect === 'value' : top.expect === 'key'));
+      if (ok) stack.pop();
+    } else if (code === 123 /* { */ || code === 91 /* [ */) {
+      ok = top.expect === 'value' && open(i, top);
+    } else if (isJsonBare(code)) {
+      ok = top.expect === 'value' || top.expect === 'bare';
+      top.expect = 'bare';
+    } else {
+      ok = false;
+    }
+    if (!ok) {
+      // Not JSON after all: forget these objects and look again after the last string read.
+      // lastString is at or after the `{` this attempt began with, so the scan moves on.
+      stack.length = 0;
+      i = lastString + 1;
+      continue;
     }
     i++;
   }
@@ -322,15 +378,35 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
   let out = '';
   let from = 0;
   for (const k of order) {
-    out += text.slice(from, spans[k]) + MASK;
+    const begin = spans[k] as number;
+    if (begin < from) continue; // Inside a value already masked (a rescan).
+    out += text.slice(from, begin) + MASK;
     from = spans[k + 1] as number;
   }
   return out + text.slice(from);
 }
 
+/** JSON white space: space, tab, line feed, carriage return. */
+function isJsonSpace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+/** A character of a JSON number or of `true`, `false`, `null`. */
+function isJsonBare(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 43 ||
+    code === 46 ||
+    (code >= 97 && code <= 122) ||
+    code === 69
+  );
+}
+
 /**
  * Index of the `"` that closes the JSON string whose content starts at
- * `start`, or -1 when a line break or the end of the text comes first.
+ * `start`; -1 when a line break comes first (not JSON), -2 when the text
+ * ends first.
  */
 function jsonStringEnd(text: string, start: number): number {
   for (let i = start; i < text.length; i++) {
@@ -339,7 +415,7 @@ function jsonStringEnd(text: string, start: number): number {
     if (code === 92 /* \\ */) i++;
     else if (code === 10 || code === 13) return -1;
   }
-  return -1;
+  return -2;
 }
 
 /** Options of {@link CookiePairSet.mask}. */

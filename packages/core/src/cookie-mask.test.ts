@@ -205,6 +205,48 @@ describe('cookies printed as JSON text (P0-33)', () => {
     expect(pairs.mask("{ name: 'sid', value: '7' }")).toBe("{ name: 'sid', value: '7' }");
   });
 
+  it('is not thrown off by a stray quote in an earlier brace on the same line (review of #87)', () => {
+    // What console.log({ msg: 'say "hi' }, JSON.stringify(cookie)) prints.
+    expect(pairs.mask(`{ msg: 'say "hi' } {"name":"sid","value":"7"}`)).toBe(
+      `{ msg: 'say "hi' } {"name":"sid","value":"***"}`,
+    );
+    expect(pairs.mask('log {a "b} {"name":"sid","value":"7"}')).toBe(
+      'log {a "b} {"name":"sid","value":"***"}',
+    );
+    // Shaped like JSON at first, then not: the scan starts again after the last string it read.
+    expect(pairs.mask('{"msg": say "hi} {"name":"sid","value":"7"}')).toBe(
+      '{"msg": say "hi} {"name":"sid","value":"***"}',
+    );
+    expect(pairs.mask('{"a" x {"name":"sid","value":"7"}')).toBe(
+      '{"a" x {"name":"sid","value":"***"}',
+    );
+    // Real JSON with numbers, literals, arrays and escaped quotes is followed.
+    const json = JSON.stringify({ msg: 'say "hi', n: -1.5e3, ok: true, x: null, list: [1, {}] });
+    expect(pairs.mask(`${json} {"name":"sid","value":"7"}`)).toBe(
+      `${json} {"name":"sid","value":"***"}`,
+    );
+    expect(pairs.mask(JSON.stringify({ a: [1, null, { name: 'sid', value: '7' }] }))).toBe(
+      '{"a":[1,null,{"name":"sid","value":"***"}]}',
+    );
+  });
+
+  it('follows at most 64 levels of nesting, and deep or brace-heavy text stays cheap', () => {
+    const at = (depth: number) =>
+      '{"a":'.repeat(depth) + '{"name":"sid","value":"7"}' + '}'.repeat(depth);
+    expect(pairs.mask(at(63))).toBe(at(63).replace('"7"', '"***"'));
+    // Past the cap the scan drops the outer objects and starts again inside them, so the
+    // cookie is still found, and so is the one after.
+    const deep = `${at(70)} {"name":"sid","value":"8"}`;
+    expect(pairs.mask(deep)).not.toMatch(/"value":"[78]"/);
+    // About 140 MB and 0.5 s before the cap and the check of what follows a brace.
+    const marks = '"name" "value" ';
+    for (const filler of ['{'.repeat(1_000_000), '{"a":'.repeat(200_000), '{"'.repeat(500_000)]) {
+      const start = performance.now();
+      expect(maskJsonCookieValues(marks + filler, known)).toBe(marks + filler);
+      expect(performance.now() - start).toBeLessThan(1_000);
+    }
+  });
+
   it('needs both keys in the text, and a known name', () => {
     expect(maskJsonCookieValues('{"name":"sid"}', known)).toBe('{"name":"sid"}');
     expect(maskJsonCookieValues('{"value":"7"}', known)).toBe('{"value":"7"}');
