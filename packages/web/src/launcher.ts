@@ -14,6 +14,7 @@ import { join, posix } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 
 import { PipeTransport } from './cdp/transport.js';
+import type { BrowserExit } from './startup.js';
 
 /**
  * Environment variable naming the Chromium-family executable to launch; used when the
@@ -340,6 +341,17 @@ export interface BrowserProcess {
   readonly exited: Promise<void>;
   /** The last lines the browser wrote to stderr, for error messages. */
   stderrTail(): string;
+  /**
+   * Resolves once the browser's stderr pipe has ended, so {@link BrowserProcess.stderrTail}
+   * holds everything it wrote. Node can report the exit before the last output is read.
+   */
+  readonly stderrDone: Promise<void>;
+  /**
+   * How the process exited (code or signal, and milliseconds from the spawn), once Node has
+   * seen it exit; `undefined` while it runs. Read before `kill()` to tell an exit of its own
+   * (P0-27p) from the kill.
+   */
+  exitStatus(): BrowserExit | undefined;
   /**
    * Waits up to `graceMs` for the process to exit on its own (after `Browser.close`, or once
    * its CDP pipe is closed), then kills it and its process tree (POSIX: its process group;
@@ -2821,9 +2833,11 @@ export async function launchBrowserProcess(
   });
   live.set(child, launchedAtMs);
   let exitSeenAtMs: number | undefined;
+  let exitStatus: BrowserExit | undefined;
   // Before Node releases the browser's handle (and so its PID) in the next turn of its loop.
-  child.once('exit', () => {
+  child.once('exit', (code, signal) => {
     exitSeenAtMs = Date.now();
+    exitStatus = { code, signal, afterMs: monotonicNow() - launchedAtMonotonicMs };
   });
   liveProfiles.add(userDataDir);
   installExitHook();
@@ -2831,6 +2845,10 @@ export async function launchBrowserProcess(
   let stderr = '';
   child.stderr?.on('data', (chunk: Buffer) => {
     stderr = (stderr + chunk.toString('utf8')).slice(-4000);
+  });
+  const stderrDone = new Promise<void>((resolve) => {
+    if (child.stderr === null) resolve();
+    else child.stderr.once('close', () => resolve());
   });
   const exited = new Promise<void>((resolve) => {
     child.once('exit', () => resolve());
@@ -2884,6 +2902,8 @@ export async function launchBrowserProcess(
     transport,
     exited,
     stderrTail: () => stderr.trim().split('\n').slice(-15).join('\n'),
+    stderrDone,
+    exitStatus: () => exitStatus,
     teardownReport: () => teardown,
     kill(graceMs = 2_000) {
       killing ??= (async () => {
