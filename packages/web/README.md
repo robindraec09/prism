@@ -247,15 +247,26 @@ now far away. So:
 - content of an `auto` element that was rendered once and is now far away is skipped for `find`
   (`checkVisibility`) but keeps its old box, text and `scrollable` in `tree()`, as before
   P0-06c (`scrollable` is measured for it, as the DOM rects did);
-- skipped `auto` content that was never rendered gets its text (but no box, and `visible:
-  false`) in `tree()` when the browser's own accessibility mode is on, and `find` gives it no
-  text. Chrome turns that mode on when an assistive technology is running (on Windows, a UI
-  Automation client querying its windows is expected to do the same; not verified here), and
-  `--force-renderer-accessibility` turns it on from the start. `chromium.launch({ args:
-  ['--disable-renderer-accessibility'] })` keeps it off; in a headed run that also turns off a
-  real screen reader's access to the page. The driver reads accessibility through the
-  DevTools protocol, which that flag does not affect (P0-27h). Making `find` and `tree()` agree
-  with the mode on is tracked as P0-27k.
+- skipped `auto` content that was never rendered has no text and no box on both paths, also
+  when the browser's own accessibility mode is on (an assistive technology is running, or
+  `--force-renderer-accessibility`). In that mode Chrome gives such content layout objects for
+  its accessibility tree without laying them out; `DOMSnapshot` reports each with an empty box
+  at the top-left corner of the viewport, and `tree()` treats an `auto` element whose layout
+  objects below it all look like that as skipping its content (P0-27k; before, `tree()` gave
+  that text and `find` did not). Nothing in it counts as scrollable, and `tree()` does not
+  measure it (that would lay it out).
+- Chrome's page content extraction for AI features (`AnnotatedPageContentExtraction`, `Glic`)
+  lays out skipped `auto` content about a second after each page load settles, with no script
+  involved; that content then counts as rendered once (see above). The launcher turns both
+  features off (P0-27k). In a profile the launcher owns that changes nothing a test can see
+  (Gemini in Chrome and the AI page-content features are not used there), and it saves that
+  second of background layout per load, which also keeps page timings steadier. A
+  `--disable-features` or `--enable-features` in `args` is merged into the launcher's flags
+  (Chrome obeys only the last copy of each); a feature named in `--enable-features` is taken out
+  of the launcher's list. A browser the driver did not launch may still run the extraction.
+  This is also the likely cause of P0-27h's Windows failure: the same symptom appeared 7 times
+  in 10 under load on Linux and went away with the two features off, but no Windows run has
+  confirmed it yet.
 
 Options checked that do not work: the `contentvisibilityautostatechange` event (fires after the
 state changed, and a forced layout such as `DOMSnapshot`'s changes the state first), paint

@@ -365,13 +365,20 @@ describe('scroll sizes instead of DOM rects (P0-06c)', () => {
   });
 });
 
-/** An element of a synthetic capture: laid out (a 100x20 box) unless `laid: false`. */
+/**
+ * An element of a synthetic capture: laid out (a 100x20 box) unless `laid: false` (no layout
+ * object) or `laid: 'never'` (a layout object never laid out: an empty box at the viewport's
+ * top-left corner, as Chrome reports skipped content with its accessibility mode on).
+ */
 interface Spec {
   readonly tag: string;
   readonly attrs?: Record<string, string>;
   readonly text?: string;
-  readonly laid?: boolean;
+  readonly laid?: boolean | 'never';
+  /** How the element's own text node is laid out; as `laid` by default. */
+  readonly textLaid?: boolean | 'never';
   readonly cv?: string;
+  readonly overflow?: string;
   readonly children?: readonly Spec[];
 }
 
@@ -379,7 +386,7 @@ interface Spec {
  * A `DOMSnapshot.captureSnapshot` capture built by hand: every element and text node is laid
  * out unless told otherwise, as Chrome reports content it rendered once (stale layout).
  */
-function synthetic(body: readonly Spec[]): CdpCaptureSnapshot {
+function synthetic(body: readonly Spec[], scrollY = 0): CdpCaptureSnapshot {
   const strings: string[] = [];
   const at = (value: string): number => {
     const i = strings.indexOf(value);
@@ -404,18 +411,20 @@ function synthetic(body: readonly Spec[]): CdpCaptureSnapshot {
     attributes.push([]);
     return i;
   };
-  const lay = (i: number, cv = 'visible') => {
+  const lay = (i: number, cv = 'visible', never = false, overflow = 'visible') => {
     layout.nodeIndex.push(i);
-    layout.styles.push([at('visible'), at('visible'), at('visible'), at(cv)]);
-    layout.bounds.push([0, layout.nodeIndex.length * 20, 100, 20]);
+    layout.styles.push([at('visible'), at(overflow), at(overflow), at(cv)]);
+    layout.bounds.push(never ? [0, scrollY, 0, 0] : [0, layout.nodeIndex.length * 20, 100, 20]);
   };
   const element = (parent: number, spec: Spec): void => {
     const i = add(parent, 1, spec.tag.toUpperCase());
     attributes[i] = Object.entries(spec.attrs ?? {}).flatMap(([k, v]) => [at(k), at(v)]);
-    if (spec.laid !== false) lay(i, spec.cv);
+    const never = spec.laid === 'never';
+    if (spec.laid !== false) lay(i, spec.cv, never, spec.overflow);
     if (spec.text !== undefined) {
       const t = add(i, 3, '#text', spec.text);
-      if (spec.laid !== false) lay(t);
+      const textLaid = spec.textLaid ?? spec.laid;
+      if (textLaid !== false) lay(t, 'visible', textLaid === 'never');
     }
     for (const child of spec.children ?? []) element(i, child);
   };
@@ -433,6 +442,7 @@ function synthetic(body: readonly Spec[]): CdpCaptureSnapshot {
         frameId: at('F'),
         nodes: { parentIndex, nodeType, nodeName, nodeValue, backendNodeId, attributes },
         layout,
+        ...(scrollY === 0 ? {} : { scrollOffsetY: scrollY }),
       },
     ],
   };
@@ -563,5 +573,70 @@ describe('content skipped by a closed <details> or content-visibility: hidden (P
     expect(snapshot.root).toMatchObject({ testId: 'body', visible: false, text: null });
     expect(snapshot.root.bounds).toEqual({ x: 0, y: 0, width: 0, height: 0 });
     expect(snapshot.root.children[0]).toMatchObject({ testId: 'leaf', visible: false });
+  });
+});
+
+describe('content-visibility: auto content never laid out, accessibility mode on (P0-27k)', () => {
+  const state = (dom: CdpCaptureSnapshot) =>
+    Object.fromEntries(
+      all(build({ dom, ax: [] }).snapshot.root)
+        .filter((n) => n.testId !== null)
+        .map((n) => [n.testId, { text: n.text, visible: n.visible, width: n.bounds.width }]),
+    );
+  const section = (laid: boolean | 'never'): Spec => ({
+    tag: 'section',
+    cv: 'auto',
+    attrs: { 'data-testid': 'cv' },
+    children: [
+      { ...p('cv-h'), laid },
+      { ...p('cv-scroll'), laid, overflow: 'auto' },
+    ],
+  });
+  const textOnly: Spec = {
+    tag: 'section',
+    cv: 'auto',
+    attrs: { 'data-testid': 'cv-text' },
+    text: 'only text',
+  };
+
+  it('gives it no text, as find does and as without the accessibility mode', () => {
+    for (const scrollY of [0, 120]) {
+      const never = synthetic([section('never')], scrollY);
+      const absent = synthetic([section(false)], scrollY);
+      const expected = {
+        cv: { text: null, visible: true, width: 100 },
+        'cv-h': { text: null, visible: false, width: 0 },
+        'cv-scroll': { text: null, visible: false, width: 0 },
+      };
+      expect(state(never)).toEqual(expected);
+      expect(state(absent)).toEqual(expected);
+      // Never laid out, so nothing scrolls there and nothing is measured (which would lay it out).
+      expect(scrollCandidates(never)).toEqual([]);
+    }
+  });
+
+  it('treats a text-only auto element the same way', () => {
+    const dom = synthetic([{ ...textOnly, textLaid: 'never' }], 120);
+    expect(state(dom)).toEqual({ 'cv-text': { text: null, visible: true, width: 100 } });
+    expect(state(synthetic([textOnly]))).toEqual({
+      'cv-text': { text: 'only text', visible: true, width: 100 },
+    });
+  });
+
+  it('keeps content that was laid out, now or before (stale layout)', () => {
+    const dom = synthetic([section(true)]);
+    expect(state(dom)).toEqual({
+      cv: { text: null, visible: true, width: 100 },
+      'cv-h': { text: 'cv-h', visible: true, width: 100 },
+      'cv-scroll': { text: 'cv-scroll', visible: true, width: 100 },
+    });
+    expect(scrollCandidates(dom)).toHaveLength(1);
+    // Empty boxes away from the viewport's top-left corner were laid out: kept as they are.
+    const corner = synthetic([section('never')]);
+    const doc = corner.documents[0];
+    if (doc === undefined) throw new Error('no document');
+    const scrolled = { ...corner, documents: [{ ...doc, scrollOffsetY: 120 }] };
+    expect(state(scrolled)).toMatchObject({ 'cv-h': { text: 'cv-h' } });
+    expect(scrollCandidates(scrolled)).toHaveLength(1);
   });
 });
