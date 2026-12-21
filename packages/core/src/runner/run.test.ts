@@ -267,6 +267,89 @@ describe('runTests with real worker processes', () => {
   });
 });
 
+describe('runTests with a cookie-pair cap (maxCookiePairs)', () => {
+  let dir = '';
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'prism-run-cookie-cap-'));
+    await writeFiles(dir, {
+      // Past this worker's cap of 2: a3 is not registered, so it stays readable.
+      'a.test.mjs': `import { registerCookiePair, test } from '${CORE}';
+test('registers three', () => {
+  for (const name of ['a1', 'a2', 'a3']) registerCookiePair(name, '7');
+  console.log('a1=7 a2=7 a3=7');
+});
+`,
+      // Under a worker's cap, but the host keeps every worker's pairs.
+      'b.test.mjs': `import { registerCookiePair, test } from '${CORE}';
+test('registers two', () => {
+  for (const name of ['b1', 'b2']) registerCookiePair(name, '7');
+});
+`,
+    });
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  async function runCollectingWarnings(config: RunConfig): Promise<{
+    result: RunResult;
+    warnings: Error[];
+  }> {
+    const warnings: Error[] = [];
+    const listener = (w: Error): void => {
+      if ((w as NodeJS.ErrnoException).code === 'PRISM_COOKIE_PAIR_CAP') warnings.push(w);
+    };
+    process.on('warning', listener);
+    try {
+      const result = await runTests(config);
+      // process.emitWarning delivers on a later tick.
+      await new Promise((r) => setImmediate(r));
+      return { result, warnings };
+    } finally {
+      process.off('warning', listener);
+    }
+  }
+
+  it('stops registering pairs at the cap and warns once per run, naming the setting', async () => {
+    const { result, warnings } = await runCollectingWarnings({
+      testDir: dir,
+      workers: 2,
+      forbidOnly: false,
+      maxCookiePairs: 2,
+    });
+    expect(result.stats).toMatchObject({ total: 2, passed: 2 });
+    const a = result.tests.find((t) => t.title === 'registers three');
+    expect(a?.attempts[0]?.stdout.join('')).toBe('a1=*** a2=*** a3=7\n');
+    // The worker of a.test.mjs and the host (5 pairs from two files) both reach the cap.
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]?.message).toContain('This run reached maxCookiePairs (2)');
+    expect(warnings[0]?.message).toContain('raise maxCookiePairs in prism.config.ts');
+  }, 30_000);
+
+  it('warns when only a worker reaches the cap (the host holds fewer pairs)', async () => {
+    // One worker refuses a3; the host saw a1 and a2 only, so the warning comes over IPC.
+    const { warnings } = await runCollectingWarnings({
+      testDir: dir,
+      testMatch: 'a.test.mjs',
+      workers: 1,
+      forbidOnly: false,
+      maxCookiePairs: 2,
+    });
+    expect(warnings).toHaveLength(1);
+  }, 30_000);
+
+  it('keeps 10,000 pairs by default, so a small run neither drops pairs nor warns', async () => {
+    const { result, warnings } = await runCollectingWarnings({
+      testDir: dir,
+      workers: 1,
+      forbidOnly: false,
+    });
+    const a = result.tests.find((t) => t.title === 'registers three');
+    expect(a?.attempts[0]?.stdout.join('')).toBe('a1=*** a2=*** a3=***\n');
+    expect(warnings).toEqual([]);
+  }, 30_000);
+});
+
 describe('runTests with secrets that look like routing data', () => {
   let dir = '';
   beforeAll(async () => {
@@ -786,6 +869,10 @@ test('kept @smoke', () => {});
     [{ timeoutMs: -1 }, 'timeoutMs must be a finite number of milliseconds >= 0, but got -1.'],
     [{ shard: { current: 3, total: 2 } }, 'shard.current cannot be more than shard.total'],
     [{ workerWatchdogMs: -5 }, 'workerWatchdogMs must be a finite number'],
+    [
+      { maxCookiePairs: 0 },
+      'runTests() option "maxCookiePairs" must be a whole number >= 1, but got 0. For example maxCookiePairs: 50_000',
+    ],
     [{ grep: '(' }, 'runTests() option "grep" is not a valid regular expression'],
     [
       { fileFilters: [''] },

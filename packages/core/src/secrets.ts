@@ -3,11 +3,39 @@ import { CookiePairSet, type MaskOptions } from './cookie-mask.js';
 const MASK = '***';
 
 /**
- * Most cookie `name=value` pairs a registry keeps (P0-25e). Cookies a load
- * test's virtual users receive are registered too; past this many, new
- * pairs are no longer masked in free text (structured cookie data still is).
+ * Default of the most cookie `name=value` pairs a registry keeps (P0-25e;
+ * `RunConfig.maxCookiePairs`, P0-32). Cookies a load test's virtual users
+ * receive are registered too; past the cap, new pairs are no longer masked in
+ * free text (structured cookie data still is) and the runner warns once.
+ * Internal.
  */
-const MAX_COOKIE_PAIRS = 10_000;
+export const DEFAULT_MAX_COOKIE_PAIRS = 10_000;
+
+/**
+ * The `code` of the Node.js process warning the runner emits, once per run,
+ * when the run registers more cookie pairs than `maxCookiePairs` allows
+ * (runner.md §7). Printed to stderr by default; observable with
+ * `process.on('warning')`.
+ *
+ * @example
+ * ```ts
+ * import { COOKIE_PAIR_CAP_WARNING_CODE } from '@prismtest/core';
+ *
+ * process.on('warning', (w) => {
+ *   if ((w as NodeJS.ErrnoException).code === COOKIE_PAIR_CAP_WARNING_CODE) console.log(w.message);
+ * });
+ * ```
+ */
+export const COOKIE_PAIR_CAP_WARNING_CODE = 'PRISM_COOKIE_PAIR_CAP';
+
+/**
+ * The text of the {@link COOKIE_PAIR_CAP_WARNING_CODE} warning: what
+ * happened, what it means for reports, and the setting to change. Internal.
+ */
+export function cookiePairCapWarning(limit: number): string {
+  const n = limit.toLocaleString('en-US');
+  return `This run reached maxCookiePairs (${n}): it keeps at most ${n} cookie name=value pairs for masking, in each worker and in the runner. Cookies registered after that are masked in reports only where they are structured data (cookie objects, Cookie and Set-Cookie headers), not where their name=value appears in other printed text. If tests print such cookies, raise maxCookiePairs in prism.config.ts (or the runTests option), which costs memory.`;
+}
 
 /**
  * Shortest secret that is masked: 4 characters. Shorter text (a 2-digit
@@ -36,6 +64,9 @@ export class SecretRegistry {
   /** Cookie `name=value` pairs, masked whatever the value's length. */
   private readonly cookiePairs = new CookiePairSet();
   private readonly cookieListeners = new Set<(name: string, value: string) => void>();
+  private maxCookiePairs = DEFAULT_MAX_COOKIE_PAIRS;
+  private cookieCapReached = false;
+  private readonly cookieCapListeners = new Set<(limit: number) => void>();
 
   /** Adds `text`; returns `false` when it is too short or already known. */
   add(text: string): boolean {
@@ -60,12 +91,20 @@ export class SecretRegistry {
    * name as a `name=value` pair (`sid=7` becomes `sid=***`), whatever its
    * length, while the bare value elsewhere stays readable. Returns `false`
    * for a name outside the RFC 6265 token characters (and `'`, see
-   * cookie-mask.ts), an empty value, a known pair or past the cap. O(1)
-   * amortised: every virtual user of a load test adds its cookies here.
+   * cookie-mask.ts), an empty value, a known pair or past the cap
+   * ({@link setMaxCookiePairs}); the first new pair refused by the cap calls
+   * the {@link onCookieCapReached} listeners. O(1) amortised: every virtual
+   * user of a load test adds its cookies here.
    */
   addCookie(name: string, value: string): boolean {
     if (typeof name !== 'string' || typeof value !== 'string') return false;
-    if (this.cookiePairs.size >= MAX_COOKIE_PAIRS) return false;
+    if (this.cookiePairs.size >= this.maxCookiePairs) {
+      if (!this.cookieCapReached && this.cookiePairs.accepts(name, value)) {
+        this.cookieCapReached = true;
+        for (const listener of this.cookieCapListeners) listener(this.maxCookiePairs);
+      }
+      return false;
+    }
     if (!this.cookiePairs.add(name, value)) return false;
     for (const listener of this.cookieListeners) listener(name, value);
     return true;
@@ -79,6 +118,26 @@ export class SecretRegistry {
   /** Calls `listener` for every cookie pair added from now on (see {@link addCookie}). */
   onAddCookie(listener: (name: string, value: string) => void): void {
     this.cookieListeners.add(listener);
+  }
+
+  /**
+   * Sets the most cookie pairs kept (default {@link DEFAULT_MAX_COOKIE_PAIRS});
+   * a whole number >= 0, checked by the caller (`runTests`). Pairs already kept
+   * stay when it is lowered.
+   */
+  setMaxCookiePairs(limit: number): void {
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw new RangeError(`maxCookiePairs must be a whole number >= 0, got ${String(limit)}`);
+    }
+    this.maxCookiePairs = limit;
+  }
+
+  /**
+   * Calls `listener` once, with the cap, when {@link addCookie} first refuses
+   * a new pair because the registry holds `maxCookiePairs` pairs.
+   */
+  onCookieCapReached(listener: (limit: number) => void): void {
+    this.cookieCapListeners.add(listener);
   }
 
   /**
@@ -112,10 +171,13 @@ export class SecretRegistry {
     return Math.max(this.ordered[0]?.length ?? 0, pair === 0 ? 0 : pair + 2);
   }
 
+  /** Forgets every secret and pair, and resets the cap to its default. Listeners stay. */
   clear(): void {
     this.secrets.clear();
     this.ordered = [];
     this.cookiePairs.clear();
+    this.maxCookiePairs = DEFAULT_MAX_COOKIE_PAIRS;
+    this.cookieCapReached = false;
   }
 }
 
@@ -172,7 +234,8 @@ export function registerSecret(text: string): void {
  * `consent=true` does not hide the word "true" in a report. Core's
  * `registerCookieSecrets` calls it for the cookies it does not register as
  * secrets; `@prismtest/api`'s cookie jar calls it for every cookie it
- * stores. A registry keeps at most 10,000 pairs. The pair is matched as
+ * stores. A run keeps at most `maxCookiePairs` pairs (default 10,000; the
+ * runner warns once when a run reaches it). The pair is matched as
  * written: a URL-encoded or decoded form of the value is not linked to it.
  *
  * @param name - The cookie name: RFC 6265 token characters except `'`. Other

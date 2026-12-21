@@ -4,8 +4,11 @@ import { by } from './locator/by.js';
 import { act } from './wait/act.js';
 import { fakeSession, n, screen } from './wait/fake-session.test-helper.js';
 import {
+  COOKIE_PAIR_CAP_WARNING_CODE,
+  DEFAULT_MAX_COOKIE_PAIRS,
   MIN_SECRET_LENGTH,
   SecretRegistry,
+  cookiePairCapWarning,
   clearSecretsForTest,
   globalSecrets,
   maskSecrets,
@@ -159,6 +162,63 @@ describe('cookie pairs (P0-25e)', () => {
     for (let i = 0; i < 10_000; i++) expect(run.addCookie('v', String(i))).toBe(true);
     expect(run.addCookie('v', 'one-too-many')).toBe(false);
     expect(run.mask('v=9999 v=one-too-many')).toBe('v=*** v=one-too-many');
+  });
+
+  it('takes another cap, and calls the cap listener once, for the first new pair it refuses', () => {
+    const run = new SecretRegistry();
+    expect(DEFAULT_MAX_COOKIE_PAIRS).toBe(10_000);
+    run.setMaxCookiePairs(2);
+    const reached: number[] = [];
+    run.onCookieCapReached((limit) => reached.push(limit));
+    expect(run.addCookie('a', '1')).toBe(true);
+    expect(run.addCookie('b', '2')).toBe(true);
+    // At the cap: a known pair, an invalid name or an empty value is not a pair lost to it.
+    expect(run.addCookie('a', '1')).toBe(false);
+    expect(run.addCookie('bad name', 'x')).toBe(false);
+    expect(run.addCookie('c', '')).toBe(false);
+    expect(reached).toEqual([]);
+    expect(run.addCookie('c', '3')).toBe(false);
+    expect(run.addCookie('d', '4')).toBe(false);
+    expect(reached).toEqual([2]);
+    expect(run.mask('a=1 b=2 c=3')).toBe('a=*** b=*** c=3');
+    // Raised: new pairs are kept again; the listener stays quiet (once per registry).
+    run.setMaxCookiePairs(3);
+    expect(run.addCookie('c', '3')).toBe(true);
+    expect(run.addCookie('d', '4')).toBe(false);
+    expect(reached).toEqual([2]);
+    // Lowered: pairs already kept stay.
+    run.setMaxCookiePairs(1);
+    expect(run.mask('a=1 b=2 c=3')).toBe('a=*** b=*** c=***');
+  });
+
+  it('resets the cap and its warning on clear()', () => {
+    const run = new SecretRegistry();
+    const reached: number[] = [];
+    run.onCookieCapReached((limit) => reached.push(limit));
+    run.setMaxCookiePairs(1);
+    run.addCookie('a', '1');
+    run.addCookie('b', '2');
+    run.clear();
+    for (let i = 0; i < DEFAULT_MAX_COOKIE_PAIRS; i++) run.addCookie('v', String(i));
+    expect(reached).toEqual([1]);
+    run.addCookie('v', 'one-too-many');
+    expect(reached).toEqual([1, DEFAULT_MAX_COOKIE_PAIRS]);
+  });
+
+  it('refuses a cap that is not a whole number >= 0', () => {
+    const run = new SecretRegistry();
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => run.setMaxCookiePairs(bad)).toThrow(RangeError);
+    }
+  });
+
+  it('words the cap warning with the setting, the cap and what stays masked', () => {
+    expect(COOKIE_PAIR_CAP_WARNING_CODE).toBe('PRISM_COOKIE_PAIR_CAP');
+    const text = cookiePairCapWarning(10_000);
+    expect(text).toContain('This run reached maxCookiePairs (10,000)');
+    expect(text).toContain('at most 10,000 cookie name=value pairs');
+    expect(text).toContain('structured data (cookie objects, Cookie and Set-Cookie headers)');
+    expect(text).toContain('raise maxCookiePairs in prism.config.ts');
   });
 
   it('adds 10,000 values of one name in bounded time (every virtual user of a load test)', () => {

@@ -56,6 +56,7 @@ describe('validateConfig', () => {
       secrets: ['tok3n', undefined],
       execArgv: ['--max-old-space-size=4096'],
       workerWatchdogMs: 10_000,
+      maxCookiePairs: 50_000,
       use: {
         platform: 'web',
         headless: true,
@@ -113,6 +114,11 @@ describe('validateConfig', () => {
       '"reporters[0].onEnd" must be a function, but got "nope".',
     ],
     [{ secrets: [1] }, '"secrets" must be an array of strings, but got an array.'],
+    [
+      { maxCookiePairs: 0 },
+      '"maxCookiePairs" must be a whole number >= 1, but got 0. For example: maxCookiePairs: 50_000.',
+    ],
+    [{ maxCookiePairs: 1.5 }, '"maxCookiePairs" must be a whole number >= 1, but got 1.5.'],
     [{ execArgv: '--inspect' }, '"execArgv" must be an array of strings, but got "--inspect".'],
     [
       { use: { headless: 'yes' } },
@@ -156,6 +162,7 @@ describe('toRunConfig', () => {
           secrets: [undefined, '', 'tok3n'],
           reporters: ['list'],
           retries: 1,
+          maxCookiePairs: 50_000,
           use: { platform: 'web' },
         },
         resolve('/repo', 'app'),
@@ -164,6 +171,7 @@ describe('toRunConfig', () => {
       testDir: resolve('/repo', 'app', 'tests'),
       secrets: ['tok3n'],
       retries: 1,
+      maxCookiePairs: 50_000,
       use: { platform: 'web' },
     });
     // resolve(), as the code uses: on Windows '/repo' becomes 'C:\repo'.

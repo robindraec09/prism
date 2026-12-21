@@ -120,6 +120,8 @@ const secrets = globalSecrets();
 // raw output and crash reports with them.
 secrets.onAdd((text) => send({ type: 'secret', text }));
 secrets.onAddCookie((name, value) => send({ type: 'cookie', name, value }));
+// The host warns once per run (runner.md §7, P0-32).
+secrets.onCookieCapReached(() => send({ type: 'cookieCap' }));
 
 const current: Current = {};
 let config: WorkerConfig | undefined;
@@ -263,6 +265,7 @@ process.on('message', (message: HostMessage) => {
     if (message.type === 'init') {
       config = message.config;
       for (const secret of config.secrets) secrets.add(secret);
+      secrets.setMaxCookiePairs(config.maxCookiePairs);
       const changes: { actionTimeoutMs?: number; expectTimeoutMs?: number } = {};
       if (config.actionTimeoutMs !== undefined) changes.actionTimeoutMs = config.actionTimeoutMs;
       if (config.expectTimeoutMs !== undefined) changes.expectTimeoutMs = config.expectTimeoutMs;
