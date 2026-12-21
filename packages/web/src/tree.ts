@@ -729,6 +729,76 @@ function rectOf(values: readonly number[] | undefined): Rect | undefined {
 }
 
 /**
+ * The `content-visibility: auto` elements of a capture whose content Chrome has never laid out
+ * (P0-27k), by node index. Without the browser's own accessibility mode such content has no
+ * layout objects, so the capture shows nothing of it. With that mode on (an assistive
+ * technology, `--force-renderer-accessibility`) Chrome builds layout objects for it, for the
+ * accessibility tree, without laying them out: every one reports an empty box at the top-left
+ * corner of the viewport (the document's scroll offset), and its text nodes would otherwise
+ * count as rendered. An element is listed when it has a layout box, at least one node below it
+ * (up to the next such element) has a layout object, and all of those report that box. Content
+ * laid out once keeps its real bounds (stale layout, see the README), so it is not listed. Laid
+ * out content whose boxes are all empty and exactly at that corner would be listed too; it
+ * renders nothing visible.
+ *
+ * @param doc - The document of a `DOMSnapshot.captureSnapshot` capture with
+ *   {@link SNAPSHOT_STYLES}.
+ * @param str - Reads the capture's string table.
+ * @returns Node indexes of the elements whose content counts as skipped.
+ */
+function neverLaidOutAuto(
+  doc: CdpDocumentSnapshot,
+  str: (index: number | undefined) => string,
+): Set<number> {
+  const out = new Set<number>();
+  const nodeType = doc.nodes.nodeType ?? [];
+  const parentIndex = doc.nodes.parentIndex ?? [];
+  const autos = new Set<number>();
+  doc.layout.nodeIndex.forEach((nodeIndex, layoutIndex) => {
+    // Text nodes inherit their element's computed style; only elements skip content.
+    if (
+      nodeType[nodeIndex] === NODE_ELEMENT &&
+      str(doc.layout.styles[layoutIndex]?.[3]) === 'auto'
+    ) {
+      autos.add(nodeIndex);
+    }
+  });
+  if (autos.size === 0) return out;
+  const layoutOf = new Map<number, number>();
+  doc.layout.nodeIndex.forEach((nodeIndex, layoutIndex) => {
+    if (!layoutOf.has(nodeIndex)) layoutOf.set(nodeIndex, layoutIndex);
+  });
+  // A layout object that was never laid out reports an empty box at the top-left corner of the
+  // viewport, in document coordinates.
+  const scrollX = doc.scrollOffsetX ?? 0;
+  const scrollY = doc.scrollOffsetY ?? 0;
+  const unlaid = (bounds: readonly number[] | undefined): boolean =>
+    bounds !== undefined &&
+    bounds[0] === scrollX &&
+    bounds[1] === scrollY &&
+    bounds[2] === 0 &&
+    bounds[3] === 0;
+  // Nodes come in document order (a parent before its children): one pass finds the nearest
+  // `auto` ancestor of each node and whether any laid-out node below it has real bounds.
+  const nearest = new Int32Array(parentIndex.length).fill(-1);
+  const seen = new Set<number>();
+  const real = new Set<number>();
+  for (let i = 0; i < parentIndex.length; i++) {
+    const parent = parentIndex[i] ?? -1;
+    if (parent < 0 || parent >= i) continue;
+    const owner = autos.has(parent) ? parent : (nearest[parent] ?? -1);
+    nearest[i] = owner;
+    if (owner < 0) continue;
+    const layoutIndex = layoutOf.get(i);
+    if (layoutIndex === undefined) continue;
+    seen.add(owner);
+    if (!unlaid(doc.layout.bounds[layoutIndex])) real.add(owner);
+  }
+  for (const owner of seen) if (!real.has(owner)) out.add(owner);
+  return out;
+}
+
+/**
  * The elements whose `scrollable` depends on their scroll and client sizes: elements with a
  * layout box and a scrolling `overflow-x` or `overflow-y` ({@link SCROLLING_OVERFLOW}). The
  * driver captures without DOM rects (they cost about as much as the rest of the DOM capture) and
@@ -751,6 +821,16 @@ export function scrollCandidates(dom: CdpCaptureSnapshot): number[] {
   const str = (index: number | undefined): string =>
     index === undefined || index < 0 ? '' : (dom.strings[index] ?? '');
   const pseudo = new Set(doc.nodes.pseudoType?.index ?? []);
+  // Inside content never laid out (P0-27k) nothing scrolls, and measuring it would lay it out.
+  const unrendered = neverLaidOutAuto(doc, str);
+  const parentIndex = doc.nodes.parentIndex ?? [];
+  const insideUnrendered = (i: number): boolean => {
+    if (unrendered.size === 0) return false;
+    for (let p = parentIndex[i] ?? -1; p >= 0; p = parentIndex[p] ?? -1) {
+      if (unrendered.has(p)) return true;
+    }
+    return false;
+  };
   const seen = new Set<number>();
   const out: number[] = [];
   doc.layout.nodeIndex.forEach((nodeIndex, layoutIndex) => {
@@ -761,7 +841,7 @@ export function scrollCandidates(dom: CdpCaptureSnapshot): number[] {
     const styles = doc.layout.styles[layoutIndex];
     if (SCROLLING_OVERFLOW.has(str(styles?.[1])) || SCROLLING_OVERFLOW.has(str(styles?.[2]))) {
       const backendNodeId = doc.nodes.backendNodeId?.[nodeIndex];
-      if (backendNodeId !== undefined) out.push(backendNodeId);
+      if (backendNodeId !== undefined && !insideUnrendered(nodeIndex)) out.push(backendNodeId);
     }
   });
   return out;
@@ -883,6 +963,7 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
   doc.layout.nodeIndex.forEach((nodeIndex, layoutIndex) => {
     if (!layoutOf.has(nodeIndex)) layoutOf.set(nodeIndex, layoutIndex);
   });
+  const unrenderedAuto = neverLaidOutAuto(doc, str);
 
   const axByBackend = new Map<number, CdpAxNode>();
   for (const axNode of input.ax) {
@@ -935,9 +1016,12 @@ export function buildSnapshot(input: BuildSnapshotInput): BuiltSnapshot | undefi
    * is shown anyway). DOMSnapshot keeps the layout objects of such content when it
    * was rendered earlier (a `<details>` opened, then closed), so their stale boxes and text are
    * dropped here; the page scripts of `find` treat it the same way (`skipsContent`).
-   * `content-visibility: auto` is not decided here (see the README).
+   * `content-visibility: auto` is decided here only for content never laid out, which has
+   * layout objects when the browser's accessibility mode is on ({@link neverLaidOutAuto});
+   * otherwise see the README.
    */
   const skipsContent = (i: number, child: number): boolean => {
+    if (unrenderedAuto.has(i)) return true;
     const layoutIndex = layoutOf.get(i);
     if (layoutIndex !== undefined && str(doc.layout.styles[layoutIndex]?.[3]) === 'hidden') {
       return true;

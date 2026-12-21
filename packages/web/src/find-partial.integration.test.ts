@@ -19,24 +19,37 @@ const browserPath = findChromium().path;
 /** Start of Chrome's warning when script renders content that content-visibility skips. */
 const RENDER_ACCESS = 'Rendering was performed in a subtree hidden by content-visibility';
 
+/** Makes Chrome log {@link RENDER_ACCESS} (see {@link MODES}). */
+const WARN_RENDER_ACCESS = '--enable-blink-features=WarnOnContentVisibilityRenderAccess';
+
 /**
- * Flags for this suite's browser (P0-27h):
+ * The browsers this suite runs in (P0-27h, P0-27k). Both log {@link RENDER_ACCESS}, with the
+ * stack of the script responsible, whenever page script makes Chrome style or lay out content
+ * that `content-visibility` skips (`getComputedStyle` or `getBoundingClientRect` of the skipped
+ * heading both raise it): a direct check that the finds' page scripts never do.
  *
- * - `WarnOnContentVisibilityRenderAccess` makes Chrome log {@link RENDER_ACCESS}, with the stack
- *   of the script responsible, whenever page script makes it style or lay out content that
- *   `content-visibility` skips (`getComputedStyle` or `getBoundingClientRect` of the skipped
- *   heading both raise it): a direct check that the finds' page scripts never do.
- * - `--disable-renderer-accessibility` keeps the browser's own accessibility mode off, whoever
- *   asks for it (an assistive technology, or a UI Automation client on a Windows runner). With
- *   that mode on, `tree()` gives the skipped heading its text and `find` does not (reproduced
- *   with `--force-renderer-accessibility`), a known difference (README, P0-27h) that is not
- *   what this suite checks. The driver's own accessibility queries go through the DevTools
- *   protocol, which the flag does not affect; the first test checks that they still answer.
+ * - Accessibility mode off: `--disable-renderer-accessibility` keeps the browser's own
+ *   accessibility mode off whoever asks for it (a UI Automation client on a Windows runner may
+ *   turn it on), so every test runs the way it does on a machine without assistive technology.
+ * - Accessibility mode on: `--force-renderer-accessibility` turns it on from the start, as an
+ *   assistive technology does later. Chrome then gives never-rendered `content-visibility: auto`
+ *   content layout objects without laying them out; `tree()` used to count their text as
+ *   rendered where `find` did not (P0-27h), and now both skip it (P0-27k). Only the first test
+ *   runs here: the mode makes every page slower to load and change, and that test covers the
+ *   skipped content. It checks that the mode is what the name says.
  */
-const LAUNCH_ARGS = [
-  '--enable-blink-features=WarnOnContentVisibilityRenderAccess',
-  '--disable-renderer-accessibility',
-];
+const MODES = [
+  {
+    name: 'accessibility mode off',
+    accessibility: false,
+    args: [WARN_RENDER_ACCESS, '--disable-renderer-accessibility'],
+  },
+  {
+    name: 'accessibility mode on',
+    accessibility: true,
+    args: [WARN_RENDER_ACCESS, '--force-renderer-accessibility'],
+  },
+] as const;
 
 const TORTURE = `<!doctype html>
 <html lang="en"><head><title>Torture</title>
@@ -97,7 +110,7 @@ const TORTURE = `<!doctype html>
   <x-wrap><button data-testid="in-x-wrap">In internals-disabled wrapper</button></x-wrap>
   <div class="spacer"></div>
   <p data-testid="far">Far below</p>
-  <section class="cv" data-testid="cv"><h2 data-testid="cv-h">Far section</h2><button data-testid="cv-b">Far</button></section>
+  <section class="cv" data-testid="cv"><h2 data-testid="cv-h">Far section</h2><button data-testid="cv-b">Far</button><div class="scroller" data-testid="cv-scroller"><p>Far 1</p><p>Far 2</p><p>Far 3</p></div></section>
   <script>
     for (const [tag, role] of [['x-off', 'button'], ['x-wrap', 'group']]) {
       customElements.define(tag, class extends HTMLElement {
@@ -217,7 +230,10 @@ function expectSameAsTree(snapshot: UiSnapshot, match: NodeMatch): void {
   expect(match.ancestors).toEqual(ancestorsOf(snapshot, match.path));
 }
 
-describe.skipIf(browserPath === undefined)('find without a full snapshot (real browser)', () => {
+/** One run per mode (see {@link MODES}). */
+const eachMode = describe.skipIf(browserPath === undefined).each(MODES);
+
+eachMode('find without a full snapshot (real browser, $name)', (mode) => {
   let server: Server;
   let url: string;
   let session: DriverSession;
@@ -232,7 +248,7 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    session = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
+    session = await chromium.launch({ headless: true, args: [...mode.args] });
     // Warm-up, part of setup (as in chromium.integration.test.ts, P0-27): the first navigation
     // starts a renderer for the test server's site and the first tree builds the accessibility
     // tree in it. On a busy Windows runner that cold start pushed the first test past its 5 s
@@ -300,8 +316,7 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
         (m) => m === 'DOMSnapshot.captureSnapshot' || m === 'Accessibility.getFullAXTree',
       ),
     ).toEqual([]);
-    // Accessibility through the DevTools protocol works with renderer accessibility disabled:
-    // the finds asked for partial accessibility nodes, and both paths have the role and the
+    // The finds asked for partial accessibility nodes, and both paths have the role and the
     // disabled state that only the accessibility tree knows (set through ElementInternals).
     expect(sent).toContain('Accessibility.getPartialAXTree');
     const xOff = disabled.matches.find((m) => m.node.testId === 'x-off');
@@ -335,12 +350,46 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     }
     for (const result of inShadow) expect(result.total).toBe(1);
     expect(disabled.matches.some((m) => m.node.testId === 'x-off')).toBe(true);
+    // The skipped section's content has no text on either path, also when it has layout
+    // objects that were never laid out (P0-27k). The accessibility mode gives it those; the raw
+    // capture shows that the mode is on. (With the mode off they can appear too, when the
+    // driver's own accessibility queries build them: seen once in 12 runs under load.)
+    if (mode.accessibility) {
+      const capture = (await internals.cdp.send(
+        'DOMSnapshot.captureSnapshot',
+        { computedStyles: [] },
+        { sessionId: internals.sessionId },
+      )) as {
+        strings: string[];
+        documents: { nodes: { nodeValue: number[] }; layout: { nodeIndex: number[] } }[];
+      };
+      const page = capture.documents[0];
+      expect(
+        page?.layout.nodeIndex.some(
+          (i) => capture.strings[page.nodes.nodeValue[i] ?? -1] === 'Far 1',
+        ),
+        'accessibility mode on: never-rendered text has layout objects',
+      ).toBe(true);
+    }
+    for (const testId of ['cv-h', 'cv-b', 'cv-scroller']) {
+      const found = all.matches.find((m) => m.node.testId === testId);
+      expect({ testId, ...found?.node }).toMatchObject({ testId, text: null, visible: false });
+      expect(nodeAt(snapshot, found?.path ?? [])).toMatchObject({
+        testId,
+        text: null,
+        visible: false,
+        scrollable: false,
+      });
+    }
     // None of these finds changed what the page renders (content-visibility stays skipped).
     // Chrome itself says when page script renders skipped content (with the script's stack): the
     // page scripts of the finds never do. Log events come before the answer of a later command.
     expect(renderAccess).toEqual([]);
     // And both trees agree, skipped section included: no find laid it out by other means either
-    // (DOM.describeNode, Accessibility.getPartialAXTree).
+    // (DOM.describeNode, Accessibility.getPartialAXTree). Nor did Chrome: its page content
+    // extraction for AI features, which the launcher turns off, lays the section out about a
+    // second after load; on a slow runner that came between the two trees (P0-27h's Windows
+    // failure, reproduced under load in P0-27k).
     const again = await session.tree({ maxNodes: 100_000, include: { raw: true } });
     expect(
       treeDiff(snapshot.root, again.root),
@@ -357,6 +406,9 @@ describe.skipIf(browserPath === undefined)('find without a full snapshot (real b
     expect(all.matches.some((m) => m.node.text === 'unslotted')).toBe(false);
     expect(JSON.stringify(all)).not.toContain('hunter2');
   });
+
+  // The rest runs with the accessibility mode off only (see MODES).
+  if (mode.accessibility) return;
 
   it('finds, scopes and taps through a find snapshot of shadow content', async () => {
     await session.navigate?.(`${url}/torture`);

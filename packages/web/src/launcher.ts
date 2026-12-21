@@ -236,7 +236,10 @@ export function chromiumArgs(options: ChromiumArgsOptions): string[] {
     '--disable-domain-reliability',
     '--disable-search-engine-choice-screen',
     '--no-service-autorun',
-    '--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider',
+    // AnnotatedPageContentExtraction and Glic each make Chrome extract the page's content for AI
+    // features about a second after each page load settles. That lays out content which
+    // `content-visibility: auto` skips, so `tree()` would change on its own (P0-27k).
+    '--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AnnotatedPageContentExtraction,Glic',
     '--metrics-recording-only',
     '--password-store=basic',
     '--use-mock-keychain',

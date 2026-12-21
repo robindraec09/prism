@@ -138,6 +138,15 @@ describe('chromiumArgs', () => {
     expect(args.at(-1)).toBe('about:blank');
   });
 
+  it('turns off the page content extraction that lays out skipped content (P0-27k)', () => {
+    const args = chromiumArgs({ userDataDir: '/tmp/p', headless: true, noSandbox: false });
+    // Chrome obeys only the last --disable-features, so all names must be in one flag.
+    const disabled = args.filter((a) => a.startsWith('--disable-features='));
+    expect(disabled).toHaveLength(1);
+    const names = (disabled[0] ?? '').slice('--disable-features='.length).split(',');
+    expect(names).toEqual(expect.arrayContaining(['AnnotatedPageContentExtraction', 'Glic']));
+  });
+
   it('adds headless, sandbox, window size and extra flags (extras last)', () => {
     const args = chromiumArgs({
       userDataDir: '/tmp/p',
