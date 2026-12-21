@@ -728,6 +728,10 @@ export default defineConfig({
         // PID reuse on Windows and says nothing of child processes (P0-18a). The children are
         // covered by the kill outcome: `close()` emits a PRISM_BROWSER_SHUTDOWN process warning
         // when the browser's process tree was not seen gone (KillOutcome.cleared false).
+        // Keep both checks: `exited` also settles on the child's 'error' event, which a failed
+        // child.kill() on Windows emits while the browser still runs; only the warning (kill()
+        // then reports cleared: false) catches that. The warning listener is process-wide, so a
+        // shutdown warning from the other spec file in the same worker fails this check too.
         'project/tests/browsers.ts': `import { existsSync } from 'node:fs';
 import type { App } from 'prismtest';
 
