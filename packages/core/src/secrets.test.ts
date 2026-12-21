@@ -243,6 +243,20 @@ describe('cookie pairs (P0-25e)', () => {
     expect(run.maxLength).toBe('sid=v9999'.length + 2);
   });
 
+  it('masks the value of a registered cookie printed as JSON, not other JSON (P0-33)', () => {
+    registerCookiePair('sid', '7');
+    const cookie = { name: 'sid', value: '7', domain: 'localhost' };
+    expect(maskSecrets({ stdout: `cookies: ${JSON.stringify([cookie])}` })).toEqual({
+      stdout: 'cookies: [{"name":"sid","value":"***","domain":"localhost"}]',
+    });
+    expect(maskSecrets(JSON.stringify(cookie, null, 2))).toBe(
+      '{\n  "name": "sid",\n  "value": "***",\n  "domain": "localhost"\n}',
+    );
+    expect(maskSecrets('{"name":"theme","value":"7"} sid: 7')).toBe(
+      '{"name":"theme","value":"7"} sid: 7',
+    );
+  });
+
   it('masks a pair ending a sentence in an error message and stack', () => {
     registerCookiePair('sid', '7');
     const error = new Error('Expected cookie sid=7.');

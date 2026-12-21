@@ -140,6 +140,8 @@ export class CookiePairSet {
    * or by punctuation (`sid=7.`, `sid=7/`, `` `sid=7` ``) and then one of
    * those (`sid=70` and `sid=7.5` are not `sid=7`). The longest matching
    * value wins.
+   * Then masks JSON cookie objects of a known name, whatever their value
+   * (see {@link maskJsonCookieValues}).
    *
    * @param text - Free text.
    * @param options - `partial`: more text may follow (a stream in chunks), so
@@ -172,7 +174,8 @@ export class CookiePairSet {
         at = full.indexOf('=', start);
       }
     }
-    return from === offset ? text : out + full.slice(from);
+    const masked = from === offset ? text : out + full.slice(from);
+    return maskJsonCookieValues(masked, (name) => this.#names.has(name));
   }
 
   /**
@@ -212,6 +215,266 @@ export class CookiePairSet {
     }
     return 0;
   }
+}
+
+/**
+ * What a {@link JsonFrame} expects next: a key (or the end of an object), the
+ * `:` after a key, a value (or the end of an array), the rest of a number or
+ * literal, or what follows a value (`,` or the end).
+ */
+type JsonExpect = 'key' | 'colon' | 'value' | 'bare' | 'after';
+
+/** An object or array that {@link maskJsonCookieValues} is inside. */
+interface JsonFrame {
+  readonly array: boolean;
+  expect: JsonExpect;
+  /** The member's key, when it is `name` or `value`. */
+  key: 'name' | 'value' | undefined;
+  /** The string of the object's `name` member. */
+  name: string | undefined;
+  /** Where the strings of its `value` members are, as [start, end) without the quotes. */
+  values: number[];
+  /** The object whose `value` member this object is (a BiDi `{ type, value }`). */
+  readonly owner: JsonFrame | undefined;
+  /** Whether a value of this object was masked. */
+  masked: boolean;
+}
+
+/** How far past a token that is not JSON a cookie object's `"value"` member is looked for. */
+const VALUE_LOOKAHEAD = 256;
+
+/** Deepest nesting {@link maskJsonCookieValues} follows; deeper text is not read as JSON. */
+const MAX_JSON_DEPTH = 64;
+
+/**
+ * Masks the `value` of every JSON object in `text` whose `name` is a known
+ * cookie name (P0-33): `{"name":"sid","value":"7"}`, compact or
+ * pretty-printed, in either member order, becomes
+ * `{"name":"sid","value":"***"}`, whatever the value; so does the string
+ * `value` of a BiDi value object (`"value":{"type":"string","value":"7"}`).
+ * Free text around the JSON is fine. Only string members count, with the
+ * keys written exactly `"name"` and `"value"`. Costs one `includes` per
+ * text, and a scan from the first `{` only when both keys occur.
+ *
+ * The text is not JSON as a whole, so the scan only follows what is shaped
+ * like JSON: a `{` opens an object only when the next character that is not
+ * white space is `"` or `}` (so `{ msg: 'say "hi' }` from `util.inspect` is
+ * skipped), and inside one every token must be where JSON puts it (a key, a
+ * `:`, a value, a `,`). On anything else, a raw line break in a string
+ * included (JSON never has one), the scan drops the objects it is in and
+ * starts again right after the last string it read, or after the character
+ * it stopped at, looking for the next `{`. So a stray quote cannot swallow
+ * a later object; when it drops objects one of which has a known `name` and no masked
+ * value yet, it first masks a `"value": "…"` member within the next 256 characters (a
+ * JSONC comment before it, for example). `NaN`, `Infinity`, the no-break space and a
+ * BOM are accepted. It follows at most 64 levels of nesting.
+ *
+ * @internal
+ */
+export function maskJsonCookieValues(text: string, isName: (name: string) => boolean): string {
+  if (!text.includes('"value"') || !text.includes('"name"')) return text;
+  const spans: number[] = [];
+  const stack: JsonFrame[] = [];
+  const settle = (f: JsonFrame): void => {
+    if (f.name === undefined || f.values.length === 0 || !isName(f.name)) return;
+    // One push per index: spreading 100,000 members would overflow the call stack.
+    for (const index of f.values) spans.push(index);
+    f.masked = true;
+    f.values = [];
+  };
+  /** Whether the `{` at `at` starts a JSON object: `"` or `}` follows, after white space. */
+  const opensObject = (at: number): boolean => {
+    let k = at + 1;
+    while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
+    const next = text.charCodeAt(k);
+    return next === 34 || next === 125;
+  };
+  /** Opens an object or array at `at` in `parent`, or returns `false` (too deep, or not JSON). */
+  const open = (at: number, parent: JsonFrame | undefined): boolean => {
+    const array = text.charCodeAt(at) === 91;
+    if (stack.length >= MAX_JSON_DEPTH || (!array && !opensObject(at))) return false;
+    if (parent !== undefined) parent.expect = 'after';
+    const owner = !array && parent?.key === 'value' && !parent.array ? parent : undefined;
+    stack.push({
+      array,
+      expect: array ? 'value' : 'key',
+      key: undefined,
+      name: undefined,
+      values: [],
+      owner,
+      masked: false,
+    });
+    return true;
+  };
+  /**
+   * When an object the scan is in (the innermost first, or the object a BiDi value object
+   * belongs to) has a known `name` and no masked value yet, masks the string of every
+   * `"value": "…"` that starts within {@link VALUE_LOOKAHEAD} characters of `at`: the scan
+   * cannot tell one in a comment from the real member, so it masks both (the safe side). A
+   * BiDi `"value": {` is passed over and its own `"value"` masked. Bounded: the window is fixed, the
+   * stack is at most {@link MAX_JSON_DEPTH} deep, and the scan stops at the first string
+   * that does not end, so a run of failures stays linear. It ignores object boundaries: a
+   * `"value"` of a later object in the window is masked too (the safe side).
+   */
+  const maskValueAhead = (at: number): void => {
+    let cookie: JsonFrame | undefined;
+    for (let d = stack.length - 1; d >= 0 && cookie === undefined; d--) {
+      const f = stack[d] as JsonFrame;
+      if (f.array) continue;
+      const c = f.owner ?? f;
+      if (!c.masked && c.name !== undefined && isName(c.name)) cookie = c;
+    }
+    if (cookie === undefined) return;
+    const window = text.slice(at, at + VALUE_LOOKAHEAD);
+    // End of the last string masked: a match inside it is not a member of its own.
+    let after = at;
+    for (let key = window.indexOf('"value"'); key >= 0; key = window.indexOf('"value"', key + 1)) {
+      if (at + key < after) continue;
+      let k = at + key + 7;
+      while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
+      if (text.charCodeAt(k) !== 58 /* : */) continue;
+      k++;
+      while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
+      if (text.charCodeAt(k) !== 34) continue;
+      const end = jsonStringEnd(text, k + 1);
+      if (end < 0) return; // A string that does not end: nothing after it is a member.
+      after = end + 1;
+      if (text.slice(k + 1, end) === MASK) continue;
+      // Every match: the scan cannot tell a comment from the real member, so mask both.
+      spans.push(k + 1, end);
+      cookie.masked = true;
+    }
+  };
+  // Where the last string read started (or the `{` of the outermost object, before any):
+  // a scan that goes wrong starts again right after it.
+  let lastString = -1;
+  let i = text.indexOf('{');
+  while (i >= 0 && i < text.length) {
+    const top = stack[stack.length - 1];
+    if (top === undefined) {
+      // Outside any object only a `{` that opens a JSON object matters.
+      if (text.charCodeAt(i) !== 123) i = text.indexOf('{', i);
+      if (i < 0) break;
+      if (open(i, undefined)) lastString = i;
+      i++;
+      continue;
+    }
+    const code = text.charCodeAt(i);
+    let ok = true;
+    if (isJsonSpace(code)) {
+      if (top.expect === 'bare') top.expect = 'after';
+    } else if (code === 34 /* " */) {
+      const end = jsonStringEnd(text, i + 1);
+      if (end === -2) break; // The text ends inside a string.
+      lastString = i;
+      if (end < 0 || (top.expect !== 'key' && top.expect !== 'value')) {
+        ok = false;
+      } else if (top.expect === 'key') {
+        const content = text.slice(i + 1, end);
+        top.key = content === 'name' || content === 'value' ? content : undefined;
+        top.expect = 'colon';
+        i = end;
+      } else {
+        if (!top.array && top.key !== undefined) {
+          const content = text.slice(i + 1, end);
+          if (top.key === 'name') {
+            top.name = content;
+            settle(top);
+          } else {
+            const cookie = top.owner ?? top;
+            if (content !== MASK) cookie.values.push(i + 1, end);
+            settle(cookie);
+          }
+        }
+        top.expect = 'after';
+        i = end;
+      }
+    } else if (code === 58 /* : */) {
+      ok = top.expect === 'colon';
+      top.expect = 'value';
+    } else if (code === 44 /* , */) {
+      ok = top.expect === 'after' || top.expect === 'bare';
+      top.expect = top.array ? 'value' : 'key';
+      top.key = undefined;
+    } else if (code === 125 /* } */ || code === 93 /* ] */) {
+      const array = code === 93;
+      ok =
+        top.array === array &&
+        (top.expect === 'after' ||
+          top.expect === 'bare' ||
+          (array ? top.expect === 'value' : top.expect === 'key'));
+      if (ok) stack.pop();
+    } else if (code === 123 /* { */ || code === 91 /* [ */) {
+      ok = top.expect === 'value' && open(i, top);
+    } else if (isJsonBare(code)) {
+      ok = top.expect === 'value' || top.expect === 'bare';
+      top.expect = 'bare';
+    } else {
+      ok = false;
+    }
+    if (!ok) {
+      // A cookie object of a known name whose value comes after something that is not JSON
+      // (a JSONC comment, an odd character): mask the "value" member just ahead.
+      maskValueAhead(i);
+      // Not JSON after all: forget these objects and look again after the last string read.
+      // lastString is at or after the `{` this attempt began with, so the scan moves on.
+      stack.length = 0;
+      i = lastString + 1;
+      continue;
+    }
+    i++;
+  }
+  if (spans.length === 0) return text;
+  const order: number[] = [];
+  for (let k = 0; k < spans.length; k += 2) order.push(k);
+  order.sort((a, b) => (spans[a] as number) - (spans[b] as number));
+  let out = '';
+  let from = 0;
+  for (const k of order) {
+    const begin = spans[k] as number;
+    if (begin < from) continue; // Inside a value already masked (a rescan).
+    out += text.slice(from, begin) + MASK;
+    from = spans[k + 1] as number;
+  }
+  return out + text.slice(from);
+}
+
+/** JSON white space (space, tab, line feed, carriage return), the no-break space and a BOM. */
+function isJsonSpace(code: number): boolean {
+  // Plus the no-break space and the byte order mark, which pasted or generated text has.
+  return (
+    code === 32 || code === 9 || code === 10 || code === 13 || code === 0xa0 || code === 0xfeff
+  );
+}
+
+/** A character of a JSON number or of `true`, `false`, `null`, `NaN`, `Infinity`. */
+function isJsonBare(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    code === 45 ||
+    code === 43 ||
+    code === 46 ||
+    (code >= 97 && code <= 122) ||
+    code === 69 ||
+    // NaN and Infinity, which JavaScript prints where JSON would have null.
+    code === 73 ||
+    code === 78
+  );
+}
+
+/**
+ * Index of the `"` that closes the JSON string whose content starts at
+ * `start`; -1 when a line break comes first (not JSON), -2 when the text
+ * ends first.
+ */
+function jsonStringEnd(text: string, start: number): number {
+  for (let i = start; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 34) return i;
+    if (code === 92 /* \\ */) i++;
+    else if (code === 10 || code === 13) return -1;
+  }
+  return -2;
 }
 
 /** Options of {@link CookiePairSet.mask}. */

@@ -261,7 +261,9 @@ export function registerCookiePair(name: string, value: string): void {
  * Replaces every registered secret (see {@link registerSecret}) with `***`
  * inside the strings of `value`, walking arrays and plain objects, and the
  * value of every registered cookie pair (see {@link registerCookiePair})
- * where it follows its name (`sid=***`). Keys,
+ * where it follows its name (`sid=***`) and, in JSON text, the `value` of an
+ * object whose `name` is a registered cookie name
+ * (`{"name":"sid","value":"***"}`). Keys,
  * numbers and booleans are never changed, and other objects (class
  * instances, `Error`s) are returned as they are; serialise errors first.
  * Longer secrets are masked first, so a secret that contains another is
