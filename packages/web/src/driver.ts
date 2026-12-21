@@ -12,6 +12,7 @@ import {
 } from '@prismtest/core';
 
 import { CdpConnection } from './cdp/connection.js';
+import { installClosedRootCheck } from './closed-roots.js';
 import {
   CHROMIUM_PATH_ENV,
   findChromium,
@@ -21,7 +22,7 @@ import {
 } from './launcher.js';
 import { maskUrlsIn } from './mask.js';
 import { VIEWPORT_SOURCE } from './page-scripts.js';
-import { ChromiumSession } from './session.js';
+import { ChromiumSession, ISOLATED_WORLD } from './session.js';
 
 /**
  * Chromium-specific launch options, merged with `DriverLaunchOptions` (`headless`, `timeoutMs`,
@@ -261,6 +262,13 @@ async function launchChromium(
       { signal },
     );
     const page = { sessionId, signal };
+    // Before the first navigation, so every document the tests load runs its scripts.
+    const closedRoots = await installClosedRootCheck(
+      cdp,
+      { targetId, sessionId, worldName: ISOLATED_WORLD },
+      options.args ?? [],
+      signal,
+    );
     await Promise.all([
       // Downloads are not handled yet (WEB-4): refuse them, so a test never writes into the
       // user's Downloads folder. A navigation to a download still succeeds (protocol.md §6.3).
@@ -293,6 +301,7 @@ async function launchChromium(
       targetId,
       instanceId: id,
       testIdAttribute: options.testIdAttribute ?? 'data-testid',
+      ...(closedRoots === undefined ? {} : { closedRoots }),
       ...(options.snapshotRetain === undefined ? {} : { snapshotRetain: options.snapshotRetain }),
       browserProcess: {
         pid: browser.pid,

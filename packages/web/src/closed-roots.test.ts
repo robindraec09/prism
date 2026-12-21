@@ -1,0 +1,280 @@
+import { describe, expect, it } from 'vitest';
+
+import { CdpConnection } from './cdp/connection.js';
+import {
+  CLOSED_ROOT_CHECK_SOURCE,
+  ClosedRootCache,
+  closedRootHookSource,
+  closedRootWorldSource,
+  hasClosedShadowRoot,
+  installClosedRootCheck,
+  mayLoadExtensions,
+  type ClosedRootIo,
+} from './closed-roots.js';
+import { FakeCdpError, FakeTransport } from './test-utils/fake-cdp.js';
+
+/** A page session for {@link ClosedRootCache.hasClosedRoot}: answers from a script of replies. */
+function fakeIo(options: {
+  checks?: unknown[];
+  closedObjects?: string[];
+  whole?: boolean;
+  world?: number | undefined;
+}): ClosedRootIo & {
+  sent: { method: string; params: Record<string, unknown> }[];
+  wholeReads: number;
+} {
+  const checks = [...(options.checks ?? [])];
+  const io = {
+    sent: [] as { method: string; params: Record<string, unknown> }[],
+    wholeReads: 0,
+    send<T>(method: string, params: object): Promise<T> {
+      const p = params as Record<string, unknown>;
+      io.sent.push({ method, params: p });
+      if (method === 'Runtime.callFunctionOn') {
+        const next = checks.shift();
+        if (next instanceof Error) return Promise.reject(next);
+        return Promise.resolve(next as T);
+      }
+      if (method === 'Runtime.getProperties') {
+        const items = (p['objectId'] as string).split(',');
+        return Promise.resolve({
+          result: items.map((item, index) => ({
+            name: String(index),
+            value: index === 0 ? { value: item.replaceAll(';', ',') } : { objectId: item },
+          })),
+        } as T);
+      }
+      if (method === 'DOM.describeNode') {
+        const closed = options.closedObjects?.includes(p['objectId'] as string) === true;
+        return Promise.resolve({
+          node: { children: [{ shadowRoots: [{ shadowRootType: closed ? 'closed' : 'open' }] }] },
+        } as T);
+      }
+      return Promise.reject(new Error(`unexpected ${method}`));
+    },
+    isolatedWorld: () => Promise.resolve('world' in options ? options.world : 7),
+    wholeDocument: () => {
+      io.wholeReads++;
+      return Promise.resolve(options.whole ?? false);
+    },
+  };
+  return io;
+}
+
+const full = (gen: string | null): unknown => ({
+  result: { type: 'string', value: JSON.stringify({ mode: 'full', gen }) },
+});
+const added = (gen: string, ...objects: string[]): unknown =>
+  objects.length === 0
+    ? { result: { type: 'string', value: JSON.stringify({ mode: 'added', gen }) } }
+    : {
+        result: {
+          type: 'object',
+          // The fake's getProperties splits this back into the head and the elements.
+          objectId: [JSON.stringify({ mode: 'added', gen }).replaceAll(',', ';'), ...objects].join(
+            ',',
+          ),
+        },
+      };
+
+const reports = (io: ReturnType<typeof fakeIo>): unknown[] =>
+  io.sent
+    .filter((c) => c.method === 'Runtime.callFunctionOn')
+    .map((c) => (c.params['arguments'] as { value: unknown }[])[0]?.value);
+
+describe('hasClosedShadowRoot', () => {
+  it('finds a closed root in children and shadow roots, and ignores open and UA roots', () => {
+    expect(hasClosedShadowRoot({ children: [{ shadowRoots: [{ shadowRootType: 'open' }] }] })).toBe(
+      false,
+    );
+    expect(hasClosedShadowRoot({ shadowRoots: [{ shadowRootType: 'user-agent' }] })).toBe(false);
+    expect(
+      hasClosedShadowRoot({
+        children: [
+          {
+            shadowRoots: [
+              {
+                shadowRootType: 'open',
+                children: [{ shadowRoots: [{ shadowRootType: 'closed' }] }],
+              },
+            ],
+          },
+        ],
+      }),
+    ).toBe(true);
+  });
+});
+
+describe('mayLoadExtensions', () => {
+  it('flags any extension flag', () => {
+    expect(mayLoadExtensions(['--load-extension=/x'])).toBe(true);
+    expect(mayLoadExtensions(['--disable-extensions-except=/x'])).toBe(true);
+    expect(mayLoadExtensions(['--mute-audio', '--disable-renderer-accessibility'])).toBe(false);
+  });
+});
+
+describe('closed-root page scripts', () => {
+  it('are valid scripts that carry the session secret', () => {
+    for (const source of [closedRootHookSource('s3cr3t'), closedRootWorldSource('s3cr3t')]) {
+      expect(() => new Function(source)).not.toThrow();
+      expect(source).toContain('"s3cr3t"');
+    }
+    expect(() => new Function(`return (${CLOSED_ROOT_CHECK_SOURCE})`)).not.toThrow();
+  });
+});
+
+describe('ClosedRootCache.noteTarget', () => {
+  it('ignores its own target, frames and workers, and stops for any other document target', () => {
+    const cache = new ClosedRootCache('OWN');
+    cache.noteTarget({ targetId: 'OWN', type: 'page' });
+    for (const type of ['iframe', 'worker', 'service_worker', 'shared_worker', 'browser', 'tab']) {
+      cache.noteTarget({ targetId: 'X', type });
+    }
+    expect(cache.disabled).toBeUndefined();
+    cache.noteTarget({ targetId: 'POPUP', type: 'page' });
+    expect(cache.disabled).toBe('a page target appeared (POPUP)');
+    const other = new ClosedRootCache('OWN');
+    other.noteTarget({ targetId: 'Y' });
+    expect(other.disabled).toBe('a unknown target appeared (Y)');
+  });
+
+  it('makes a random secret per session', () => {
+    expect(new ClosedRootCache('A').secret).not.toBe(new ClosedRootCache('A').secret);
+  });
+});
+
+describe('ClosedRootCache.hasClosedRoot', () => {
+  it('reads the whole DOM, and passes its answer to the next check', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const io = fakeIo({ checks: [full('g1'), added('g2'), added('g3')] });
+    expect(await cache.hasClosedRoot(io)).toBe(false);
+    expect(await cache.hasClosedRoot(io)).toBe(false);
+    expect(await cache.hasClosedRoot(io)).toBe(false);
+    expect(reports(io)).toEqual([null, { gen: 'g1', closed: false }, { gen: 'g2', closed: false }]);
+    expect(io.wholeReads).toBe(1);
+    expect(cache.stats).toEqual({ whole: 1, incremental: 2, described: 0 });
+    const call = io.sent.find((c) => c.method === 'Runtime.callFunctionOn');
+    expect(call?.params).toMatchObject({ executionContextId: 7, objectGroup: 'prism' });
+  });
+
+  it('describes each added subtree, and reports a closed root it finds', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const io = fakeIo({
+      checks: [added('g1', 'el-1', 'el-2'), full('g2')],
+      closedObjects: ['el-2'],
+    });
+    expect(await cache.hasClosedRoot(io)).toBe(true);
+    const described = io.sent.filter((c) => c.method === 'DOM.describeNode');
+    expect(described.map((c) => c.params)).toEqual([
+      { objectId: 'el-1', depth: -1, pierce: true },
+      { objectId: 'el-2', depth: -1, pierce: true },
+    ]);
+    expect(cache.stats.described).toBe(2);
+    await cache.hasClosedRoot(io);
+    expect(reports(io)[1]).toEqual({ gen: 'g1', closed: true });
+  });
+
+  it('does not report a check whose read cannot make the document clean (gen null)', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const io = fakeIo({ checks: [full(null), full('g1')] });
+    await cache.hasClosedRoot(io);
+    await cache.hasClosedRoot(io);
+    expect(reports(io)).toEqual([null, null]);
+  });
+
+  it('reads the whole DOM when the page script throws or there is no isolated world', async () => {
+    const thrown = fakeIo({
+      checks: [{ result: {}, exceptionDetails: { text: 'x' } }],
+      whole: true,
+    });
+    expect(await new ClosedRootCache('OWN').hasClosedRoot(thrown)).toBe(true);
+    expect(thrown.wholeReads).toBe(1);
+    const noWorld = fakeIo({ world: undefined });
+    await new ClosedRootCache('OWN').hasClosedRoot(noWorld);
+    expect(noWorld.wholeReads).toBe(1);
+    expect(noWorld.sent).toEqual([]);
+  });
+
+  it('passes command errors on (a navigation is retried by the caller)', async () => {
+    const io = fakeIo({ checks: [new Error('Execution context was destroyed.')] });
+    await expect(new ClosedRootCache('OWN').hasClosedRoot(io)).rejects.toThrow(/destroyed/);
+  });
+
+  it('forgets a report when a check fails, so the next check reads the whole DOM', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const io = fakeIo({ checks: [full('g1'), new Error('cancelled'), full('g2')] });
+    await cache.hasClosedRoot(io);
+    await expect(cache.hasClosedRoot(io)).rejects.toThrow();
+    await cache.hasClosedRoot(io);
+    expect(reports(io)).toEqual([null, { gen: 'g1', closed: false }, null]);
+  });
+
+  it('reads the whole DOM when a target appears during an incremental check, and from then on', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const io = fakeIo({ checks: [added('g1', 'el-1')], whole: true });
+    const send = io.send.bind(io);
+    // A popup appears while the added subtree is described.
+    io.send = <T>(method: string, params: object): Promise<T> => {
+      if (method === 'DOM.describeNode') cache.noteTarget({ targetId: 'P', type: 'page' });
+      return send<T>(method, params);
+    };
+    expect(await cache.hasClosedRoot(io)).toBe(true);
+    expect(io.wholeReads).toBe(1);
+    expect(cache.disabled).toMatch(/page target/);
+    const after = fakeIo({});
+    await cache.hasClosedRoot(after);
+    expect(after.sent).toEqual([]);
+    expect(after.wholeReads).toBe(1);
+  });
+});
+
+describe('installClosedRootCheck', () => {
+  const signal = new AbortController().signal;
+  const target = { targetId: 'OWN', sessionId: 'S1', worldName: 'prism' };
+
+  it('turns on target discovery, then installs the world script before the hook', async () => {
+    const transport = new FakeTransport();
+    const cdp = new CdpConnection(transport);
+    const cache = await installClosedRootCheck(cdp, target, [], signal);
+    expect(cache).toBeDefined();
+    expect(transport.sent.map((c) => [c.method, c.sessionId, c.params['worldName']])).toEqual([
+      ['Target.setDiscoverTargets', undefined, undefined],
+      ['Page.addScriptToEvaluateOnNewDocument', 'S1', 'prism'],
+      ['Page.addScriptToEvaluateOnNewDocument', 'S1', undefined],
+    ]);
+    expect(transport.sent[1]?.params['source']).toBe(closedRootWorldSource(cache?.secret ?? ''));
+    expect(transport.sent[2]?.params['source']).toBe(closedRootHookSource(cache?.secret ?? ''));
+    expect(transport.sent[2]?.params['runImmediately']).toBeUndefined();
+
+    transport.emit('Target.targetCreated', { targetInfo: { targetId: 'OWN', type: 'page' } });
+    transport.emit('Target.targetCreated', {
+      targetInfo: { targetId: 'W', type: 'service_worker' },
+    });
+    expect(cache?.disabled).toBeUndefined();
+    transport.emit('Target.targetInfoChanged', { targetInfo: { targetId: 'P', type: 'page' } });
+    expect(cache?.disabled).toMatch(/page target appeared \(P\)/);
+  });
+
+  it('stays off with launch flags that may load extensions', async () => {
+    const transport = new FakeTransport();
+    const cache = await installClosedRootCheck(
+      new CdpConnection(transport),
+      target,
+      ['--load-extension=/ext'],
+      signal,
+    );
+    expect(cache).toBeUndefined();
+    expect(transport.sent).toEqual([]);
+  });
+
+  it('stays off when the browser refuses the scripts', async () => {
+    const transport = new FakeTransport({
+      'Page.addScriptToEvaluateOnNewDocument': () => {
+        throw new FakeCdpError(-32601, "'Page.addScriptToEvaluateOnNewDocument' wasn't found");
+      },
+    });
+    expect(await installClosedRootCheck(new CdpConnection(transport), target, [], signal)).toBe(
+      undefined,
+    );
+  });
+});

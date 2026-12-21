@@ -1,0 +1,422 @@
+/**
+ * Real-browser checks of the incremental closed-shadow-root check (P0-06d), one or more per
+ * soundness requirement in the README ("Incremental closed-root check"). Each test first gets
+ * the document to the state where a `testId` find no longer reads the whole DOM (checked with
+ * the cache's counters), then puts a closed shadow root holding a test ID into the page in a
+ * way the cache could miss, and checks that the next find counts it. Page script cannot see
+ * into a closed root, so `total: 1` proves the find fell back to the snapshot; a cache that
+ * missed the root would answer 0.
+ *
+ * Skipped without a browser, like `chromium.integration.test.ts` (which fails the run in CI
+ * when no browser is found). No timing assertions.
+ */
+import { createServer, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+
+import type { CdpConnection } from './cdp/connection.js';
+import type { ClosedRootCache } from './closed-roots.js';
+import { chromium } from './driver.js';
+import { findChromium } from './launcher.js';
+import type { ChromiumSession } from './session.js';
+
+const browserPath = findChromium().path;
+
+/** The internals these tests read: the connection, the page session and the cache. */
+interface Internals {
+  readonly cdp: CdpConnection;
+  readonly sessionId: string;
+  readonly closedRoots: ClosedRootCache | undefined;
+}
+
+const internals = (session: ChromiumSession): Internals => session as unknown as Internals;
+
+/** Evaluates an expression in the page's main world (awaiting a promise), by value. */
+async function evaluate(session: ChromiumSession, expression: string): Promise<unknown> {
+  const { cdp, sessionId } = internals(session);
+  const answer = await cdp.send<{
+    result: { value?: unknown };
+    exceptionDetails?: { exception?: { description?: string } };
+  }>('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, { sessionId });
+  if (answer.exceptionDetails !== undefined) {
+    throw new Error(`page threw: ${answer.exceptionDetails.exception?.description ?? '?'}`);
+  }
+  return answer.result.value;
+}
+
+function cache(session: ChromiumSession): ClosedRootCache {
+  const closedRoots = internals(session).closedRoots;
+  if (closedRoots === undefined) throw new Error('the launcher did not install the check');
+  return closedRoots;
+}
+
+/** Total matches of a `testId` find. */
+async function count(session: ChromiumSession, value: string): Promise<number> {
+  return (await session.find({ kind: 'testId', value })).total;
+}
+
+/**
+ * Finds until the cache answers from added subtrees (the document is clean), and checks that
+ * it does: at most two finds after a navigation (the first reads the whole DOM).
+ */
+async function primeClean(session: ChromiumSession): Promise<void> {
+  const stats = cache(session).stats;
+  for (let i = 0; i < 3; i++) {
+    const before = stats.incremental;
+    expect(await count(session, 'inner')).toBe(0);
+    if (stats.incremental > before) return;
+  }
+  throw new Error('the document never became clean');
+}
+
+/** Script that puts `<b data-testid="inner">` into a root (in a variable named `root`). */
+const FILL = `root.innerHTML = '<b data-testid="inner">inside</b>';`;
+
+const BASE = `<!doctype html><title>closed roots</title>
+<div id="host">light</div><div id="spare"></div>
+<ul>${Array.from({ length: 50 }, (_, i) => `<li data-testid="row">Row ${i}</li>`).join('')}</ul>`;
+
+/** Bodies the server holds open until the test releases them (the `/loading` page). */
+const held: ServerResponse[] = [];
+
+const PAGES: Record<string, string> = {
+  '/': BASE,
+  '/declarative': `${BASE}<div id="d"><template shadowrootmode="closed"><b data-testid="inner">in</b></template></div>`,
+  '/open-at-load': `${BASE}<div id="o"><template shadowrootmode="open"><p>open</p></template></div>`,
+  '/scripted': `${BASE}<script>window.saved = document.getElementById('host'); const root = saved.attachShadow({ mode: 'closed' }); ${FILL}</script>`,
+};
+
+describe.skipIf(browserPath === undefined)('incremental closed-root check (real browser)', () => {
+  let server: Server;
+  let base: string;
+  let other: string;
+  let session: ChromiumSession;
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      const path = (req.url ?? '/').split('?')[0] ?? '/';
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      if (path === '/loading') {
+        // The parser has inserted #h when the body stops. The rest holds a declarative
+        // template, which the parser attaches to #h (at its start tag) without a mutation
+        // record.
+        res.write(`<!doctype html><div id="h">`);
+        held.push(res);
+        return;
+      }
+      if (path === '/inner') {
+        res.end('<!doctype html><p>frame</p>');
+        return;
+      }
+      if (path === '/oopif') {
+        res.end(`${BASE}<iframe id="f" src="${other}/inner"></iframe>`);
+        return;
+      }
+      res.end(PAGES[path] ?? BASE);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    base = `http://127.0.0.1:${port}`;
+    // Another site (localhost is not 127.0.0.1), so its frames are out of process.
+    other = `http://localhost:${port}`;
+    session = (await chromium.launch({ headless: true })) as ChromiumSession;
+  }, 60_000);
+
+  afterAll(async () => {
+    for (const res of held) res.end();
+    await session?.close();
+    await new Promise((resolve) => server?.close(resolve));
+  });
+
+  beforeEach(() => {
+    expect(cache(session).disabled).toBeUndefined();
+  });
+
+  it('reads the whole DOM once, then only what was added, on an unchanged page', async () => {
+    await session.navigate?.(`${base}/?unchanged`);
+    const stats = { ...cache(session).stats };
+    expect(await count(session, 'row')).toBe(50);
+    expect(await count(session, 'row')).toBe(50);
+    expect(await count(session, 'row')).toBe(50);
+    const after = cache(session).stats;
+    expect(after.whole - stats.whole).toBe(1);
+    expect(after.incremental - stats.incremental).toBe(2);
+    expect(after.described - stats.described).toBe(0);
+  });
+
+  it('describes only the subtrees added since the last check', async () => {
+    await session.navigate?.(`${base}/?added`);
+    await primeClean(session);
+    const stats = { ...cache(session).stats };
+    await evaluate(
+      session,
+      `for (let i = 0; i < 3; i++) document.getElementById('spare').append(document.createElement('p')); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(0);
+    expect(cache(session).stats.described - stats.described).toBe(3);
+    expect(cache(session).stats.whole).toBe(stats.whole);
+  });
+
+  it('reads the whole DOM when many separate subtrees were added', async () => {
+    await session.navigate?.(`${base}/?many`);
+    for (const added of [100, 550]) {
+      await primeClean(session);
+      const stats = { ...cache(session).stats };
+      // The closed host comes first: past the limit, it must not be dropped unseen.
+      await evaluate(
+        session,
+        `{ const spare = document.getElementById('spare'); const h = document.createElement('span'); const root = h.attachShadow({ mode: 'closed' }); ${FILL} spare.append(h); for (let i = 1; i < ${added}; i++) spare.append(document.createElement('p')); } 1`,
+      );
+      expect(await count(session, 'inner')).toBe(1);
+      expect(cache(session).stats.whole - stats.whole).toBe(1);
+      await evaluate(session, `document.getElementById('spare').replaceChildren(); 1`);
+    }
+  });
+
+  it('sees a closed root attached to a connected element after the first find', async () => {
+    await session.navigate?.(`${base}/?attach`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `{ const root = document.getElementById('host').attachShadow({ mode: 'closed' }); ${FILL} }`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('sees a closed host attached while detached, once it is inserted', async () => {
+    await session.navigate?.(`${base}/?detached`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `window.h = document.createElement('section'); { const root = h.attachShadow({ mode: 'closed' }); ${FILL} } 1`,
+    );
+    expect(await count(session, 'inner')).toBe(0);
+    await evaluate(
+      session,
+      `document.getElementById('spare').append(document.createElement('div')); document.getElementById('spare').firstChild.append(h); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('follows a closed host that is removed and added again', async () => {
+    await session.navigate?.(`${base}/scripted`);
+    expect(await count(session, 'inner')).toBe(1);
+    await evaluate(session, `saved.remove(); 1`);
+    // Clean again once the whole-DOM read finds no closed root.
+    await primeClean(session);
+    await evaluate(session, `document.body.prepend(saved); 1`);
+    expect(await count(session, 'inner')).toBe(1);
+    await evaluate(session, `saved.remove(); 1`);
+    expect(await count(session, 'inner')).toBe(0);
+  });
+
+  it('counts declarative closed roots from the parser, and from setHTMLUnsafe later', async () => {
+    await session.navigate?.(`${base}/declarative`);
+    expect(await count(session, 'inner')).toBe(1);
+    expect(await count(session, 'inner')).toBe(1);
+
+    await session.navigate?.(`${base}/?sethtml`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `document.getElementById('spare').setHTMLUnsafe('<div><template shadowrootmode="closed"><b data-testid="inner">in</b></template></div>'); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('reads the whole DOM after a streaming HTML method, which attaches roots without a record', async () => {
+    await session.navigate?.(`${base}/?stream`);
+    const streams = await evaluate(
+      session,
+      `typeof Element.prototype.streamAppendHTMLUnsafe === 'function'`,
+    );
+    if (streams !== true) {
+      // Nothing to check in a browser without streaming HTML methods (they came after 153).
+      console.info('[closed-roots] this browser has no streamAppendHTMLUnsafe');
+      return;
+    }
+    await primeClean(session);
+    await evaluate(
+      session,
+      `(async () => { window.w = document.getElementById('spare').streamAppendHTMLUnsafe().getWriter(); await w.write('<span id="s">'); await new Promise((r) => setTimeout(r, 20)); return document.getElementById('s') !== null; })()`,
+    );
+    expect(await count(session, 'inner')).toBe(0);
+    await evaluate(
+      session,
+      `(async () => { await w.write('<template shadowrootmode="closed"><b data-testid="inner">in</b></template></span>'); await w.close(); return 1; })()`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('observes open roots: one attached after the first find, and one inside an added subtree', async () => {
+    await session.navigate?.(`${base}/?open`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `window.open1 = document.getElementById('host').attachShadow({ mode: 'open' }); 1`,
+    );
+    await primeClean(session);
+    await evaluate(
+      session,
+      // Built detached, so only a mutation record inside the open root tells.
+      `{ const h = document.createElement('span'); const root = h.attachShadow({ mode: 'closed' }); ${FILL} open1.append(h); } 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+
+    await session.navigate?.(`${base}/?open-declarative`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `document.getElementById('spare').setHTMLUnsafe('<div id="o"><template shadowrootmode="open"><p>open</p></template></div>'); 1`,
+    );
+    await primeClean(session);
+    await evaluate(
+      session,
+      `{ const h = document.createElement('span'); const root = h.attachShadow({ mode: 'closed' }); ${FILL} document.getElementById('o').shadowRoot.append(h); } 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('observes an open root the page had before the first find', async () => {
+    await session.navigate?.(`${base}/open-at-load`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `{ const h = document.createElement('span'); const root = h.attachShadow({ mode: 'closed' }); ${FILL} document.getElementById('o').shadowRoot.append(h); } 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it.each([
+    ['an initial about:blank frame', `f.src = 'about:blank'`],
+    ['a srcdoc frame', `f.srcdoc = '<p>x</p>'`],
+    ['a sandboxed frame', `f.sandbox = 'allow-scripts allow-same-origin'; f.srcdoc = '<p>x</p>'`],
+  ])(
+    'sees an attach made through the realm of %s on a main-document element',
+    async (_name, setup) => {
+      await session.navigate?.(`${base}/?frame`);
+      await primeClean(session);
+      await evaluate(
+        session,
+        `new Promise((resolve) => { const f = document.createElement('iframe'); ${setup}; document.body.append(f); const go = () => { const root = f.contentWindow.Element.prototype.attachShadow.call(document.getElementById('host'), { mode: 'closed' }); ${FILL} resolve(1); }; if (f.srcdoc === '') go(); else f.onload = go; })`,
+      );
+      expect(await count(session, 'inner')).toBe(1);
+    },
+  );
+
+  it('sees an attach from a cross-site frame that navigated to the page’s site', async () => {
+    await session.navigate?.(`${base}/oopif`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `new Promise((resolve) => { const f = document.getElementById('f'); f.onload = () => { const root = f.contentWindow.Element.prototype.attachShadow.call(document.getElementById('host'), { mode: 'closed' }); ${FILL} resolve(1); }; f.src = '${base}/inner'; })`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('notices that document.open() erased its listeners', async () => {
+    // Content written after document.open() comes from the parser again.
+    await session.navigate?.(`${base}/?open-write`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `document.open(); document.write('<div><template shadowrootmode="closed"><b data-testid="inner">in</b></template></div>'); document.close(); 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+
+    // An attach after document.open() through another realm: the event finds no listener.
+    await session.navigate?.(`${base}/?open-frame`);
+    await primeClean(session);
+    await evaluate(
+      session,
+      `document.open(); document.write('<div id="h2"></div><iframe id="f2"></iframe>'); document.close(); 1`,
+    );
+    await evaluate(
+      session,
+      `{ const f = document.getElementById('f2'); const root = f.contentWindow.Element.prototype.attachShadow.call(document.getElementById('h2'), { mode: 'closed' }); ${FILL} } 1`,
+    );
+    expect(await count(session, 'inner')).toBe(1);
+  });
+
+  it('never counts a check made while the document is loading', async () => {
+    const { cdp, sessionId } = internals(session);
+    // Not session.navigate: it waits for the load event, which the held body delays.
+    await cdp.send('Page.navigate', { url: `${base}/loading` }, { sessionId });
+    for (;;) {
+      const ready = await evaluate(session, `document.getElementById('h') !== null`).catch(
+        () => false,
+      );
+      if (ready === true) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    // The root is not attached yet: the template has not arrived.
+    expect(await count(session, 'inner')).toBe(0);
+    expect(await count(session, 'inner')).toBe(0);
+    for (const res of held.splice(0))
+      res.end(
+        '<template shadowrootmode="closed"><b data-testid="inner">in</b></template></div><p>after</p>',
+      );
+    for (;;) {
+      if ((await evaluate(session, 'document.readyState')) === 'complete') break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(await count(session, 'inner')).toBe(1);
+  });
+});
+
+describe.skipIf(browserPath === undefined)(
+  'closed-root check and other targets (real browser)',
+  () => {
+    let server: Server;
+    let base: string;
+    let session: ChromiumSession;
+
+    beforeAll(async () => {
+      server = createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(BASE);
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      session = (await chromium.launch({ headless: true })) as ChromiumSession;
+    }, 60_000);
+
+    afterAll(async () => {
+      await session?.close();
+      await new Promise((resolve) => server?.close(resolve));
+    });
+
+    it('reads the whole DOM in a document that existed before the scripts were installed', async () => {
+      // The launcher's first tab shows its initial about:blank, which never ran the scripts.
+      await evaluate(
+        session,
+        `{ const root = document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'closed' }); ${FILL} } 1`,
+      );
+      const stats = { ...cache(session).stats };
+      expect(await count(session, 'inner')).toBe(1);
+      await evaluate(session, `document.body.replaceChildren(); 1`);
+      expect(await count(session, 'inner')).toBe(0);
+      expect(await count(session, 'inner')).toBe(0);
+      expect(cache(session).stats.incremental).toBe(stats.incremental);
+    });
+
+    it('stops for good once a popup appears, whose realm can attach roots unseen', async () => {
+      await session.navigate?.(`${base}/`);
+      await primeClean(session);
+      await evaluate(
+        session,
+        `{ const w = window.open('about:blank', '_blank'); const root = w.Element.prototype.attachShadow.call(document.getElementById('host'), { mode: 'closed' }); ${FILL} } 1`,
+      );
+      expect(await count(session, 'inner')).toBe(1);
+      expect(cache(session).disabled).toMatch(/page target appeared/);
+      const stats = { ...cache(session).stats };
+      await session.navigate?.(`${base}/?again`);
+      expect(await count(session, 'inner')).toBe(0);
+      expect(await count(session, 'inner')).toBe(0);
+      expect(cache(session).stats.incremental).toBe(stats.incremental);
+      expect(cache(session).stats.whole - stats.whole).toBe(2);
+    });
+  },
+);

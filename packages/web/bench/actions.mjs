@@ -6,9 +6,11 @@
 // and a large one (about 8,000 nodes), plus `scrollers`: the large page with every row a scroll
 // container (`overflow: auto`), the worst case for tree()'s per-element scroll sizes (P0-06c).
 // `BENCH_PAGES=small`, `large` or `scrollers` runs one of them (default: all three).
-// testId rows include the closed-shadow-root check every testId find makes (`DOM.describeNode`
-// of the whole DOM): about 5 ms on the small page, about 90 ms on the large one, so a testId
-// find there costs about 120 ms against about 50 ms for css (README, "How `find` stays fast").
+// testId rows include the closed-shadow-root check every testId find makes. Since P0-06d it
+// reads only the subtrees added since the last find (README, "Incremental closed-root check");
+// before, it read the whole DOM with `DOM.describeNode` (about 90 ms on the large page). The
+// `after adding a row` row appends one element between finds, so its find describes that one
+// added subtree; the time includes the `Runtime.evaluate` that adds it.
 // The `frame` rows tap a point and an <iframe> node over a cross-origin (out-of-process) frame,
 // which adds the input-readiness probe (P0-27a); they run with the small page. The `fresh`
 // row times only the tap, right after each navigation, so it includes waiting for the frame
@@ -76,6 +78,18 @@ async function benchPage(session, url, lastRow) {
   await measure('find(testId, last row)', () =>
     session.find({ kind: 'testId', value: `row-${lastRow}` }),
   );
+  // Private fields, read here only to change the page between finds without a driver call.
+  const addRow = () =>
+    session.cdp.send(
+      'Runtime.evaluate',
+      { expression: `document.querySelector('ul').append(document.createElement('li')); 1` },
+      { sessionId: session.sessionId },
+    );
+  await measure('find(testId) after adding a row', async () => {
+    await addRow();
+    await session.find({ kind: 'testId', value: 'go' });
+  });
+  await measure('add a row (no find, for the row above)', addRow);
   const found = await session.find({ kind: 'testId', value: 'go' });
   const ref = { snapshotId: found.snapshotId, nodeId: found.matches[0].node.id };
   const tapNode = await measure('tap(node) with all checks', () =>

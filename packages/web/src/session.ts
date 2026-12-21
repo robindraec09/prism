@@ -38,6 +38,7 @@ import {
 
 import { CallGate } from './call-gate.js';
 import { CdpError, type CdpConnection } from './cdp/connection.js';
+import { hasClosedShadowRoot, type ClosedRootCache, type DescribedNode } from './closed-roots.js';
 import {
   expiredCookie,
   fromCdpCookie,
@@ -179,31 +180,11 @@ function isBelow(built: BuiltSnapshot, entry: NodeEntry, ancestorId: string): bo
  */
 const SCROLL_CANDIDATE_LIMIT = 200;
 
-/** Name of the isolated world snapshot facts are read in. */
-const ISOLATED_WORLD = 'prism';
+/** Name of the isolated world snapshot facts are read in, which also holds the closed-root state. */
+export const ISOLATED_WORLD = 'prism';
 
 /** Page-side finds tried before a page that keeps changing is answered from a snapshot. */
 const PAGE_FIND_ATTEMPTS = 3;
-
-/** A node of `DOM.describeNode` with `depth: -1, pierce: true` (the fields read here). */
-interface DescribedNode {
-  readonly shadowRootType?: string;
-  readonly children?: readonly DescribedNode[];
-  readonly shadowRoots?: readonly DescribedNode[];
-}
-
-/**
- * Whether a described DOM has a closed shadow root. Frames' documents and template contents
- * are not followed: they are not part of the page's tree.
- */
-function hasClosedShadowRoot(root: DescribedNode): boolean {
-  const stack: DescribedNode[] = [root];
-  for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
-    if (node.shadowRootType === 'closed') return true;
-    stack.push(...(node.children ?? []), ...(node.shadowRoots ?? []));
-  }
-  return false;
-}
 
 /** Object IDs of the elements of a page array (from `Runtime.getProperties`), in index order. */
 function arrayItems(properties: ReadonlyMap<string, { objectId?: string } | undefined>): string[] {
@@ -447,6 +428,11 @@ export interface ChromiumSessionInit {
     /** Resolves once Node has seen the browser process exit; settled after `close()`. */
     readonly exited: Promise<void>;
   };
+  /**
+   * The incremental closed-shadow-root check (P0-06d), when the launcher installed its
+   * scripts before the first navigation; without it every `testId` find reads the whole DOM.
+   */
+  readonly closedRoots?: ClosedRootCache;
 }
 
 interface Inspection {
@@ -635,6 +621,7 @@ export class ChromiumSession implements DriverSession {
    */
   private pointer: Point | undefined;
   private readonly frameId: string;
+  private readonly closedRoots: ClosedRootCache | undefined;
   private closing: Promise<void> | undefined;
 
   /** @param init - Connection, target and session details from the launcher. */
@@ -650,6 +637,7 @@ export class ChromiumSession implements DriverSession {
     this.snapshotRetain = Math.max(1, init.snapshotRetain ?? 4);
     this.shutdown = init.shutdown;
     this.browserProcess = init.browserProcess;
+    this.closedRoots = init.closedRoots;
     const crashed = (what: string): PrismError =>
       new PrismError({
         code: 'app-crashed',
@@ -1828,8 +1816,10 @@ export class ChromiumSession implements DriverSession {
    *
    * 1. `FIND_SOURCE` evaluates the locator and walks the normalised tree once, for document
    *    order, the scope check and `searched` (and the `testId` matches). A `testId` find also
-   *    reads the whole DOM with `DOM.describeNode` (`pierce`, no DOM agent) at the same time,
-   *    because a match may sit in a closed shadow tree that page script cannot see.
+   *    checks at the same time whether the document has a closed shadow root, because a match
+   *    may sit in a closed shadow tree that page script cannot see: from the subtrees added
+   *    since the last check when {@link ClosedRootCache} can, else by reading the whole DOM
+   *    with `DOM.describeNode` (`pierce`, no DOM agent).
    * 2. The host applies `filter` and `nth` and cuts to `max`. `enabled` comes from the page
    *    where it is certain; only the other candidates get a partial accessibility node.
    * 3. `FIND_CHAIN_SOURCE` returns the selected matches and their ancestors with their DOM
@@ -1875,7 +1865,7 @@ export class ChromiumSession implements DriverSession {
       }
     };
     // Sent together with the query: whether the document has a closed shadow root anywhere.
-    const closedRoots = async (): Promise<boolean> => {
+    const wholeDocument = async (): Promise<boolean> => {
       const { node } = await this.send<{ node: DescribedNode }>(
         'DOM.describeNode',
         { objectId: await documentObject(), depth: -1, pierce: true },
@@ -1883,6 +1873,14 @@ export class ChromiumSession implements DriverSession {
       );
       return hasClosedShadowRoot(node);
     };
+    const closedRoots = (): Promise<boolean> =>
+      this.closedRoots === undefined
+        ? wholeDocument()
+        : this.closedRoots.hasClosedRoot({
+            send: (method, params) => this.send(method, params, signal),
+            isolatedWorld: () => this.isolatedWorld(signal),
+            wholeDocument,
+          });
     const [contextId, viewport] = await Promise.all([contextObject(), this.viewport(signal)]);
     const query =
       locator.kind === 'css'
