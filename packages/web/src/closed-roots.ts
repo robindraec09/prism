@@ -39,11 +39,15 @@ export const ADDED_DESCRIBE_LIMIT = 64;
 
 /**
  * Target types that hold no realm able to reach the page's DOM: workers, worklets, the browser,
- * tab targets, and frames (an out-of-process frame is cross-site, so it cannot touch the page;
- * once it navigates to the page's site it runs in the page's process, where the hook runs).
+ * tab targets, frames (an out-of-process frame is cross-site, so it cannot touch the page;
+ * once it navigates to the page's site it runs in the page's process, where the hook runs), and
+ * `browser_ui`: the WebUI pages of Chrome's own window (omnibox popup, reload button), which run
+ * on `chrome://` origins in processes of their own, with no reference to any web page. Chrome
+ * creates those in headless runs too (on CI they appear right after launch).
  */
 const SAFE_TARGET_TYPES: ReadonlySet<string> = new Set([
   'iframe',
+  'browser_ui',
   'worker',
   'shared_worker',
   'service_worker',

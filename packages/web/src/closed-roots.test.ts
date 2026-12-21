@@ -129,7 +129,16 @@ describe('ClosedRootCache.noteTarget', () => {
   it('ignores its own target, frames and workers, and stops for any other document target', () => {
     const cache = new ClosedRootCache('OWN');
     cache.noteTarget({ targetId: 'OWN', type: 'page' });
-    for (const type of ['iframe', 'worker', 'service_worker', 'shared_worker', 'browser', 'tab']) {
+    // browser_ui: Chrome's own WebUI (omnibox popup and the like), created at launch on CI.
+    for (const type of [
+      'iframe',
+      'browser_ui',
+      'worker',
+      'service_worker',
+      'shared_worker',
+      'browser',
+      'tab',
+    ]) {
       cache.noteTarget({ targetId: 'X', type });
     }
     expect(cache.disabled).toBeUndefined();
