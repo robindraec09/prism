@@ -30,9 +30,13 @@ async function run<T>(
     stopWhen?: Promise<unknown>;
     newClient?: () => HttpClient;
     now?: () => number;
+    /** Metrics to record into (a subclass lets a test act at a point inside the executor). */
+    metrics?: ThreadMetrics;
+    /** Gets the executor before `run()` starts it. */
+    onExecutor?: (ex: ArrivalExecutor<T>) => void;
   } = {},
 ): Promise<IntervalDelta> {
-  const metrics = new ThreadMetrics();
+  const metrics = extra.metrics ?? new ThreadMetrics();
   const ex = new ArrivalExecutor<T>({
     share: s,
     durationMs,
@@ -43,6 +47,7 @@ async function run<T>(
     metrics,
     now: extra.now,
   });
+  extra.onExecutor?.(ex);
   if (extra.stopBeforeRun) ex.stop();
   const done = ex.run();
   if (extra.stopAfterStart) ex.stop();
@@ -164,6 +169,49 @@ describe('ArrivalExecutor', () => {
     });
     // run() starts the arrival at offset 0 at once.
     expect(d).toMatchObject({ due: 1, started: 1, completed: 1, dropped: 0 });
+  });
+
+  test('starts due arrivals on a user that went idle in the turn generation ends, after a stall', async () => {
+    // One user, 10/s, frozen clock. The first iteration stalls the clock to 250 ms, so the next
+    // scheduler tick finds arrivals 1 and 2 (due at 100 and 200 ms) and queues them behind the
+    // busy user. The iteration ends once both are queued; generation ends right after, in a
+    // microtask of the same turn: the user is idle, but the drain it scheduled has not run yet.
+    // Hooks on the metrics place every step, so nothing depends on how long anything takes.
+    let clock = 0;
+    let ex: ArrivalExecutor<unknown> | undefined;
+    let ended = 0;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    class Hooked extends ThreadMetrics {
+      override arrivalQueued(): void {
+        super.arrivalQueued();
+        if (ex?.queued === 2) release();
+      }
+      override iterationEnded(...args: Parameters<ThreadMetrics['iterationEnded']>): void {
+        super.iterationEnded(...args);
+        if (++ended === 1) queueMicrotask(() => ex?.stop());
+      }
+    }
+    const startedAt: number[] = [];
+    const d = await run(
+      share(10, 10_000, 1),
+      10_000,
+      async () => {
+        startedAt.push(clock);
+        if (startedAt.length > 1) return;
+        clock = 250; // the stall
+        await gate;
+      },
+      {
+        now: () => clock,
+        metrics: new Hooked(),
+        onExecutor: (e) => (ex = e),
+      },
+    );
+    // Arrivals 0..2 are due by the stop at 250 ms: 0 ran, 1 starts on the idle user, 2 finds it
+    // busy and is dropped. Before P0-26b both 1 and 2 were dropped with the user idle.
+    expect(d).toMatchObject({ due: 3, started: 2, completed: 2, dropped: 1, queued: 2 });
+    expect(startedAt).toEqual([0, 250]);
   });
 
   test('stop() before run() makes run() end at once with nothing due', async () => {
