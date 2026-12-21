@@ -9,7 +9,7 @@ import { join, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import type { RunConfig, RunResult } from '@prismtest/core';
-import { findChromium } from '@prismtest/web';
+import { findChromium, SHUTDOWN_WARNING_CODE } from '@prismtest/web';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { EXIT_USAGE, main, toFileFilters, type CliIO } from './cli.js';
@@ -723,39 +723,59 @@ export default defineConfig({
 `,
         // Checks, in the worker and before it exits (whose hook would clean up anyway), that the
         // browser of every earlier test in the file has exited and its temporary profile is gone.
-        // A Chromium session exposes both as session.browserProcess.
+        // A Chromium session exposes both as session.browserProcess. Exit is judged by the
+        // process handle (`exited` has settled), not by probing the PID, which misreports after
+        // PID reuse on Windows and says nothing of child processes (P0-18a). The children are
+        // covered by the kill outcome: `close()` emits a PRISM_BROWSER_SHUTDOWN process warning
+        // when the browser's process tree was not seen gone (KillOutcome.cleared false).
+        // Keep both checks: `exited` also settles on the child's 'error' event, which a failed
+        // child.kill() on Windows emits while the browser still runs; only the warning (kill()
+        // then reports cleared: false) catches that. The warning listener is process-wide, so a
+        // shutdown warning from the other spec file in the same worker fails this check too.
         'project/tests/browsers.ts': `import { existsSync } from 'node:fs';
 import type { App } from 'prismtest';
 
+const SHUTDOWN_WARNING_CODE = '${SHUTDOWN_WARNING_CODE}';
+const shutdownWarnings: string[] = [];
+process.on('warning', (w) => {
+  if ((w as NodeJS.ErrnoException).code === SHUTDOWN_WARNING_CODE) shutdownWarnings.push(w.message);
+});
+
 interface Started {
   readonly title: string;
-  readonly pid: number | undefined;
+  readonly exited: Promise<void>;
   readonly userDataDir: string;
 }
 
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as { code?: string }).code === 'EPERM';
-  }
+/** Whether \`p\` has already settled: its reactions run before the next macrotask. */
+function settled(p: Promise<void>): Promise<boolean> {
+  return Promise.race([
+    p.then(
+      () => true,
+      () => true,
+    ),
+    new Promise<boolean>((resolve) => setImmediate(() => resolve(false))),
+  ]);
 }
 
 export function browsers() {
   const started: Started[] = [];
   return {
     remember(title: string, app: App): void {
-      const p = (app.session as { browserProcess?: { pid: number | undefined; userDataDir: string } })
+      const p = (app.session as { browserProcess?: { exited?: Promise<void>; userDataDir: string } })
         .browserProcess;
       if (p === undefined) throw new Error('the session does not expose browserProcess');
-      started.push({ title, pid: p.pid, userDataDir: p.userDataDir });
+      if (!(p.exited instanceof Promise)) throw new Error('browserProcess does not expose exited');
+      started.push({ title, exited: p.exited, userDataDir: p.userDataDir });
     },
-    expectClosed(count: number): void {
+    async expectClosed(count: number): Promise<void> {
       if (started.length !== count) throw new Error('expected ' + count + ' browsers, saw ' + started.length);
       for (const b of started) {
-        if (b.pid !== undefined && alive(b.pid)) throw new Error('the browser of "' + b.title + '" still runs (pid ' + b.pid + ')');
+        if (!(await settled(b.exited))) throw new Error('the browser of "' + b.title + '" has not exited');
         if (existsSync(b.userDataDir)) throw new Error('the profile of "' + b.title + '" is still there: ' + b.userDataDir);
+      }
+      if (shutdownWarnings.length > 0) {
+        throw new Error('a browser did not shut down cleanly: ' + shutdownWarnings.join('; '));
       }
     },
   };
@@ -789,8 +809,8 @@ test('launch() takes the config defaults, and call options win', async () => {
   }
 });
 
-test('closed the browsers of the passed tests', () => {
-  started.expectClosed(2);
+test('closed the browsers of the passed tests', async () => {
+  await started.expectClosed(2);
 });
 `,
         'project/tests/fail.test.ts': `import { by, expect, test } from 'prismtest';
@@ -804,8 +824,8 @@ test('reports a missing element', async ({ app }) => {
   await expect(app.find(by.text('Refund'))).toBeVisible({ timeoutMs: 300 });
 });
 
-test('closed the browser of the failed test', () => {
-  started.expectClosed(1);
+test('closed the browser of the failed test', async () => {
+  await started.expectClosed(1);
 });
 `,
       });
