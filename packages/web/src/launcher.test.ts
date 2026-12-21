@@ -42,6 +42,7 @@ import {
   windowsTeardownReport,
   windowsTreeKillScript,
   windowsTreeSelectionScript,
+  windowsSnapshotOptOut,
   endWindowsBrowsersAtExit,
   WINDOWS_CLOCK_STEP_MS,
   WINDOWS_SNAPSHOT_ENV,
@@ -471,6 +472,12 @@ describe('Windows PowerShell script (recorded output)', () => {
       killed: [{ pid: 1, status: 'gone' }],
       processes: undefined,
     });
+    expect(parseWindowsKillOutput('Hframework\r\nK[]\r\n')).toEqual({
+      killed: [],
+      processes: undefined,
+      handles: 'framework',
+    });
+    expect(parseWindowsKillOutput('Hsomething\r\nK[]\r\n').handles).toBeUndefined();
     expect(parseWindowsKillOutput('Stop-Process : boom')).toEqual({
       killed: undefined,
       processes: undefined,
@@ -489,20 +496,46 @@ describe('Windows PowerShell script (recorded output)', () => {
     expect(script).toContain('$ids = [long[]]@(9412,9413)');
     expect(script).toContain('$times = [long[]]@(1765700000123456,1765700000223456)');
     expect(script).toContain('$deadline = (Get-Date) + [timespan][long]20000000');
-    // The handle is opened first, so StartTime, Stop-Process and HasExited all act on the
-    // process it opened, whatever happens to the PID meanwhile (review B2).
+    // Full Language Mode: limited-rights handles through .NET Framework's own kernel32
+    // declarations, no emitted P/Invoke (this script is the fallback when AMSI blocks the
+    // walk's). The handle is opened first, its creation time checked, and the process ended
+    // through it (P0-27n).
+    expect(script).toContain("GetType('Microsoft.Win32.NativeMethods', $true)");
+    expect(script).toContain(
+      '$fx.OpenProcess.Invoke($null, [object[]]@([int]1052673, $false, [int]$id))',
+    );
+    expect(script).not.toMatch(/DefinePInvokeMethod|DefineDynamicAssembly|Add-Type/);
+    const open = script.indexOf('$h = Open-Proc $ids[$i]');
+    const born = script.indexOf('$c = Get-Born $h', open);
+    const fxReused = script.indexOf("$s = 'reused'", born);
+    const end = script.indexOf('elseif (End-Proc $h)', fxReused);
+    expect(open).toBeGreaterThan(0);
+    expect(
+      [born, fxReused, end].every((i, n, all) => i > (n === 0 ? open : (all[n - 1] ?? 0))),
+    ).toBe(true);
+    // Already exiting: waited for through the handle, then every handle is closed.
+    expect(script).toContain("else { $s = 'terminating' }");
+    expect(script).toContain("if (Test-Ended $hh[$i] (Get-Left)) { $k[$i].s = 'exited' }");
+    expect(script).toContain('foreach ($i in @($hh.Keys)) { try { Close-Proc $hh[$i] } catch {} }');
+    // Constrained Language Mode: Get-Process. The handle is opened first, so StartTime,
+    // Stop-Process and HasExited all act on the process it opened (review B2).
     const handle = script.indexOf('$null = $p.Handle');
-    const startTime = script.indexOf('$p.StartTime');
-    const reused = script.indexOf("$s = 'reused'");
-    const stop = script.indexOf('Stop-Process -InputObject $p -Force');
-    expect(handle).toBeGreaterThan(0);
+    const startTime = script.indexOf('$p.StartTime', handle);
+    const reused = script.indexOf("$s = 'reused'", startTime);
+    const stop = script.indexOf('Stop-Process -InputObject $p -Force', reused);
+    expect(handle).toBeGreaterThan(end);
     expect(startTime).toBeGreaterThan(handle);
     expect(reused).toBeGreaterThan(startTime);
     expect(stop).toBeGreaterThan(reused);
     expect(script).toContain('-gt 1000) {');
+    // What could not be opened, or looked gone, is waited for until it has no threads left.
+    expect(script).toContain('Get-CimInstance -ClassName Win32_Process -Filter $f');
+    expect(script).toContain("'H' + $hk");
     // Never by PID alone.
     expect(script).not.toMatch(/Stop-Process -Id|taskkill|\.Kill\(/);
-    expect(script.indexOf("'K' +")).toBeLessThan(script.indexOf('Get-CimInstance'));
+    expect(script.indexOf("'K' +")).toBeLessThan(
+      script.indexOf('Get-CimInstance -ClassName Win32_Process | Where-Object'),
+    );
     expect(script).toContain("'T' + (ConvertTo-Json -InputObject $rows -Compress)");
     // An exited process that someone still holds a handle to stays listed, with no threads.
     expect(script).toContain('Where-Object { $_.ThreadCount -ne 0 }');
@@ -511,7 +544,7 @@ describe('Windows PowerShell script (recorded output)', () => {
 
     const listOnly = windowsKillScript([], 0, true);
     expect(listOnly).toContain('$ids = [long[]]@()');
-    expect(windowsKillScript([], 0, false)).not.toContain('Get-CimInstance');
+    expect(windowsKillScript([], 0, false)).not.toContain("'T' +");
     expect(() => windowsKillScript([{ pid: 1.5, createdUs: 1 }], 0, true)).toThrow(TypeError);
     expect(() => windowsKillScript([{ pid: 1, createdUs: Number.NaN }], 0, true)).toThrow(
       TypeError,
@@ -620,11 +653,26 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(script).toContain("@('NtQuerySystemInformation', 'ntdll.dll', [int]");
     // Kills open each process with only PROCESS_TERMINATE, PROCESS_QUERY_LIMITED_INFORMATION
     // and SYNCHRONIZE (0x101001): Chrome's sandboxed processes refuse more.
-    expect(script).toContain('$nt::OpenProcess(1052673, $false, [int]$r.p)');
+    expect(script).toContain('$nt::OpenProcess(1052673, $false, [int]$id)');
     expect(script).toContain('$nt::GetProcessTimes($h, [ref]$c');
     expect(script).toContain('$nt::TerminateProcess($h, 1)');
+    // The CIM snapshot (opt-out) uses .NET Framework's declarations, with the same rights.
+    expect(script).toContain("GetType('Microsoft.Win32.NativeMethods', $true)");
+    expect(script).toContain("if ($hk -ne 'get-process') {");
     // A process already exiting refuses TerminateProcess: it is waited for, not given up on.
     expect(script).toContain("$s = 'terminating'");
+    // Each pass closes the handles it held once it has waited for them, and a process opened
+    // again does not leak its earlier handle (P0-27n).
+    expect(script).toContain('Close-Proc $nheld[$r.p]; $nheld[$r.p] = $h; $h = $null');
+    expect(script).toContain(
+      'foreach ($q in @($nheld.Keys)) { try { Close-Proc $nheld[$q] } catch {} }',
+    );
+    expect(script).toContain('$null = $nt::CloseHandle($h)');
+    // What a pass could not open, or found gone, is waited for by snapshot (P0-27n).
+    expect(script).toContain(
+      '$still = @(Get-Tree @(Get-Snap) | Where-Object { $null -ne $unheld[$_.p] })',
+    );
+    expect(script).toContain('h = $hk;');
     // Constrained Language Mode refuses [pscustomobject] casts.
     expect(script).not.toContain('[pscustomobject]');
     // An exited process held open by someone has no threads: skipped.
@@ -698,9 +746,12 @@ describe('Windows tree walk script (recorded output)', () => {
       remaining: [9413],
     });
     expect(
-      parseWindowsTreeKillOutput('W{"n":"cim","b":"gone","k":{"p":9412,"s":"exited"},"l":9413}'),
+      parseWindowsTreeKillOutput(
+        'W{"n":"cim","h":"framework","b":"gone","k":{"p":9412,"s":"exited"},"l":9413}',
+      ),
     ).toEqual({
       snapshot: 'cim',
+      handles: 'framework',
       browser: 'gone',
       killed: [{ pid: 9412, status: 'exited' }],
       remaining: [9413],
@@ -1472,12 +1523,47 @@ describe('killWindowsBrowserTree (fake Windows)', () => {
     expect(windowsKillOutcome(9400, result, 900)).toEqual({ cleared: true });
   });
 
-  it('asks the walk for a CIM snapshot when told to (PRISM_WINDOWS_PROCESS_SNAPSHOT=cim)', async () => {
+  it('asks the walk for a CIM snapshot when told to (PRISM_WINDOWS_PROCESS_SNAPSHOT=cim), then lists by profile (P0-27n)', async () => {
     const os = hung();
+    // Not a child of the browser to the walk (another parent), but it names the profile: only
+    // the listing finds it, as it would a child whose CIM creation time was an hour off.
+    os.add(9420, 7777, chrome('utility'));
     const result = await killWindowsBrowserTree({ ...os.options(), forceCimSnapshot: true });
     expect(os.walks[0]?.req.forceCim).toBe(true);
-    expect(result).toMatchObject({ mode: 'walked', remaining: [], walkSnapshot: 'cim' });
+    expect(result).toMatchObject({ mode: 'listed', remaining: [], walkSnapshot: 'cim' });
+    expect(os.events).toEqual(['walk', 'killBrowser', 'run', 'run 9420']);
     expect(WINDOWS_SNAPSHOT_ENV).toBe('PRISM_WINDOWS_PROCESS_SNAPSHOT');
+
+    // After a clean exit too.
+    const clean = fakeWindows(dir);
+    clean.browser.exited = true;
+    clean.add(9430, 7777, chrome('gpu-process'));
+    const after = await killWindowsBrowserTree({ ...clean.options(), forceCimSnapshot: true });
+    expect(after).toMatchObject({ mode: 'clean-exit', remaining: [], walkSnapshot: 'cim' });
+    expect(clean.events).toEqual(['walk after exit', 'run', 'run 9430']);
+    expect(windowsKillOutcome(9400, after, 900)).toEqual({ cleared: true });
+
+    // The native snapshot is trusted on its own: no listing.
+    const native = hung();
+    expect(await killWindowsBrowserTree(native.options())).toMatchObject({
+      mode: 'walked',
+      walkSnapshot: 'native',
+    });
+    expect(native.events).toEqual(['walk', 'killBrowser']);
+  });
+
+  it('reads the opt-out regardless of case and whitespace, and warns about other values (P0-27n)', () => {
+    expect(windowsSnapshotOptOut('cim')).toEqual({ forceCim: true });
+    expect(windowsSnapshotOptOut(' CIM\t')).toEqual({ forceCim: true });
+    expect(windowsSnapshotOptOut('Cim')).toEqual({ forceCim: true });
+    expect(windowsSnapshotOptOut(undefined)).toEqual({ forceCim: false });
+    expect(windowsSnapshotOptOut('')).toEqual({ forceCim: false });
+    expect(windowsSnapshotOptOut(' native ')).toEqual({ forceCim: false });
+    const odd = windowsSnapshotOptOut('wmi');
+    expect(odd.forceCim).toBe(false);
+    expect(odd.warning).toBe(
+      'PRISM_WINDOWS_PROCESS_SNAPSHOT="wmi" is not a known value (use cim, or native for the default); it is ignored and the native snapshot is used.',
+    );
   });
 
   it('also lists by profile folder after a system clock step since the launch (review nit)', async () => {
@@ -1825,6 +1911,74 @@ describe('endWindowsBrowsersAtExit', () => {
       }),
     ).toBeUndefined();
     expect(walked).toBe(false);
+  });
+
+  it('also walks what is left of browsers that exited on their own, bounded by their exit (P0-27n)', () => {
+    const calls: WindowsTreeWalkRequest[] = [];
+    const killed: number[] = [];
+    const walk = (req: WindowsTreeWalkRequest) => {
+      calls.push(req);
+      return { killed: [], remaining: [], elapsedMs: 600 };
+    };
+    const exited = (pid: number, launchedAtMs: number, exitSeenAtMs: number | undefined) => ({
+      pid,
+      running: false,
+      launchedAtMs,
+      ...(exitSeenAtMs === undefined ? {} : { exitSeenAtMs }),
+      kill: () => killed.push(pid),
+    });
+    const running = (pid: number, launchedAtMs: number) => ({
+      pid,
+      running: true,
+      launchedAtMs,
+      kill: () => killed.push(pid),
+    });
+    endWindowsBrowsersAtExit(
+      [
+        exited(9300, 90_000, 95_000),
+        running(9400, 100_000),
+        // Its PID now belongs to the running browser 9400: skipped.
+        exited(9400, 80_000, 85_000),
+        // Not seen to exit: no upper bound to walk by, so skipped.
+        exited(9500, 70_000, undefined),
+      ],
+      walk,
+      false,
+    );
+    expect(calls).toEqual([
+      {
+        browserPid: 9400,
+        notBeforeUs: (100_000 - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+        waitMs: 0,
+        others: [
+          {
+            pid: 9300,
+            notBeforeUs: (90_000 - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+            notAfterUs: (95_000 + WINDOWS_CLOCK_SLACK_MS) * 1_000,
+          },
+        ],
+      },
+    ]);
+    // Only running browsers are ended through their handles.
+    expect(killed).toEqual([9400]);
+
+    // Only an exited one, with the opt-out: it is the walk's first browser, with its bound.
+    calls.length = 0;
+    endWindowsBrowsersAtExit(
+      [exited(9300, 90_000, 95_000), exited(9300, 90_000, 96_000)],
+      walk,
+      true,
+    );
+    expect(calls).toEqual([
+      {
+        browserPid: 9300,
+        notBeforeUs: (90_000 - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+        notAfterUs: (95_000 + WINDOWS_CLOCK_SLACK_MS) * 1_000,
+        waitMs: 0,
+        forceCim: true,
+      },
+    ]);
+    expect(killed).toEqual([9400]);
   });
 });
 
@@ -2220,7 +2374,8 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         30_000,
       );
       console.log(`[launcher] walk with a CIM snapshot: ${JSON.stringify(cim)}`);
-      expect(cim).toMatchObject({ snapshot: 'cim', remaining: [] });
+      // No emitted P/Invoke: .NET Framework's own declarations open the processes (P0-27n).
+      expect(cim).toMatchObject({ snapshot: 'cim', handles: 'framework', remaining: [] });
       expect(cim.killed.map((k) => k.pid).sort()).toEqual([...children].sort());
       expect(children.some(alive)).toBe(false);
     } finally {
@@ -2263,7 +2418,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       );
       expect(out.stdout).toContain('MConstrainedLanguage');
       const result = parseWindowsTreeKillOutput(out.stdout);
-      expect(result).toMatchObject({ snapshot: 'cim', remaining: [] });
+      expect(result).toMatchObject({ snapshot: 'cim', handles: 'get-process', remaining: [] });
       expect(result?.killed.map((k) => k.pid).sort()).toEqual([...children].sort());
       expect(children.some(alive)).toBe(false);
     } finally {
@@ -2302,7 +2457,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         30_000,
       );
       console.log(`[launcher] walk inside the window: ${JSON.stringify(inside)}`);
-      expect(inside).toMatchObject({ snapshot: 'native', remaining: [] });
+      expect(inside).toMatchObject({ snapshot: 'native', handles: 'native', remaining: [] });
       expect(inside.killed.map((k) => k.pid).sort()).toEqual([...children].sort());
       expect(inside.killed.every((k) => k.status === 'exited')).toBe(true);
       expect(children.some(alive)).toBe(false);
@@ -2337,6 +2492,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         timeoutMs: 30_000,
       });
       expect(right.failure).toBeUndefined();
+      expect(right.handles).toBe('framework');
       expect(right.killed).toEqual(rows.map((row) => ({ pid: row.pid, status: 'exited' })));
       expect(windowsBrowserTree(right.processes ?? [], dir)).toEqual([]);
     } finally {
