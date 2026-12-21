@@ -230,21 +230,70 @@ describe('cookies printed as JSON text (P0-33)', () => {
     );
   });
 
-  it('follows at most 64 levels of nesting, and deep or brace-heavy text stays cheap', () => {
-    const at = (depth: number) =>
-      '{"a":'.repeat(depth) + '{"name":"sid","value":"7"}' + '}'.repeat(depth);
-    expect(pairs.mask(at(63))).toBe(at(63).replace('"7"', '"***"'));
-    // Past the cap the scan drops the outer objects and starts again inside them, so the
-    // cookie is still found, and so is the one after.
-    const deep = `${at(70)} {"name":"sid","value":"8"}`;
-    expect(pairs.mask(deep)).not.toMatch(/"value":"[78]"/);
+  it('follows exactly 64 levels of nesting: members of an object around deeper text are not read', () => {
+    // The cookie's own object is level 1, its `deep` member adds `levels` more. Up to 64 in
+    // all the scan reads past the nesting to the cookie's value; at 65 it drops the objects
+    // (and starts again inside them), so a value after the deep member is not read. Without
+    // the cap both would be masked: this pins the cap, not just the time.
+    const around = (levels: number) =>
+      `{"name":"sid","deep":${'{"a":'.repeat(levels)}1${'}'.repeat(levels)},"value":"7"}`;
+    expect(pairs.mask(around(63))).toBe(around(63).replace('"7"', '"***"'));
+    expect(pairs.mask(around(64))).toBe(around(64));
+    // A cookie that is itself deeper than the cap is still found: the scan restarts inside.
+    const inside = (levels: number) =>
+      '{"a":'.repeat(levels) + '{"name":"sid","value":"7"}' + '}'.repeat(levels);
+    expect(pairs.mask(`${inside(70)} {"name":"sid","value":"8"}`)).not.toMatch(/"value":"[78]"/);
+  });
+
+  it('stays cheap on brace-heavy text (this bounds time only; the cap is pinned above)', () => {
     // About 140 MB and 0.5 s before the cap and the check of what follows a brace.
     const marks = '"name" "value" ';
-    for (const filler of ['{'.repeat(1_000_000), '{"a":'.repeat(200_000), '{"'.repeat(500_000)]) {
+    for (const filler of [
+      '{'.repeat(1_000_000),
+      '{"a":'.repeat(200_000),
+      '{"'.repeat(500_000),
+      // Every object fails after a known name, so each looks ahead for its value (bounded).
+      '{"name":"sid",#'.repeat(70_000),
+    ]) {
       const start = performance.now();
       expect(maskJsonCookieValues(marks + filler, known)).toBe(marks + filler);
       expect(performance.now() - start).toBeLessThan(1_000);
     }
+  });
+
+  it('masks an object with 100,000 value members before its name (no call-stack overflow)', () => {
+    const text = `{${'"value":"v",'.repeat(100_000)}"name":"sid"}`;
+    const masked = maskJsonCookieValues(text, known);
+    expect(masked).toBe(`{${'"value":"***",'.repeat(100_000)}"name":"sid"}`);
+  });
+
+  it('masks the value after a JSONC comment, NaN, Infinity or a no-break space (re-review of #87)', () => {
+    const cases: [string, string][] = [
+      ['{\n  "name": "sid", // session\n  "value": "7"\n}', '"value": "***"'],
+      ['{"name":"sid", /* c */ "value":"7"}', '"value":"***"'],
+      ['{"name":"sid","expires":Infinity,"value":"7"}', '"value":"***"'],
+      ['{"name":"sid","expires":-Infinity,"size":NaN,"value":"7"}', '"value":"***"'],
+      ['{"name":"sid",\u00a0"value":"7"}', '"value":"***"'],
+      ['\ufeff{"name":"sid","value":"7"}', '"value":"***"'],
+    ];
+    for (const [text, masked] of cases) {
+      expect(pairs.mask(text)).toContain(masked);
+      expect(pairs.mask(text)).not.toContain('"7"');
+    }
+    // The look-ahead after a token that is not JSON is bounded (256 characters) and needs a
+    // known name read first; an unknown name keeps its value.
+    const far = `{"name":"sid", // ${'x'.repeat(300)}\n "value":"7"}`;
+    expect(pairs.mask(far)).toBe(far);
+    expect(pairs.mask('{"name":"theme", // c\n "value":"7"}')).toBe(
+      '{"name":"theme", // c\n "value":"7"}',
+    );
+  });
+
+  it('leaves pretty-printed JSON with a prefix on every line readable (documented limit)', () => {
+    // What a prefixed child-process or docker compose log prints: the `{` is followed by a
+    // prefix, not by `"`, so it is not read as JSON (runner.md §7, known limits).
+    const prefixed = '[w1] {\n[w1]   "name": "sid",\n[w1]   "value": "7"\n[w1] }';
+    expect(pairs.mask(prefixed)).toBe(prefixed);
   });
 
   it('needs both keys in the text, and a known name', () => {

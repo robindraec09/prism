@@ -236,7 +236,12 @@ interface JsonFrame {
   values: number[];
   /** The object whose `value` member this object is (a BiDi `{ type, value }`). */
   readonly owner: JsonFrame | undefined;
+  /** Whether a value of this object was masked. */
+  masked: boolean;
 }
+
+/** How far past a token that is not JSON a cookie object's `"value"` member is looked for. */
+const VALUE_LOOKAHEAD = 256;
 
 /** Deepest nesting {@link maskJsonCookieValues} follows; deeper text is not read as JSON. */
 const MAX_JSON_DEPTH = 64;
@@ -259,7 +264,10 @@ const MAX_JSON_DEPTH = 64;
  * included (JSON never has one), the scan drops the objects it is in and
  * starts again right after the last string it read, or after the character
  * it stopped at, looking for the next `{`. So a stray quote cannot swallow
- * a later object. It follows at most 64 levels of nesting.
+ * a later object; when it drops an object whose `name` is known and whose value is
+ * not masked yet, it first masks a `"value": "…"` member within the next 256 characters
+ * (a JSONC comment before it, for example). `NaN`, `Infinity`, the no-break space and a
+ * BOM are accepted. It follows at most 64 levels of nesting.
  *
  * @internal
  */
@@ -269,7 +277,9 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
   const stack: JsonFrame[] = [];
   const settle = (f: JsonFrame): void => {
     if (f.name === undefined || f.values.length === 0 || !isName(f.name)) return;
-    spans.push(...f.values);
+    // One push per index: spreading 100,000 members would overflow the call stack.
+    for (const index of f.values) spans.push(index);
+    f.masked = true;
     f.values = [];
   };
   /** Whether the `{` at `at` starts a JSON object: `"` or `}` follows, after white space. */
@@ -292,8 +302,36 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
       name: undefined,
       values: [],
       owner,
+      masked: false,
     });
     return true;
+  };
+  /**
+   * When the innermost object has a known `name` and no masked value yet, masks the string of
+   * the first `"value": "…"` member that starts within {@link VALUE_LOOKAHEAD} characters of
+   * `at`. Bounded, so each failure costs at most that much (and each failure consumes the
+   * `name` string that made it eligible), never a scan to the end of the text.
+   */
+  const maskValueAhead = (at: number): void => {
+    let top: JsonFrame | undefined;
+    for (let k = stack.length - 1; k >= 0 && top === undefined; k--) {
+      if (!(stack[k] as JsonFrame).array) top = stack[k];
+    }
+    const cookie = top?.owner ?? top;
+    if (cookie === undefined || cookie.masked || cookie.name === undefined) return;
+    if (!isName(cookie.name)) return;
+    const key = text.slice(at, at + VALUE_LOOKAHEAD).indexOf('"value"');
+    if (key < 0) return;
+    let k = at + key + 7;
+    while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
+    if (text.charCodeAt(k) !== 58 /* : */) return;
+    k++;
+    while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
+    if (text.charCodeAt(k) !== 34) return;
+    const end = jsonStringEnd(text, k + 1);
+    if (end < 0 || text.slice(k + 1, end) === MASK) return;
+    spans.push(k + 1, end);
+    cookie.masked = true;
   };
   // Where the last string read started (or the `{` of the outermost object, before any):
   // a scan that goes wrong starts again right after it.
@@ -363,6 +401,9 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
       ok = false;
     }
     if (!ok) {
+      // A cookie object of a known name whose value comes after something that is not JSON
+      // (a JSONC comment, an odd character): mask the "value" member just ahead.
+      maskValueAhead(i);
       // Not JSON after all: forget these objects and look again after the last string read.
       // lastString is at or after the `{` this attempt began with, so the scan moves on.
       stack.length = 0;
@@ -386,12 +427,15 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
   return out + text.slice(from);
 }
 
-/** JSON white space: space, tab, line feed, carriage return. */
+/** JSON white space (space, tab, line feed, carriage return), the no-break space and a BOM. */
 function isJsonSpace(code: number): boolean {
-  return code === 32 || code === 9 || code === 10 || code === 13;
+  // Plus the no-break space and the byte order mark, which pasted or generated text has.
+  return (
+    code === 32 || code === 9 || code === 10 || code === 13 || code === 0xa0 || code === 0xfeff
+  );
 }
 
-/** A character of a JSON number or of `true`, `false`, `null`. */
+/** A character of a JSON number or of `true`, `false`, `null`, `NaN`, `Infinity`. */
 function isJsonBare(code: number): boolean {
   return (
     (code >= 48 && code <= 57) ||
@@ -399,7 +443,10 @@ function isJsonBare(code: number): boolean {
     code === 43 ||
     code === 46 ||
     (code >= 97 && code <= 122) ||
-    code === 69
+    code === 69 ||
+    // NaN and Infinity, which JavaScript prints where JSON would have null.
+    code === 73 ||
+    code === 78
   );
 }
 
