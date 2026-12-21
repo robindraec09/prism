@@ -519,6 +519,14 @@ How it works:
   `swap`) or stop can arrive after the new one's start. A cross-site frame that navigates to
   the page's site therefore counts from the moment it commits in the page's process
   (`frameAttached`, `init`, `frameNavigated`).
+- **The auto-attach setting is pinned.** `Target.setAutoAttach` replaces a session's whole
+  setting. Any other code that calls it on the page session (or on a frame target's session)
+  must keep `autoAttach: true`, `waitForDebuggerOnStart: true` and `flatten: true`.
+  Otherwise frame targets run before their frame events are on, and the check can miss a
+  parser.
+- **Only the latest document ends a frame.** `DOMContentLoaded` ends a frame only when its
+  `loaderId` is the one the frame's latest `init`, `commit` or `frameNavigated` named, so a late
+  one from the frame's previous document does not.
 - **Clearing.** A main-frame commit forgets every frame: a frame still loading in the old
   document gets no other event. A detached child session forgets its frames.
 
@@ -599,6 +607,9 @@ Three rules are defence in depth that no test can tell apart:
   - the observer's registrations on open shadow roots;
   - the IDs of frames that may be parsing, and the frame targets' sessions, per browser
     session.
+- Frame targets and auto-attached workers now start paused until Node answers their setup
+  (workers are resumed and detached at once). A stalled Node event loop therefore stalls frame
+  loads in the page under test.
 - Each cross-site frame now costs a few CDP commands when it is attached, and while any frame
   loads (ads included), `testId` finds read the whole DOM.
 
