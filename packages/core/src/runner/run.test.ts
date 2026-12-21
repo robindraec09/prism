@@ -291,6 +291,27 @@ test('registers two', () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  /** A test that registers `names` (value `7`), waits until both files run, and prints them. */
+  const barrierFile = (
+    tag: string,
+    names: string[],
+  ) => `import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { registerCookiePair, test } from '${CORE}';
+const barrier = fileURLToPath(new URL('./barrier/', import.meta.url));
+test('${tag}', async () => {
+  for (const name of ${JSON.stringify(names)}) registerCookiePair(name, '7');
+  mkdirSync(barrier, { recursive: true });
+  writeFileSync(barrier + '${tag}', '');
+  const deadline = Date.now() + 20_000;
+  while (readdirSync(barrier).length < 2) {
+    if (Date.now() > deadline) throw new Error('the other file did not start');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  console.log(${JSON.stringify(names.map((n) => n + '=7').join(' '))});
+});
+`;
+
   async function runCollectingWarnings(config: RunConfig): Promise<{
     result: RunResult;
     warnings: Error[];
@@ -324,6 +345,29 @@ test('registers two', () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]?.message).toContain('This run reached maxCookiePairs (2)');
     expect(warnings[0]?.message).toContain('raise maxCookiePairs in prism.config.ts');
+  }, 30_000);
+
+  it('gives the host the cap of every worker: no warning when no worker reaches it', async () => {
+    // Two files of two pairs each, held at a barrier so they run in two workers at once: each
+    // worker holds 2 pairs (its cap), the host 4 (2 x 2 workers), and nothing is refused.
+    await writeFiles(dir, {
+      'host/one.test.mjs': barrierFile('one', ['h1', 'h2']),
+      'host/two.test.mjs': barrierFile('two', ['h3', 'h4']),
+    });
+    const outputs: string[] = [];
+    const { result, warnings } = await runCollectingWarnings({
+      testDir: dir,
+      testMatch: 'host/*.test.mjs',
+      workers: 2,
+      forbidOnly: false,
+      maxCookiePairs: 2,
+      reporters: [{ onOutput: (o) => void outputs.push(o.text) }],
+    });
+    expect(result.stats).toMatchObject({ total: 2, passed: 2 });
+    expect(warnings).toEqual([]);
+    for (const test of result.tests) {
+      expect(test.attempts[0]?.stdout.join('')).toMatch(/^h\d=\*\*\* h\d=\*\*\*\n$/);
+    }
   }, 30_000);
 
   it('warns when only a worker reaches the cap (the host holds fewer pairs)', async () => {
