@@ -370,15 +370,16 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     config.maxCookiePairs ?? DEFAULT_MAX_COOKIE_PAIRS,
     'maxCookiePairs',
     1,
-    'For example maxCookiePairs: 50_000 for a load test whose virtual users receive more cookies.',
+    'For example maxCookiePairs: 50_000 when tests register more cookies.',
   );
-  secrets.setMaxCookiePairs(maxCookiePairs);
+  // The host holds the pairs of every worker, so it keeps the cap of each of them.
+  secrets.setMaxCookiePairs(maxCookiePairs * maxWorkers);
   // Once per run, whether the host's registry (all workers' pairs) or a worker's reaches the cap.
   let cookieCapWarned = false;
   const warnCookieCap = (): void => {
     if (cookieCapWarned) return;
     cookieCapWarned = true;
-    process.emitWarning(cookiePairCapWarning(maxCookiePairs), {
+    process.emitWarning(cookiePairCapWarning(maxCookiePairs, maxWorkers), {
       code: COOKIE_PAIR_CAP_WARNING_CODE,
     });
   };

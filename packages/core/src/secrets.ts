@@ -4,8 +4,8 @@ const MASK = '***';
 
 /**
  * Default of the most cookie `name=value` pairs a registry keeps (P0-25e;
- * `RunConfig.maxCookiePairs`, P0-32). Cookies a load test's virtual users
- * receive are registered too; past the cap, new pairs are no longer masked in
+ * `RunConfig.maxCookiePairs`, P0-32). Every cookie a jar stores is
+ * registered too; past the cap, new pairs are no longer masked in
  * free text (structured cookie data still is) and the runner warns once.
  * Internal.
  */
@@ -32,9 +32,10 @@ export const COOKIE_PAIR_CAP_WARNING_CODE = 'PRISM_COOKIE_PAIR_CAP';
  * The text of the {@link COOKIE_PAIR_CAP_WARNING_CODE} warning: what
  * happened, what it means for reports, and the setting to change. Internal.
  */
-export function cookiePairCapWarning(limit: number): string {
+export function cookiePairCapWarning(limit: number, workers: number): string {
   const n = limit.toLocaleString('en-US');
-  return `This run reached maxCookiePairs (${n}): it keeps at most ${n} cookie name=value pairs for masking, in each worker and in the runner. Cookies registered after that are masked in reports only where they are structured data (cookie objects, Cookie and Set-Cookie headers), not where their name=value appears in other printed text. If tests print such cookies, raise maxCookiePairs in prism.config.ts (or the runTests option), which costs memory.`;
+  const host = (limit * workers).toLocaleString('en-US');
+  return `This run reached maxCookiePairs (${n}): each test worker keeps at most ${n} cookie name=value pairs for masking, and the runner, which masks the raw output of all ${workers} worker(s), at most ${host}. Cookies registered after that are masked in reports only where they are structured data (cookie objects, Cookie and Set-Cookie headers), not where their name=value appears in other printed text. If tests print such cookies, raise maxCookiePairs in prism.config.ts (or the runTests option), which costs memory.`;
 }
 
 /**

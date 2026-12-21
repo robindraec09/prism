@@ -214,9 +214,10 @@ describe('cookie pairs (P0-25e)', () => {
 
   it('words the cap warning with the setting, the cap and what stays masked', () => {
     expect(COOKIE_PAIR_CAP_WARNING_CODE).toBe('PRISM_COOKIE_PAIR_CAP');
-    const text = cookiePairCapWarning(10_000);
+    const text = cookiePairCapWarning(10_000, 4);
     expect(text).toContain('This run reached maxCookiePairs (10,000)');
-    expect(text).toContain('at most 10,000 cookie name=value pairs');
+    expect(text).toContain('each test worker keeps at most 10,000 cookie name=value pairs');
+    expect(text).toContain('all 4 worker(s), at most 40,000');
     expect(text).toContain('structured data (cookie objects, Cookie and Set-Cookie headers)');
     expect(text).toContain('raise maxCookiePairs in prism.config.ts');
   });
