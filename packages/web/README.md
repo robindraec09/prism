@@ -497,6 +497,37 @@ targets nor the DOM agent (`DOM.getNodeForLocation`). Not covered: an out-of-pro
 inside another out-of-process frame (only the outer one is checked; frame targets come with
 WEB-4), and a frame whose first document has not committed yet.
 
+### Focus leaving a fresh cross-origin frame (P0-27i, open)
+
+On macOS CI (PR #59, before P0-27g), a press that focused the input of a fresh cross-origin
+frame was followed, within a task, by the input losing focus. Nothing on Linux reproduces it:
+no failure in 93 fresh-frame taps under load (6 busy loops on 2 cores), with the top page kept
+busy, with focus moved into a same-origin frame before navigating, or with the press timed to
+Chrome's page content extraction a second after load. The driver sends no focus command; its
+press is `mouseMoved` then `mousePressed`/`mouseReleased`, and `type` with no target stops
+before focusing anything when focus is in a cross-origin frame. So the cause is a focus change
+inside Chrome. The likeliest one is a late page focus. After a navigation the new top document
+can start without focus (`document.hasFocus()` false) and gets it from the browser shortly
+afterwards. On Linux that comes about 20 ms after load, or with the first mouse move, so before
+the press. If it arrives after the press, the top page's renderer may focus its own frame
+before it learns that the frame took focus. That window-activation step is asynchronous on
+macOS. The browser then moves focus back out of the frame.
+
+The integration tests record what is needed to tell. The `/xframe` fixtures keep a focus
+timeline of both documents: window focus and blur, `focusin`/`focusout`, visibility,
+`pagehide`, the frame's load, `mousedown` and its input's focus and blur, each with its
+`document.hasFocus()`. The tests merge it with the driver's CDP commands since the navigation,
+by wall-clock time. The P0-27c test fails with it in the message. The P0-27a loop logs it
+(`[chromium.integration] P0-27i: …`) whenever a fresh frame's input loses focus after its press,
+or the press answer is not `focused`, without failing. Reading a failure:
+
+| Timeline after `frame input focus (in press)` | Cause | Next step |
+| --- | --- | --- |
+| `top window focus`, then `frame input blur, relatedTarget=null`, then possibly `top focusin` (top had `hasFocus=false` at `top loaded`) | Late page focus, as above | Give the page focus before pressing into a cross-origin frame (for example `Emulation.setFocusEmulationEnabled` for headless sessions); needs a design note, since it changes `document.hasFocus()` for pages |
+| `top window blur` with `top hasFocus=false`, then `frame input blur` | The whole page lost focus (another window or tab) | Find what opened or activated another window in the run |
+| a driver command, then `top focusin <element>` and `frame input blur` | The driver or the test moved focus | Fix that command |
+| `frame pagehide` or a second `frame loaded` | The frame navigated or reloaded | Find what navigated it |
+
 ## Scripts
 
 - `pnpm --filter @prismtest/web test`: unit tests (recorded CDP fixtures, fake transport) and
