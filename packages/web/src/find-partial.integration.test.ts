@@ -388,8 +388,9 @@ eachMode('find without a full snapshot (real browser, $name)', (mode) => {
     // And both trees agree, skipped section included: no find laid it out by other means either
     // (DOM.describeNode, Accessibility.getPartialAXTree). Nor did Chrome: its page content
     // extraction for AI features, which the launcher turns off, lays the section out about a
-    // second after load; on a slow runner that came between the two trees (P0-27h's Windows
-    // failure, reproduced under load in P0-27k).
+    // second after load; on a slow runner that came between the two trees (the same symptom as
+    // P0-27h's Windows failure, reproduced under load on Linux in P0-27k; likely, not yet
+    // confirmed on Windows).
     const again = await session.tree({ maxNodes: 100_000, include: { raw: true } });
     expect(
       treeDiff(snapshot.root, again.root),

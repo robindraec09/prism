@@ -147,6 +147,28 @@ describe('chromiumArgs', () => {
     expect(names).toEqual(expect.arrayContaining(['AnnotatedPageContentExtraction', 'Glic']));
   });
 
+  it("merges the caller's feature flags into the launcher's, since Chrome keeps only the last copy", () => {
+    const args = chromiumArgs({
+      userDataDir: '/tmp/p',
+      headless: true,
+      noSandbox: false,
+      extraArgs: [
+        '--disable-features=IsolateOrigins',
+        '--lang=de',
+        '--enable-features=Translate,Foo:p/1',
+        '--disable-features=Bar,IsolateOrigins',
+        '--enable-features=Baz',
+      ],
+    });
+    expect(args.filter((a) => a.startsWith('--disable-features'))).toEqual([
+      '--disable-features=OptimizationHints,MediaRouter,DialMediaRouteProvider,AnnotatedPageContentExtraction,Glic,IsolateOrigins,Bar',
+    ]);
+    expect(args.filter((a) => a.startsWith('--enable-features'))).toEqual([
+      '--enable-features=Translate,Foo:p/1,Baz',
+    ]);
+    expect(args.slice(-2)).toEqual(['--lang=de', 'about:blank']);
+  });
+
   it('adds headless, sandbox, window size and extra flags (extras last)', () => {
     const args = chromiumArgs({
       userDataDir: '/tmp/p',

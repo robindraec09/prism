@@ -236,10 +236,6 @@ export function chromiumArgs(options: ChromiumArgsOptions): string[] {
     '--disable-domain-reliability',
     '--disable-search-engine-choice-screen',
     '--no-service-autorun',
-    // AnnotatedPageContentExtraction and Glic each make Chrome extract the page's content for AI
-    // features about a second after each page load settles. That lays out content which
-    // `content-visibility: auto` skips, so `tree()` would change on its own (P0-27k).
-    '--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,AnnotatedPageContentExtraction,Glic',
     '--metrics-recording-only',
     '--password-store=basic',
     '--use-mock-keychain',
@@ -250,8 +246,77 @@ export function chromiumArgs(options: ChromiumArgsOptions): string[] {
   if (options.windowSize !== undefined) {
     args.push(`--window-size=${options.windowSize.width},${options.windowSize.height}`);
   }
-  args.push(...(options.extraArgs ?? []), 'about:blank');
+  const { features, rest } = mergeFeatureFlags(LAUNCHER_DISABLED_FEATURES, options.extraArgs ?? []);
+  args.push(...features, ...rest, 'about:blank');
   return args;
+}
+
+/**
+ * Chrome features the launcher turns off. AnnotatedPageContentExtraction and Glic each make
+ * Chrome extract the page's content for AI features about a second after each page load
+ * settles. That lays out content which `content-visibility: auto` skips, so `tree()` would
+ * change on its own (P0-27k).
+ */
+export const LAUNCHER_DISABLED_FEATURES: readonly string[] = [
+  'Translate',
+  'OptimizationHints',
+  'MediaRouter',
+  'DialMediaRouteProvider',
+  'AnnotatedPageContentExtraction',
+  'Glic',
+];
+
+/**
+ * Merges the launcher's disabled features with the `--disable-features=` and
+ * `--enable-features=` flags in the caller's arguments. Chrome obeys only the last copy of each
+ * flag, so a caller's own `--disable-features=X` would otherwise turn every launcher default
+ * back on. The result has one `--disable-features` (the launcher's names, then the caller's)
+ * and, if the caller gave any, one `--enable-features` (the caller's names, in order); a
+ * feature the caller enables is taken out of the launcher's list, so callers can still turn one
+ * back on. Names are compared without their parameters (`Name:param/value`, `Name<Trial`).
+ *
+ * @param defaults - The launcher's disabled features.
+ * @param extraArgs - The caller's arguments.
+ * @returns The feature flags, and the caller's other arguments in their order.
+ *
+ * @example
+ * ```ts
+ * import { mergeFeatureFlags } from './launcher.js'; // internal module
+ *
+ * mergeFeatureFlags(['Translate', 'Glic'], ['--disable-features=IsolateOrigins', '--lang=de']);
+ * // { features: ['--disable-features=Translate,Glic,IsolateOrigins'], rest: ['--lang=de'] }
+ * ```
+ */
+export function mergeFeatureFlags(
+  defaults: readonly string[],
+  extraArgs: readonly string[],
+): { features: string[]; rest: string[] } {
+  const disabled: string[] = [];
+  const enabled: string[] = [];
+  const rest: string[] = [];
+  const names = (value: string): string[] => value.split(',').filter((n) => n !== '');
+  for (const arg of extraArgs) {
+    if (arg.startsWith('--disable-features=')) {
+      disabled.push(...names(arg.slice('--disable-features='.length)));
+    } else if (arg.startsWith('--enable-features=')) {
+      enabled.push(...names(arg.slice('--enable-features='.length)));
+    } else {
+      rest.push(arg);
+    }
+  }
+  const base = (name: string): string => name.split(/[:<]/)[0] ?? name;
+  const turnedOn = new Set(enabled.map(base));
+  const allDisabled: string[] = [];
+  const seen = new Set<string>();
+  for (const name of [...defaults.filter((n) => !turnedOn.has(base(n))), ...disabled]) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    allDisabled.push(name);
+  }
+  const features: string[] = [];
+  if (allDisabled.length > 0) features.push(`--disable-features=${allDisabled.join(',')}`);
+  if (enabled.length > 0) features.push(`--enable-features=${enabled.join(',')}`);
+  return { features, rest };
 }
 
 /**

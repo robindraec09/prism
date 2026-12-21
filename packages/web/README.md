@@ -258,9 +258,15 @@ now far away. So:
 - Chrome's page content extraction for AI features (`AnnotatedPageContentExtraction`, `Glic`)
   lays out skipped `auto` content about a second after each page load settles, with no script
   involved; that content then counts as rendered once (see above). The launcher turns both
-  features off (P0-27k). They can still run in a browser the driver did not launch, or when
-  `args` holds a `--disable-features` of its own, since Chrome obeys only the last one (list
-  the launcher's names in it too).
+  features off (P0-27k). In a profile the launcher owns that changes nothing a test can see
+  (Gemini in Chrome and the AI page-content features are not used there), and it saves that
+  second of background layout per load, which also keeps page timings steadier. A
+  `--disable-features` or `--enable-features` in `args` is merged into the launcher's flags
+  (Chrome obeys only the last copy of each); a feature named in `--enable-features` is taken out
+  of the launcher's list. A browser the driver did not launch may still run the extraction.
+  This is also the likely cause of P0-27h's Windows failure: the same symptom appeared 7 times
+  in 10 under load on Linux and went away with the two features off, but no Windows run has
+  confirmed it yet.
 
 Options checked that do not work: the `contentvisibilityautostatechange` event (fires after the
 state changed, and a forced layout such as `DOMSnapshot`'s changes the state first), paint

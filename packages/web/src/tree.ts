@@ -772,6 +772,8 @@ function neverLaidOutAuto(
   // viewport, in document coordinates.
   const scrollX = doc.scrollOffsetX ?? 0;
   const scrollY = doc.scrollOffsetY ?? 0;
+  // Exact equality on purpose: Chrome derives both from the same scroll offset. A tolerance
+  // would also match laid-out zero-size boxes near the corner.
   const unlaid = (bounds: readonly number[] | undefined): boolean =>
     bounds !== undefined &&
     bounds[0] === scrollX &&
