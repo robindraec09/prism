@@ -199,9 +199,10 @@ Page script cannot see closed shadow roots, so `find` falls back to a full snaps
 
 - a `testId` find runs on a document that has a closed shadow root anywhere (scripted or
   declarative). A test ID inside a closed tree is found, and counts for `total`, `nth` and
-  `searched`, exactly as in `tree()`. To know, every `testId` find also reads the whole DOM
-  with `DOM.describeNode` (`depth: -1`, `pierce`), which does not enable the DOM agent; that
-  costs about 5 ms on a 400-node page and 90 ms on an 8,000-node page;
+  `searched`, exactly as in `tree()`. To know, a `testId` find checks the subtrees added since
+  the last find, and reads the whole DOM with `DOM.describeNode` (`depth: -1`, `pierce`, no DOM
+  agent) only when it cannot be sure (see "Incremental closed-root check" below). The whole
+  read costs about 5 ms on a 400-node page and 90 ms on an 8,000-node page;
 - a match's ancestor chain has a closed shadow root (`css` and `xpath` cannot match inside
   closed trees, as before);
 - a scope cannot be reached from the page.
@@ -274,10 +275,10 @@ order in `DOMSnapshot` (unchanged for stale content), and falling back to a full
 whenever skipped `auto` content is involved (sound, but most finds on the long pages that use
 `content-visibility: auto` would then cost a full snapshot).
 
-**Cost of the closed-root check.** A `testId` find on a large page costs about 120 ms instead of
-about 15 ms, because of the whole-DOM `DOM.describeNode` that keeps it exact. That is still
-over ten times faster than a full snapshot (about 1.4 s on 8,000 nodes). `css` and `xpath`
-finds do not pay it.
+**Cost of the closed-root check.** Until P0-06d, a `testId` find on a large page cost about
+95–120 ms instead of about 15 ms, because of the whole-DOM `DOM.describeNode` that keeps it
+exact. Since P0-06d the check reads only what was added since the last find (table below);
+`css` and `xpath` finds never pay it.
 
 Median latency, headless Chrome 153 on a 2-core Linux container (`pnpm --filter
 @prismtest/web bench`, 30 iterations):
@@ -292,13 +293,29 @@ Median latency, headless Chrome 153 on a 2-core Linux container (`pnpm --filter
 | `tap(testId locator)` | 50.0 ms | 17.2 ms | 1378 ms | 127.5 ms |
 | `tree()` | 39–52 ms | 44–54 ms (unchanged) | 1344–1649 ms | 1595–1771 ms (unchanged) |
 
-`testId` rows include the closed-shadow-root check above.
+`testId` rows include the closed-shadow-root check above, before P0-06d.
+
+P0-06d, the incremental closed-root check. Median of 50, Chrome for Testing 158 headless on a
+2-core Linux container, `BENCH_PAGES=small,large pnpm --filter @prismtest/web bench`; the two
+builds were run one after the other, twice (run 1 / run 2):
+
+| Call | 406 nodes, before | after | 8,006 nodes, before | after |
+| --- | --- | --- | --- | --- |
+| `find(testId)` | 10.1 / 9.9 ms | 4.5 / 5.9 ms | 92.6 / 96.4 ms | 10.3 / 12.1 ms |
+| `find(testId)`, last row | 9.7 / 9.1 ms | 4.1 / 5.0 ms | 95.8 / 98.7 ms | 12.1 / 13.0 ms |
+| `find(testId)` after adding a row | 10.8 / 9.9 ms | 5.2 / 10.5 ms | 102.4 / 102.0 ms | 15.9 / 17.1 ms |
+| `find(testId)` + `tap(node)` | 16.8 / 32.6 ms | 16.5 / 17.0 ms | 100.1 / 108.4 ms | 30.9 / 30.5 ms |
+| `tap(testId locator)` | 17.0 / 17.3 ms | 16.7 / 16.8 ms | 100.1 / 100.4 ms | 30.7 / 32.9 ms |
+| `find(css)` (unchanged) | 4.6 / 5.0 ms | 3.8 / 7.2 ms | 39.8 / 41.7 ms | 39.4 / 43.5 ms |
+
+The "after adding a row" row appends one element before each find, so the find describes one
+added subtree (it includes the 0.1–0.3 ms `Runtime.evaluate` that adds it). A tap costs one or
+two 16.7 ms frames (see below), which is why `find` + `tap` lands at about 31 ms. A page that
+keeps a closed shadow root is answered from a full snapshot, as before (about 1.4 s on the
+large page, unchanged).
 
 Follow-ups for `find`:
 
-- An incremental closed-root check (deferred from P0-06c to P0-06d), so that `testId` on large pages no
-  longer pays the whole-DOM `describeNode` (about 80 ms on 8,000 nodes). See "Incremental
-  closed-root check: design" for what makes it sound.
 - The walk calls `MutationObserver.observe` once per open shadow root it meets, on every
   find. That is cheap for a few roots but grows with pages built from many shadow hosts;
   measure on such a page, and observe shadow roots lazily if it shows.
@@ -427,34 +444,182 @@ Either way, also needed:
    the browser's accessibility tree stays the cost; a scoped `tree({ root })` that fetches only
    the subtree's accessibility nodes would help there more.
 
-## Incremental closed-root check: design
+## Incremental closed-root check (P0-06d)
 
-Deferred from P0-06c to P0-06d: every `testId` find still reads the whole DOM with
-`DOM.describeNode`.
-What a sound version needs, found while prototyping in Chrome 153:
+A `testId` find has to know whether the document has a closed shadow root anywhere. Since
+P0-06d it answers from what changed since the last find, and reads the whole DOM only when it
+cannot be sure. The code is in `src/closed-roots.ts`.
 
-- `Page.addScriptToEvaluateOnNewDocument` (with `runImmediately`) runs in every frame of the
-  tab, including `about:blank`, `srcdoc` and sandboxed frames, before page script, so an
-  `attachShadow` hook there sees every attach from those realms. Wrapping it in a `Proxy`
-  keeps `name` and `length`; `toString()` gives `function () { [native code] }` instead of
-  `function attachShadow() { [native code] }`. State can live in a top-level `const` of that
-  script, which page script cannot enumerate.
-- An attach through a frame's realm on an element of the main document must reach the main
-  document's state (an event with a secret type works across realms), and `document.open()`
-  erases event listeners, so the listener must be checked and re-added on every find, marking
-  the state dirty when it was gone.
-- A document `MutationObserver` does not see mutations inside shadow roots: every open root has
-  to be observed (from the hook, and by walking added subtrees for declarative ones).
-- The HTML parser attaches declarative roots after it inserted the host, without a mutation
-  record: while `document.readyState` is `loading`, every find reads the whole DOM, and a check
-  made during loading does not count.
-- Popups that can reach the page (`window.open`, links with `rel=opener` or a named target)
-  bring realms the hook never ran in; their `attachShadow` on the page's elements is not seen.
-  The session has to fall back for good once such a target appears (`Target.setDiscoverTargets`,
-  `canAccessOpener`). Extensions' isolated worlds have the same gap (only when launch flags
-  enable extensions).
-- Added subtrees are read with `DOM.describeNode` (`pierce`) each; many of them, or a document
-  with a closed root, fall back to the whole-DOM read.
+**How it works.**
+
+- Before the first navigation, the launcher installs two scripts with
+  `Page.addScriptToEvaluateOnNewDocument` (no `runImmediately`). They run in every new
+  document of the tab, in every frame (`about:blank`, `srcdoc` and sandboxed frames too),
+  before page script. A frame's contexts are made lazily, but always before any script can
+  use the frame's realm:
+  - one in the driver's isolated world (`prism`), which holds the document's state;
+  - a hook in the main world.
+- The hook wraps `Element.prototype.attachShadow` in a `Proxy`. After each attach it
+  dispatches an event on the host (composed; the type holds a random per-session secret).
+  Events cross realms, so an attach through a frame's `attachShadow` on an element of the main
+  document reaches the main document's listener. The isolated world decides from the host: an
+  open root (`host.shadowRoot` in the isolated world) is observed at once; any other attach
+  (closed, or out of sight) marks the document dirty.
+- The hook is written so page script running later cannot break it or slip past it:
+  - it runs in strict mode, so `Error.prepareStackTrace` call sites give no hook function or
+    receiver;
+  - it captures every built-in it uses at call time while it installs;
+  - the objects it hands to the engine (the `Proxy` handlers, the `Event` init dictionary,
+    property descriptors) have a `null` prototype, so a getter or a trap added to
+    `Object.prototype` (`get`, `bubbles`) can neither stop its events nor expose the
+    unwrapped method.
+- The isolated world runs a `MutationObserver` (child lists, subtree) on the document and on
+  every open shadow root. A document observer does not see inside shadow roots. Open roots are
+  found by the hook, by walking every added subtree, and by walking the whole document at each
+  whole-DOM read. Records are taken at the next find.
+- Each `testId` find calls the check in the isolated world, alongside the page walk.
+  - **Dirty** (or not proven clean): the driver reads the whole DOM. The check first starts
+    observing and drops the records, and the read comes after it, so nothing falls between.
+  - **Clean:** the driver describes only the outermost added subtrees that are still in the
+    document, each with `DOM.describeNode` (`depth: -1`, `pierce`). An unchanged page costs
+    one call. The answer goes back to the page with the next check, tagged with the check's
+    generation. The document stays clean only if that generation is still current (nothing
+    marked it dirty since) and no closed root was found.
+
+**When it reads the whole DOM.** The whole-DOM read is the fallback, so these cases are as
+exact as before P0-06d:
+
+| Case | Why |
+| --- | --- |
+| First find in a document, and the find after a closed root was found | Nothing proven yet |
+| A closed attach, or an attach out of sight | The hook marked the document dirty |
+| `document.readyState` is `loading` (a check then never counts) | The HTML parser attaches declarative roots (at the template's start tag) after it inserted the host, without a mutation record |
+| A `stream*HTML*` method (`streamAppendHTMLUnsafe` and friends) ran, for the rest of the document | The streaming parser attaches declarative roots after it inserted the host, without a record (Chrome 158). The hook wraps every `stream*` method of the DOM prototypes and taints the documents it can reach |
+| A child frame may be parsing (see "Frames" below); a check then never counts | That frame's parser can attach a declarative root to a node page script moved into the page; the page's `readyState` does not show it |
+| For the rest of the document: `document.open`, `write` or `writeln` on another document starts a parser (that document is not loading, or has no browsing context), or `window.open` runs | A script-opened parser in a frame's document, or in a removed frame's document, which can still parse declarative roots, attaches roots to the nodes it inserted wherever they are. No CDP event shows such parsers. `window.open` is a page-side tripwire before the popup target appears |
+| More than 512 added elements, or more than 64 outermost added subtrees, since the last find | The page added too much to describe it piece by piece |
+| The isolated listener is gone (`document.open()` erases listeners) | A probe event at each check finds out; the listeners are added again |
+| A document that existed before the scripts were installed (the launcher's initial `about:blank`) | Page script may hold the original `attachShadow` |
+| For the rest of the session: another page target appears (`Target.setDiscoverTargets`), such as a popup with or without an opener, or another tab | Its realms never ran the hook, and `window.opener` or a named target lets them reach the page. In Chrome 158 the popup's `targetCreated` event arrives before the answer to the command that opened it, so the check after it already reads the whole DOM. Frames, workers, worklets and Chrome's own WebUI (`browser_ui` targets such as the omnibox popup, which Chrome creates at launch on CI) do not count: none of them can reach the page's DOM |
+| For the whole session: launch flags that may load extensions, or scripts that could not be installed | Extensions' isolated worlds never run the hook. The flag test is deliberately broad: any flag that mentions extensions counts, and only the exact `--disable-extensions` (already a launcher default) is exempt |
+
+**Frames.** The driver follows every child frame from CDP events, because page script cannot:
+
+- `window.frames` leaves out iframes inside shadow trees;
+- a frame's contexts are made lazily, so a frame with no script of its own never runs the
+  isolated-world script while it parses. A first version that had each frame register itself
+  with the top document missed a same-origin frame loading from the network.
+
+How it works:
+
+- **Which sessions.** The launcher's page session auto-attaches to frame targets
+  (`Target.setAutoAttach`, `waitForDebuggerOnStart`), and each child session auto-attaches to
+  its own frame targets. A frame target stays paused until frame and lifecycle events are on
+  in its session, and it counts as parsing from the moment it is attached. This covers a frame
+  of the page's origin inside a cross-site frame (A > B > A), which is a target of its own
+  that page script can reach through `frames[0].frames[0]`. Other auto-attached targets
+  (workers) are resumed and detached at once.
+- **When a frame may be parsing.** Each frame's state is that of its latest event:
+  - may be parsing: `Page.frameAttached`, `Page.frameStartedLoading`, a child
+    `Page.frameNavigated`, or the `init` and `commit` lifecycle events;
+  - done: the `DOMContentLoaded` lifecycle event, `Page.frameStoppedLoading`, or
+    `Page.frameDetached`.
+
+  A frame belongs to the session that last started it. Only that session's events end it,
+  because when a frame moves between processes, the old process's `frameDetached` (reason
+  `swap`) or stop can arrive after the new one's start. A cross-site frame that navigates to
+  the page's site therefore counts from the moment it commits in the page's process
+  (`frameAttached`, `init`, `frameNavigated`).
+- **Clearing.** A main-frame commit forgets every frame: a frame still loading in the old
+  document gets no other event. A detached child session forgets its frames.
+
+Declarative roots made by `setHTMLUnsafe`, `appendHTMLUnsafe` and `Document.parseHTMLUnsafe`
+are attached in a fragment before it is inserted, so the insertion's record covers them.
+`moveBefore` produces records too. A cross-site frame that navigates to the page's site runs
+in the page's process, where the hook runs.
+
+**Tests.** Each soundness rule has a real-Chrome test in `closed-roots.integration.test.ts`.
+Each test first gets the document clean (checked with the cache's counters). Then it puts a
+closed root holding a test ID into the page in the way the cache could miss, and expects the
+find to count it:
+
+- a root attached after the first find;
+- a host attached while detached, then inserted;
+- a host removed and added again;
+- declarative roots from the parser and from `setHTMLUnsafe`;
+- a streaming append split across two writes;
+- open roots attached later, inside an added subtree, or present at load;
+- attaches through `about:blank`, `srcdoc` and sandboxed frame realms, and from a cross-site
+  frame that navigated to the page's site;
+- `document.open()` with a declarative root, and with an attach through a frame realm;
+- a find while the document is loading;
+- a host inserted by a frame's parser and moved into the page:
+  - while the frame loads from the network;
+  - while a cross-site frame loads after navigating to the page's site;
+  - while a frame of the page's origin inside a cross-site frame loads;
+  - by a script-opened parser in the frame's document;
+  - by a script-opened parser in a removed frame's document;
+- `Object.prototype` getters and `Proxy` traps added by the page (`bubbles`, `get`);
+- stack-trace access to the hook (`Error.prepareStackTrace`);
+- many added subtrees (both limits);
+- the initial `about:blank`;
+- a popup's realm (the cache then stays off);
+- a page that navigated away while a frame was loading, and a page whose src-less, `srcdoc`,
+  same-origin and cross-site frames have loaded (both must become clean again).
+
+Each rule was also checked by breaking it on purpose. Each of these makes its test fail when
+removed:
+
+- the loading rule;
+- frame tracking: auto-attach, session ownership, the main-commit clear, and keeping to round
+  1's three events (started, stopped, detached) each fail a frame test. `frameAttached`, `init`
+  and child `frameNavigated` each cover the cross-site-to-same-site case on their own, so
+  removing just one of them fails nothing;
+- the parser-start taint;
+- the stream hook and the attach hook;
+- the popup rule;
+- the three ways open roots are observed;
+- the overflow limit;
+- the `null` prototypes and strict mode.
+
+Three rules are defence in depth that no test can tell apart:
+
+- `document.open()`: the document's mutation observer keeps working, so the records of the
+  rewritten content already cover what the erased listener misses;
+- the hook's hello: the isolated world ignores a document where its script ran but the hook did
+  not. That can only happen if a navigation commits between the two install commands, or where
+  page script cannot run at all;
+- the `window.open` tripwire: the popup's target event already arrives first.
+
+**Limits.**
+
+- The hook changes what page script can see:
+  - `Element.prototype.attachShadow.toString()` gives `function () { [native code] }` instead
+    of `function attachShadow() { [native code] }`, and the same goes for the `stream*`
+    methods. `name` and `length` are kept;
+  - each attach dispatches one event that page script cannot listen for (unknown type).
+- Not covered, as before P0-06d (the whole-DOM read would see these, the cache does not):
+  - realms the session cannot hook: extensions' isolated worlds (Prism launches with
+    `--disable-extensions`; Chrome for Testing still runs two component extension service
+    workers, which have no DOM);
+  - other DevTools clients attached to the same browser.
+- Android WebViews reuse the CDP attach code without the launcher, so they keep the
+  whole-DOM read.
+- Any other `page` target turns the check off for the rest of the session, including pages
+  Chrome prerenders (speculation rules) or keeps for a prerender: on sites that prerender,
+  every `testId` find goes back to the whole-DOM read (about 90 ms on 8,000 nodes).
+- Out-of-process frames are paused when they start, until the driver has turned on their frame
+  events (one round trip; at most 2 s if the browser does not answer). The page's workers and
+  worklets are attached too, and resumed and let go at once, so each starts one round trip
+  later than without the check. A `Target.setAutoAttach` filter that leaves them out does not
+  work: in Chrome 158 a worker the filter excludes still waits for a debugger and never runs.
+- Memory held between finds, per document:
+  - up to 512 added elements, kept alive until the next find even if the page removed them;
+  - the observer's registrations on open shadow roots;
+  - the IDs of frames that may be parsing, and the frame targets' sessions, per browser
+    session.
+- Each cross-site frame now costs a few CDP commands when it is attached, and while any frame
+  loads (ads included), `testId` finds read the whole DOM.
 
 A tap costs one or two 16.7 ms frames: input events are delivered on the next frame, so a
 short `find` before it often fits in the same frame.
