@@ -22,6 +22,7 @@ export {
   maskSecrets,
   registerCookiePair,
   registerSecret,
+  setCookiePairCap,
 } from './secrets.js';
 export { hideCookieValueInInspect, maskCookieData, maskCookieHeader } from './cookie-mask.js';
 
