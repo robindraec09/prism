@@ -264,9 +264,9 @@ const MAX_JSON_DEPTH = 64;
  * included (JSON never has one), the scan drops the objects it is in and
  * starts again right after the last string it read, or after the character
  * it stopped at, looking for the next `{`. So a stray quote cannot swallow
- * a later object; when it drops an object whose `name` is known and whose value is
- * not masked yet, it first masks a `"value": "…"` member within the next 256 characters
- * (a JSONC comment before it, for example). `NaN`, `Infinity`, the no-break space and a
+ * a later object; when it drops objects one of which has a known `name` and no masked
+ * value yet, it first masks a `"value": "…"` member within the next 256 characters (a
+ * JSONC comment before it, for example). `NaN`, `Infinity`, the no-break space and a
  * BOM are accepted. It follows at most 64 levels of nesting.
  *
  * @internal
@@ -307,31 +307,39 @@ export function maskJsonCookieValues(text: string, isName: (name: string) => boo
     return true;
   };
   /**
-   * When the innermost object has a known `name` and no masked value yet, masks the string of
-   * the first `"value": "…"` member that starts within {@link VALUE_LOOKAHEAD} characters of
-   * `at`. Bounded, so each failure costs at most that much (and each failure consumes the
-   * `name` string that made it eligible), never a scan to the end of the text.
+   * When an object the scan is in (the innermost first, or the object a BiDi value object
+   * belongs to) has a known `name` and no masked value yet, masks the string of the first
+   * `"value": "…"` member that starts within {@link VALUE_LOOKAHEAD} characters of `at` and
+   * is not already `***`. Other `"value"` matches in the window (in a comment, or a BiDi
+   * `"value": {` whose own `"value"` follows) are skipped. Bounded: the window is fixed, the
+   * stack is at most {@link MAX_JSON_DEPTH} deep, and the scan stops at the first string
+   * that does not end, so a run of failures stays linear. It ignores object boundaries: a
+   * `"value"` of a later object in the window is masked too (the safe side).
    */
   const maskValueAhead = (at: number): void => {
-    let top: JsonFrame | undefined;
-    for (let k = stack.length - 1; k >= 0 && top === undefined; k--) {
-      if (!(stack[k] as JsonFrame).array) top = stack[k];
+    let cookie: JsonFrame | undefined;
+    for (let d = stack.length - 1; d >= 0 && cookie === undefined; d--) {
+      const f = stack[d] as JsonFrame;
+      if (f.array) continue;
+      const c = f.owner ?? f;
+      if (!c.masked && c.name !== undefined && isName(c.name)) cookie = c;
     }
-    const cookie = top?.owner ?? top;
-    if (cookie === undefined || cookie.masked || cookie.name === undefined) return;
-    if (!isName(cookie.name)) return;
-    const key = text.slice(at, at + VALUE_LOOKAHEAD).indexOf('"value"');
-    if (key < 0) return;
-    let k = at + key + 7;
-    while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
-    if (text.charCodeAt(k) !== 58 /* : */) return;
-    k++;
-    while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
-    if (text.charCodeAt(k) !== 34) return;
-    const end = jsonStringEnd(text, k + 1);
-    if (end < 0 || text.slice(k + 1, end) === MASK) return;
-    spans.push(k + 1, end);
-    cookie.masked = true;
+    if (cookie === undefined) return;
+    const window = text.slice(at, at + VALUE_LOOKAHEAD);
+    for (let key = window.indexOf('"value"'); key >= 0; key = window.indexOf('"value"', key + 1)) {
+      let k = at + key + 7;
+      while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
+      if (text.charCodeAt(k) !== 58 /* : */) continue;
+      k++;
+      while (k < text.length && isJsonSpace(text.charCodeAt(k))) k++;
+      if (text.charCodeAt(k) !== 34) continue;
+      const end = jsonStringEnd(text, k + 1);
+      if (end < 0) return; // A string that does not end: nothing after it is a member.
+      if (text.slice(k + 1, end) === MASK) continue;
+      spans.push(k + 1, end);
+      cookie.masked = true;
+      return;
+    }
   };
   // Where the last string read started (or the `{` of the outermost object, before any):
   // a scan that goes wrong starts again right after it.

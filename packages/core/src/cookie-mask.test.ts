@@ -233,10 +233,12 @@ describe('cookies printed as JSON text (P0-33)', () => {
   it('follows exactly 64 levels of nesting: members of an object around deeper text are not read', () => {
     // The cookie's own object is level 1, its `deep` member adds `levels` more. Up to 64 in
     // all the scan reads past the nesting to the cookie's value; at 65 it drops the objects
-    // (and starts again inside them), so a value after the deep member is not read. Without
-    // the cap both would be masked: this pins the cap, not just the time.
+    // (and starts again inside them), so a value after the deep member is not read, unless
+    // the look-ahead reaches it: the padding puts it more than 256 characters on. Without the
+    // cap both would be masked: this pins the cap, not just the time.
+    const pad = 'x'.repeat(300);
     const around = (levels: number) =>
-      `{"name":"sid","deep":${'{"a":'.repeat(levels)}1${'}'.repeat(levels)},"value":"7"}`;
+      `{"name":"sid","deep":${'{"a":'.repeat(levels)}1${'}'.repeat(levels)},"pad":"${pad}","value":"7"}`;
     expect(pairs.mask(around(63))).toBe(around(63).replace('"7"', '"***"'));
     expect(pairs.mask(around(64))).toBe(around(64));
     // A cookie that is itself deeper than the cap is still found: the scan restarts inside.
@@ -287,6 +289,37 @@ describe('cookies printed as JSON text (P0-33)', () => {
     expect(pairs.mask('{"name":"theme", // c\n "value":"7"}')).toBe(
       '{"name":"theme", // c\n "value":"7"}',
     );
+  });
+
+  it('looks past other "value" matches, and into nested members, after a token that is not JSON', () => {
+    const cases: [string, string][] = [
+      // A comment that mentions the key before the real member.
+      ['{"name":"sid", // "value": none yet\n "value":"7"}', '"value":"***"'],
+      ['{"name":"sid" /* "value": 1 */, "value":"7"}', '"value":"***"'],
+      // The BiDi form after a comment: the outer "value" is followed by `{`.
+      [
+        '{"name":"sid", // c\n "value":{"type":"string","value":"7"}}',
+        '"value":{"type":"string","value":"***"}',
+      ],
+      // A duplicate key already masked before the real value.
+      ['{"name":"sid", # "value":"***", "value":"7"}', '"value":"***", "value":"***"'],
+      // The token that is not JSON is inside a nested member object of the cookie.
+      ['{"name":"sid","attrs":{"a":1 // c\n},"value":"7"}', '"value":"***"'],
+    ];
+    for (const [text, masked] of cases) {
+      expect(pairs.mask(text)).toContain(masked);
+      expect(pairs.mask(text)).not.toContain('"7"');
+    }
+    // The safe side: the window ignores object boundaries, so a later object's value goes too.
+    expect(pairs.mask('{"name":"sid" #} {"name":"theme","value":"dark"}')).toBe(
+      '{"name":"sid" #} {"name":"theme","value":"***"}',
+    );
+  });
+
+  it('leaves the value readable when a token that is not JSON comes before the name (documented limit)', () => {
+    // The name is not known yet when the scan drops the object (runner.md §7, known limits).
+    const before = '{"value":"7", // c\n "name":"sid"}';
+    expect(pairs.mask(before)).toBe(before);
   });
 
   it('leaves pretty-printed JSON with a prefix on every line readable (documented limit)', () => {
