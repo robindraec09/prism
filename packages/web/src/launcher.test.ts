@@ -36,6 +36,7 @@ import {
   windowsCleanExitReport,
   windowsKillOutcome,
   windowsKillScript,
+  windowsTeardownReport,
   type RunCommandAsync,
   type WindowsKillReport,
   type WindowsKillTarget,
@@ -1378,6 +1379,28 @@ describe('windowsKillOutcome', () => {
       warning:
         'Browser 9400 did not shut down cleanly: its processes could not be listed (timed out), so they were not checked (taskkill /T /F, run while the browser was alive, ended its children); the browser process itself exited.',
     });
+  });
+});
+
+describe('windowsTeardownReport', () => {
+  it('names the path, what was left and why, and how long it took', () => {
+    expect(windowsTeardownReport({ mode: 'clean-exit', remaining: [], stalledMs: 0 }, 640.2)).toBe(
+      'mode clean-exit, remaining none, in 640 ms',
+    );
+    expect(
+      windowsTeardownReport(
+        {
+          mode: 'listed',
+          remaining: [9412],
+          taskkillFailure: 'exited with 128',
+          terminateFailures: ['9412: Access is denied.'],
+          stalledMs: 1200,
+        },
+        3012,
+      ),
+    ).toBe(
+      'mode listed, remaining 9412, taskkillFailure exited with 128, terminateFailures 9412: Access is denied., in 3012 ms (1200 ms stalled)',
+    );
   });
 });
 
