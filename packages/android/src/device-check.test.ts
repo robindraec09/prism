@@ -107,8 +107,8 @@ describe('listeningAddresses', () => {
     '   2: 00000000:1388 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3',
     '   3: 00000000000000000000000000000000:1BBC 00000000000000000000000000000000:0000 0A 0',
   ].join('\n');
-  // Real API 29 and 34 emulator output: the agent's 127.0.0.1 socket shows up in tcp6 as
-  // ::ffff:127.0.0.1.
+  // Line 0 is what the API 29 and 34 emulators showed: the agent's 127.0.0.1 socket appears in
+  // tcp6 as ::ffff:127.0.0.1. Lines 1 and 2 (::1, a global address) are made up.
   const tcp6 = [
     '  sl  local_address                         remote_address                        st',
     '   0: 0000000000000000FFFF00000100007F:1BBC 00000000000000000000000000000000:0000 0A 0',

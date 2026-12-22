@@ -26,7 +26,7 @@ import {
 } from './adb.js';
 import type { CallStats } from './client.js';
 import { launchAgent, type LauncherAdb, type RunningAgent } from './launcher.js';
-import type { Snapshot, UiNode } from './protocol.js';
+import type { ActionResult, Snapshot, UiNode } from './protocol.js';
 import { summarize, type Summary } from './stats.js';
 import { centerOf, walk } from './tree.js';
 
@@ -53,6 +53,12 @@ export function onHome(snapshot: Snapshot): boolean {
     findByText(snapshot.root, DETAIL_ENTRY) === undefined
   );
 }
+
+/**
+ * How many find + tap iterations another app's window may interrupt before the step fails. Each
+ * one is reported and run again.
+ */
+export const MAX_INTERRUPTIONS = 3;
 
 /** One step of the procedure. */
 export interface StepResult {
@@ -534,29 +540,82 @@ async function main(): Promise<void> {
         return detail;
       },
     );
-    await step('tap opens a Settings page', async () => {
-      const snap = await running.client.treeGet({ settle: { maxWaitMs: 1000, quietMs: 100 } });
+    // Brings the Settings home to the front (not timed). CLEAR_TASK restarts the Settings task,
+    // so whatever page or app the previous tap opened, the next one starts from the same screen.
+    const resetHome = async (): Promise<Snapshot> => {
+      await adb.shell([
+        'am',
+        'start',
+        '-W',
+        '-a',
+        'android.settings.SETTINGS',
+        '-f',
+        String(0x10008000),
+      ]);
+      const home = await waitForTree(running, onHome, 10_000);
+      if (!home.ok)
+        throw new Error(
+          `Settings home did not come up; on screen: ${describeScreen(home.snapshot)}`,
+        );
+      return home.snapshot;
+    };
+    // The last activity starts, for failure messages: which app or page a tap opened.
+    const recentStarts = async (): Promise<string> => {
+      const out = await shell('logcat -d -t 400 -s ActivityTaskManager:I ActivityManager:I; true');
+      const starts = out.split(/\r?\n/).filter((l) => l.includes('START u0'));
+      return starts
+        .slice(-3)
+        .map((l) => l.replace(/^.*START u0 /, 'START '))
+        .join(' / ');
+    };
+    // Taps HOME_ENTRY on `snap` and waits for the page it opens. Resolves with the tap result and
+    // whether the page opened; on failure also with what is on screen and the last activity starts.
+    const tapHomeEntry = async (
+      snap: Snapshot,
+    ): Promise<{
+      res: ActionResult;
+      tappedAt: number;
+      stats?: CallStats;
+      opened: boolean;
+      why: string;
+      foreign: boolean;
+    }> => {
       const node = findByText(snap.root, HOME_ENTRY);
       if (!node || !onHome(snap))
         throw new Error(`not on the Settings home; on screen: ${describeScreen(snap)}`);
       const c = centerOf(node);
       const res = await running.client.tap(c.x, c.y);
-      const opened = await waitForTree(
+      const tappedAt = performance.now();
+      const stats = running.client.lastStats;
+      const page = await waitForTree(
         running,
         (s) => findByText(s.root, DETAIL_ENTRY) !== undefined,
         5000,
       );
-      if (!opened.ok)
-        throw new Error(
-          `tapped ${fmt(c.x)},${fmt(c.y)} but ${String(DETAIL_ENTRY)} did not appear; on screen: ${describeScreen(opened.snapshot)}`,
-        );
-      await adb.shell(['input', 'keyevent', 'KEYCODE_BACK']);
-      const back = await waitForTree(running, onHome, 5000);
-      if (!back.ok)
-        throw new Error(
-          `Settings home did not come back after BACK; on screen: ${describeScreen(back.snapshot)}`,
-        );
-      return `tapped "${node.text ?? node.name ?? ''}" at ${fmt(res.at.x)},${fmt(res.at.y)} (agent ${fmt(res.durationMs)} ms); page opened`;
+      if (page.ok)
+        return {
+          res,
+          tappedAt,
+          ...(stats ? { stats } : {}),
+          opened: true,
+          why: '',
+          foreign: false,
+        };
+      // An application window of another app: something other than the tapped row took the screen.
+      const foreign = page.snapshot.root.children.some(
+        (w) => w.raw?.['windowType'] === 'application' && w.raw['package'] !== SETTINGS_PACKAGE,
+      );
+      const why =
+        `tapped ${fmt(c.x)},${fmt(c.y)} but ${String(DETAIL_ENTRY)} did not appear; on screen: ` +
+        `${describeScreen(page.snapshot)}; recent activity starts: ${await recentStarts()}`;
+      return { res, tappedAt, ...(stats ? { stats } : {}), opened: false, why, foreign };
+    };
+
+    await step('tap opens a Settings page', async () => {
+      const snap = await resetHome();
+      const t = await tapHomeEntry(snap);
+      if (!t.opened) throw new Error(t.why);
+      return `tapped "Network & internet" at ${fmt(t.res.at.x)},${fmt(t.res.at.y)} (agent ${fmt(t.res.durationMs)} ms); the page opened`;
     });
 
     await step(`latency: tree.get variants (${n} iterations each)`, async () => {
@@ -584,40 +643,35 @@ async function main(): Promise<void> {
     await step(`latency: find + tap (${n} iterations)`, async () => {
       const totals: number[] = [];
       const taps: CallStats[] = [];
-      for (let i = 0; i < n; i++) {
+      // Iterations interrupted by another app's window (see tapHomeEntry) are reported and run
+      // again, at most MAX_INTERRUPTIONS times. A tap that opens nothing, or the wrong Settings
+      // page, fails the step.
+      const interruptions: string[] = [];
+      for (let i = 0; totals.length < n; i++) {
+        await resetHome();
         // Timed like the spike's --find-tap: tree.get with settle, host-side match, tap the centre.
         const t0 = performance.now();
         const snap = await running.client.treeGet({ settle: { maxWaitMs: 200, quietMs: 50 } });
-        const node = findByText(snap.root, HOME_ENTRY);
-        if (!node || !onHome(snap))
-          throw new Error(
-            `iteration ${i}: not on the Settings home; on screen: ${describeScreen(snap)}`,
-          );
-        const c = centerOf(node);
-        await running.client.tap(c.x, c.y);
-        totals.push(performance.now() - t0);
-        if (running.client.lastStats) taps.push(running.client.lastStats);
-        // Not timed: check the tap landed, then go back to the home screen.
-        const opened = await waitForTree(
-          running,
-          (s) => findByText(s.root, DETAIL_ENTRY) !== undefined,
-          5000,
-        );
-        if (!opened.ok)
-          throw new Error(
-            `iteration ${i}: the tap did not open the page; on screen: ${describeScreen(opened.snapshot)}`,
-          );
-        await adb.shell(['input', 'keyevent', 'KEYCODE_BACK']);
-        const back = await waitForTree(running, onHome, 5000);
-        if (!back.ok)
-          throw new Error(
-            `iteration ${i}: Settings home did not come back; on screen: ${describeScreen(back.snapshot)}`,
-          );
+        const t = await tapHomeEntry(snap);
+        if (t.opened) {
+          totals.push(t.tappedAt - t0);
+          if (t.stats) taps.push(t.stats);
+          continue;
+        }
+        if (!t.foreign || interruptions.length >= MAX_INTERRUPTIONS)
+          throw new Error(`iteration ${i}: ${t.why}`);
+        interruptions.push(`iteration ${i}: ${t.why}`);
+        log(`interrupted, running again: ${t.why}`);
       }
       const totalMs = summarize(totals);
-      report.measurements['findTap'] = { totalMs, targetMedianMs: 300 };
+      report.measurements['findTap'] = { totalMs, targetMedianMs: 300, interruptions };
       report.measurements['tap'] = callSeries(taps);
-      return `find + tap median ${fmt(totalMs.median)} ms, p95 ${fmt(totalMs.p95)} ms (every tap opened the page)`;
+      return (
+        `find + tap median ${fmt(totalMs.median)} ms, p95 ${fmt(totalMs.p95)} ms; every counted tap opened the page` +
+        (interruptions.length > 0
+          ? `; ${interruptions.length} interrupted iteration(s) run again: ${interruptions.join(' | ')}`
+          : '')
+      );
     });
     await step('token never in logcat', async () => {
       const token = secrets[0];
