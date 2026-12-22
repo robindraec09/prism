@@ -22,6 +22,7 @@ import {
   AGENT_INSTRUMENTATION,
   AGENT_PACKAGE,
   DEFAULT_DEVICE_PORT,
+  LEGACY_TEST_PACKAGE,
   parseFailedLine,
 } from './adb.js';
 import type { CallStats } from './client.js';
@@ -481,7 +482,7 @@ async function main(): Promise<void> {
     await step(
       'install agent APK',
       async () => {
-        await adb.uninstall('io.prismtest.agent.test').catch(() => undefined);
+        await adb.uninstall(LEGACY_TEST_PACKAGE).catch(() => undefined);
         await adb.install(apk);
         return `adb install -r -t ${apk}`;
       },
