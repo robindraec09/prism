@@ -32,7 +32,7 @@ Code structure (mirrors the Android spike's `DeviceBackend` seam, `android-agent
 | `Runner/PrismRunnerTests.swift` | Entry point |
 | `Fixture/*.swift` | The fixture app |
 
-`PrismAgentCore` imports Foundation only. `Package.swift` builds it with its unit tests (`swift test`, 25 tests, including the real server over a socket), and the Xcode project compiles the same files into the runner bundle.
+`PrismAgentCore` imports Foundation only. `Package.swift` builds it with its unit tests (`swift test`, 24 tests, including the real server over a socket), and the Xcode project compiles the same files into the runner bundle.
 
 ### 1.2 Protocol coverage
 
@@ -74,13 +74,13 @@ The driver interface (P0-03) for iOS is phase 2; nothing here registers a driver
 
 | Check | Result | Where |
 | --- | --- | --- |
-| `swift test` (PrismAgentCore, 25 tests: protocol, HTTP parsing, §11 checks, tree builder, dispatcher with `busy`/`timeout`/sessions, the real server over a socket) | Pass | CI step "Swift unit tests", every run |
+| `swift test` (PrismAgentCore, 24 tests: protocol, HTTP parsing, §11 checks, tree builder, dispatcher with `busy`/`timeout`/sessions, the real server over a socket) | Pass | CI step "Swift unit tests", every run |
 | Xcode project generation and `build-for-testing` for the simulator, no signing | Pass | CI, every run since run 1 |
-| Runner start, `hello`, sessions, `tree.get`, `action.tap` on an iOS 26.5 simulator | Pass | CI runs 2–4 (§4) |
-| Every measured tap landed (fixture counter `count:61` after 61 taps; `count:31` on public API) | Pass | §5 |
-| Z-order probes against UIKit's hit testing | 9 of 16 agree; the 7 that disagree are findings, §6 | §6 |
-| Landscape frames and taps | Public tap correct; synthesised tap fixed in run 4 (§7) | §7 |
-| TypeScript: typecheck, ESLint, Prettier, Vitest (25 tests in `packages/ios`), build, `test:dist` | Pass | Local and the regular CI |
+| Runner start, `hello`, sessions, `tree.get`, `action.tap` on an iOS 26.5 simulator | Pass | CI runs 2, 3, 5, 6 (§4) |
+| Every measured tap landed (fixture counter `count:61` after 61 taps; `count:31` on public API and with a 0 ms hold) | Pass | §5 |
+| Z-order probes against UIKit's hit testing | 13 of 19 agree in run 6 (including the 4 landscape controls); the 6 that disagree are findings, §6 | §6 |
+| Landscape frames and taps, left and right | Correct on both tap paths since run 5 (§7) | §7 |
+| TypeScript: typecheck, ESLint, Prettier, Vitest (26 tests in `packages/ios`), build, `test:dist` | Pass | Local and the regular CI |
 
 ## 4. CI runs
 
@@ -91,44 +91,59 @@ All on `macos-latest` (standard, free for public repositories): macOS 26.7.3, **
 | 50947300940 | 157277834069 | `b92789c` | Failed (expected for a first run): build, `swift test`, runner start and `hello` worked; public `XCUICoordinate.tap()` took 0.7–1 s and one stalled past 10 s; `device.info` reported 320 × 480 (§8) |
 | 50950519436 | 157288472328 | `031d83e` | Green: synthesised taps, first latency numbers and z-order results; landscape taps missed |
 | 50953495876 | 157298412817 | `c7a6e00` | Green: touch locations, synthesis timings, landscape on public API, private selector list |
-| RUN4_ID | RUN4_JOB | `e9bdd62` | RUN4_OUTCOME |
+| 50958119416 | 157313704362 | `e9bdd62` | Failed: a slow machine (build 171 s instead of 90 s); `hello` timed out while XCTest resolved springboard for the screen size, and single taps and snapshots took over 10 s. Landscape left and right passed on public API. Led to the stall-tolerant harness (§5.2) |
+| 50960514049 | 157321525731 | `92578fe` | Green: all measurements and probes, no stalls, landscape fixed on the synthesised path, tab bar dump, hold experiment |
+| 51051141225 | 157623276239 | `3b61539` | Green: screen size fixed (`device.info` 402 × 874), tab-button probe added; numbers within the run 5 ranges (find + tap 489 ms, tap 293 ms, 0 stalls) |
 
 Logs: `gh api repos/robindraec09/prism/actions/jobs/<job id>/logs`. The job prints the results JSON and a Markdown summary (also in the run's job summary) and uploads `p0-10-ios-runner` (results, the tree of the fixture's main screen, the full `xcodebuild` log).
 
 ## 5. Measurements
 
-Fixture `basic` screen: 216 nodes, 97 KB of JSON per `tree.get` (78 KB without `raw`). Medians of 30 samples (15 on public API) after one warm-up, host and runner on the same CI virtual machine. Run 3; run 2 is within ±10 %.
+Fixture `basic` screen: 216 nodes, 97 KB of JSON per `tree.get` (78 KB without `raw`). Medians of 30 samples (15 on public API) after one warm-up, host and runner on the same CI virtual machine. Run 5; runs 2, 3 and 6 are within ±10 % (run 3: tree 175 ms, tap 290 ms, find + tap 472 ms; run 6: tree 170 ms, tap 293 ms, find + tap 489 ms). The VM's speed varies between runs: run 6's 0 ms-hold session saw `tree.get` at 110 ms and find + tap at 340 ms.
 
 | Measurement | Private API on (default) | Public API only | Budget (§9.4, Android) |
 | --- | --- | --- | --- |
-| `tree.get` round trip | **175 ms** (p95 287) | 156 ms (p95 308) | F = 150 ms for ≤ 1,000 nodes |
-| of which `XCUIApplication.snapshot()` | 161 ms | 147 ms | |
-| `tree.get` without `raw` | 166 ms | 151 ms | |
-| `action.tap` round trip (50 ms hold) | **290 ms** (p95 297) | 821 ms (p95 1013) | A = 120 ms incl. checks |
-| of which: submit / confirmed by XCTest | 0.4 ms / 286 ms | — | |
-| Find + tap, phase 0 path (`tree.get`, host match, tap) | **472 ms** (p95 527) | 917 ms (p95 1035) | PRD: median < 300 ms |
-| Transport (round trip − runner time) | 3–8 ms | 4–16 ms | T = 5 ms |
-| Springboard `tree.get` (194 nodes, 91 KB) | 182–194 ms snapshot | 145 ms | |
-| Runner start, first launch on a fresh simulator (installs runner and fixture) | 133–136 s | — | §9.5: 120 s |
-| Runner start, later launches | — | 27–36 s | |
-| App launch (`XCUIApplication.launch()`) | 13–40 s | 8–14 s | |
-| Simulator boot (cold) | 121–140 s | | |
-| `xcodegen` + `build-for-testing` | 7–17 s + 87–92 s | | |
+| `tree.get` round trip | **185 ms** (p95 250) | 161 ms (p95 256) | F = 150 ms for ≤ 1,000 nodes |
+| of which `XCUIApplication.snapshot()` | 171 ms | 148 ms | |
+| `tree.get` without `raw` | 163 ms | 193 ms | |
+| `action.tap` round trip (50 ms hold) | **291 ms** (p95 309) | 1075 ms (p95 2999) | A = 120 ms incl. checks |
+| of which: submit / confirmed by XCTest | 0.5 ms / 288 ms | — | |
+| `action.tap` with a 0 ms hold | 225 ms (confirmed 220 ms) | — | |
+| Find + tap, phase 0 path (`tree.get`, host match, tap) | **496 ms** (p95 583) | 1166 ms (p95 1471) | PRD: median < 300 ms |
+| Find + tap with a 0 ms hold | 455 ms | — | |
+| Transport (round trip − runner time; includes JSON parsing on the host) | 2 ms (tap), 13 ms (tree) | 3 ms, 11 ms | T = 5 ms |
+| Springboard `tree.get` (194 nodes, 91 KB) | 182–291 ms snapshot | 145–337 ms | |
+| Runner start, first launch on a fresh simulator (installs runner and fixture) | 81–136 s (94 s in run 6) | — | §9.5: 120 s |
+| Runner start, later launches | 28–31 s | 27–46 s | |
+| App launch (`XCUIApplication.launch()`) | 10–40 s | 8–14 s | |
+| Simulator boot (cold) | 103–140 s | | |
+| `xcodegen` + `build-for-testing` | 7–39 s + 87–171 s | | |
 
 What the numbers say:
 
-1. **The snapshot is not the problem** on a small screen: about 160 ms for 216 nodes, close to the Android traversal budget. Public and private paths cost the same, so on a quiet app the quiescence check is cheap; the switch matters for busy apps (an endless spinner stalls public XCTest, §9.1).
-2. **The tap is.** On the private path XCTest takes 286 ms from submitting a 50 ms touch to confirming it; our own code adds under 1 ms. Run 4 repeats this with a 0 ms hold to split hold time from daemon overhead (§5.1). The public `XCUICoordinate.tap()` is 3× slower again, because every call resolves the app and checks for interrupting elements.
-3. **Phase 0 find + tap is 472 ms on the CI virtual machine, over the PRD's 300 ms.** The phase 1 one-round-trip path (§9.3) saves one transport and one tree serialisation, not the snapshot or the tap, so it would land near 450 ms on this machine. GitHub's macOS runners are virtual machines on shared hardware; these numbers are an upper bound, and a developer Mac should be faster (§10, a human step). Risk R2 is confirmed in a new form: the tap, not the snapshot, dominates.
-4. **Start-up is slow on CI**: 2 minutes for the first runner launch on a fresh simulator, 13–40 s per app launch. Fine for a CI job that reuses the runner, too slow for per-test relaunches. The default agent-start timeout (§9.5, 120 s) is too short for a first launch on CI; the harness uses 300 s.
+1. **The snapshot is not the problem** on a small screen: about 150–170 ms for 216 nodes, close to the Android traversal budget. Public and private paths cost the same, so on a quiet app the quiescence check is cheap; the switch matters for busy apps (an endless spinner stalls public XCTest, §9.1).
+2. **The tap is.** On the private path XCTest takes 288 ms from submitting a 50 ms touch to confirming it; our own code adds under 1 ms. About 220 ms of that is fixed XCTest daemon overhead (§5.1). The public `XCUICoordinate.tap()` is 3–4× slower again, because every call resolves the app and checks for interrupting elements.
+3. **Phase 0 find + tap is 472–496 ms on the CI virtual machine, over the PRD's 300 ms.** The phase 1 one-round-trip path (§9.3) saves one transport and one tree serialisation, not the snapshot or the tap, so it would land near 450 ms on this machine (430 ms with a 0 ms hold). GitHub's macOS runners are virtual machines on shared hardware; these numbers are an upper bound, and a developer Mac should be faster (§10, a human step). Risk R2 is confirmed in a new form: the tap, not the snapshot, dominates.
+4. **Start-up is slow on CI**: up to 2 minutes for the first runner launch on a fresh simulator, 8–40 s per app launch. Fine for a CI job that reuses the runner, too slow for per-test relaunches. The default agent-start timeout (§9.5, 120 s) is too short for a first launch on CI; the harness uses 300 s.
 
 ### 5.1 Tap hold experiment (run 4)
 
-RUN4_HOLD
+Run 5 ran the private path a third time with `TEST_RUNNER_PRISM_TAP_HOLD_MS=0`:
+
+| Hold | XCTest confirmation (median) | Tap round trip | Taps landed |
+| --- | --- | --- | --- |
+| 50 ms | 288 ms | 291 ms | 61 of 61 |
+| 0 ms | 220 ms | 225 ms | 31 of 31 |
+
+So about **220 ms per tap is XCTest's own cost** (runner → `testmanagerd` → simulator HID → app → confirmation), independent of the hold, and a 0 ms touch still triggers `touchUpInside`. The hold stays 50 ms by default (Android parity, §9.4); whether to shorten it is a phase 2 decision.
+
+### 5.2 Stalls
+
+On a slow CI machine (run 4) single XCTest calls took over 10 s: resolving springboard, one tap, one snapshot (also once in run 1). Command timeouts of 10 s are too short for CI. The harness now uses 30 s and counts commands that still time out as stalls instead of aborting; runs 5 and 6 had **0 stalls** in 255 measured commands each. Phase 2 must keep the runner's work per command small (no per-command springboard resolution) and choose iOS timeouts with this in mind.
 
 ## 6. Z-order findings (protocol §9.2)
 
-Method: for each probe the host launches a fixture scenario, takes `tree.get`, computes the probe point from element frames, predicts the topmost element with the provisional rule (reverse pre-order, visible frames clipped to scrollable ancestors, transparent containers skipped; `packages/ios/src/hittest.ts`), taps the point and reads which view UIKit delivered the touch to. A prediction "agrees" when the nearest identifier on its ancestor chain equals the recorded one (the window and "no identifier" both count as background). Identical results in runs 2, 3 and 4.
+Method: for each probe the host launches a fixture scenario, takes `tree.get`, computes the probe point from element frames, predicts the topmost element with the provisional rule (reverse pre-order, visible frames clipped to scrollable ancestors, transparent containers skipped; `packages/ios/src/hittest.ts`), taps the point and reads which view UIKit delivered the touch to. A prediction "agrees" when the nearest identifier on its ancestor chain equals the recorded one (the window and "no identifier" both count as background). Identical results in runs 2, 3, 5 and 6 (`tabbar.tabButton` and `landscapeLeft.*` from run 5/6 on).
 
 | Probe | What it checks | Snapshot order | Predicted | UIKit delivered to | Agree |
 | --- | --- | --- | --- | --- | --- |
@@ -137,6 +152,7 @@ Method: for each probe the host launches a fixture scenario, takes `tree.get`, c
 | `navbar.barButton` | Bar button item over the same button | bar item @8, content @26 | content | `_UIButtonBarButton` | **no** |
 | `navbar.contentBelowBar` | Control: content below the bar | — | content | content | yes |
 | `tabbar.barOverContent` | **Translucent tab bar** over a scrolled button, at 25 % of the bar's width | content @20, bar @32 | tab bar | the content button | **no** |
+| `tabbar.tabButton` | Centre of the "First" tab button, over the same scrolled button | content @20, bar @32 | tab bar | `_UITabButton` | yes |
 | `tabbar.contentAboveBar` | Control: content above the bar | — | content | content | yes |
 | `sheet.coveredButton` | **Medium-detent sheet** over a presenting-screen button | presenting screen absent | sheet | sheet view | yes |
 | `sheet.dimmedArea` | Dimmed area above the sheet | presenting screen absent | `PopoverDismissRegion` | `UIDimmingView` (`PopoverDismissRegion`) | yes |
@@ -145,7 +161,7 @@ Method: for each probe the host launches a fixture scenario, takes `tree.get`, c
 | `overlap.readingOrderDisagrees` | Overlapping siblings; front added last but placed above-left | front @12, back @14 | back | front | **no** |
 | `reorder.accessibilityElements` | Same pair; container sets `accessibilityElements = [front, back]` | front @7, back @9 | back | front | **no** |
 | `overlay.unlabelledCover` | Button under an unlabelled view that takes touches | cover absent | button | the cover (container's identifier) | **no** (known gap) |
-| `landscape*.tapMe/corner` | Control in landscape | — | button | button | yes (§7) |
+| `landscape*.tapMe/corner` (4 probes) | Control in landscape left and right | — | button | button | yes (§7) |
 
 What holds:
 
@@ -156,13 +172,13 @@ What does not hold:
 
 1. **Snapshot order is reading order, not drawing order.** UIKit orders an accessibility container's children geometrically (top to bottom, then left to right) unless the app sets `accessibilityElements`. For overlapping siblings, "later in the snapshot is in front" is true only when the front view also starts lower or further right. Pair B shows the failure; pair A only passes by geometry.
 2. **The navigation bar comes first.** It is at the top of the screen, so it is listed before the content scrolled under it, although it is drawn on top and takes the touch. Exactly the failure §9.2 warned about: content under a translucent navigation bar is wrongly reported **unobscured**, and a tap aimed at it goes to the bar.
-3. **The iOS 26 tab bar's frame is not its touch area.** The bar comes after the content (it is at the bottom), so the rule picks the bar, but UIKit delivered a touch at 25 % of the bar's width to the content underneath: with iOS 26's floating tab bar, the bar's accessibility frame spans the full width while only the floating group takes touches. The rule reports a false `obscured` here. (The `tabbar.tabButton` probe found no `tab` node named "First"; run 4 dumps the bar's subtree, RUN4_TABBAR.)
+3. **The iOS 26 tab bar's frame is not its touch area.** The bar comes after the content (it is at the bottom), so the rule picks the bar, but UIKit delivered a touch at 25 % of the bar's width to the content underneath: with iOS 26's floating tab bar, the bar's accessibility frame spans the full width while only the floating group takes touches. The rule reports a false `obscured` here. The tree shows why (run 5 dump): `TabBar` [0, 791, 402 × 83] → `Other` [107, 791, 188 × 62] (the floating group) → buttons "First" [111, 795] and "Second" [197, 795], plus about ten nested unlabelled `Other`s. The probe at x = 101 is outside the group, so the touch goes through. The `tabbar.tabButton` probe (run 6), at the centre of the "First" button inside the group, agrees: UIKit delivers it to `_UITabButton`.
 4. **`accessibilityElements` reordering** flips the result, as §9.2 listed.
 5. **Unlabelled overlays** are invisible, as §9.2 listed.
 
 **Conclusion: the provisional rule cannot stay.** Reading order and frame geometry do not describe UIKit's hit testing, and the two most common overlays in real apps (navigation bars and iOS 26 tab bars) are both wrong, in opposite directions.
 
-**Proposal (for the maintainer; protocol unchanged until decided).** Ask the app instead of inferring from the snapshot. XCTest on Xcode 26.6 has an accessibility hit test (selectors found at runtime by the spike, run 3):
+**Proposal (for the maintainer; protocol unchanged until decided).** Ask the app instead of inferring from the snapshot. XCTest on Xcode 26.6 has an accessibility hit test (selectors found at runtime by the spike, runs 3 and 5):
 
 - `-[XCAXClient_iOS hitTestElement:withPoint:error:]` and `-[XCAXClient_iOS accessibilityElementForElementAtPoint:error:]`: the accessibility hit test, answered by the app's own `accessibilityHitTest(_:with:)`, which follows UIKit hit testing (so the bar, the floating tab group and the dimming view win where they take touches);
 - `-[XCElementSnapshot hitTest:]` on snapshots.
@@ -180,16 +196,16 @@ Options:
 - Frames in `XCUIApplication.snapshot()` are in **interface coordinates** (the app locked to landscape reports an 874 × 402 application frame, and the landscape buttons' frames match where UIKit draws them).
 - `XCUIDevice.shared.orientation` reports the **device** (portrait) when an app forces landscape, so `screen.rotation` comes from the app's interface orientation (`-[XCUIApplication interfaceOrientation]`, private) or, without it, from the frame's shape (landscape is then assumed to be 90°).
 - **Public taps** (`XCUICoordinate` from the app's origin plus an offset) take interface coordinates: both landscape probes landed exactly (run 3).
-- **Synthesised events take device (portrait) coordinates**, whatever interface orientation the event record names. Run 3: a tap at interface (726, 341) with orientation landscape-right landed at window (341, 0), which is exactly the device point (726, 341) seen from a landscape-right interface, clamped to the screen. The runner now converts interface to device coordinates before synthesising (`interfaceToDevicePoint`, unit-tested). RUN4_LANDSCAPE
+- **Synthesised events take device (portrait) coordinates**, whatever interface orientation the event record names. Run 3: a tap at interface (726, 341) with orientation landscape-right landed at window (341, 0), which is exactly the device point (726, 341) seen from a landscape-right interface, clamped to the screen. The runner now converts interface to device coordinates before synthesising (`interfaceToDevicePoint`, unit-tested). Run 5: all four landscape probes (left and right, two buttons each) land on the intended button on both tap paths, and `screen.rotation` is 90 for landscape right and 270 for landscape left (from the app's interface orientation).
 - Not checked: a rotated **device** (rather than an app locked to landscape), and portrait upside down.
 
 ## 8. Other findings
 
-1. **`UIScreen.main` in the runner is wrong.** Xcode's generated `XCTRunner` app has no launch screen, so it runs in legacy 320 × 480 mode and `UIScreen.main.bounds` says so (run 1). The runner takes the screen size from springboard's frame instead; `UIScreen.main.scale` is right.
+1. **`UIScreen.main` in the runner is wrong.** Xcode's generated `XCTRunner` app has no launch screen, so it runs in legacy 320 × 480 mode and both `UIScreen.main.bounds` (run 1) and `nativeBounds` (run 5) say so. The runner reads springboard's frame once, before it serves (resolving it per command stalled in run 4); `UIScreen.main.scale` is right. Snapshots are unaffected: they carry the app's real frame.
 2. **Taps on the public path re-resolve the app and check for interrupting elements every time** (XCTest's activity log in run 1: "Find the Target Application" three times and "Check for interrupting elements" per tap). That is where the 821 ms go.
 3. **Quiescence switch on Xcode 26.6**: only `-waitForQuiescenceIncludingAnimationsIdle:isPreEvent:` exists (the older one-argument selector is gone). The runner replaces whatever selectors with that prefix exist and are `void`.
 4. **System screens**: with no app, the runner targets springboard; its tree (194 nodes) dumps in about the same time as an app's.
-5. **iOS 26 tab bars** do not expose the expected per-tab `Button` children under `TabBar` in the shape §2.4 assumes (see §6 item 3, RUN4_TABBAR).
+5. **iOS 26 tab bars** nest their buttons inside the floating group (`TabBar` → `Other` → `Button`), so the §2.4 rule "`Button` inside `TabBar` → `tab`" no longer fires: they map to `button`. §2.4 should look for a `TabBar` ancestor, not a parent.
 6. **`XCUIApplication.launch()` is slow on CI** (13–40 s), even with quiescence waits off.
 7. **Logs**: the runner's `print` output reaches `xcodebuild`'s stdout, together with XCTest's activity log. The token never appears: it is passed in the environment, and the host masks it anyway.
 
@@ -197,13 +213,13 @@ Options:
 
 | Question | Evidence | Verdict |
 | --- | --- | --- |
-| Can an XCTest runner we own serve the versioned protocol from a simulator? | `hello`, sessions, `tree.get`, `action.tap` over loopback HTTP with the §11 checks; 3 green CI runs | **Go** |
+| Can an XCTest runner we own serve the versioned protocol from a simulator? | `hello`, sessions, `tree.get`, `action.tap` over loopback HTTP with the §11 checks; green CI runs (§4) | **Go** |
 | Without Appium, WebDriverAgent code, signing or an Apple account? | No third-party runtime code; ad-hoc signed simulator build; free `macos-latest` runner | **Go** |
 | Built and launched automatically (IOS-1)? | `xcodegen` + `build-for-testing` + `test-without-building`, driven by `@prismtest/ios` | **Go** (simulator); real devices need signing (IOS-3, human) |
 | iOS 16 and later (IOS-2)? | Deployment target 16.0; runs on iOS 26.5. iOS 16–18 not run: no such runtime on the CI image | **Go with a gap**: run once on an iOS 16 or 17 simulator (§10) |
 | Normalised tree matches protocol §2? | Roles, fields, password masking, pruning unit-tested; real trees for the fixture and springboard | **Go** |
-| Latency target (median find + tap < 300 ms)? | 472 ms on the CI VM, of which 286 ms is XCTest's tap confirmation | **At risk**: measure on a developer Mac; set the iOS budget from that (§9.4 already says so) |
-| §9.2 provisional hit test? | 5 of 7 overlay cases wrong (§6) | **No-go for the rule** as written; replace it (§6 proposal) before P0-05's `unobscured` reaches iOS |
+| Latency target (median find + tap < 300 ms)? | 472–496 ms on the CI VM, of which about 220 ms is XCTest's fixed per-tap cost | **At risk**: measure on a developer Mac; set the iOS budget from that (§9.4 already says so) |
+| §9.2 provisional hit test? | Wrong for navigation bars, iOS 26 tab bars, overlapping siblings, reordering and unlabelled overlays; right for sheets (§6) | **No-go for the rule** as written; replace it (§6 proposal) before P0-05's `unobscured` reaches iOS |
 
 **Overall: go** for the XCTest-runner approach, with two conditions for phase 2: replace the §9.2 rule (P0-10c), and confirm latency on real hardware before committing to the 300 ms target on iOS.
 
@@ -224,5 +240,5 @@ Options:
 1. **P0-10c — accessibility hit test spike**: implement option A of §6 behind `element.hitTest` and rerun the probes; then patch protocol §9.2 (decision by the maintainer first).
 2. **Tap cost**: try lowering what XCTest's confirmation waits for, or host-side HID injection for simulators (as Meta's `idb` does through CoreSimulator; private, simulator only), and measure against §5.
 3. **Start-up**: keep one runner per simulator for a whole run (EMU-3), and raise the iOS simulator agent-start default in §9.5 to cover a first launch on CI (about 140 s measured).
-4. **iOS 26 tab bars** in the role mapping (§2.4): what the floating tab bar exposes, from the run 4 dump.
+4. **iOS 26 tab bars** in the role mapping (§2.4): map `Button` with a `TabBar` ancestor (not only parent) to `tab` (§8 item 5).
 5. Move the shared protocol types and the agent HTTP client of `@prismtest/android` and `@prismtest/ios` into `@prismtest/core` when the drivers implement P0-03 (both spikes keep local copies).
