@@ -37,6 +37,23 @@ export const HOME_ENTRY = /^Network (&|and) internet$/i;
 /** Text on the page that {@link HOME_ENTRY} opens, on API 29 and 34. */
 export const DETAIL_ENTRY = /^Airplane mode$/i;
 
+/**
+ * Whether the snapshot shows the Settings home: {@link HOME_ENTRY} is there and
+ * {@link DETAIL_ENTRY} is not. The page {@link HOME_ENTRY} opens has the same text as its title,
+ * so the entry alone does not tell the two screens apart.
+ *
+ * @example
+ * ```ts
+ * if (!onHome(snapshot)) await adb.shell(['input', 'keyevent', 'KEYCODE_BACK']);
+ * ```
+ */
+export function onHome(snapshot: Snapshot): boolean {
+  return (
+    findByText(snapshot.root, HOME_ENTRY) !== undefined &&
+    findByText(snapshot.root, DETAIL_ENTRY) === undefined
+  );
+}
+
 /** One step of the procedure. */
 export interface StepResult {
   name: string;
@@ -103,8 +120,28 @@ export function checkTreeShape(
 }
 
 /**
- * Local addresses listening on `port` in `/proc/net/tcp` or `/proc/net/tcp6` output, as
- * `a.b.c.d` (IPv4) or the raw hex (IPv6).
+ * Decodes a `/proc/net/tcp6` address (four 32-bit words, each in host byte order, little-endian
+ * on x86 and ARM): IPv4-mapped addresses as `a.b.c.d`, `::` and `::1`, else eight hex groups.
+ */
+function decodeIpv6(hex: string): string {
+  const bytes: number[] = [];
+  for (const word of hex.match(/.{8}/g) ?? []) {
+    bytes.push(...(word.match(/../g) ?? []).map((b) => parseInt(b, 16)).reverse());
+  }
+  const zeroUpTo = (n: number): boolean => bytes.slice(0, n).every((b) => b === 0);
+  if (zeroUpTo(10) && bytes[10] === 0xff && bytes[11] === 0xff) return bytes.slice(12).join('.');
+  if (zeroUpTo(16)) return '::';
+  if (zeroUpTo(15) && bytes[15] === 1) return '::1';
+  const groups: string[] = [];
+  for (let i = 0; i < 16; i += 2)
+    groups.push((((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0)).toString(16));
+  return groups.join(':');
+}
+
+/**
+ * Local addresses listening on `port` in `/proc/net/tcp` and `/proc/net/tcp6` output. IPv4 and
+ * IPv4-mapped IPv6 addresses come out as `a.b.c.d` (a Java socket bound to 127.0.0.1 on a
+ * dual-stack device shows up in `tcp6` as `::ffff:127.0.0.1`).
  *
  * @example
  * ```ts
@@ -125,6 +162,8 @@ export function listeningAddresses(procNetTcp: string, port: number): string[] {
       // Little-endian IPv4.
       const bytes = addr.match(/../g)?.map((b) => parseInt(b, 16)) ?? [];
       out.push(bytes.reverse().join('.'));
+    } else if (addr.length === 32) {
+      out.push(decodeIpv6(addr));
     } else {
       out.push(addr);
     }
@@ -133,12 +172,38 @@ export function listeningAddresses(procNetTcp: string, port: number): string[] {
 }
 
 /**
- * Checks the output of a start without a token (design note §7 step 2): the agent must print its
- * failure line naming `prismToken` and end with `INSTRUMENTATION_CODE: 0`.
+ * Short description of what is on screen, for failure messages: each window and the first
+ * visible texts.
  *
  * @example
  * ```ts
- * checkNoTokenOutput('PRISM_AGENT_FAILED missing ... prismToken\nINSTRUMENTATION_CODE: 0\n');
+ * throw new Error(`button not found; on screen: ${describeScreen(snapshot)}`);
+ * ```
+ */
+export function describeScreen(snapshot: Snapshot, maxTexts = 12): string {
+  const windows = snapshot.root.children.map((w) => {
+    const pkg = typeof w.raw?.['package'] === 'string' ? w.raw['package'] : '?';
+    return `${w.role}/${pkg}${w.name !== null ? ` "${w.name}"` : ''}`;
+  });
+  const texts: string[] = [];
+  for (const node of walk(snapshot.root)) {
+    if (texts.length >= maxTexts) break;
+    if (node.visible && node.onScreen && node.text !== null && node.text.trim() !== '')
+      texts.push(JSON.stringify(node.text));
+  }
+  return `windows [${windows.join(', ')}], texts [${texts.join(', ')}]`;
+}
+
+/**
+ * Checks the output of a start without a token, run with `am instrument -w -r` (design note §7
+ * step 2): the agent must print its failure line naming `prismToken` and end with
+ * `INSTRUMENTATION_CODE: 0` (`RESULT_CANCELED`). Plain `-w` output carries no code line.
+ *
+ * @example
+ * ```ts
+ * checkNoTokenOutput(
+ *   'INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED missing ... prismToken\nINSTRUMENTATION_CODE: 0\n',
+ * );
  * // [] (no problems)
  * ```
  */
@@ -380,7 +445,7 @@ async function main(): Promise<void> {
     });
     await step('start without token fails cleanly', async () => {
       // `; true`: newer adb passes the exit status through, and only the output matters here.
-      const out = await shell(`am instrument -w ${AGENT_INSTRUMENTATION}; true`);
+      const out = await shell(`am instrument -w -r ${AGENT_INSTRUMENTATION}; true`);
       const problems = checkNoTokenOutput(out);
       if (problems.length > 0) throw new Error(`${problems.join('; ')}. Output: ${out.trim()}`);
       return out.trim().split(/\r?\n/).join(' / ');
@@ -472,7 +537,8 @@ async function main(): Promise<void> {
     await step('tap opens a Settings page', async () => {
       const snap = await running.client.treeGet({ settle: { maxWaitMs: 1000, quietMs: 100 } });
       const node = findByText(snap.root, HOME_ENTRY);
-      if (!node) throw new Error(`no node with text ${String(HOME_ENTRY)}`);
+      if (!node || !onHome(snap))
+        throw new Error(`not on the Settings home; on screen: ${describeScreen(snap)}`);
       const c = centerOf(node);
       const res = await running.client.tap(c.x, c.y);
       const opened = await waitForTree(
@@ -482,15 +548,14 @@ async function main(): Promise<void> {
       );
       if (!opened.ok)
         throw new Error(
-          `tapped ${fmt(c.x)},${fmt(c.y)} but ${String(DETAIL_ENTRY)} did not appear`,
+          `tapped ${fmt(c.x)},${fmt(c.y)} but ${String(DETAIL_ENTRY)} did not appear; on screen: ${describeScreen(opened.snapshot)}`,
         );
       await adb.shell(['input', 'keyevent', 'KEYCODE_BACK']);
-      const back = await waitForTree(
-        running,
-        (s) => findByText(s.root, HOME_ENTRY) !== undefined,
-        5000,
-      );
-      if (!back.ok) throw new Error('Settings home did not come back after BACK');
+      const back = await waitForTree(running, onHome, 5000);
+      if (!back.ok)
+        throw new Error(
+          `Settings home did not come back after BACK; on screen: ${describeScreen(back.snapshot)}`,
+        );
       return `tapped "${node.text ?? node.name ?? ''}" at ${fmt(res.at.x)},${fmt(res.at.y)} (agent ${fmt(res.durationMs)} ms); page opened`;
     });
 
@@ -524,7 +589,10 @@ async function main(): Promise<void> {
         const t0 = performance.now();
         const snap = await running.client.treeGet({ settle: { maxWaitMs: 200, quietMs: 50 } });
         const node = findByText(snap.root, HOME_ENTRY);
-        if (!node) throw new Error(`iteration ${i}: no node with text ${String(HOME_ENTRY)}`);
+        if (!node || !onHome(snap))
+          throw new Error(
+            `iteration ${i}: not on the Settings home; on screen: ${describeScreen(snap)}`,
+          );
         const c = centerOf(node);
         await running.client.tap(c.x, c.y);
         totals.push(performance.now() - t0);
@@ -535,14 +603,16 @@ async function main(): Promise<void> {
           (s) => findByText(s.root, DETAIL_ENTRY) !== undefined,
           5000,
         );
-        if (!opened.ok) throw new Error(`iteration ${i}: the tap did not open the page`);
+        if (!opened.ok)
+          throw new Error(
+            `iteration ${i}: the tap did not open the page; on screen: ${describeScreen(opened.snapshot)}`,
+          );
         await adb.shell(['input', 'keyevent', 'KEYCODE_BACK']);
-        const back = await waitForTree(
-          running,
-          (s) => findByText(s.root, HOME_ENTRY) !== undefined,
-          5000,
-        );
-        if (!back.ok) throw new Error(`iteration ${i}: Settings home did not come back`);
+        const back = await waitForTree(running, onHome, 5000);
+        if (!back.ok)
+          throw new Error(
+            `iteration ${i}: Settings home did not come back; on screen: ${describeScreen(back.snapshot)}`,
+          );
       }
       const totalMs = summarize(totals);
       report.measurements['findTap'] = { totalMs, targetMedianMs: 300 };

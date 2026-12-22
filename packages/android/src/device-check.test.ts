@@ -2,10 +2,12 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   checkNoTokenOutput,
+  describeScreen,
   checkTreeShape,
   findByText,
   formatSummary,
   listeningAddresses,
+  onHome,
   type DeviceCheckReport,
 } from './device-check.js';
 import type { Snapshot, UiNode } from './protocol.js';
@@ -48,6 +50,30 @@ describe('findByText', () => {
   });
 });
 
+describe('onHome and describeScreen', () => {
+  function screen(texts: string[]): Snapshot {
+    const snap = snapshot();
+    const button = findIn(snap.root, (n) => n.text === 'Sign in');
+    if (!button) throw new Error('fixture changed');
+    const window = snap.root.children[0];
+    if (!window) throw new Error('fixture changed');
+    window.children = texts.map((text) => ({ ...button, text, name: text, children: [] }));
+    return snap;
+  }
+
+  it('tells the Settings home from the page it opens, whose title is the same text', () => {
+    expect(onHome(screen(['Network & internet', 'Connected devices']))).toBe(true);
+    expect(onHome(screen(['Network & internet', 'Internet', 'Airplane mode']))).toBe(false);
+    expect(onHome(screen(['Apps']))).toBe(false);
+  });
+
+  it('describes windows and the first visible texts', () => {
+    expect(describeScreen(screen(['a', 'b', 'c']), 2)).toBe(
+      'windows [window/com.example.shop "Shop"], texts ["a", "b"]',
+    );
+  });
+});
+
 describe('checkTreeShape', () => {
   it('accepts a screen root with an application window of the package', () => {
     const snap = { ...snapshot(), nodeCount: 120 };
@@ -81,14 +107,23 @@ describe('listeningAddresses', () => {
     '   2: 00000000:1388 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3',
     '   3: 00000000000000000000000000000000:1BBC 00000000000000000000000000000000:0000 0A 0',
   ].join('\n');
+  // Real API 29 and 34 emulator output: the agent's 127.0.0.1 socket shows up in tcp6 as
+  // ::ffff:127.0.0.1.
+  const tcp6 = [
+    '  sl  local_address                         remote_address                        st',
+    '   0: 0000000000000000FFFF00000100007F:1BBC 00000000000000000000000000000000:0000 0A 0',
+    '   1: 00000000000000000000000001000000:1BBC 00000000000000000000000000000000:0000 0A 0',
+    '   2: B80D012000000000000000000100A0FE:1BBC 00000000000000000000000000000000:0000 0A 0',
+  ].join('\n');
 
   it('lists LISTEN sockets on the port, IPv4 decoded', () => {
-    expect(listeningAddresses(tcp, 7100)).toEqual([
-      '127.0.0.1',
-      '00000000000000000000000000000000',
-    ]);
+    expect(listeningAddresses(tcp, 7100)).toEqual(['127.0.0.1', '::']);
     expect(listeningAddresses(tcp, 5000)).toEqual(['0.0.0.0']);
     expect(listeningAddresses(tcp, 80)).toEqual([]);
+  });
+
+  it('decodes tcp6 addresses: IPv4-mapped, ::1 and others', () => {
+    expect(listeningAddresses(tcp6, 7100)).toEqual(['127.0.0.1', '::1', '2001:db8:0:0:0:0:fea0:1']);
   });
 });
 
@@ -102,6 +137,12 @@ describe('checkNoTokenOutput', () => {
     expect(
       checkNoTokenOutput(
         'INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED missing prismToken\r\nINSTRUMENTATION_CODE: 0\r\n',
+      ),
+    ).toEqual([]);
+    // The -r form with the full reason.
+    expect(
+      checkNoTokenOutput(
+        'INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED missing or short instrumentation argument prismToken (need at least 32 characters)\nINSTRUMENTATION_CODE: 0\n',
       ),
     ).toEqual([]);
   });
