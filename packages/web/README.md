@@ -223,6 +223,22 @@ browser output in a launch error. Snapshots are not masked: `raw.href` (with
 | `type` with no target while focus is inside a closed shadow root (`activeElement` is the host of a closed root) | `unsupported` (not retryable) | `details.feature: 'closed-shadow-root'`: page script cannot read the focused element, so the driver cannot check it |
 | No browser found at launch | `unsupported` | `details.feature: 'browser'`, `details.searched` |
 | Browser would not start | `app-not-running` | |
+| Browser started but closed its DevTools pipe before answering (P0-27p) | `app-not-running` | See below. `details.exit`: `{ code, signal, afterMs }`, or `null` if it was still running; `details.installationChange` when its files changed |
+
+**A browser that exits during startup (P0-27p).** When the browser closes its DevTools pipe
+before the first answer, the launch waits (up to 1 s, ending as soon as both happen) for the
+process to exit and for its stderr to end, then says in the error how it ended (exit code or
+signal, and how many milliseconds after the spawn), that it printed nothing or what it
+printed, and whether its installation changed on disk since just before the spawn: the
+executable, and for a macOS app bundle its `Info.plist` version and its frameworks' version
+folders (a symlink to the executable is resolved first). A change most likely means an update
+replaced the browser in place while it started. On POSIX it also lists, from `ps`, other
+running copies of the same executable (not their `--type=` child processes) and updater
+processes (GoogleUpdater, Keystone, Microsoft AutoUpdate, matched on the program's file name),
+with their PIDs and how long they have run only: no command-line argument of another process
+ever goes into the message, since arguments can hold tokens. A cancel or the launch deadline
+during this wait is answered at once, without these details. There is no retry: the launch
+fails with that reason.
 
 ## Phase 0 limits
 

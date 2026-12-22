@@ -23,6 +23,14 @@ import {
 import { maskUrlsIn } from './mask.js';
 import { VIEWPORT_SOURCE } from './page-scripts.js';
 import { ChromiumSession, ISOLATED_WORLD } from './session.js';
+import {
+  describeStartupFailure,
+  installationChange,
+  listRelatedProcesses,
+  snapshotInstallation,
+  type InstallationSnapshot,
+  type StartupFailure,
+} from './startup.js';
 
 /**
  * Chromium-specific launch options, merged with `DriverLaunchOptions` (`headless`, `timeoutMs`,
@@ -134,6 +142,60 @@ function reportKill(outcome: KillOutcome): void {
   });
 }
 
+/**
+ * After the browser closed its DevTools pipe during the launch: how long to wait for it to exit
+ * and for its stderr to end before it is killed. Both normally follow the close within
+ * milliseconds; the wait ends as soon as they have happened.
+ */
+const STARTUP_EXIT_WAIT_MS = 1_000;
+
+/**
+ * Gathers why the browser closed its DevTools pipe before answering (P0-27p): its exit, its
+ * complete stderr, a change of its installation since `before`, and the other copies of it
+ * and updaters running now. Returns `undefined` as soon as `signal` aborts (the caller
+ * cancelled, or the launch deadline passed), so that is answered without the extra wait.
+ */
+async function startupFailure(
+  browser: BrowserProcess,
+  executablePath: string,
+  before: InstallationSnapshot,
+  signal: AbortSignal,
+): Promise<Omit<StartupFailure, 'stderr'> | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<'aborted'>((resolve) => {
+    onAbort = () => resolve('aborted');
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    const bound = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, STARTUP_EXIT_WAIT_MS);
+    });
+    const waited = await Promise.race([
+      Promise.race([Promise.all([browser.exited, browser.stderrDone]), bound]),
+      aborted,
+    ]);
+    if (waited === 'aborted') return undefined;
+    const exit = browser.exitStatus();
+    const change = installationChange(before, snapshotInstallation(executablePath));
+    const processes = await Promise.race([
+      listRelatedProcesses(executablePath, browser.pid),
+      aborted,
+    ]);
+    if (processes === 'aborted') return undefined;
+    return {
+      exit,
+      waitedMs: STARTUP_EXIT_WAIT_MS,
+      ...(change === undefined ? {} : { installationChange: change }),
+      ...(processes === undefined ? {} : { processes }),
+    };
+  } finally {
+    clearTimeout(timer);
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+  }
+}
+
 function hostOs(): string {
   const names: Record<string, string> = { Darwin: 'macOS', Windows_NT: 'Windows', Linux: 'Linux' };
   return `${names[type()] ?? type()} ${release()}`;
@@ -213,6 +275,8 @@ async function launchChromium(
   const timeoutMs = options.timeoutMs ?? LAUNCH_TIMEOUT_MS;
   const noSandbox = options.noSandbox ?? (process.platform === 'linux' && process.getuid?.() === 0);
 
+  // Compared with the installation after a failed start, to name an in-place update (P0-27p).
+  const installation = snapshotInstallation(discovery.path);
   let browser: BrowserProcess;
   try {
     browser = await launchBrowserProcess({
@@ -338,15 +402,37 @@ async function launchChromium(
       },
     });
   } catch (err) {
+    // The browser closed the pipe (it exited or is exiting), unlike a timeout or a CDP error.
+    const pipeClosed = cdp.closed && !signal.aborted;
+    const startup = pipeClosed
+      ? await startupFailure(browser, discovery.path, installation, signal)
+      : undefined;
     cdp.close();
     reportKill(await browser.kill(0));
     if (isPrismError(err)) throw err;
     const reason = signal.aborted ? (signal.reason as Error).message : (err as Error).message;
     const cancelled = callerAborted();
+    const output = maskUrlsIn(browser.stderrTail());
     throw new PrismError({
       code: cancelled ? 'cancelled' : signal.aborted ? 'timeout' : 'app-not-running',
-      message: `The browser at ${discovery.path} started but its DevTools connection failed (${reason}).${browser.stderrTail() === '' ? '' : ` Browser output:\n${maskUrlsIn(browser.stderrTail())}`}`,
-      details: { executablePath: discovery.path },
+      message: `The browser at ${discovery.path} started but its DevTools connection failed (${reason}).${
+        startup === undefined
+          ? output === ''
+            ? ''
+            : ` Browser output:\n${output}`
+          : describeStartupFailure({ ...startup, stderr: output })
+      }`,
+      details: {
+        executablePath: discovery.path,
+        ...(startup === undefined
+          ? {}
+          : {
+              exit: startup.exit ?? null,
+              ...(startup.installationChange === undefined
+                ? {}
+                : { installationChange: startup.installationChange }),
+            }),
+      },
       cause: err,
     });
   } finally {
