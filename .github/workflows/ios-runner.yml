@@ -1,0 +1,85 @@
+# iOS runner (P0-10, IOS-1, IOS-2): builds the XCTest runner, boots an iOS simulator, starts the
+# runner with `xcodebuild test-without-building`, measures tree dump and tap latency and runs the
+# z-order probes (docs/design/ios-runner.md). Free standard `macos-latest` runner (public repo);
+# simulator builds only, so no signing, certificates or Apple account.
+#
+# Not part of the per-PR checks: a run takes 15-25 minutes. It runs on demand and on pushes to
+# P0-10 branches. A workflow_dispatch button appears once this file is on main.
+name: iOS runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Samples per latency measurement
+        default: '30'
+  push:
+    branches: ['P0-10*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-runner-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios-runner:
+    name: ios-runner (macos-latest, simulator)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      OUT: ${{ github.workspace }}/p0-10-out
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Toolchain and simulators
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
+      # Protocol, HTTP server and tree builder, on the macOS host (no simulator needed).
+      - name: Swift unit tests (PrismAgentCore)
+        working-directory: packages/ios-runner
+        run: swift test
+      # XcodeGen (MIT) generates the Xcode project from project.yml; it is a build tool only.
+      - name: Install XcodeGen
+        run: command -v xcodegen || brew install xcodegen
+      - name: Build the host package
+        run: pnpm --filter @prismtest/ios build
+      - name: Run the spike
+        run: |
+          mkdir -p "$OUT"
+          node packages/ios/dist/spike.js --project-dir packages/ios-runner --build \
+            --iterations "${ITERATIONS:-30}" --compare-public-api --tap-hold-experiment \
+            --out "$OUT/p0-10-results.json" --log "$OUT/xcodebuild.log" \
+            --summary "$GITHUB_STEP_SUMMARY"
+        env:
+          ITERATIONS: ${{ inputs.iterations }}
+      - name: Print the results
+        if: ${{ !cancelled() }}
+        run: |
+          cat "$OUT/p0-10-results.json" || true
+          # Artifacts are not always reachable; the log is. XCTest's activity lines ("t = …")
+          # are many, so they are shown separately.
+          echo "===== xcodebuild output without XCTest activity lines (last 250)"
+          grep -v '^ *t = ' "$OUT/xcodebuild.log" | tail -n 250 || true
+          echo "===== XCTest activity lines (last 120)"
+          grep '^ *t = ' "$OUT/xcodebuild.log" | tail -n 120 || true
+      - name: Upload results and logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: p0-10-ios-runner
+          path: ${{ env.OUT }}/
+          if-no-files-found: ignore
+          retention-days: 14
