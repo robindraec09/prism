@@ -1,0 +1,94 @@
+name: Android emulator
+
+# P0-21: the P0-09 device procedure (docs/design/android-agent.md §5) on Android emulators, API 34
+# (main) and API 29 (minimum, AND-3), on standard GitHub-hosted Linux runners with KVM (free for
+# public repositories; no larger runners).
+#
+# Not a required check: an emulator boot takes minutes and emulators are slower and noisier than
+# the per-PR jobs in ci.yml. It runs on demand, on PRs that touch the Android packages or this
+# workflow, and on pushes to main that do. A workflow-level `paths` filter means it does not
+# report on other PRs, which is fine because nothing requires it.
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: Iterations per latency series
+        default: '30'
+  pull_request:
+    paths:
+      - 'packages/android/**'
+      - 'packages/android-agent/**'
+      - '.github/workflows/android-emulator.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/android/**'
+      - 'packages/android-agent/**'
+      - '.github/workflows/android-emulator.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  device-procedure:
+    name: device procedure (API ${{ matrix.api-level }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [34, 29]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
+      - name: Build the agent APK
+        working-directory: packages/android-agent
+        run: ./gradlew :agent:assembleDebug
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Build the host package
+        run: pnpm --filter @prismtest/android build
+      # Lets the emulator use KVM (needed for an x86_64 emulator to boot in reasonable time).
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # reactivecircus/android-emulator-runner (Apache-2.0), pinned to the v2.38.0 commit. It
+      # installs the system image, boots a headless emulator, turns animations off, runs the
+      # script, then shuts the emulator down.
+      - name: Run the device procedure on the emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          ITERATIONS: ${{ inputs.iterations || '30' }}
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: node packages/android/dist/device-check.js --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk --iterations "$ITERATIONS" --out "$RUNNER_TEMP/device-check-api${{ matrix.api-level }}.json" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload the results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-check-api${{ matrix.api-level }}
+          path: ${{ runner.temp }}/device-check-api${{ matrix.api-level }}.json
+          if-no-files-found: ignore
+          retention-days: 30
