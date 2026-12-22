@@ -206,10 +206,14 @@ process to exit and for its stderr to end, then says in the error how it ended (
 signal, and how many milliseconds after the spawn), that it printed nothing or what it
 printed, and whether its installation changed on disk since just before the spawn: the
 executable, and for a macOS app bundle its `Info.plist` version and its frameworks' version
-folders. A change means an updater replaced the browser in place while it started. On POSIX it
-also lists, from `ps`, other running copies of the same executable and updater processes
-(GoogleUpdater, Keystone, Microsoft AutoUpdate). There is no retry: the launch fails with that
-reason.
+folders (a symlink to the executable is resolved first). A change most likely means an update
+replaced the browser in place while it started. On POSIX it also lists, from `ps`, other
+running copies of the same executable (not their `--type=` child processes) and updater
+processes (GoogleUpdater, Keystone, Microsoft AutoUpdate, matched on the program's file name),
+with their PIDs and how long they have run only: no command-line argument of another process
+ever goes into the message, since arguments can hold tokens. A cancel or the launch deadline
+during this wait is answered at once, without these details. There is no retry: the launch
+fails with that reason.
 
 ## Phase 0 limits
 

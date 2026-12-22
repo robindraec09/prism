@@ -152,28 +152,48 @@ const STARTUP_EXIT_WAIT_MS = 1_000;
 /**
  * Gathers why the browser closed its DevTools pipe before answering (P0-27p): its exit, its
  * complete stderr, a change of its installation since `before`, and the other copies of it
- * and updaters running now.
+ * and updaters running now. Returns `undefined` as soon as `signal` aborts (the caller
+ * cancelled, or the launch deadline passed), so that is answered without the extra wait.
  */
 async function startupFailure(
   browser: BrowserProcess,
   executablePath: string,
   before: InstallationSnapshot,
-): Promise<Omit<StartupFailure, 'stderr'>> {
+  signal: AbortSignal,
+): Promise<Omit<StartupFailure, 'stderr'> | undefined> {
   let timer: NodeJS.Timeout | undefined;
-  const bound = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, STARTUP_EXIT_WAIT_MS);
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<'aborted'>((resolve) => {
+    onAbort = () => resolve('aborted');
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
   });
-  await Promise.race([Promise.all([browser.exited, browser.stderrDone]), bound]);
-  clearTimeout(timer);
-  const exit = browser.exitStatus();
-  const change = installationChange(before, snapshotInstallation(executablePath));
-  const processes = await listRelatedProcesses(executablePath, browser.pid);
-  return {
-    exit,
-    waitedMs: STARTUP_EXIT_WAIT_MS,
-    ...(change === undefined ? {} : { installationChange: change }),
-    ...(processes === undefined ? {} : { processes }),
-  };
+  try {
+    const bound = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, STARTUP_EXIT_WAIT_MS);
+    });
+    const waited = await Promise.race([
+      Promise.race([Promise.all([browser.exited, browser.stderrDone]), bound]),
+      aborted,
+    ]);
+    if (waited === 'aborted') return undefined;
+    const exit = browser.exitStatus();
+    const change = installationChange(before, snapshotInstallation(executablePath));
+    const processes = await Promise.race([
+      listRelatedProcesses(executablePath, browser.pid),
+      aborted,
+    ]);
+    if (processes === 'aborted') return undefined;
+    return {
+      exit,
+      waitedMs: STARTUP_EXIT_WAIT_MS,
+      ...(change === undefined ? {} : { installationChange: change }),
+      ...(processes === undefined ? {} : { processes }),
+    };
+  } finally {
+    clearTimeout(timer);
+    if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 function hostOs(): string {
@@ -385,7 +405,7 @@ async function launchChromium(
     // The browser closed the pipe (it exited or is exiting), unlike a timeout or a CDP error.
     const pipeClosed = cdp.closed && !signal.aborted;
     const startup = pipeClosed
-      ? await startupFailure(browser, discovery.path, installation)
+      ? await startupFailure(browser, discovery.path, installation, signal)
       : undefined;
     cdp.close();
     reportKill(await browser.kill(0));

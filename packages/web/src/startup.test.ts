@@ -1,4 +1,5 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -66,6 +67,19 @@ describe('installation snapshots (P0-27p)', () => {
     );
   });
 
+  it.skipIf(process.platform === 'win32')(
+    'follows a symlink to the binary inside a bundle',
+    async () => {
+      const exe = await fakeBundle('#!/bin/sh\n');
+      const link = join(await tempDir(), 'chrome');
+      await symlink(exe, link);
+      expect(snapshotInstallation(link)).toMatchObject({
+        bundle: realpathSync(exe).replace(/[\\/]Contents[\\/]MacOS[\\/][^\\/]+$/, ''),
+        bundleVersion: '143.0.1',
+      });
+    },
+  );
+
   it('names a missing executable, and needs no bundle', async () => {
     const exe = join(await tempDir(), 'chrome');
     await writeFile(exe, '#!/bin/sh\n', { mode: 0o755 });
@@ -78,31 +92,110 @@ describe('installation snapshots (P0-27p)', () => {
 
 describe('describeProcesses', () => {
   const exe = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-  const ps = [
+  const helper =
+    '/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/1/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper';
+  const updater =
+    '/Library/Application Support/Google/GoogleUpdater/Current/GoogleUpdater.app/Contents/MacOS/GoogleUpdater';
+  // `ps -o command=` and `ps -o comm=` (macOS gives the full program path in comm).
+  const commands = [
     `  101 00:05 ${exe} --remote-debugging-pipe --user-data-dir=/tmp/a`,
     `  102 00:01 ${exe} --remote-debugging-pipe`,
-    `  103 00:05 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/1/Helpers/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper --type=renderer`,
-    '  104 01:02:03 /Library/Application Support/Google/GoogleUpdater/Current/GoogleUpdater.app/Contents/MacOS/GoogleUpdater --server --system',
+    `  103 00:05 ${helper} --type=renderer`,
+    `  104 01:02:03 ${updater} --server --system`,
     '  105 00:09 /usr/bin/node vitest',
+  ].join('\n');
+  const names = [
+    `  101 00:05 ${exe}`,
+    `  102 00:01 ${exe}`,
+    `  103 00:05 ${helper}`,
+    `  104 01:02:03 ${updater}`,
+    '  105 00:09 /usr/bin/node',
   ].join('\n');
 
   it('counts other copies (not helpers, not itself) and names updaters', () => {
-    expect(describeProcesses(ps, exe, 102)).toBe(
+    expect(describeProcesses(commands, names, exe, 102)).toBe(
       'Other copies of this browser running: 1 (PID 101, up 00:05). ' +
         'Updater processes running: PID 104 GoogleUpdater, up 01:02:03.',
     );
   });
 
-  it('says nothing when nothing related runs', () => {
-    expect(describeProcesses('  105 00:09 /usr/bin/node vitest\n', exe, 1)).toBeUndefined();
+  it('leaves out --type= children of another browser of the same binary (Linux)', () => {
+    const linux = '/opt/google/chrome/chrome';
+    const out = [
+      `  201 00:05 ${linux} --remote-debugging-pipe`,
+      `  202 00:05 ${linux} --type=zygote --no-zygote-sandbox`,
+      `  203 00:05 ${linux} --type=renderer --lang=en`,
+      `  204 00:05 ${linux} --type=gpu-process`,
+    ].join('\n');
+    expect(describeProcesses(out, '', linux, 1)).toBe(
+      'Other copies of this browser running: 1 (PID 201, up 00:05).',
+    );
   });
 
-  it('reports a failed listing instead of guessing', async () => {
-    const run: RunCommandAsync = () =>
-      Promise.resolve({ stdout: '', stderr: '', error: 'timed out after 1000 ms' });
+  it('never copies an argument of another process, and matches updaters by file name only', () => {
+    const secrets = ['abc123', 'hunter2', 'SECRET', 'tok-9'];
+    const argv = [
+      // Arguments that name an updater do not make a process one.
+      '  300 00:01 /usr/bin/node /srv/keystone-proxy.js TOKEN=abc123 PASSWORD=hunter2',
+      '  301 00:01 curl https://keystone.corp/v3/auth/tokens?apikey=SECRET',
+      '  302 00:01 /usr/bin/python3 GoogleUpdater.py --token tok-9',
+      // A real updater and a real copy, both with secret arguments.
+      `  303 00:02 ${updater} --token tok-9 PASSWORD=hunter2`,
+      `  304 00:03 ${exe} --user-data-dir=/tmp/x TOKEN=abc123 https://h/?apikey=SECRET`,
+    ].join('\n');
+    const comm = [
+      '  300 00:01 /usr/bin/node',
+      '  301 00:01 curl',
+      '  302 00:01 /usr/bin/python3',
+      `  303 00:02 ${updater}`,
+      `  304 00:03 ${exe}`,
+    ].join('\n');
+    const text = describeProcesses(argv, comm, exe, 1) ?? '';
+    expect(text).toBe(
+      'Other copies of this browser running: 1 (PID 304, up 00:03). ' +
+        'Updater processes running: PID 303 GoogleUpdater, up 00:02.',
+    );
+    for (const secret of secrets) expect(text).not.toContain(secret);
+    expect(text).not.toMatch(/keystone|TOKEN|PASSWORD|--/);
+  });
+
+  it('prints the known updater name, not the program name, and reads truncated Linux names', () => {
+    const comm = [
+      '  400 00:01 /Library/Google/GoogleSoftwareUpdate/GoogleSoftwareUpdateAgent.app/Contents/MacOS/GoogleSoftwareUpdateAgent',
+      '  401 00:01 GoogleUpdater-x',
+      '  402 00:01 ksfetch',
+    ].join('\n');
+    expect(describeProcesses('', comm, exe, 1)).toBe(
+      'Updater processes running: PID 400 GoogleSoftwareUpdate, up 00:01; PID 401 GoogleUpdater, up 00:01; PID 402 ksfetch, up 00:01.',
+    );
+  });
+
+  it('says nothing when nothing related runs', () => {
+    expect(
+      describeProcesses('  105 00:09 /usr/bin/node vitest\n', '  105 00:09 node\n', exe, 1),
+    ).toBeUndefined();
+  });
+
+  it('runs ps for the command lines and the program names, and reports a failed listing', async () => {
+    const calls: string[][] = [];
+    const run: RunCommandAsync = (file, args) => {
+      calls.push([file, ...args]);
+      return Promise.resolve(
+        args.includes('comm=')
+          ? { stdout: '', stderr: '', error: 'timed out after 1000 ms' }
+          : { stdout: '', stderr: 'TOKEN=abc123' },
+      );
+    };
     const text = await listRelatedProcesses(exe, 1, run);
-    if (process.platform === 'win32') expect(text).toBeUndefined();
-    else expect(text).toBe('Could not list processes (ps timed out after 1000 ms).');
+    if (process.platform === 'win32') {
+      expect(text).toBeUndefined();
+      return;
+    }
+    expect(text).toBe('Could not list processes (ps timed out after 1000 ms).');
+    expect(calls).toEqual([
+      ['ps', '-A', '-o', 'pid=', '-o', 'etime=', '-o', 'command='],
+      ['ps', '-A', '-o', 'pid=', '-o', 'etime=', '-o', 'comm='],
+    ]);
   });
 });
 
@@ -130,7 +223,7 @@ describe('describeStartupFailure', () => {
     });
     expect(text).toBe(
       ' The browser closed it by exiting 40 ms after it was started, with exit code 1.' +
-        ' Its installation changed on disk while it started (bundle version 1 → 2): an updater replaced the browser in place.' +
+        ' Its installation changed on disk while it started (bundle version 1 → 2): most likely an update replaced the browser in place.' +
         ' Turn off automatic browser updates on this machine, or point executablePath (PRISM_CHROMIUM_PATH) at a copy no updater touches.' +
         ' Updater processes running: PID 4 GoogleUpdater, up 00:10. Browser output:\ndlopen failed',
     );
@@ -200,9 +293,33 @@ describe.skipIf(process.platform === 'win32')('a browser that exits during start
     expect(error.message).toContain(
       'Its installation changed on disk while it started (bundle version 143.0.1 → 144.0.2; framework versions 143.0.1 → 143.0.1, 144.0.2; Info.plist was',
     );
-    expect(error.message).toContain('an updater replaced the browser in place');
+    expect(error.message).toContain('most likely an update replaced the browser in place');
     expect(error.details).toMatchObject({
       installationChange: expect.stringContaining('bundle version 143.0.1 → 144.0.2') as unknown,
     });
+  });
+
+  it('answers a cancel during the wait for the exit at once, without the startup details', async () => {
+    // Closes its DevTools pipe but keeps running, so the driver waits for an exit.
+    const exe = join(await tempDir(), 'browser.sh');
+    await writeFile(exe, '#!/bin/sh\nexec 3>&- 4>&-\nexec sleep 30\n', { mode: 0o755 });
+    const unaborted = await launchError(exe);
+    expect(unaborted.message).toContain('was still running 1000 ms later');
+
+    const controller = new AbortController();
+    const launching = chromium.launch({
+      headless: true,
+      executablePath: exe,
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 200);
+    const error = await launching.then(
+      () => undefined,
+      (e: unknown) => e as Error & { code?: string },
+    );
+    expect(error?.code).toBe('cancelled');
+    // Answered without the 1 s exit wait: after it, the message would say the browser was
+    // still running.
+    expect(error?.message).not.toContain('still running');
   });
 });
