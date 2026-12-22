@@ -73,6 +73,12 @@ describe('z-order probes', () => {
       viewClass: '_UIBarBackground',
     });
     expect(parseLastHit('none#0')).toEqual({ id: 'none', n: 0, viewClass: '' });
+    expect(parseLastHit('fixture.corner#7#UIButton#726.5,-3')).toEqual({
+      id: 'fixture.corner',
+      n: 7,
+      viewClass: 'UIButton',
+      at: { x: 726.5, y: -3 },
+    });
     expect(parseLastHit('garbage')).toBeUndefined();
   });
 });

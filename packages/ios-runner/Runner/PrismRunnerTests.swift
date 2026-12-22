@@ -40,6 +40,14 @@ final class PrismRunnerTests: XCTestCase {
         "privateApi": config.privateApi,
         "quiescenceSwizzled": swizzled,
         "tap": synthesis ? "synthesized" : "XCUICoordinate.tap",
+        // Input for replacing the provisional hit test (docs/design/ios-runner.md): which
+        // point-based accessibility queries this Xcode's private classes offer. Names only.
+        "privateSelectors": config.privateApi
+          ? PrismPrivateSelectors(
+            [
+              "XCAXClient_iOS", "XCUIDevice", "XCUIApplication", "XCUIElement",
+              "XCElementSnapshot", "XCAccessibilityElement", "XCUIApplicationProcess",
+            ], ["atPoint", "hitTest", "elementAt", "AtPosition"]) : [:],
       ])
     let agent = Agent(config: config, dispatcher: dispatcher)
     do {

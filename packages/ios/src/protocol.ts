@@ -86,6 +86,8 @@ export interface HelloResult {
 export interface ActionResult {
   at: Point;
   durationMs: number;
+  /** Runner extension (not in protocol 1.0): tap path diagnostics. */
+  debug?: { interfaceOrientation?: number; submitMs?: number; confirmMs?: number };
 }
 
 export interface Timing {

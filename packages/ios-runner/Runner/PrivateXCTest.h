@@ -19,10 +19,18 @@ BOOL PrismCanSynthesizeEvents(void);
 /// Taps a point in screen points: touch down, hold `holdSeconds`, lift. Blocks (spinning the
 /// current run loop) until XCTest confirms the event or `timeout` passes. Returns nil on
 /// success, else a description of the failure.
+/// `timings`, when given, receives `submitMs` (until the synthesis call returned) and
+/// `confirmMs` (until XCTest confirmed the event).
 NSString *_Nullable PrismSynthesizeTap(CGPoint point, NSInteger interfaceOrientation,
-                                       NSTimeInterval holdSeconds, NSTimeInterval timeout);
+                                       NSTimeInterval holdSeconds, NSTimeInterval timeout,
+                                       NSMutableDictionary<NSString *, NSNumber *> *_Nullable timings);
 
 /// `-[XCUIApplication interfaceOrientation]` (private), or 0 when unavailable.
 NSInteger PrismInterfaceOrientation(XCUIApplication *app);
+
+/// Spike diagnostics: selector names of the given private classes that contain one of
+/// `needles` (case-insensitive), by class. Reads the runtime only; calls nothing.
+NSDictionary<NSString *, NSArray<NSString *> *> *PrismPrivateSelectors(
+    NSArray<NSString *> *classNames, NSArray<NSString *> *needles);
 
 NS_ASSUME_NONNULL_END

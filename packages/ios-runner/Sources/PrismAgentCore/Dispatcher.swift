@@ -29,6 +29,12 @@ public protocol AgentBackend: AnyObject {
   func capture() throws -> CapturedTree
   /// Taps a point in screen DIP (§2.6) and returns once the touch is up (§9.1 guarantee 3).
   func tap(x: Double, y: Double) throws
+  /// Spike diagnostics of the last tap, returned as `debug` in the tap result.
+  var lastTapDebug: JSONObject { get }
+}
+
+extension AgentBackend {
+  public var lastTapDebug: JSONObject { [:] }
 }
 
 /// Runs work one item at a time.
@@ -461,10 +467,12 @@ public final class Dispatcher {
         "checks.within", "checks.within needs node references, which the spike does not have.")
     }
     let started = Date()
-    try onExecutor(requestId, "action.tap", timeoutMs) {
+    let debug = try onExecutor(requestId, "action.tap", timeoutMs) { () throws -> JSONObject in
       try self.backend.tap(x: x, y: y)
+      return self.backend.lastTapDebug
     }
-    return ["at": ["x": x, "y": y], "durationMs": Clock.ms(since: started)]
+    // `debug` is not in the protocol: spike diagnostics (receivers ignore it, §5.2 rule 1).
+    return ["at": ["x": x, "y": y], "durationMs": Clock.ms(since: started), "debug": debug]
   }
 }
 

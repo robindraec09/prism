@@ -110,6 +110,19 @@ export const PROBES: readonly ProbeSpec[] = [
       barPoint(find(s.root, 'fixture.tabbar', 'tablist'), find(s.root, 'fixture.underTab'), 0.25),
   },
   {
+    name: 'tabbar.tabButton',
+    scenario: 'tabbar',
+    question: 'The centre of the first tab button, which lies over the same scrolled button',
+    waitFor: 'fixture.underTab',
+    subjects: ['fixture.tabbar', 'fixture.underTab'],
+    point: (s) => {
+      for (const { node } of walk(s.root)) {
+        if (node.role === 'tab' && node.name === 'First') return centerOf(node.bounds);
+      }
+      return undefined;
+    },
+  },
+  {
     name: 'tabbar.contentAboveBar',
     scenario: 'tabbar',
     question: 'Control: the part of the scrolled button above the bar',
@@ -217,13 +230,32 @@ function fallbackBehindTop(s: Snapshot): Point {
   return { x: s.screen.width / 2, y: Math.min(140, s.screen.height * 0.2) };
 }
 
-/** Parses the fixture's `<id>#<n>#<viewClass>` record. */
-export function parseLastHit(
-  text: string,
-): { id: string; n: number; viewClass: string } | undefined {
-  const m = /^(.*)#(\d+)(?:#(.*))?$/.exec(text.trim());
+/** A touch the fixture recorded. */
+export interface RecordedTouch {
+  /** Nearest accessibilityIdentifier on the touched view's superview chain, or `none`. */
+  id: string;
+  /** Touch counter. */
+  n: number;
+  /** Class of the view UIKit delivered the touch to. */
+  viewClass: string;
+  /** Touch location in window coordinates, when recorded. */
+  at?: Point;
+}
+
+/**
+ * Parses the fixture's `<id>#<n>#<viewClass>#<x>,<y>` record (the last two parts optional).
+ *
+ * @example
+ * ```ts
+ * parseLastHit('fixture.navbar#3#UIButton#120.5,91'); // { id: 'fixture.navbar', n: 3, viewClass: 'UIButton', at: { x: 120.5, y: 91 } }
+ * ```
+ */
+export function parseLastHit(text: string): RecordedTouch | undefined {
+  const m = /^(.*?)#(\d+)(?:#([^#]*))?(?:#(-?[\d.]+),(-?[\d.]+))?$/.exec(text.trim());
   if (!m) return undefined;
-  return { id: m[1] ?? '', n: Number(m[2]), viewClass: m[3] ?? '' };
+  const touch: RecordedTouch = { id: m[1] ?? '', n: Number(m[2]), viewClass: m[3] ?? '' };
+  if (m[4] !== undefined && m[5] !== undefined) touch.at = { x: Number(m[4]), y: Number(m[5]) };
+  return touch;
 }
 
 /** Maps a recorder or prediction id to the comparison key (window and nothing are background). */
@@ -258,6 +290,10 @@ export interface ProbeOutcome {
   /** Where UIKit delivered the touch, from the fixture's recorder. */
   actualKey: string;
   actualViewClass: string;
+  /** Where the touch landed, in window coordinates. */
+  actualPoint: Point | null;
+  /** Runner tap diagnostics. */
+  tapDebug?: Record<string, unknown>;
   agree: boolean;
   subjects: SubjectOrder[];
   screen: Snapshot['screen'];
@@ -276,7 +312,7 @@ export function evaluateProbe(
   spec: ProbeSpec,
   snapshot: Snapshot,
   point: Point,
-  actual: { id: string; viewClass: string },
+  actual: RecordedTouch | { id: string; viewClass: string; at?: Point },
 ): ProbeOutcome {
   const hit = hitTest(snapshot.root, point);
   const predictedKey = comparable(nearestTestId(hit));
@@ -304,6 +340,7 @@ export function evaluateProbe(
     predictedKey,
     actualKey,
     actualViewClass: actual.viewClass,
+    actualPoint: actual.at ?? null,
     agree: predictedKey === actualKey,
     subjects: spec.subjects.map((testId) => {
       const found = indexOf.get(testId);

@@ -91,7 +91,8 @@ BOOL PrismCanSynthesizeEvents(void) {
 }
 
 NSString *PrismSynthesizeTap(CGPoint point, NSInteger interfaceOrientation,
-                             NSTimeInterval holdSeconds, NSTimeInterval timeout) {
+                             NSTimeInterval holdSeconds, NSTimeInterval timeout,
+                             NSMutableDictionary<NSString *, NSNumber *> *timings) {
   if (!PrismCanSynthesizeEvents()) {
     return @"the XCTest event synthesis API is not available";
   }
@@ -110,6 +111,7 @@ NSString *PrismSynthesizeTap(CGPoint point, NSInteger interfaceOrientation,
 
   __block BOOL done = NO;
   __block NSString *failure = nil;
+  NSDate *started = [NSDate date];
   [PrismEventSynthesizer() synthesizeEvent:record
                                 completion:^(BOOL result, NSError *invokeError) {
                                   if (!result || invokeError != nil) {
@@ -118,12 +120,14 @@ NSString *PrismSynthesizeTap(CGPoint point, NSInteger interfaceOrientation,
                                   }
                                   done = YES;
                                 }];
+  timings[@"submitMs"] = @(-started.timeIntervalSinceNow * 1000);
   // The completion may arrive on the main queue, which this thread drains: spin, do not block.
   NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
   while (!done && deadline.timeIntervalSinceNow > 0) {
     [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
   }
+  timings[@"confirmMs"] = @(-started.timeIntervalSinceNow * 1000);
   return done ? failure : @"XCTest did not confirm the event in time";
 }
 
@@ -133,4 +137,34 @@ NSInteger PrismInterfaceOrientation(XCUIApplication *app) {
     return 0;
   }
   return ((NSInteger(*)(id, SEL))objc_msgSend)(app, sel);
+}
+
+NSDictionary<NSString *, NSArray<NSString *> *> *PrismPrivateSelectors(
+    NSArray<NSString *> *classNames, NSArray<NSString *> *needles) {
+  NSMutableDictionary<NSString *, NSArray<NSString *> *> *out = [NSMutableDictionary dictionary];
+  for (NSString *className in classNames) {
+    Class cls = NSClassFromString(className);
+    if (cls == Nil) {
+      continue;
+    }
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    // Instance methods, then class methods (prefixed with "+").
+    for (int meta = 0; meta < 2; meta++) {
+      Class c = meta ? object_getClass(cls) : cls;
+      unsigned int count = 0;
+      Method *methods = class_copyMethodList(c, &count);
+      for (unsigned int i = 0; i < count; i++) {
+        NSString *name = NSStringFromSelector(method_getName(methods[i]));
+        for (NSString *needle in needles) {
+          if ([name rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            [found addObject:meta ? [@"+" stringByAppendingString:name] : name];
+            break;
+          }
+        }
+      }
+      free(methods);
+    }
+    out[className] = [found sortedArrayUsingSelector:@selector(compare:)];
+  }
+  return out;
 }

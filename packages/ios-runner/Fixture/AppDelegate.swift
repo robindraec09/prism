@@ -32,12 +32,13 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 }
 
 /// Records the view UIKit delivered each touch to: the nearest `accessibilityIdentifier` on its
-/// superview chain, the touch number and the view's class, as `<id>#<n>#<class>`.
+/// superview chain, the touch number, the view's class and the touch location in window
+/// coordinates, as `<id>#<n>#<class>#<x>,<y>`.
 final class ProbeWindow: UIWindow {
   override func sendEvent(_ event: UIEvent) {
     if event.type == .touches, let touches = event.allTouches {
       for t in touches where t.phase == .began {
-        Probe.record(t.view)
+        Probe.record(t.view, at: t.location(in: nil))
       }
     }
     super.sendEvent(event)
@@ -59,7 +60,7 @@ enum Probe {
     try? "none#0".write(to: fileURL, atomically: true, encoding: .utf8)
   }
 
-  static func record(_ view: UIView?) {
+  static func record(_ view: UIView?, at point: CGPoint) {
     var v = view
     var id: String?
     while let current = v {
@@ -71,6 +72,8 @@ enum Probe {
     }
     count += 1
     let viewClass = view.map { String(describing: type(of: $0)) } ?? "nil"
-    try? "\(id ?? "none")#\(count)#\(viewClass)".write(to: fileURL, atomically: true, encoding: .utf8)
+    let at = "\(Double(point.x)),\(Double(point.y))"
+    try? "\(id ?? "none")#\(count)#\(viewClass)#\(at)".write(
+      to: fileURL, atomically: true, encoding: .utf8)
   }
 }

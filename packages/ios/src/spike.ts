@@ -16,11 +16,18 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { CallStats, RunnerClient } from './client.js';
 import { launchRunner, type RunningRunner } from './launcher.js';
-import { centerOf, findByTestId, walk, type Snapshot } from './protocol.js';
+import { centerOf, findByTestId, walk, type Point, type Snapshot } from './protocol.js';
 import { pickSimulator, Simctl } from './simctl.js';
 import { summarize, type Summary } from './stats.js';
 import { buildForTestingArgs, FIXTURE_APP_ID } from './xcodebuild.js';
-import { evaluateProbe, parseLastHit, PROBES, type ProbeOutcome } from './zorder.js';
+import {
+  evaluateProbe,
+  parseLastHit,
+  PROBES,
+  type ProbeOutcome,
+  type ProbeSpec,
+  type RecordedTouch,
+} from './zorder.js';
 
 interface Series {
   roundTripMs: Summary;
@@ -117,10 +124,14 @@ async function measureLatency(client: RunnerClient, n: number): Promise<Record<s
   const treeNoRaw = await tree({ include: { raw: false } });
 
   const tapStats: CallStats[] = [];
+  const submitMs: number[] = [];
+  const confirmMs: number[] = [];
   await client.tap(at.x, at.y);
   for (let i = 0; i < n; i++) {
-    await client.tap(at.x, at.y);
+    const r = await client.tap(at.x, at.y);
     if (client.lastStats) tapStats.push(client.lastStats);
+    if (r.debug?.submitMs !== undefined) submitMs.push(r.debug.submitMs);
+    if (r.debug?.confirmMs !== undefined) confirmMs.push(r.debug.confirmMs);
   }
   const findTap: number[] = [];
   for (let i = 0; i < n; i++) {
@@ -140,12 +151,13 @@ async function measureLatency(client: RunnerClient, n: number): Promise<Record<s
     point: at,
     treeGet: { default: treeDefault, noRaw: treeNoRaw },
     tap: series(tapStats),
+    tapSynthesis: { submitMs: summarize(submitMs), confirmMs: summarize(confirmMs) },
     findTapMs: summarize(findTap),
     taps: { expected: `count:${2 * n + 1}`, actual: countText },
   };
 }
 
-function readLastHit(path: string): { id: string; n: number; viewClass: string } {
+function readLastHit(path: string): RecordedTouch {
   const text = readFileSync(path, 'utf8');
   const parsed = parseLastHit(text);
   if (!parsed) throw new Error(`Unreadable touch record ${JSON.stringify(text)} in ${path}`);
@@ -156,9 +168,11 @@ async function runProbes(
   client: RunnerClient,
   simctl: Simctl,
   udid: string,
+  probes: readonly ProbeSpec[],
 ): Promise<ProbeOutcome[]> {
   const out: ProbeOutcome[] = [];
-  for (const spec of PROBES) {
+  for (const spec of probes) {
+    let point: Point | undefined;
     try {
       await client.sessionStart(
         { app: { id: FIXTURE_APP_ID, args: ['-prismScenario', spec.scenario] } },
@@ -167,7 +181,7 @@ async function runProbes(
       await waitForTestId(client, spec.waitFor);
       await sleep(500); // let presentation animations end before the snapshot
       const snapshot = await client.treeGet();
-      const point = spec.point(snapshot);
+      point = spec.point(snapshot);
       if (!point) throw new Error('an element the probe needs is not in the tree');
       const file = join(
         await simctl.appDataContainer(udid, FIXTURE_APP_ID),
@@ -175,15 +189,21 @@ async function runProbes(
         'prism-lastHit.txt',
       );
       const before = readLastHit(file);
-      await client.tap(point.x, point.y);
+      const tap = await client.tap(point.x, point.y);
       let actual = before;
       const deadline = performance.now() + 3_000;
       while (actual.n === before.n && performance.now() < deadline) {
         await sleep(100);
         actual = readLastHit(file);
       }
-      if (actual.n === before.n) throw new Error('the fixture recorded no touch');
-      const outcome = evaluateProbe(spec, snapshot, point, actual);
+      const outcome = evaluateProbe(
+        spec,
+        snapshot,
+        point,
+        actual.n === before.n ? { id: '(no touch)', viewClass: '' } : actual,
+      );
+      if (tap.debug) outcome.tapDebug = tap.debug;
+      if (actual.n === before.n) outcome.error = 'the fixture recorded no touch';
       console.log(
         `Probe ${spec.name}: predicted ${outcome.predictedKey}, actual ${outcome.actualKey}`,
       );
@@ -195,11 +215,12 @@ async function runProbes(
         name: spec.name,
         scenario: spec.scenario,
         question: spec.question,
-        point: null,
+        point: point ?? null,
         predicted: null,
         predictedKey: '',
         actualKey: '',
         actualViewClass: '',
+        actualPoint: null,
         agree: false,
         subjects: [],
         screen: { width: 0, height: 0, scale: 0, rotation: 0, orientation: '' },
@@ -212,6 +233,7 @@ async function runProbes(
 
 /** Markdown summary of the results, for the CI job summary and the design note. */
 export function summaryMarkdown(r: Record<string, unknown>): string {
+  const pt = (p: Point | null): string => (p ? `${Math.round(p.x)},${Math.round(p.y)}` : '—');
   const lines: string[] = ['## P0-10 iOS runner spike', ''];
   const env = r['environment'] as Record<string, unknown> | undefined;
   if (env) lines.push(`Environment: \`${JSON.stringify(env)}\``, '');
@@ -246,24 +268,32 @@ export function summaryMarkdown(r: Record<string, unknown>): string {
         `- find + tap (tree.get, host match, tap) (ms): ${fmt(lat['findTapMs'] as Summary)}`,
       );
       lines.push(`- taps landed: ${JSON.stringify(lat['taps'])}`);
+      const synth = lat['tapSynthesis'] as Record<string, Summary> | undefined;
+      if (synth?.['confirmMs']?.n) {
+        lines.push(`- tap synthesis, submit (ms): ${fmt(synth['submitMs'])}`);
+        lines.push(`- tap synthesis, confirmed (ms): ${fmt(synth['confirmMs'])}`);
+      }
     }
     lines.push('');
   }
-  const probes = r['zorder'] as ProbeOutcome[] | undefined;
-  if (probes) {
-    lines.push(
-      '### Z-order probes (§9.2)',
-      '',
-      '| Probe | Predicted | UIKit delivered to | Agree | Snapshot order |',
-      '| --- | --- | --- | --- | --- |',
-    );
-    for (const p of probes) {
-      const order = p.subjects.map((s) => `${s.testId}@${s.index ?? 'absent'}`).join(', ');
+  for (const key of ['zorder', 'zorderPublicApi']) {
+    const probes = r[key] as ProbeOutcome[] | undefined;
+    if (!probes) continue;
+    {
       lines.push(
-        `| ${p.name} | ${p.error ? `error: ${p.error}` : p.predictedKey} | ${p.actualKey} (${p.actualViewClass}) | ${p.error ? '—' : p.agree ? 'yes' : '**no**'} | ${order} |`,
+        key === 'zorder' ? '### Z-order probes (§9.2)' : '### Landscape probes, public API',
+        '',
+        '| Probe | Point | Predicted | UIKit delivered to | Touch at | Agree | Snapshot order |',
+        '| --- | --- | --- | --- | --- | --- | --- |',
       );
+      for (const p of probes) {
+        const order = p.subjects.map((s) => `${s.testId}@${s.index ?? 'absent'}`).join(', ');
+        lines.push(
+          `| ${p.name} | ${pt(p.point)} | ${p.error ? `error: ${p.error}` : p.predictedKey} | ${p.actualKey} (${p.actualViewClass}) | ${pt(p.actualPoint)} | ${p.error ? '—' : p.agree ? 'yes' : '**no**'} | ${order} |`,
+        );
+      }
+      lines.push('');
     }
-    lines.push('');
   }
   return lines.join('\n');
 }
@@ -320,7 +350,7 @@ async function main(): Promise<void> {
   const session = async (
     privateApi: boolean,
     iterations: number,
-    zorder: boolean,
+    probes: readonly ProbeSpec[],
   ): Promise<Record<string, unknown>> => {
     let runner: RunningRunner | undefined;
     const r: Record<string, unknown> = {};
@@ -365,7 +395,7 @@ async function main(): Promise<void> {
         console.error(`Latency: ${String(r['latencyError'])}`);
         await waitIdle(runner.client);
       }
-      if (zorder) r['zorder'] = await runProbes(runner.client, simctl, sim.udid);
+      if (probes.length > 0) r['zorder'] = await runProbes(runner.client, simctl, sim.udid, probes);
     } catch (e) {
       r['error'] = e instanceof Error ? e.message : String(e);
       console.error(r['error']);
@@ -375,12 +405,21 @@ async function main(): Promise<void> {
     return r;
   };
 
-  const off = await session(true, n, !values['skip-zorder']);
+  const off = await session(true, n, values['skip-zorder'] ? [] : PROBES);
   results['zorder'] = off['zorder'];
   delete off['zorder'];
   results['privateApi'] = off;
   if (values['compare-public-api']) {
-    results['publicApi'] = await session(false, Math.min(n, 15), false);
+    // Landscape probes again on public API: tells a coordinate bug in the synthesised path from
+    // one in the tree.
+    const pub = await session(
+      false,
+      Math.min(n, 15),
+      values['skip-zorder'] ? [] : PROBES.filter((p) => p.scenario === 'landscape'),
+    );
+    results['zorderPublicApi'] = pub['zorder'];
+    delete pub['zorder'];
+    results['publicApi'] = pub;
   }
 
   writeFileSync(resolve(values.out), JSON.stringify(results, null, 2));

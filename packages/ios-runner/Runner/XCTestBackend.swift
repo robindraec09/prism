@@ -16,6 +16,8 @@ final class XCTestBackend: AgentBackend {
   private let synthesizeTaps: Bool
   /// `UIInterfaceOrientation` of the target at its last capture (1 = portrait).
   private var interfaceOrientation = 1
+  /// Spike diagnostics of the last tap.
+  var lastTapDebug: JSONObject = [:]
 
   init(synthesizeTaps: Bool) {
     self.synthesizeTaps = synthesizeTaps
@@ -86,15 +88,21 @@ final class XCTestBackend: AgentBackend {
   func tap(x: Double, y: Double) throws {
     if synthesizeTaps {
       // Down, 50 ms, up (as on Android, §9.4), confirmed by XCTest before returning (§9.1).
-      if let failure = PrismSynthesizeTap(
-        CGPoint(x: x, y: y), interfaceOrientation, 0.05, 5.0)
-      {
+      let timings = NSMutableDictionary()
+      let failure = PrismSynthesizeTap(
+        CGPoint(x: x, y: y), interfaceOrientation, 0.05, 5.0, timings)
+      lastTapDebug = [
+        "interfaceOrientation": interfaceOrientation,
+        "submitMs": orNull(timings["submitMs"]), "confirmMs": orNull(timings["confirmMs"]),
+      ]
+      if let failure = failure {
         throw ProtocolError(
           code: "internal", message: "The runner could not synthesise the tap: \(failure).",
           retryable: false, details: ["reason": failure])
       }
       return
     }
+    lastTapDebug = ["interfaceOrientation": interfaceOrientation]
     // Public API: resolves the app and checks for interrupting elements on every call.
     let origin = target.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
     origin.withOffset(CGVector(dx: x, dy: y)).tap()
