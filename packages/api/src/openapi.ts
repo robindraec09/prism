@@ -263,16 +263,18 @@ function resolveObject(doc: Json, node: unknown, steps: readonly string[]): Loca
 // ---------------------------------------------------------------------------
 // The schema-only copy given to the validator.
 //
-// The validator walks every object-valued key of the document it is given and
-// takes any `id` or `$id` it finds as a schema id, so `example: { id: 1 }`
-// would break it ("Duplicate schema URI"), and it skips arrays other than
-// schema arrays, so schemas inside `parameters: [...]` would never be indexed.
-// It therefore gets a copy that keeps the document's shape (so every
-// `#/components/...` pointer still resolves), keeps only what holds schemas,
-// turns `parameters` arrays into objects keyed by index, and drops
-// annotations (`example`, `x-*`, …) from schemas. OpenAPI 3.0 schemas are
+// The validator gets a copy that keeps the document's shape (so every
+// `#/...` pointer still resolves) but only what holds schemas, with
+// `parameters` arrays turned into objects keyed by index and annotations
+// (`example`, `x-*`, …) dropped from schemas. OpenAPI 3.0 schemas are
 // converted on the way (`nullable`), and `readOnly` / `writeOnly` properties
 // are dropped from `required` for the direction being checked.
+//
+// Only the schemas in it are indexed, each at its own pointer
+// (`schemaPositions`): the validator's indexer would take any container
+// (`paths`, `responses`, a component map) for a schema, skipping keys that are
+// JSON Schema keywords (`default` responses, a component named `type`) and
+// reading an `id` key as a schema id.
 // ---------------------------------------------------------------------------
 
 const SCHEMA_MAP = new Set([
@@ -322,13 +324,71 @@ function hasFlag(ctx: CopyContext, schema: unknown, flag: 'readOnly' | 'writeOnl
   return false;
 }
 
-function copySchema(ctx: CopyContext, schema: unknown): unknown {
+/** A local `$ref`'s target, or the node itself; `undefined` for anything else. */
+function follow(doc: Json, node: unknown): Json | undefined {
+  let current = node;
+  for (let hops = 0; hops < 32 && isObject(current); hops++) {
+    const ref = current['$ref'];
+    if (typeof ref !== 'string') return current;
+    const steps = localRefSteps(ref);
+    if (steps === undefined) return undefined;
+    current = at(doc, steps);
+  }
+  return undefined;
+}
+
+/**
+ * Names of the properties marked `flag` in a schema and in its `allOf`
+ * branches (following local `$ref`s), so a `required` in one branch can see
+ * a `readOnly` property declared in another (`allOf: [{ $ref: Base }, { required: ['id'] }]`).
+ */
+function flaggedNames(
+  ctx: CopyContext,
+  schema: unknown,
+  flag: 'readOnly' | 'writeOnly',
+  seen = new Set<object>(),
+): Set<string> {
+  const out = new Set<string>();
+  const node = follow(ctx.doc, schema);
+  if (node === undefined || seen.has(node)) return out;
+  seen.add(node);
+  const properties = node['properties'];
+  if (isObject(properties)) {
+    for (const [name, prop] of Object.entries(properties)) {
+      if (hasFlag(ctx, prop, flag)) out.add(name);
+    }
+  }
+  const allOf = node['allOf'];
+  if (Array.isArray(allOf)) {
+    for (const branch of allOf) {
+      for (const name of flaggedNames(ctx, branch, flag, seen)) out.add(name);
+    }
+  }
+  return out;
+}
+
+const NO_NAMES: ReadonlySet<string> = new Set();
+
+/**
+ * Copies a schema for the validator. `inherited`: property names marked
+ * `readOnly` (requests) or `writeOnly` (responses) in the `allOf` siblings of
+ * this schema, which its `required` must not demand either.
+ */
+function copySchema(
+  ctx: CopyContext,
+  schema: unknown,
+  inherited: ReadonlySet<string> = NO_NAMES,
+): unknown {
   if (!isObject(schema)) return schema;
+  const flag = ctx.direction === 'request' ? 'readOnly' : 'writeOnly';
+  const names = new Set([...inherited, ...flaggedNames(ctx, schema, flag)]);
   const out: Json = {};
   for (const [key, value] of Object.entries(schema)) {
     if (ANNOTATIONS.has(key) || key.startsWith('x-')) continue;
     if (SCHEMA_MAP.has(key) && isObject(value)) {
       out[key] = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, copySchema(ctx, v)]));
+    } else if (key === 'allOf' && Array.isArray(value)) {
+      out[key] = value.map((v) => copySchema(ctx, v, names));
     } else if (SCHEMA_ARRAY.has(key) && Array.isArray(value)) {
       out[key] = value.map((v) => copySchema(ctx, v));
     } else if (key === 'items' && Array.isArray(value)) {
@@ -344,11 +404,9 @@ function copySchema(ctx: CopyContext, schema: unknown): unknown {
     }
   }
   // readOnly properties are not required in requests, writeOnly ones not in responses.
-  const properties = schema['properties'];
-  if (Array.isArray(out['required']) && isObject(properties)) {
-    const flag = ctx.direction === 'request' ? 'readOnly' : 'writeOnly';
+  if (Array.isArray(out['required']) && names.size > 0) {
     out['required'] = (out['required'] as unknown[]).filter(
-      (name) => typeof name !== 'string' || !hasFlag(ctx, properties[name], flag),
+      (name) => typeof name !== 'string' || !names.has(name),
     );
   }
   if (ctx.v30 && 'nullable' in out) {
@@ -451,8 +509,79 @@ function schemaDocument(ctx: CopyContext): Json {
   };
 }
 
+/**
+ * Where the schemas are in the schema-only copy: `components.schemas.*`, and
+ * the `schema` of every parameter, header and media type.
+ */
+function schemaPositions(root: Json): string[][] {
+  const out: string[][] = [];
+  const entries = (node: unknown): [string, unknown][] =>
+    isObject(node) ? Object.entries(node) : [];
+  const holder = (node: unknown, steps: string[]): void => {
+    if (!isObject(node)) return;
+    if ('schema' in node) out.push([...steps, 'schema']);
+    for (const [type, media] of entries(node['content'])) {
+      if (isObject(media) && 'schema' in media) out.push([...steps, 'content', type, 'schema']);
+    }
+    for (const [name, h] of entries(node['headers'])) holder(h, [...steps, 'headers', name]);
+  };
+  const operation = (node: unknown, steps: string[]): void => {
+    if (!isObject(node)) return;
+    for (const [i, p] of entries(node['parameters'])) holder(p, [...steps, 'parameters', i]);
+    if (node['requestBody'] !== undefined) holder(node['requestBody'], [...steps, 'requestBody']);
+    for (const [code, r] of entries(node['responses'])) holder(r, [...steps, 'responses', code]);
+  };
+  const pathItem = (node: unknown, steps: string[]): void => {
+    if (!isObject(node)) return;
+    for (const [i, p] of entries(node['parameters'])) holder(p, [...steps, 'parameters', i]);
+    for (const m of METHODS) operation(node[m], [...steps, m]);
+  };
+  for (const [path, item] of entries(root['paths'])) pathItem(item, ['paths', path]);
+  const components = isObject(root['components']) ? root['components'] : {};
+  for (const [name] of entries(components['schemas'])) out.push(['components', 'schemas', name]);
+  for (const kind of ['parameters', 'headers', 'requestBodies', 'responses']) {
+    for (const [name, h] of entries(components[kind])) holder(h, ['components', kind, name]);
+  }
+  for (const [name, item] of entries(components['pathItems'])) {
+    pathItem(item, ['components', 'pathItems', name]);
+  }
+  return out;
+}
+
+/** The validator's form of a pointer: each step escaped, then percent-encoded. */
+function validatorPointer(steps: readonly string[]): string {
+  return steps.map((s) => `/${encodeURI(escapeStep(s))}`).join('');
+}
+
+/** Keys that hold data (not schemas or OpenAPI objects) where they are fixed fields. */
+const DATA_KEYS = new Set(['example', 'examples', 'default', 'const', 'enum']);
+/** Keys whose value maps user-chosen names to objects: a child named `default` is not data. */
+const NAME_MAPS = new Set([
+  'properties',
+  'patternProperties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+  'paths',
+  'schemas',
+  'responses',
+  'parameters',
+  'headers',
+  'requestBodies',
+  'securitySchemes',
+  'links',
+  'callbacks',
+  'pathItems',
+  'content',
+  'webhooks',
+]);
+
 /** Finds every `$ref` to another document, so loading fails early with a clear message. */
-function findExternalRef(node: unknown, steps: string[]): { ref: string; at: string } | undefined {
+function findExternalRef(
+  node: unknown,
+  steps: string[],
+  nameMap = false,
+): { ref: string; at: string } | undefined {
   if (Array.isArray(node)) {
     for (let i = 0; i < node.length; i++) {
       const found = findExternalRef(node[i], [...steps, String(i)]);
@@ -462,12 +591,12 @@ function findExternalRef(node: unknown, steps: string[]): { ref: string; at: str
   }
   if (!isObject(node)) return undefined;
   for (const [key, value] of Object.entries(node)) {
-    if (key === 'example' || key === 'examples' || key === 'default' || key === 'const') continue;
-    if (key === 'enum' || key.startsWith('x-')) continue;
-    if (key === '$ref' && typeof value === 'string' && !value.startsWith('#')) {
+    // In a name map (`properties`, `responses`, …) every key is a name, even `default`.
+    if (!nameMap && (DATA_KEYS.has(key) || key.startsWith('x-'))) continue;
+    if (!nameMap && key === '$ref' && typeof value === 'string' && !value.startsWith('#')) {
       return { ref: value, at: `#${toPointer(steps)}` };
     }
-    const found = findExternalRef(value, [...steps, key]);
+    const found = findExternalRef(value, [...steps, key], !nameMap && NAME_MAPS.has(key));
     if (found !== undefined) return found;
   }
   return undefined;
@@ -486,33 +615,43 @@ function usesSchemaIds(node: unknown): boolean {
 // Values: parameters, headers and bodies.
 // ---------------------------------------------------------------------------
 
-/** The `type`s a schema allows, following local `$ref`s (for turning strings into values). */
-function typesOf(doc: Json, schema: unknown): readonly string[] {
-  let node = schema;
-  for (let hops = 0; hops < 32 && isObject(node); hops++) {
-    const type = node['type'];
-    if (typeof type === 'string') {
-      return node['nullable'] === true ? [type, 'null'] : [type];
+const COMPOSITION = ['allOf', 'anyOf', 'oneOf'] as const;
+
+/**
+ * The `type`s a schema allows, following local `$ref`s and `allOf`/`anyOf`/
+ * `oneOf` branches (for turning parameter strings into values), in order.
+ */
+function typesOf(doc: Json, schema: unknown, seen = new Set<object>()): readonly string[] {
+  const node = follow(doc, schema);
+  if (node === undefined || seen.has(node)) return [];
+  seen.add(node);
+  const type = node['type'];
+  if (typeof type === 'string') return node['nullable'] === true ? [type, 'null'] : [type];
+  if (Array.isArray(type)) return type.filter((t): t is string => typeof t === 'string');
+  const out: string[] = [];
+  for (const key of COMPOSITION) {
+    const branches = node[key];
+    if (!Array.isArray(branches)) continue;
+    for (const branch of branches) {
+      for (const t of typesOf(doc, branch, seen)) if (!out.includes(t)) out.push(t);
     }
-    if (Array.isArray(type)) return type.filter((t): t is string => typeof t === 'string');
-    const ref = node['$ref'];
-    if (typeof ref !== 'string') return [];
-    const steps = localRefSteps(ref);
-    if (steps === undefined) return [];
-    node = at(doc, steps);
   }
-  return [];
+  return out;
 }
 
-function itemsOf(doc: Json, schema: unknown): unknown {
-  let node = schema;
-  for (let hops = 0; hops < 32 && isObject(node); hops++) {
-    if (node['items'] !== undefined) return node['items'];
-    const ref = node['$ref'];
-    if (typeof ref !== 'string') return undefined;
-    const steps = localRefSteps(ref);
-    if (steps === undefined) return undefined;
-    node = at(doc, steps);
+/** The `items` schema of an array schema, through `$ref`s and composition. */
+function itemsOf(doc: Json, schema: unknown, seen = new Set<object>()): unknown {
+  const node = follow(doc, schema);
+  if (node === undefined || seen.has(node)) return undefined;
+  seen.add(node);
+  if (node['items'] !== undefined) return node['items'];
+  for (const key of COMPOSITION) {
+    const branches = node[key];
+    if (!Array.isArray(branches)) continue;
+    for (const branch of branches) {
+      const items = itemsOf(doc, branch, seen);
+      if (items !== undefined) return items;
+    }
   }
   return undefined;
 }
@@ -729,12 +868,17 @@ type Lookup = { found: Found } | { error: string };
  * schemas (validated as JSON Schema draft 4, with `nullable` turned into a
  * `null` type) and 3.1 schemas (2020-12, or the draft `jsonSchemaDialect`
  * names); `readOnly` properties are not required in requests nor `writeOnly`
- * ones in responses. Not supported: `$ref`s to other files or URLs (bundle the
- * spec first), the formats only OpenAPI defines (`int32`, `int64`, `float`,
- * `double`, `byte`, `binary`, `password` are not checked), object-valued
- * parameters with a `schema` (`style: deepObject`, exploded objects; use
- * `content` instead), operation- and path-level `servers`, and schema
- * validation of bodies that are not JSON (their content type is checked).
+ * ones in responses, also when the `required` list and the flagged property
+ * are in different `allOf` branches of one schema (not when a `$ref`'d
+ * schema's own `required` names a property flagged in a sibling); parameter
+ * types read through `$ref`, `allOf`, `anyOf` and `oneOf`. Not supported:
+ * `$ref`s to other files or URLs (bundle the spec first), the formats only
+ * OpenAPI defines (`int32`, `int64`, `float`, `double`, `byte`, `binary`,
+ * `password` are not checked), object-valued parameters with a `schema`
+ * (exploded objects; use `content` instead) and the `label`, `matrix` and
+ * `deepObject` styles (such parameters are not validated), operation- and
+ * path-level `servers`, and schema validation of bodies that are not JSON
+ * (their content type is checked).
  *
  * @example
  * ```ts
@@ -896,7 +1040,7 @@ export class OpenApiSpec {
   #find(method: string, url: URL): Lookup {
     const lower = method.toLowerCase();
     const pathname = url.pathname;
-    let pathOnly: { path: string; methods: string[] } | undefined;
+    const what = `${method.toUpperCase()} ${pathname}`;
     for (const base of this.#basePaths) {
       if (base !== '' && pathname !== base && !pathname.startsWith(`${base}/`)) continue;
       const rest = pathname.slice(base.length) || '/';
@@ -908,11 +1052,14 @@ export class OpenApiSpec {
         if (pathItem === undefined) continue;
         const op = pathItem.node[lower];
         if (!isObject(op)) {
-          pathOnly ??= {
-            path: t.path,
-            methods: METHODS.filter((x) => isObject(pathItem.node[x])).map((x) => x.toUpperCase()),
+          // The most specific path decides (concrete before templated), as in
+          // OpenAPI's path matching: no falling through to `/o/{id}` for `/o/new`.
+          const methods = METHODS.filter((x) => isObject(pathItem.node[x])).map((x) =>
+            x.toUpperCase(),
+          );
+          return {
+            error: `The spec has no ${method.toUpperCase()} operation for ${t.path} (it has ${methods.join(', ') || 'none'}), so ${what} cannot be checked.`,
           };
-          continue;
         }
         const pathParams: Record<string, string> = {};
         t.names.forEach((name, i) => {
@@ -933,12 +1080,6 @@ export class OpenApiSpec {
         };
       }
     }
-    const what = `${method.toUpperCase()} ${pathname}`;
-    if (pathOnly !== undefined) {
-      return {
-        error: `The spec has no ${method.toUpperCase()} operation for ${pathOnly.path} (it has ${pathOnly.methods.join(', ') || 'none'}), so ${what} cannot be checked.`,
-      };
-    }
     const bases = this.#basePaths.filter((b) => b !== '');
     return {
       error:
@@ -953,13 +1094,19 @@ export class OpenApiSpec {
     if (index === undefined) {
       const synthetic = new WeakSet<object>();
       const root = schemaDocument({ doc: this.#doc, v30: this.#v30, direction, synthetic });
-      let lookup: Record<string, unknown>;
+      const lookup = Object.create(null) as Record<string, Schema>;
+      const base = new URL(BASE_URI);
       try {
-        lookup = dereference(
-          root as Schema,
-          Object.create(null) as Record<string, Schema>,
-          new URL(BASE_URI),
-        );
+        // Each schema on its own, at its pointer, so `$ref`s to it resolve (see the
+        // comment above `SCHEMA_MAP`); the containers around them are never indexed.
+        for (const steps of schemaPositions(root)) {
+          const schema = at(root, steps);
+          if (typeof schema === 'boolean' || isObject(schema)) {
+            // Keyed as a `$ref` to it resolves: the URL parser's fragment encoding.
+            const pointer = new URL(`#${toPointer(steps)}`, base).hash.slice(1);
+            dereference(schema as Schema, lookup, base, pointer);
+          }
+        }
       } catch (error) {
         throw invalid(
           `The OpenAPI spec's schemas could not be indexed: ${(error as Error).message.split('\n')[0]}`,
@@ -982,7 +1129,7 @@ export class OpenApiSpec {
     const index = this.#schemaIndex(direction);
     const schema = at(index.root, steps);
     if (schema === undefined) return [];
-    const location = `#${steps.map((s) => `/${encodeURI(escapeStep(s))}`).join('')}`;
+    const location = `#${validatorPointer(steps)}`;
     let units: OutputUnit[];
     try {
       const result = validate(
@@ -1229,6 +1376,8 @@ export class OpenApiSpec {
       );
     }
     if (!('schema' in node)) return [];
+    // label and matrix (path) and deepObject (query) styles are not parsed (see TSDoc).
+    if (!['simple', 'form', 'spaceDelimited', 'pipeDelimited'].includes(where.style)) return [];
     const types = typesOf(this.#doc, node['schema']);
     if (types.includes('object') && !types.includes('array')) return []; // not supported (see TSDoc)
     let value: unknown;

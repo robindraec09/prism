@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { PrismAssertionError, PrismError } from '@prismtest/core';
+import { PrismAssertionError, PrismError, registerSecret } from '@prismtest/core';
 import { afterAll, beforeAll, describe, expect as vexpect, it } from 'vitest';
 
 import { createHttpClient, type HttpClient } from './client.js';
@@ -591,6 +591,353 @@ describe('OpenApiSpec.validateResponse (OpenAPI 3.1)', () => {
   });
 });
 
+describe('OpenApiSpec: review findings (P0-25c-1 round 2)', () => {
+  const json = (schema: unknown): unknown => ({ 'application/json': { schema } });
+
+  it('indexes a default response whose schema is a $ref', () => {
+    const spec = loadOpenApi({
+      openapi: '3.0.3',
+      paths: {
+        '/a': {
+          get: {
+            responses: {
+              '200': { description: 'ok' },
+              default: {
+                description: 'error',
+                content: json({ $ref: '#/components/schemas/Err' }),
+              },
+            },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          Err: { type: 'object', required: ['code'], properties: { code: { type: 'integer' } } },
+        },
+      },
+    });
+    const res = (json_: unknown): string[] =>
+      lines(spec.validateResponse({ method: 'GET', url: '/a', status: 500, json: json_ }));
+    vexpect(res({ code: 1 })).toEqual([]);
+    vexpect(res({ code: 'x' })).toEqual([
+      'response body /code: Instance type "string" is invalid. Expected "integer". (#/components/schemas/Err/properties/code/type)',
+    ]);
+  });
+
+  it('indexes components named like JSON Schema keywords', () => {
+    const names = [
+      'type',
+      'format',
+      'pattern',
+      'enum',
+      'required',
+      'default',
+      'minimum',
+      'properties',
+    ];
+    const spec = loadOpenApi({
+      openapi: '3.1.0',
+      paths: Object.fromEntries(
+        names.map((n) => [
+          `/${n}`,
+          {
+            get: {
+              responses: {
+                '200': { description: 'ok', content: json({ $ref: `#/components/schemas/${n}` }) },
+              },
+            },
+          },
+        ]),
+      ),
+      components: {
+        schemas: Object.fromEntries(names.map((n) => [n, { type: 'string', title: n }])),
+      },
+    });
+    for (const n of names) {
+      vexpect(
+        lines(spec.validateResponse({ method: 'GET', url: `/${n}`, status: 200, json: 'ok' })),
+      ).toEqual([]);
+      vexpect(
+        lines(spec.validateResponse({ method: 'GET', url: `/${n}`, status: 200, json: 1 })),
+      ).toEqual([
+        `response body: Instance type "number" is invalid. Expected "string". (#/components/schemas/${n}/type)`,
+      ]);
+    }
+  });
+
+  it('indexes specs with several holders named id', () => {
+    const spec = loadOpenApi({
+      openapi: '3.0.3',
+      paths: {
+        '/a/{id}': {
+          parameters: [{ $ref: '#/components/parameters/id' }],
+          get: {
+            responses: {
+              '200': {
+                description: 'ok',
+                headers: { id: { schema: { type: 'integer' } } },
+                content: json({ $ref: '#/components/schemas/id' }),
+              },
+            },
+          },
+        },
+      },
+      components: {
+        parameters: { id: { name: 'id', in: 'path', required: true, schema: { type: 'integer' } } },
+        headers: { id: { schema: { type: 'string' } } },
+        schemas: { id: { type: 'integer' } },
+      },
+    });
+    vexpect(
+      lines(
+        spec.validateResponse({
+          method: 'GET',
+          url: '/a/1',
+          status: 200,
+          json: 1,
+          headers: { id: '2' },
+        }),
+      ),
+    ).toEqual([]);
+    vexpect(
+      lines(
+        spec.validateResponse({
+          method: 'GET',
+          url: '/a/1',
+          status: 200,
+          json: 'x',
+          headers: { id: 'y' },
+        }),
+      ),
+    ).toEqual([
+      'response header "id": Instance type "string" is invalid. Expected "integer". (#/paths/~1a~1{id}/get/responses/200/headers/id/schema/type)',
+      'response body: Instance type "string" is invalid. Expected "integer". (#/components/schemas/id/type)',
+    ]);
+    vexpect(lines(spec.validateRequest({ method: 'GET', url: '/a/x' }))).toEqual([
+      'request path "id": Instance type "string" is invalid. Expected "integer". (#/components/parameters/id/schema/type)',
+    ]);
+    // A $ref into a templated path, and one to a name with a space.
+    const refs = loadOpenApi({
+      openapi: '3.1.0',
+      paths: {
+        '/b/{id}': {
+          get: {
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }],
+            responses: {
+              '200': {
+                description: 'ok',
+                content: json({ $ref: '#/paths/~1b~1{id}/get/parameters/0/schema' }),
+              },
+              '201': { description: 'ok', content: json({ $ref: '#/components/schemas/a b' }) },
+            },
+          },
+        },
+      },
+      components: { schemas: { 'a b': { type: 'boolean' } } },
+    });
+    const refLines = (status: number): string[] =>
+      lines(refs.validateResponse({ method: 'GET', url: '/b/1', status, json: 'x' }));
+    vexpect(refLines(200)).toEqual([
+      'response body: Instance type "string" is invalid. Expected "integer". (#/paths/~1b~1{id}/get/parameters/0/schema/type)',
+    ]);
+    vexpect(refLines(201)).toEqual([
+      'response body: Instance type "string" is invalid. Expected "boolean". (#/components/schemas/a b/type)',
+    ]);
+  });
+
+  it('reads parameter types through allOf, anyOf and oneOf', () => {
+    const spec = loadOpenApi({
+      openapi: '3.0.3',
+      paths: {
+        '/a': {
+          get: {
+            parameters: [
+              {
+                name: 'limit',
+                in: 'query',
+                schema: {
+                  allOf: [{ $ref: '#/components/schemas/Limit' }],
+                  description: 'page size',
+                },
+              },
+              {
+                name: 'n',
+                in: 'query',
+                schema: { oneOf: [{ type: 'integer' }, { type: 'boolean' }] },
+              },
+              {
+                name: 'ids',
+                in: 'query',
+                schema: { allOf: [{ $ref: '#/components/schemas/Ids' }] },
+              },
+            ],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          Limit: { type: 'integer', minimum: 1 },
+          Ids: { type: 'array', items: { allOf: [{ $ref: '#/components/schemas/Limit' }] } },
+        },
+      },
+    });
+    const req = (q: string): string[] =>
+      lines(spec.validateRequest({ method: 'GET', url: `/a${q}` }));
+    vexpect(req('?limit=5&n=3&ids=1&ids=2')).toEqual([]);
+    vexpect(req('?n=true')).toEqual([]);
+    vexpect(req('?limit=0&ids=0')).toEqual([
+      'request query "limit": 0 is less than  1. (#/components/schemas/Limit/minimum)',
+      'request query "ids" /0: 0 is less than  1. (#/components/schemas/Limit/minimum)',
+    ]);
+  });
+
+  it('does not require readOnly properties of allOf siblings in requests (nor writeOnly in responses)', () => {
+    const spec = loadOpenApi({
+      openapi: '3.0.3',
+      paths: {
+        '/orders': {
+          post: {
+            requestBody: { required: true, content: json({ $ref: '#/components/schemas/Order' }) },
+            responses: {
+              '201': { description: 'ok', content: json({ $ref: '#/components/schemas/Order' }) },
+            },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          Base: { type: 'object', properties: { id: { type: 'integer', readOnly: true } } },
+          Secret: { type: 'object', properties: { pin: { type: 'string', writeOnly: true } } },
+          Order: {
+            allOf: [
+              { $ref: '#/components/schemas/Base' },
+              { $ref: '#/components/schemas/Secret' },
+              {
+                type: 'object',
+                required: ['id', 'sku', 'pin'],
+                properties: { sku: { type: 'string' } },
+              },
+            ],
+          },
+        },
+      },
+    });
+    vexpect(
+      lines(spec.validateRequest({ method: 'POST', url: '/orders', json: { sku: 'A', pin: '1' } })),
+    ).toEqual([]);
+    vexpect(
+      lines(spec.validateRequest({ method: 'POST', url: '/orders', json: { sku: 'A' } })),
+    ).toEqual([
+      'request body: Instance does not have required property "pin". (#/components/schemas/Order/allOf/2/required)',
+    ]);
+    vexpect(
+      lines(
+        spec.validateResponse({
+          method: 'POST',
+          url: '/orders',
+          status: 201,
+          json: { id: 1, sku: 'A' },
+        }),
+      ),
+    ).toEqual([]);
+    vexpect(
+      lines(
+        spec.validateResponse({ method: 'POST', url: '/orders', status: 201, json: { sku: 'A' } }),
+      ),
+    ).toEqual([
+      'response body: Instance does not have required property "id". (#/components/schemas/Order/allOf/2/required)',
+    ]);
+  });
+
+  it('lets a concrete path that lacks the method win over a template (an operation error)', () => {
+    const spec = loadOpenApi({
+      openapi: '3.1.0',
+      paths: {
+        '/o/new': { post: { responses: { '200': { description: 'ok' } } } },
+        '/o/{id}': {
+          get: {
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    });
+    vexpect(spec.findOperation('GET', '/o/new')).toBeUndefined();
+    vexpect(lines(spec.validateRequest({ method: 'GET', url: '/o/new' }))).toEqual([
+      'request: The spec has no GET operation for /o/new (it has POST), so GET /o/new cannot be checked.',
+    ]);
+    vexpect(spec.findOperation('GET', '/o/7')?.path).toBe('/o/{id}');
+  });
+
+  it('skips parameters in label and matrix style instead of failing them', () => {
+    const spec = loadOpenApi({
+      openapi: '3.1.0',
+      paths: {
+        '/m/{x}': {
+          get: {
+            parameters: [
+              {
+                name: 'x',
+                in: 'path',
+                required: true,
+                style: 'label',
+                schema: { type: 'integer' },
+              },
+            ],
+            responses: { '200': { description: 'ok' } },
+          },
+        },
+      },
+    });
+    vexpect(lines(spec.validateRequest({ method: 'GET', url: '/m/.5' }))).toEqual([]);
+  });
+
+  it('finds external refs under properties named like data keywords, and in default responses', () => {
+    const at = (doc: OpenApiDocument): string => {
+      try {
+        loadOpenApi(doc);
+        return 'loaded';
+      } catch (error) {
+        return (error as Error).message.replace(/ Only references.*/, '');
+      }
+    };
+    vexpect(
+      at({
+        openapi: '3.0.3',
+        paths: {},
+        components: {
+          schemas: {
+            A: { properties: { default: { $ref: 'other.json#/X' }, enum: { type: 'string' } } },
+          },
+        },
+      }),
+    ).toBe(
+      'The OpenAPI spec refers to another document ("other.json#/X" at #/components/schemas/A/properties/default).',
+    );
+    vexpect(
+      at({
+        openapi: '3.0.3',
+        paths: { '/a': { get: { responses: { default: { $ref: 'errors.json#/Err' } } } } },
+      }),
+    ).toBe(
+      'The OpenAPI spec refers to another document ("errors.json#/Err" at #/paths/~1a/get/responses/default).',
+    );
+    // Data is not searched: an example may hold anything.
+    vexpect(
+      at({
+        openapi: '3.0.3',
+        paths: {},
+        components: {
+          schemas: {
+            A: { type: 'object', example: { $ref: 'not-a-ref.json' }, default: { $ref: 'x.json' } },
+          },
+        },
+      }),
+    ).toBe('loaded');
+  });
+});
+
 describe('OpenApiSpec.validateRequest', () => {
   const list = (query: string, headers: Record<string, string> = { 'x-tenant': 't_1' }): string[] =>
     lines(spec30.validateRequest({ method: 'GET', url: `/v1/orders${query}`, headers }));
@@ -778,6 +1125,50 @@ describe('expect(...).toMatchOpenApi', () => {
       '.toMatchOpenApi(spec, { request: true }) failed. Expected: a request and response matching POST /orders in the OpenAPI spec. ' +
         'Received: 1 error: request body: Instance does not have required property "password". (#/components/schemas/Order/required).',
     );
+  });
+
+  it('masks registered secrets in the message and details', async () => {
+    const account = '98765432109';
+    registerSecret(account);
+    const spec = loadOpenApi({
+      openapi: '3.1.0',
+      paths: {
+        '/v1/orders/{id}': {
+          get: {
+            parameters: [
+              {
+                name: 'X-Account',
+                in: 'header',
+                required: true,
+                schema: { type: 'integer', maximum: 100 },
+              },
+            ],
+            responses: { '200': { description: 'ok', content: { 'application/json': {} } } },
+          },
+        },
+      },
+    });
+    const error = await failure(
+      expect(api.get('/v1/orders/7', { headers: { 'x-account': account } })).toMatchOpenApi(spec, {
+        request: true,
+      }),
+    );
+    vexpect(error.message).toContain(
+      'Received: 1 error: request header "X-Account": *** is greater than 100. (#/paths/~1v1~1orders~1{id}/get/parameters/0/schema/maximum).',
+    );
+    const report = JSON.stringify({
+      message: error.message,
+      details: error.details,
+      actual: error.actual,
+    });
+    vexpect(report).not.toContain(account);
+    vexpect(error.details?.['openApiErrors']).toEqual([
+      vexpect.objectContaining({
+        in: 'header',
+        name: 'X-Account',
+        message: '*** is greater than 100.',
+      }),
+    ]);
   });
 
   it('needs a spec from loadOpenApi()', async () => {
