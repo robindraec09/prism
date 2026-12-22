@@ -5,7 +5,7 @@
 | Task | P0-09 Spike: Android agent; P0-20 single-APK instrumentation (licence) |
 | Requirements | AND-1, AND-2 (also touches AND-3, HYB-1 groundwork, PERF-9 groundwork, PRD "UI speed") |
 | Protocol | Implements a subset of protocol 1.0 (`docs/design/protocol.md`). P0-09 made no protocol changes; P0-20 changed the Android start command (§4.3, protocol revision 6) |
-| Status | **Code complete for the spike scope, not yet built or run on a device.** The environment it was written in had no Android SDK, emulator or network. See §6 for exactly what was and was not verified, and §7 for what a human must run |
+| Status | Spike scope built (CI, since P0-19) and **run on Android emulators, API 34 and API 29, in CI (P0-21, §5.1)**. Not yet run on a physical device. §6 lists what was verified offline during the spike; §7 the full procedure, of which §5.1 covers steps 2, 3, 7, 8 (latency part), 11 and 12 |
 | Packages | `packages/android-agent` (Kotlin, Gradle), `packages/android` (TypeScript host side) |
 
 ## 1. What was built
@@ -95,7 +95,71 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 
 ## 5. Measurements
 
-**None were taken**: there was no emulator. P0-09 MUST report numbers against §9.4. `node packages/android/dist/spike.js` collects all of them except the Chromium cost, which needs the manual procedure below. Run on a quiet screen, 30 iterations after one warm-up.
+### 5.1 Results on emulators in CI (P0-21, 2026-12-22)
+
+**How.** The device procedure is scripted in `packages/android/src/device-check.ts` (README: "Run the device procedure") and runs in the `Android emulator` workflow (`.github/workflows/android-emulator.yml`): standard GitHub-hosted `ubuntu-latest` runners with KVM, `reactivecircus/android-emulator-runner` v2.38.0 (Apache-2.0, pinned by commit), `google_apis` x86_64 system images, `pixel_6` profile (1080x2400, 420 dpi: 411x914 dp at 2.625x), headless with `-gpu swiftshader_indirect`, **animations off** (the action's default). The app under test is Settings. Each latency series is 30 iterations after one warm-up.
+
+| | API 34 | API 29 |
+| --- | --- | --- |
+| Image | Android 14, `sdk_gphone64_x86_64` | Android 10, `Android SDK built for x86_64` |
+| Runs (all steps pass) | 50949892181 (job 157286393741), 50950967654 (job 157289969664) | 50949892181 (job 157286394311), 50950967654 (job 157289970754) |
+| Job time, boot included | 4.5–5.5 min | 3.5–5.5 min |
+
+**Pass/fail per step** (both API levels, in every run since commit `8e64df5`):
+
+| Step | API 34 | API 29 | What is checked |
+| --- | --- | --- | --- |
+| Install the agent APK | pass | pass | `adb install -r -t agent-debug.apk` (after a best-effort uninstall of `io.prismtest.agent.test`) |
+| Instrumentation listed | pass | pass | `pm list instrumentation` shows exactly `instrumentation:io.prismtest.agent/.PrismInstrumentation (target=io.prismtest.agent)` |
+| Start without a token | pass | pass | `am instrument -w -r` prints `INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED missing or short instrumentation argument prismToken (need at least 32 characters)` and `INSTRUMENTATION_CODE: 0`, and exits at once |
+| Start the plain-Instrumentation agent | pass | pass | `am instrument -w -e prismPort 7100 -e prismToken *** ...PrismInstrumentation`, ready line, `adb forward tcp:0 tcp:7100`, `hello` from the same instance. `Instrumentation.getUiAutomation()` works from the plain `Instrumentation` subclass (§9.2, "to confirm on a device") |
+| `hello` fields | pass | pass | `apiLevel` equals `ro.build.version.sdk`, `emulator: true`, protocol 1.0, capabilities `idle.signal idle.noImplicit state.focused` |
+| App under test kept running | pass | pass | Same Settings PID before and after the agent started |
+| `tree.get` | pass | pass | `screen` root; windows: Settings `application`, SystemUI `system` (status bar; on API 29 also the navigation bar as a separate window); 166 nodes (API 34) and 180 nodes (API 29) on the Settings home |
+| Transport security (§11) | pass | pass | 401 without a token, 403 with `Origin`, 403 with `Host: evil.com`, 200 with the token; the only listening socket on 7100 is 127.0.0.1 |
+| A tap | pass | pass | Tap the centre of "Network & internet" (point target); the "Network & internet" page must show "Airplane mode" |
+| Find + tap, 30 times | pass | pass | Every counted tap opened the page; no iteration was interrupted |
+| Token never in logcat | pass | pass | `adb logcat -d` does not contain the token |
+| Stop | pass | pass | `session.stop`, forward removed, `force-stop`; `pidof io.prismtest.agent` is empty |
+
+**Latency** (ms; median / p95 over 30; two runs per API level, run 50949892181 first, then 50950967654):
+
+| Measurement | API 34 | API 29 | Budget (§9.4) |
+| --- | --- | --- | --- |
+| Agent start-up (`am instrument` to `hello`) | 2,870; 3,682 | 2,178; 3,990 | < 30 s (§9.5) |
+| `tree.get` default, agent time | 81 / 176; 108 / 341 | 15 / 107; 41 / 100 | F = 150 for ≤ 1,000 nodes |
+| `tree.get` default, round trip | 146 / 293; 185 / 526 | 51 / 221; 62 / 146 | |
+| `tree.get` without `raw`, agent time | 28 / 74 | 13 / 31 | |
+| `tree.get` with settle (200/50), agent time | 32 / 212 | 11 / 36 | (S = 50 is the settle cost) |
+| `tree.get` size (nodes; gzip bytes on the wire, without `raw`) | 166; 6,434 (4,146) | 181; 6,704 (4,208) | |
+| `action.tap`, agent time (includes the 50 ms gesture) | 113 / 172; 113 / 202 | 110 / 157; 130 / 237 | A = 120 |
+| `action.tap`, round trip | 118 / 194; 123 / 208 | 120 / 204; 143 / 244 | |
+| Transport (`tap` round trip − agent time, medians) | ≈ 5–10 | ≈ 10–13 | T = 5 |
+| **Find + tap** (`tree.get` with settle, host match, tap) | **239 / 671; 222 / 491** | **217 / 325; 201 / 459** | PRD: median < 300 |
+
+**Reading the numbers.**
+
+- **Find + tap meets the PRD median target (< 300 ms) on both API levels in every run** (201–239 ms), but its p95 is 325–671 ms. The emulators run without a GPU (`swiftshader_indirect`) on a shared 4-vCPU runner, so the tails are mostly noise: the same series moved by 2–4x between runs (`tree.get` default agent time on API 34: p95 176 ms in one run, 341 ms in the next). Treat these as upper bounds; a physical device or a desktop emulator with a GPU should do better.
+- **`action.tap` sits at the A = 120 ms budget** (110–130 ms median) although the gesture itself is only 50 ms. The other ~60 ms is spent in the agent around the gesture: reading the display metrics (`device.screen()`) and the two synchronous `injectInputEvent(ev, true)` calls. How it splits was not measured. That leaves no room for re-resolve and checks in phase 1. Measure the split on a device before changing anything; if the injections dominate, inject the down event without waiting, or cache the display metrics.
+- **`tree.get` on API 34 is 2–6x slower than on API 29** for a similar node count (166 vs 181). The API 34 image is probably the busier one after boot (Google Play services and more system apps), so this is not yet an agent finding; the `getRoot(FLAG_PREFETCH_DESCENDANTS_HYBRID)` idea in §8 stays open until device numbers exist.
+- Dropping `raw` cuts wire bytes by about 37% and, on API 34, agent time by 2–3x.
+- **The settle cost (S) cannot be read from these runs**: on a quiet screen the settle series came out faster than the default series, so the difference is below the run-to-run noise. It needs a quieter machine.
+
+**API 29 vs API 34.** The agent behaves the same on API 29 (AND-3): every step passes, the tree has the same shape and roles, the security checks and the stop behave the same. The differences are in the platform, not the agent: API 29 reports the navigation bar as its own SystemUI window, and its Settings home loads suggestion cards after it is drawn (next list).
+
+**What differed from the spike's expectations** (and is now handled or documented):
+
+1. **Plain `am instrument -w` prints no `INSTRUMENTATION_CODE` line.** §7 step 2 expected `INSTRUMENTATION_CODE: 0` from the plain form; only `-r` prints it. With `-r` the code is 0 (`RESULT_CANCELED`) as designed, on both API levels.
+2. **`netstat` would show the agent socket as IPv6.** A Java socket bound to 127.0.0.1 on these dual-stack images appears in `/proc/net/tcp6` as `::ffff:127.0.0.1`. That is still loopback only; the script decodes it.
+3. **Stopping the agent with `am force-stop` makes `am instrument -w` print `INSTRUMENTATION_RESULT: shortMsg=Process crashed.`** and `INSTRUMENTATION_CODE: 0` (both API levels). Expected for a killed instrumentation, but it reads like a crash; the launcher logs it as instrumentation output only. A future `agent.stop` command (clean `finish`) would avoid it.
+4. **Point taps race with late layout changes.** On API 29 the Settings home inserts its suggestion cards (for example "Set up email") after it is drawn and after a settled `tree.get` (settle 200/50). In two early runs a tap computed from the earlier snapshot landed on the card (opening Gmail's account setup) or on the Display row. The idle settle did not catch it because the change came later than the quiet window. This is the case that node targets with re-resolve and `checks` (protocol.md §7.1, §7.2, not yet implemented in the agent, §4) exist for; the script now waits for a layout that has not changed for 1 s before each timed find + tap, which matches the "static element" condition of the measurement. A run on a device should check whether real apps show the same late layout changes; if they do, the phase 0 find + tap numbers above are optimistic for such screens.
+5. **The "Network & internet" page uses the same text as its title**, so the home entry alone does not identify the home screen; the script also requires "Airplane mode" to be absent.
+
+**Not covered by CI** (still for the device run in §7): password masking (step 4), the keyboard window (5), rotation (6), memory over 30 minutes and the idle timeout (9), interrupted `tree.get` (10), snapshot retry rate (14), a long `RecyclerView`, a WebView or Compose screen, and the Chromium accessibility cost below. CI also never ran on a physical device.
+
+### 5.2 Method
+
+P0-09 MUST report numbers against §9.4. `node packages/android/dist/spike.js` collects all of them except the Chromium cost, which needs the manual procedure below; `node packages/android/dist/device-check.js` collects the subset in §5.1 with pass/fail per step. Run on a quiet screen, 30 iterations after one warm-up.
 
 | Measurement | How | Report |
 | --- | --- | --- |
@@ -142,12 +206,12 @@ Steps (details and commands in `packages/android/README.md`):
 
 1. `cd packages/android-agent && ./gradlew :agent:testDebugUnitTest :agent:lintDebug :agent:assembleDebug`. Expect: the build succeeds, the unit tests pass and Lint reports no `NewApi` errors (CI runs the same tasks since P0-19). There is no `assembleDebugAndroidTest` any more (P0-20).
 2. Boot an emulator with API 34 (main) and one with API 29 (minimum, AND-3). On a device that ran the P0-09 spike, remove the old test APK first: `adb uninstall io.prismtest.agent.test`.
-   **Single-APK checks (P0-20):** after `adb install -r -t agent-debug.apk`, `adb shell pm list instrumentation` lists `instrumentation:io.prismtest.agent/.PrismInstrumentation (target=io.prismtest.agent)`. Start the agent by hand without a token (`adb shell am instrument -w io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`): it must print `PRISM_AGENT_FAILED missing or short instrumentation argument prismToken ...` and `INSTRUMENTATION_CODE: 0`, and exit at once. With an app under test in the foreground, start the agent: the app must keep running (same PID in `adb shell pidof <pkg>` before and after), because the instrumentation targets the agent's own package.
+   **Single-APK checks (P0-20):** after `adb install -r -t agent-debug.apk`, `adb shell pm list instrumentation` lists `instrumentation:io.prismtest.agent/.PrismInstrumentation (target=io.prismtest.agent)`. Start the agent by hand without a token (`adb shell am instrument -w -r io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`): it must print `PRISM_AGENT_FAILED missing or short instrumentation argument prismToken ...` and `INSTRUMENTATION_CODE: 0`, and exit at once (without `-r`, `am` prints no code line; §5.1). With an app under test in the foreground, start the agent: the app must keep running (same PID in `adb shell pidof <pkg>` before and after), because the instrumentation targets the agent's own package.
 3. Run `packages/android/scripts/run-spike.sh --iterations 30` with Settings open. Expect: the ready line appears, `hello` returns `apiLevel` and `emulator: true`, and `tree.json` shows `screen` → windows (status bar and navigation bar as `system`, Settings as `application`) → views with sensible roles and `testId`s.
 4. Open a password field (for example Settings → Network → add Wi-Fi network → password). Run `tree.get` and confirm `value` and `text` are `null` and the typed characters appear nowhere in the JSON.
 5. Show the keyboard (focus a text field). Confirm a `keyboard` window node.
 6. Rotate the emulator to landscape. Confirm `screen.rotation` is 90 or 270, `width > height`, and a `--tap` at the centre of a visible button hits it. This checks the rotation sign in §2.1 and the DIP-to-pixel conversion in rotated mode.
-7. Security: `curl` without the token gets 401; with `-H 'Origin: http://x'` gets 403; with `-H 'Host: evil.com'` gets 403. From the device, `adb shell netstat -tln` (or `ss -tln`) shows `127.0.0.1:7100`, not `0.0.0.0`.
+7. Security: `curl` without the token gets 401; with `-H 'Origin: http://x'` gets 403; with `-H 'Host: evil.com'` gets 403. From the device, `adb shell netstat -tln` (or `ss -tln`) shows `127.0.0.1:7100` (or `::ffff:127.0.0.1:7100` under `tcp6`), not `0.0.0.0` or `::`.
 8. Copy the measurements from `p0-09-results.json` into §5 of this note (or a results table in the PR), plus `--find-tap` on a static element and the Chromium procedure.
 9. Leave the agent running for 30 minutes with `tree.get` every 2 s (`--hold-seconds 1800 --hold-tree-every-ms 2000`) and record the agent process memory (`adb shell dumpsys meminfo io.prismtest.agent`) at the start and end. Separately, start the agent by hand (README) with `-e prismIdleTimeoutMs 60000`, send one request, and confirm the instrumentation exits about a minute later, printing `Prism agent stopped: no request for 60000 ms` and `INSTRUMENTATION_CODE: -1`, and that the agent process is gone (`adb shell pidof io.prismtest.agent` prints nothing).
 10. **Robustness:** start a long `tree.get` (a big screen, with `webContent: "include"`) with curl and press Ctrl-C before it answers; repeat 5 times. The agent must keep running (`/v1/health` answers, `PRISM_AGENT_READY` is not printed again, no crash in `adb logcat -d | grep -i -A5 FATAL`).
