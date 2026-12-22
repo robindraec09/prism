@@ -63,10 +63,18 @@ export {
   apiKeyAuth,
   basicAuth,
   bearerAuth,
+  oauth2AuthorizationCode,
   oauth2ClientCredentials,
+  pkce,
   type ApiKeyAuthOptions,
+  type OAuth2AuthorizationCodeMiddleware,
+  type OAuth2AuthorizationCodeOptions,
+  type OAuth2AuthorizationRequest,
+  type OAuth2AuthorizationResult,
+  type OAuth2Authorize,
   type OAuth2ClientCredentialsOptions,
   type OAuth2Middleware,
+  type PkcePair,
   type TokenSource,
 } from './auth.js';
 export {

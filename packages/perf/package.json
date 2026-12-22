@@ -34,7 +34,8 @@
     "bench": "node bench/engine.mjs"
   },
   "dependencies": {
-    "@prismtest/api": "workspace:*"
+    "@prismtest/api": "workspace:*",
+    "@prismtest/core": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

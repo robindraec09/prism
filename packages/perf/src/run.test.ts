@@ -2,7 +2,15 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 
-import { rejectedFlags, runLoadTest, withoutFlags, workerExecArgv } from './run.js';
+import { COOKIE_PAIR_CAP_WARNING_CODE } from '@prismtest/core';
+
+import {
+  cookiePairCapWarning,
+  rejectedFlags,
+  runLoadTest,
+  withoutFlags,
+  workerExecArgv,
+} from './run.js';
 import type { SaturationWarning } from './saturation.js';
 import { fixture, sourceExecArgv, startServer, TARGET_ENV } from './test-fixtures/hooks.js';
 
@@ -12,6 +20,7 @@ const RUN_TIMEOUT = 60_000;
 let server: Awaited<ReturnType<typeof startServer>>;
 const hits = { hello: 0, fail: 0, login: 0, me: 0 };
 let sessions = 0;
+let cookies = 0;
 let onHang: (() => void) | undefined;
 
 function handler(req: IncomingMessage, res: ServerResponse): void {
@@ -39,6 +48,10 @@ function handler(req: IncomingMessage, res: ServerResponse): void {
     const cb = onHang;
     onHang = undefined;
     cb?.();
+  } else if (path === '/cookie') {
+    // A new pair every time: the jar replaces `sid`, but registers each value it stores.
+    res.setHeader('set-cookie', `sid=c${++cookies}; Path=/`);
+    res.end();
   } else if (path === '/me') {
     hits.me++;
     const sid = /(?:^|;\s*)sid=([^;]*)/.exec(req.headers.cookie ?? '')?.[1] ?? '';
@@ -314,6 +327,84 @@ describe('runLoadTest', () => {
     },
     RUN_TIMEOUT,
   );
+
+  describe('maxCookiePairs (P0-35)', () => {
+    /**
+     * Runs `fn` and returns the warnings with core's `COOKIE_PAIR_CAP_WARNING_CODE` the process
+     * emitted meanwhile (so the tests below also check that run.ts's copy of the code matches).
+     */
+    async function capWarnings(fn: () => Promise<unknown>): Promise<Error[]> {
+      const seen: Error[] = [];
+      const listener = (w: Error): void => {
+        if ((w as NodeJS.ErrnoException).code === COOKIE_PAIR_CAP_WARNING_CODE) seen.push(w);
+      };
+      process.on('warning', listener);
+      try {
+        await fn();
+        // emitWarning delivers on the next tick.
+        await new Promise((resolve) => setImmediate(resolve));
+      } finally {
+        process.off('warning', listener);
+      }
+      return seen;
+    }
+
+    test(
+      "applies the load test's cap in every worker thread and warns once per run",
+      async () => {
+        reset();
+        cookies = 0;
+        let result: Awaited<ReturnType<typeof runLoadTest>> | undefined;
+        const warnings = await capWarnings(async () => {
+          result = await runLoadTest(fixture('cookies.load.ts'), {
+            workers: 2,
+            intervalMs: 50,
+            execArgv: sourceExecArgv,
+          });
+        });
+        expect(result?.iterations.failed).toBe(0);
+        // Both threads store far more than 3 distinct pairs (each response sets a new one), so
+        // both reach the cap; the run still warns once.
+        expect(cookies).toBeGreaterThan(2 * 3 + 2);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]?.message).toBe(cookiePairCapWarning(3, 2));
+        expect(warnings[0]?.message).toMatch(/reached maxCookiePairs \(3\)/);
+      },
+      RUN_TIMEOUT,
+    );
+
+    test(
+      "takes runLoadTest's maxCookiePairs over the load test's, and is silent under the cap",
+      async () => {
+        reset();
+        cookies = 0;
+        const warnings = await capWarnings(() =>
+          runLoadTest(fixture('cookies.load.ts'), {
+            workers: 2,
+            maxCookiePairs: 10_000,
+            execArgv: sourceExecArgv,
+          }),
+        );
+        expect(cookies).toBeGreaterThan(2 * 3 + 2);
+        expect(warnings).toEqual([]);
+      },
+      RUN_TIMEOUT,
+    );
+
+    test('rejects a maxCookiePairs that is not a whole number >= 1', async () => {
+      await expect(
+        runLoadTest(fixture('basic.load.ts'), { maxCookiePairs: 0, execArgv: sourceExecArgv }),
+      ).rejects.toThrow(/maxCookiePairs must be a whole number >= 1, but got 0/);
+    });
+
+    test('words the warning with the setting, both places to set it and what stays masked', () => {
+      const text = cookiePairCapWarning(10_000, 4);
+      expect(text).toContain('reached maxCookiePairs (10,000)');
+      expect(text).toContain('each of its 4 worker thread(s) keeps at most 10,000');
+      expect(text).toContain('Cookie and Set-Cookie headers');
+      expect(text).toContain('maxCookiePairs in loadTest() (or the runLoadTest option)');
+    });
+  });
 
   test('rejects an export that is not a load test', async () => {
     await expect(
