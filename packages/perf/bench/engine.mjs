@@ -4,10 +4,14 @@
 //
 //   pnpm --filter @prismtest/perf build
 //   node packages/perf/bench/engine.mjs [--impl raw|http] [--duration-ms 10000] [--runs 5000x1,5000x2,10000x1]
+//                                       [--vus 2000] [--target-url http://10.0.0.2:18080] [--json out.jsonl]
 //
-// A run is `<rate>x<workers>`; VUs (max in flight) = 2,000 per run. Generator and target share
-// the machine, so on small hosts pin them with `taskset` (see benchmarks/load-engine/README.md).
+// A run is `<rate>x<workers>`; VUs (max in flight) = 2,000 per run unless --vus says otherwise.
+// Without --target-url the target is started here and shares the machine, so on small hosts pin
+// them with `taskset` (see benchmarks/load-engine/README.md). With --target-url (P0-22: target on
+// another host) no target is started. --json appends one JSON object per run to the file.
 import { fork } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { availableParallelism, cpus } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +26,8 @@ const { values: a } = parseArgs({
     'duration-ms': { type: 'string', default: '10000' },
     vus: { type: 'string', default: '2000' },
     runs: { type: 'string', default: '5000x1,5000x2,10000x1,20000x2' },
+    'target-url': { type: 'string' },
+    json: { type: 'string' },
   },
 });
 
@@ -29,19 +35,24 @@ const serverPath = fileURLToPath(
   new URL('../../../benchmarks/load-engine/server.ts', import.meta.url),
 );
 const strip = process.features.typescript ? [] : ['--experimental-strip-types'];
-const server = fork(serverPath, ['--port', a.port, '--impl', a.impl], {
-  execArgv: strip,
-  stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
-});
+const targetUrl = a['target-url'] ?? `http://127.0.0.1:${a.port}`;
+const server = a['target-url']
+  ? undefined
+  : fork(serverPath, ['--port', a.port, '--impl', a.impl], {
+      execArgv: strip,
+      stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+    });
 // The target is killed however the runs end (a failed run would otherwise leave it running).
 try {
-  await new Promise((resolve, reject) => {
-    server.once('message', resolve);
-    server.once('exit', (code) => reject(new Error(`target exited (${code})`)));
-  });
+  if (server) {
+    await new Promise((resolve, reject) => {
+      server.once('message', resolve);
+      server.once('exit', (code) => reject(new Error(`target exited (${code})`)));
+    });
+  }
 
   console.log(
-    `node ${process.version}, ${availableParallelism()} CPUs (${cpus()[0]?.model ?? '?'}), target ${a.impl}`,
+    `node ${process.version}, ${availableParallelism()} CPUs (${cpus()[0]?.model ?? '?'}), target ${server ? a.impl : targetUrl}`,
   );
   console.log(
     'rate x workers | iter/s | dropped | gen CPU µs/iter | service p50/p95/p99 ms | corrected p50/p95/p99 ms | lag p99 ms | max ELU | warnings',
@@ -51,7 +62,7 @@ try {
     // A fresh module per run: the coordinator's import is cached, and the model is read from env.
     const scenario = new URL(`./scenario.mjs?run=${++n}`, import.meta.url);
     const [rate, workers] = run.split('x').map(Number);
-    process.env.BENCH_URL = `http://127.0.0.1:${a.port}`;
+    process.env.BENCH_URL = targetUrl;
     process.env.BENCH_RATE = String(rate);
     process.env.BENCH_VUS = a.vus;
     process.env.BENCH_DURATION_MS = a['duration-ms'];
@@ -64,6 +75,28 @@ try {
     const s = r.http.latency;
     const c = it.corrected;
     const usPerIter = (cpu.user + cpu.system) / Math.max(1, it.completed + it.failed);
+    if (a.json) {
+      const row = {
+        rate,
+        workers,
+        vus: Number(a.vus),
+        durationMs: Number(a['duration-ms']),
+        throughput: it.throughput,
+        completed: it.completed,
+        failed: it.failed,
+        dropped: it.dropped,
+        requests: r.http.count,
+        requestsFailed: r.http.failed,
+        cpuUsPerIteration: usPerIter,
+        cpuPctOfOneCore: ((cpu.user + cpu.system) / 1000 / wall) * 100,
+        service: s,
+        corrected: c,
+        scheduleLag: it.scheduleLag,
+        maxElu: Math.max(...r.health.map((h) => h.maxElu)),
+        warnings: r.warnings.map((w) => `${w.kind}${w.worker === undefined ? '' : `#${w.worker}`}`),
+      };
+      appendFileSync(a.json, `${JSON.stringify(row)}\n`);
+    }
     console.log(
       [
         `${rate} x ${workers}`,
@@ -81,5 +114,5 @@ try {
     );
   }
 } finally {
-  server.kill();
+  server?.kill();
 }

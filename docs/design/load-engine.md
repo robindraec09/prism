@@ -6,7 +6,9 @@ HTTP)**, **< 1 ms engine overhead on reported p95**, and **warn when the load ma
 
 Status: spike result (P0-12), input to the phase 0 go/no-go, plus the first engine built from it
 in `packages/perf` (P0-26, see [Engine skeleton](#engine-skeleton-p0-26)), profiled and optimised
-in P0-29 ([Engine profile and optimisation](#engine-profile-and-optimisation-p0-29)). Harness:
+in P0-29 ([Engine profile and optimisation](#engine-profile-and-optimisation-p0-29)). The
+reference benchmark for the 8-core sign-off, its workflow, runbook and interim 4-vCPU numbers are in
+[Reference benchmark (P0-22)](#reference-benchmark-p0-22). Harness:
 [`benchmarks/load-engine/`](../../benchmarks/load-engine/README.md). Raw results:
 `benchmarks/load-engine/results/*.json` (file names carry the UTC date and host).
 
@@ -681,12 +683,226 @@ if the 8-core runs still miss the target, the undici `Pool` transport option abo
    worker today), and re-calibrating the thresholds and worker-sizing constants on 8 cores (P0-22).
 7. CommonJS build once P0-16 lands.
 
+## Reference benchmark (P0-22)
+
+The PERF-5 sign-off needs the numbers from an **8-core generator with the target on a separate
+host**. P0-22 adds a repeatable way to produce them: a reference script
+(`benchmarks/load-engine/reference.ts`) and a manual workflow (`.github/workflows/benchmark.yml`)
+that runs it with the target in its own job. Neither changes the engine.
+
+### What it measures
+
+Each repeat (default 3, interleaved, 10 s per run) runs, in this order:
+
+| Step | Client | What it is for |
+| --- | --- | --- |
+| Floor | P0-12 harness, bare `node:http`, 1 VU, closed model, no think time, 5 s | Idle round trip of this generator + network + target: the baseline the overhead is measured against |
+| Bare client at 5,000/s | Harness, open model, 5,000/s, 1 worker, max 2,000 in flight | What a minimal client gets at the PRD rate |
+| Engine | `packages/perf/bench/engine.mjs` (real `runLoadTest` on `@prismtest/api`): 5,000/s on 1 and 2 workers, and 5,000/s per generator CPU on one worker per CPU (capped at 8: 40,000/s × 8 on the reference machine), max 2,000 VUs | The engine at the PRD rate, and its headroom |
+| 5,000 VUs | Harness, closed model, 5,000 VUs, 1 s think time, 1 worker | The PRD's 5,000 virtual users. **Bare client only**: the engine has no constant-VUs model yet (PERF-2, follow-up 3) |
+
+It writes `results.json` (every run), `host.txt` (host notes and `lscpu`) and `summary.md` (median
+and range per step, plus the checks below) to `--out`, and adds the summary to the GitHub job
+summary when it runs in Actions.
+
+**Overhead on p95** is reported two ways, because the PRD does not fix the baseline:
+
+- **vs the idle floor:** engine service p95 at 5,000/s on 1 worker − floor p95. This is the
+  reading the summary checks against < 1 ms. It includes the target's queueing under load, so it is
+  an upper bound on the engine's share.
+- **vs the bare client:** engine p95 − bare-client p95 at the same rate: what the engine adds on top
+  of `node:http`.
+
+Corrected (intended-start) p95 and schedule lag p99 are reported too; the corrected reading is
+discussed under the interim results.
+
+### Workflow (`.github/workflows/benchmark.yml`)
+
+`workflow_dispatch` only (it runs ~10 minutes and its numbers depend on the hardware). Inputs:
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `runner` | `ubuntu-latest` | Generator's runner: a label, or a JSON array of labels (`["self-hosted","linux","x64","bench-gen"]`) |
+| `target-runner` | empty | Target's runner, same format. Empty = target on the generator's runner, pinned (see below) |
+| `target-address` | empty | How the generator reaches the target runner. Empty = the target's first `hostname -I` address |
+| `repeats`, `duration-ms` | `3`, `10000` | Repeats of the sequence, length of each run |
+| `engine-runs` | empty | Engine runs as `<rate>x<workers>`; empty = the plan above |
+| `node-version` | `lts/*` | Node.js for both jobs |
+
+**Two hosts** (`target-runner` set): job `target` starts `server.ts --host 0.0.0.0 --impl raw` on
+its runner and announces its address by uploading an artifact named
+`bench-target--<address>--<port>`. Job `bench` (no `needs`, so both run at once) builds the engine,
+polls this run's artifact list (`ci-artifacts.ts`, REST API, `actions: read`) until the target is
+announced, waits until the target answers, and runs `reference.ts --target-url`. When it ends
+(also on failure) it uploads `bench-done`; the target job polls for it, prints the target's CPU time
+and stops. A job cannot read another job's outputs while both run, which is why artifacts carry
+the signals. Results: artifact `load-engine-reference-<run id>` (90 days); target notes:
+`load-engine-reference-target-<run id>`.
+
+**GitHub-hosted runners cannot be the two hosts.** Tried with `ubuntu-latest` for both (run
+50945620749, jobs 157272206712 and 157272207161): discovery and the stop signal worked, but the
+target's private address (`10.1.0.224:18080`) timed out from the generator for 120 s. Hosted runners
+are isolated VMs that accept no inbound connections from each other. Two-host runs need two
+self-hosted runners on one network (or networking a human sets up and pays for).
+
+**One host** (`target-runner` empty): `reference.ts` starts the target itself and pins it with
+`taskset` to the last CPU, the generator to the others (from 16 CPUs: generator 0–7, target 8+).
+**This does not meet the "separate host" rule**, and on SMT machines the target's CPU can be a
+hyperthread sibling of a generator CPU.
+
+### Runbook: by hand on two 8-core machines
+
+Two Linux machines on one network (same switch, VPC or availability zone), **generator with
+8 physical cores** (record whether it has SMT), target with at least 2 cores. Nothing else running
+on either.
+
+1. On both: install Node.js LTS (22.18 or later runs the TypeScript files directly; on 22.12–22.17
+   add `--experimental-strip-types` to every `node` command below) and enable pnpm
+   (`corepack enable`). Clone the repository and check out the same commit.
+2. Optional, both: `sudo cpupower frequency-set -g performance` (if available), so frequency
+   scaling does not move the numbers.
+3. Target machine:
+   ```sh
+   ulimit -n 65536
+   node benchmarks/load-engine/server.ts --host 0.0.0.0 --port 18080 --impl raw
+   ```
+   Allow TCP 18080 from the generator only (firewall or security group). The target is one
+   single-threaded process; check with `top` during the run that it stays well below 100 % of a
+   core, or the numbers measure the target.
+4. Generator machine:
+   ```sh
+   pnpm install --frozen-lockfile
+   pnpm --filter "@prismtest/perf..." build
+   ulimit -n 65536
+   curl -s http://<target>:18080/        # prints "ok"
+   node benchmarks/load-engine/reference.ts --target-url http://<target>:18080 \
+     --out benchmarks/load-engine/results/$(date +%F)-8core-2host --note "<machines, network>"
+   ```
+   About 10 minutes. With a remote target the generator is not pinned and the engine runs include
+   40,000/s on 8 workers.
+5. Attach `summary.md` and `host.txt` (and `nproc`, `lscpu`, `node -v` of the target machine) to
+   the P0-22 sign-off, and copy the summary table into this document.
+
+Variant without a second machine (does **not** meet the separate-host rule): on one machine with
+16 or more vCPUs, `node benchmarks/load-engine/reference.ts --out <dir>` pins the generator to CPUs
+0–7 and the target to 8+. The P0-12 suite's worker-scaling groups remain available with
+`suite.ts --max-threads 8` (Needs a human, item 1).
+
+The same through Actions, once the workflow is on `main` (dispatch needs the file on the default
+branch), with two self-hosted runners labelled `bench-gen` and `bench-target`:
+
+```sh
+gh workflow run benchmark.yml -f runner='["self-hosted","bench-gen"]' \
+  -f target-runner='["self-hosted","bench-target"]'
+```
+
+### Interim results: GitHub-hosted 4-vCPU runners (interim, 4 vCPU, not the sign-off)
+
+> **Interim, 4 vCPU, not the sign-off.** Free `ubuntu-latest` runners: 4 vCPUs = **2 physical
+> cores × 2 SMT threads**, target on the **same host** (CPU 3) and generator on CPUs 0–2, so the
+> target shares a physical core with part of the generator. Neither the 8-core nor the
+> separate-host condition holds. Node v26.15.0 (`lts/*`), 3 repeats × 10 s, 2,000 VUs. The two
+> runs got **different hardware**: hosted runners do not give a stable machine.
+
+The runs used the workflow from this branch with a temporary `push` trigger (removed before
+review); run 2 also had a temporary GC-trace step before the benchmark, which does not overlap it.
+
+**Run 1** (run 50946329647, job 157274575181): AMD EPYC 7763, Linux 7.0.0-1024-azure, 16 GiB, idle
+load average 0.71, idle fetch round trip 1.95 ms.
+
+| Step | Rate /s | p50 | p95 | p99 | Corrected p95 | Lag p99 | Gen CPU µs | Warnings |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Floor (1 VU) | 9,005 | 0.10 | 0.14 (0.13–0.15) | 0.17 | — | — | 95 | — |
+| Bare client 5,000/s | 5,000 | 0.19 | 0.28 (0.27–0.29) | 0.45 | 1.47 | 1.32 | 48.7 | — |
+| Engine 5,000/s × 1 | 4,999 | 0.29 | **0.63** (0.63–0.67) | 72 (70–74) | 1.92 | 45 (45–46) | 84.6 | 3 of 3 `generator-saturated` |
+| Engine 5,000/s × 2 | 4,999 | 0.20 | 0.40 (0.39–0.40) | 1.77 | 1.61 | 2.75 | 124 | — |
+| Engine 15,000/s × 3 | 14,991 | 0.56 | 85 (83–87) | 249 | 333 | 96 | 125 | 3 of 3 `generator-saturated` |
+| Bare client, 5,000 VUs, 1 s think | 4,997 | 0.46 | 1.69 (1.29–1.71) | 3.66 | — | — | 58.4 | — |
+
+**Run 2** (run 50949841639, job 157286237862): Intel Xeon 6975P-C, Linux 7.0.0-1021-aws, 15 GiB,
+idle load average 0.36, idle fetch round trip 0.76 ms.
+
+| Step | Rate /s | p50 | p95 | p99 | Corrected p95 | Lag p99 | Gen CPU µs | Warnings |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Floor (1 VU) | 30,331 | 0.03 | 0.05 (0.05–0.06) | 0.06 | — | — | 26.2 | — |
+| Bare client 5,000/s | 5,000 | 0.09 | 0.31 (0.30–0.32) | 0.49 | 1.39 | 1.33 | 26.9 | — |
+| Engine 5,000/s × 1 | 4,999 | 0.12 | **0.38** (0.36–0.43) | 0.67 (0.66–0.77) | 1.54 | 1.66 | 44.5 | — |
+| Engine 5,000/s × 2 | 4,999 | 0.10 | 0.34 (0.34–0.34) | 0.60 | 1.44 | 1.41 | 75.5 | — |
+| Engine 15,000/s × 3 | 14,994 | 0.16 | 0.79 (0.70–0.79) | 44 (36–47) | 3.36 | 33 | 62.0 | 3 of 3 `generator-saturated` |
+| Bare client, 5,000 VUs, 1 s think | 4,998 | 0.24 | 0.51 (0.47–0.52) | 1.12 | — | — | 30.7 | — |
+
+No dropped iterations and no errors in either run (the bare client's 32–35 "dropped" are
+arrivals unfinished at its window end, as in P0-12). Gen CPU for the engine includes worker
+start-up; target CPU stayed at 5–20 % of its core during the 5,000/s steps.
+
+| PERF-5 check | Run 1 (EPYC 7763) | Run 2 (Xeon 6975P-C) |
+| --- | --- | --- |
+| Engine holds 5,000/s, nothing dropped | yes (4,999/s) | yes (4,999/s) |
+| Bare client holds 5,000 VUs, 1 s think | yes (4,997/s) | yes (4,998/s) |
+| Engine p95 − floor p95 (< 1 ms?) | **0.49 ms** (met) | **0.33 ms** (met) |
+| Engine p95 − bare-client p95 | 0.35 ms | 0.07 ms |
+| Engine corrected p95 (< 1 ms?) | 1.92 ms (not met; bare client 1.47) | 1.54 ms (not met; bare client 1.39) |
+| Saturation warnings at 5,000/s | all 1-worker runs | none |
+
+Diagnostics on the same kinds of runner:
+
+- **The run 1 tail is not start-up.** On another EPYC 7763 runner (run 50947667529, job
+  157279064693) the engine runs went in the order 5,000 × 2, 5,000 × 1, 5,000 × 1: every 1-worker
+  run, first or not, had service p99 34–41 ms and lag p99 26–30 ms and warned `generator-saturated`
+  (6 of 6), while p95 stayed at 0.53–0.61 ms and max ELU was ~0.5 in most runs. 2-worker runs
+  warned in 1 of 3.
+- **Not GC on the Xeon runners.** `node --trace-gc` on `engine.mjs --runs 5000x1` (Xeon 6973P-C,
+  run 50949290183; Xeon 6975P-C, run 50949841639; `--vus 2000` and `--vus 50`, 2 runs each): no
+  scavenge or mark-compact pause ≥ 10 ms, 1–3 incremental mark-compacts at ~1 ms per 10 s; lag p99
+  1.3–1.6 ms. A GC trace on an EPYC runner was not captured (runner assignment is random), so the
+  EPYC stalls (~1 % of arrivals starting ≥ 28 ms late with the worker ~50 % busy) are **not
+  explained**. Candidates: the SMT sibling shared with the target or the runner's other tenants,
+  stalls the event loop does not see as busy time. The saturation warning did its job and flagged
+  those runs.
+
+### Assessment from the interim evidence
+
+- **≥ 5,000 req/s: looks reachable with a wide margin.** One worker held 5,000 iterations/s on
+  either runner using 22–42 % of one vCPU (44–85 µs per iteration, start-up included), and three
+  workers on three SMT vCPUs held 15,000/s (saturated tail). An 8-core generator with a separate
+  target needs one or two workers for the PRD rate; throughput is not the risk.
+- **5,000 VUs: reachable for the bare client, not yet testable for the engine.** The harness held
+  5,000 VUs with 1 s think at 4,996–5,000 req/s, p95 0.5–1.7 ms. The engine has no constant-VUs
+  model (PERF-2), so the sign-off cannot show 5,000 engine VUs until it lands.
+- **< 1 ms overhead on p95: looks reachable under the service-time reading, not under the
+  corrected reading.** Engine p95 − floor p95 was 0.33 and 0.49 ms on 4 vCPUs shared with the
+  target (engine service p95 0.38 and 0.63 ms, against 0.90–6.7 ms on 2 vCPUs in P0-29). Corrected
+  (intended-start) p95 was 1.54–1.92 ms, but the bare harness's was 1.39–1.48 ms with the same
+  kind of timer scheduler: Node timers fire on whole milliseconds, so that reading needs the
+  spinning scheduler (follow-up 2) whatever the client. Which reading the PRD means is a human
+  decision (Needs a human, item 2).
+- **Risk: tail stability depends on the hardware.** On EPYC 7763 runners every 1-worker run had a
+  p99 of 34–74 ms and warned, with p95 still under 1 ms; on Xeon runners none did. The 8-core
+  sign-off should report p99 and warnings next to p95 and repeat at least 3 times.
+
+### Needs a human (P0-22 sign-off)
+
+1. **Provide the hardware**: two Linux machines on one network, the generator with 8 physical
+   cores, either registered as self-hosted runners for this repository (for example labels
+   `bench-gen` and `bench-target`) or used directly with the runbook above. GitHub's larger
+   hosted runners cost money and, like the free ones, probably cannot reach each other without paid
+   private networking (not tried). For a public repository, give self-hosted runners labels no
+   other workflow uses, keep "require approval for fork pull request workflows" on, and prefer
+   ephemeral runners: a self-hosted runner runs whatever job matches its labels.
+2. **Run it**: after this workflow is merged, dispatch it with `runner` and `target-runner` set
+   (command above), or follow the runbook by hand. Keep the defaults (3 repeats × 10 s).
+3. **Decide the < 1 ms reading** (PRD owner): engine service p95 minus the idle floor (met on the
+   interim runners) or corrected intended-start p95 (not met by the engine or a bare client
+   without a spinning scheduler).
+4. **Decide whether 5,000 VUs** can be signed off on the bare client now, or must wait for the
+   engine's constant-VUs model (PERF-2).
+
 ## Risks
 
 | Risk | Mitigation |
 | --- | --- |
 | **< 1 ms p95 overhead not met** (1.95–3.40 ms in the PRD scenario) | Scheduler and VU changes above, then re-measure on 8 cores; if it still fails, the PRD owner decides on the target (Needs a human) |
-| Numbers come from noisy shared 2-vCPU VMs, with the target on the same host | Re-run on the 8-core machine with a separate target host |
+| Numbers come from noisy shared 2-vCPU VMs, with the target on the same host | Re-run on the 8-core machine with a separate target host (P0-22 workflow or runbook); interim 4-vCPU hosted-runner numbers vary with the runner's hardware |
 | Linear worker scaling only weakly supported (one run, 2 vCPUs) | Group F/H with 1/2/4/8 workers on 8 cores (`--max-threads 8`) |
 | TLS, real payloads and scenario code are not measured | Add HTTPS and JSON-body groups once the `packages/api` engine lands; budget 5–10× per-request cost |
 | `packages/api` engine overhead is unknown | Run this suite against the engine once merged; it must stay within ~1.5× raw `node:http` CPU per request |
@@ -697,8 +913,9 @@ if the 8-core runs still miss the target, the undici `Pool` transport option abo
 
 ## Needs a human
 
-1. Run the suite on an **8-core (or larger) Linux machine**, ideally with the target on a second
-   machine. For a single machine with 16 vCPUs:
+1. Run the **reference benchmark** on an 8-core generator with the target on a second machine
+   (see [Needs a human (P0-22 sign-off)](#needs-a-human-p0-22-sign-off) and the runbook there).
+   For worker scaling, also run the suite on an **8-core (or larger) Linux machine**. For a single machine with 16 vCPUs:
    `node benchmarks/load-engine/suite.ts --gen-cpus 0-7 --srv-cpus 8-15 --all-cpus 0-15 --max-threads 8 --out results/<date>-8core.json`.
    Attach `nproc`, the `lscpu` model and `node -v`. Group H then exercises 8 workers on the PRD
    scenarios.

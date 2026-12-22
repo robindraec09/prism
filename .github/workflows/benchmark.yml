@@ -1,0 +1,190 @@
+# Reference load benchmark for the PERF-5 sign-off (P0-22, docs/design/load-engine.md, "Reference
+# benchmark"). Manual only: it runs for about 10 minutes and its numbers depend on the hardware.
+#
+# Two layouts:
+# - target-runner set: the target runs in its own job on that runner (a separate host) and the
+#   load generator reaches it over the network. Both runners must be able to reach each other
+#   (self-hosted runners on one network). The jobs find each other through artifacts of this run.
+#   GitHub-hosted runners cannot reach each other: tried with two ubuntu-latest jobs (run
+#   50945620749), the target's private address timed out from the generator.
+# - target-runner empty: the target runs on the generator's runner, pinned to its own CPU(s) with
+#   taskset. This does NOT meet the PRD's "target on a separate host" rule.
+#
+# GitHub's free hosted runners for public repositories have 4 vCPUs; the sign-off needs an 8-core
+# generator. Point `runner` (and `target-runner`) at an 8-core self-hosted or larger runner.
+name: Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: >-
+          Runner for the load generator: a label (ubuntu-latest, a larger runner's name) or a JSON
+          array of self-hosted labels, e.g. ["self-hosted","linux","x64","8-core"]
+        type: string
+        default: ubuntu-latest
+      target-runner:
+        description: >-
+          Runner for the target (separate host), same format. Empty = target on the generator's
+          runner, pinned to its own CPUs (does not meet the separate-host rule)
+        type: string
+        default: ''
+      target-address:
+        description: >-
+          Address the generator uses to reach the target runner (IP or host name). Empty = the
+          target runner's first address from `hostname -I`
+        type: string
+        default: ''
+      repeats:
+        description: Repeats of the whole sequence (interleaved)
+        type: string
+        default: '3'
+      duration-ms:
+        description: Measured duration of each run, ms
+        type: string
+        default: '10000'
+      engine-runs:
+        description: >-
+          Engine runs as <rate>x<workers>, comma-separated. Empty = 5000x1,5000x2 and 5,000/s per
+          generator CPU (up to 8 workers)
+        type: string
+        default: ''
+      node-version:
+        description: Node.js version for both jobs
+        type: string
+        default: 'lts/*'
+
+permissions:
+  contents: read
+  # ci-artifacts.ts lists this run's artifacts to coordinate the two jobs.
+  actions: read
+
+concurrency:
+  group: benchmark
+  cancel-in-progress: false
+
+env:
+  TARGET_PORT: '18080'
+
+jobs:
+  target:
+    name: target (separate host)
+    if: inputs.target-runner != ''
+    runs-on: ${{ startsWith(inputs.target-runner, '[') && fromJSON(inputs.target-runner) || inputs.target-runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version || 'lts/*' }}
+      - name: Start the target
+        id: start
+        env:
+          TARGET_ADDRESS: ${{ inputs.target-address }}
+        run: |
+          set -euo pipefail
+          ulimit -n "$(ulimit -Hn)" || true
+          strip=$(node -p 'process.features.typescript ? "" : "--experimental-strip-types"')
+          nohup node $strip benchmarks/load-engine/server.ts --host 0.0.0.0 --port "$TARGET_PORT" \
+            --impl raw > "$RUNNER_TEMP/target.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/target.pid"
+          sleep 2
+          curl -fsS "http://127.0.0.1:$TARGET_PORT/" > /dev/null
+          address="${TARGET_ADDRESS:-$(hostname -I | awk '{print $1}')}"
+          name=$(node $strip benchmarks/load-engine/ci-artifacts.ts name --address "$address" --port "$TARGET_PORT")
+          echo "Target listening on $address:$TARGET_PORT ($(nproc) CPUs, $(node -v))"
+          echo "artifact=$name" >> "$GITHUB_OUTPUT"
+          { echo "address=$address"; echo "nproc=$(nproc)"; lscpu || true; } > "$RUNNER_TEMP/target-host.txt"
+      - name: Announce the target
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.start.outputs.artifact }}
+          path: ${{ runner.temp }}/target-host.txt
+          retention-days: 1
+      - name: Serve until the benchmark is done
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          strip=$(node -p 'process.features.typescript ? "" : "--experimental-strip-types"')
+          node $strip benchmarks/load-engine/ci-artifacts.ts wait --name bench-done --timeout-min 75
+      - name: Target CPU time
+        if: always()
+        run: |
+          pid=$(cat "$RUNNER_TEMP/target.pid" 2>/dev/null || true)
+          if [ -n "$pid" ]; then
+            echo "target CPU time (user+sys): $(ps -o times= -p "$pid" || echo '?') s" | tee -a "$RUNNER_TEMP/target-host.txt"
+            kill "$pid" || true
+          fi
+          cat "$RUNNER_TEMP/target.log" || true
+      - name: Upload target notes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-engine-reference-target-${{ github.run_id }}
+          path: ${{ runner.temp }}/target-host.txt
+          if-no-files-found: ignore
+
+  bench:
+    name: load generator (${{ inputs.runner || 'ubuntu-latest' }})
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # pnpm version comes from the `packageManager` field in package.json.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version || 'lts/*' }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # engine.mjs loads the built package (and @prismtest/api, which it depends on).
+      - run: pnpm --filter "@prismtest/perf..." build
+      - name: Find the target
+        id: target
+        if: inputs.target-runner != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          strip=$(node -p 'process.features.typescript ? "" : "--experimental-strip-types"')
+          url=$(node $strip benchmarks/load-engine/ci-artifacts.ts wait-target --timeout-min 30)
+          echo "Target: $url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+      - name: Run the reference benchmark
+        env:
+          TARGET_URL: ${{ steps.target.outputs.url }}
+          REPEATS: ${{ inputs.repeats || '3' }}
+          DURATION_MS: ${{ inputs.duration-ms || '10000' }}
+          ENGINE_RUNS: ${{ inputs.engine-runs }}
+          NOTE: ${{ github.event_name }} on ${{ github.ref_name }}, run ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ulimit -n "$(ulimit -Hn)" || true
+          strip=$(node -p 'process.features.typescript ? "" : "--experimental-strip-types"')
+          node $strip benchmarks/load-engine/reference.ts ${TARGET_URL:+--target-url "$TARGET_URL"} \
+            ${ENGINE_RUNS:+--engine-runs "$ENGINE_RUNS"} \
+            --repeats "$REPEATS" --duration-ms "$DURATION_MS" --port "$TARGET_PORT" \
+            --out "$RUNNER_TEMP/load-engine-reference" --note "$NOTE"
+      # Lets the target job stop; also when the benchmark failed, so it does not wait 75 minutes.
+      - name: Tell the target to stop
+        if: always() && inputs.target-runner != ''
+        run: echo done > "$RUNNER_TEMP/bench-done.txt"
+      - name: Upload bench-done
+        if: always() && inputs.target-runner != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-done
+          path: ${{ runner.temp }}/bench-done.txt
+          retention-days: 1
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-engine-reference-${{ github.run_id }}
+          path: ${{ runner.temp }}/load-engine-reference/
+          if-no-files-found: ignore
+          retention-days: 90
