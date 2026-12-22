@@ -114,9 +114,6 @@ jobs:
           # release. This is the default in v4; set explicitly so it cannot
           # silently turn off, and so no separate wrapper-validation step is needed.
           validate-wrappers: true
-          # TEMPORARY (P0-19a evidence, reverted before review): no cache, so the wrapper downloads
-          # and verifies the distribution in the log.
-          cache-disabled: true
       # Task names without a project path run in every module that defines them.
       # --continue runs the remaining tasks after a failure, so one run shows
       # every test, lint and compile problem.
