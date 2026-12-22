@@ -58,6 +58,8 @@ export interface LaunchRunnerOptions {
   port?: number;
   /** Private XCTest API (default on); see {@link runnerEnv}. */
   privateApi?: boolean;
+  /** Spike setting, see {@link runnerEnv}. */
+  tapHoldMs?: number;
   /** Until `/version` answers. Default 300 s (the first launch installs the runner). */
   readyTimeoutMs?: number;
   /** Every xcodebuild output line, token masked. */
@@ -99,6 +101,7 @@ export async function launchRunner(o: LaunchRunnerOptions): Promise<RunningRunne
     port,
     token,
     ...(o.privateApi !== undefined ? { privateApi: o.privateApi } : {}),
+    ...(o.tapHoldMs !== undefined ? { tapHoldMs: o.tapHoldMs } : {}),
   });
   const args = testWithoutBuildingArgs({
     projectDir: o.projectDir,

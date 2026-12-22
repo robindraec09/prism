@@ -60,7 +60,7 @@ jobs:
         run: |
           mkdir -p "$OUT"
           node packages/ios/dist/spike.js --project-dir packages/ios-runner --build \
-            --iterations "${ITERATIONS:-30}" --compare-public-api \
+            --iterations "${ITERATIONS:-30}" --compare-public-api --tap-hold-experiment \
             --out "$OUT/p0-10-results.json" --log "$OUT/xcodebuild.log" \
             --summary "$GITHUB_STEP_SUMMARY"
         env:

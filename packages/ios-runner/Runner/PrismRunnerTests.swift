@@ -32,7 +32,7 @@ final class PrismRunnerTests: XCTestCase {
     // fallback when the private classes are missing.
     let swizzled = config.privateApi ? PrismDisableQuiescenceWaits() : []
     let synthesis = config.privateApi && PrismCanSynthesizeEvents()
-    let backend = XCTestBackend(synthesizeTaps: synthesis)
+    let backend = XCTestBackend(synthesizeTaps: synthesis, tapHoldMs: config.tapHoldMs)
     let dispatcher = Dispatcher(
       backend: backend, executor: MainQueueExecutor(),
       capabilities: swizzled.isEmpty ? [] : ["idle.noImplicit"],

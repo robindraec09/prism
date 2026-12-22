@@ -79,6 +79,8 @@ describe('z-order probes', () => {
       viewClass: 'UIButton',
       at: { x: 726.5, y: -3 },
     });
+    // Seen on iOS 26.5: UIKit reports a near-zero coordinate in exponent form.
+    expect(parseLastHit('fixture.window#1#UIView#341.0,5.684341886080802e-14')?.at?.x).toBe(341);
     expect(parseLastHit('garbage')).toBeUndefined();
   });
 });

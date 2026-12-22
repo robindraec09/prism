@@ -14,12 +14,16 @@ public struct AgentConfig: Equatable {
   /// Use private XCTest API (§9.1, R1): quiescence waits off and taps synthesised through the
   /// XCTest daemon. `PRISM_PRIVATE_API=off` uses public API only, for comparison runs.
   public var privateApi: Bool
+  /// How long a synthesised tap holds the touch (`PRISM_TAP_HOLD_MS`, default 50 as on Android,
+  /// §9.4). Spike setting, for measuring where tap time goes.
+  public var tapHoldMs: Int
 
-  public init(port: UInt16, token: String, idleTimeoutMs: Int, privateApi: Bool) {
+  public init(port: UInt16, token: String, idleTimeoutMs: Int, privateApi: Bool, tapHoldMs: Int = 50) {
     self.port = port
     self.token = token
     self.idleTimeoutMs = idleTimeoutMs
     self.privateApi = privateApi
+    self.tapHoldMs = tapHoldMs
   }
 
   public enum ConfigError: Error, CustomStringConvertible, Equatable {
@@ -56,7 +60,15 @@ public struct AgentConfig: Equatable {
     guard p == "on" || p == "off" else {
       throw ConfigError.invalid("PRISM_PRIVATE_API must be on or off, got \(p)")
     }
-    return AgentConfig(port: port, token: token, idleTimeoutMs: idle, privateApi: p == "on")
+    var hold = 50
+    if let s = env["PRISM_TAP_HOLD_MS"], !s.isEmpty {
+      guard let n = Int(s), n >= 0, n <= 1000 else {
+        throw ConfigError.invalid("PRISM_TAP_HOLD_MS must be an integer from 0 to 1000, got \(s)")
+      }
+      hold = n
+    }
+    return AgentConfig(
+      port: port, token: token, idleTimeoutMs: idle, privateApi: p == "on", tapHoldMs: hold)
   }
 
   /// The ready line (same shape as Android's, protocol.md §4.3 step 2).

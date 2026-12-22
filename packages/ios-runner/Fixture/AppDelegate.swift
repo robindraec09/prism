@@ -27,7 +27,11 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
   func application(
     _ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?
   ) -> UIInterfaceOrientationMask {
-    scenario == "landscape" ? .landscape : .portrait
+    switch scenario {
+    case "landscape": return .landscapeRight
+    case "landscapeLeft": return .landscapeLeft
+    default: return .portrait
+    }
   }
 }
 

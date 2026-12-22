@@ -81,6 +81,8 @@ export interface RunnerEnvOptions {
    */
   privateApi?: boolean;
   idleTimeoutMs?: number;
+  /** Spike setting: how long a synthesised tap holds the touch (default 50 ms). */
+  tapHoldMs?: number;
 }
 
 /**
@@ -104,6 +106,7 @@ export function runnerEnv(
   };
   if (o.idleTimeoutMs !== undefined)
     env['TEST_RUNNER_PRISM_IDLE_TIMEOUT_MS'] = String(o.idleTimeoutMs);
+  if (o.tapHoldMs !== undefined) env['TEST_RUNNER_PRISM_TAP_HOLD_MS'] = String(o.tapHoldMs);
   return env;
 }
 

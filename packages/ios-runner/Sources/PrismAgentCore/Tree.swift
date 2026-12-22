@@ -89,6 +89,34 @@ public struct ScreenInfo {
   }
 }
 
+/// Interface orientation (`UIInterfaceOrientation` raw value) to `rotation` (§2.1): degrees the
+/// UI is drawn rotated clockwise from the device's natural orientation.
+public func rotationFor(interfaceOrientation o: Int) -> Int {
+  switch o {
+  case 2: return 180  // portraitUpsideDown
+  case 3: return 90  // landscapeRight
+  case 4: return 270  // landscapeLeft
+  default: return 0
+  }
+}
+
+/// Converts a point in interface coordinates (what the tree and the host use, §2.6) to the
+/// device's portrait coordinates, which XCTest's synthesised events take whatever interface
+/// orientation the event record names (measured in P0-10, docs/design/ios-runner.md §6).
+/// `width`/`height` are the interface's screen size.
+public func interfaceToDevicePoint(
+  x: Double, y: Double, interfaceOrientation o: Int, width: Double, height: Double
+) -> (x: Double, y: Double) {
+  let portraitWidth = Swift.min(width, height)
+  let portraitHeight = Swift.max(width, height)
+  switch o {
+  case 2: return (portraitWidth - x, portraitHeight - y)
+  case 3: return (portraitWidth - y, x)
+  case 4: return (y, portraitHeight - x)
+  default: return (x, y)
+  }
+}
+
 /// `XCUIElement.ElementType` names by raw value (Xcode 14+; stable since iOS 9).
 public enum ElementType {
   public static let names: [String] = [

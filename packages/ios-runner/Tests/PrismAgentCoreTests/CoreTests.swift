@@ -56,6 +56,9 @@ final class ProtocolTests: XCTestCase {
     XCTAssertEqual(c.idleTimeoutMs, AgentConfig.defaultIdleTimeoutMs)
     XCTAssertFalse(try AgentConfig.parse(["PRISM_TOKEN": token, "PRISM_PRIVATE_API": "off"]).privateApi)
     XCTAssertThrowsError(try AgentConfig.parse(["PRISM_TOKEN": token, "PRISM_PRIVATE_API": "yes"]))
+    XCTAssertEqual(c.tapHoldMs, 50)
+    XCTAssertEqual(try AgentConfig.parse(["PRISM_TOKEN": token, "PRISM_TAP_HOLD_MS": "0"]).tapHoldMs, 0)
+    XCTAssertThrowsError(try AgentConfig.parse(["PRISM_TOKEN": token, "PRISM_TAP_HOLD_MS": "-1"]))
     XCTAssertThrowsError(try AgentConfig.parse(["PRISM_TOKEN": "short"]))
     XCTAssertThrowsError(try AgentConfig.parse(["PRISM_TOKEN": token, "PRISM_PORT": "70000"]))
     XCTAssertThrowsError(try AgentConfig.parse(["PRISM_TOKEN": token, "PRISM_IDLE_TIMEOUT_MS": "0"]))
@@ -226,6 +229,26 @@ final class TreeTests: XCTestCase {
 
     var noRaw = TreeBuilder(screen: screen, options: TreeOptions(includeRaw: false))
     XCTAssertTrue(flatten(noRaw.build(app: sample())).allSatisfy { $0["raw"] == nil })
+  }
+
+  func testOrientationGeometry() {
+    XCTAssertEqual(rotationFor(interfaceOrientation: 1), 0)
+    XCTAssertEqual(rotationFor(interfaceOrientation: 3), 90)
+    XCTAssertEqual(rotationFor(interfaceOrientation: 4), 270)
+    XCTAssertEqual(rotationFor(interfaceOrientation: 2), 180)
+    // Measured on iOS 26.5 (landscapeRight): device (61, 726) is drawn at interface (726, 341).
+    let d = interfaceToDevicePoint(x: 726, y: 341, interfaceOrientation: 3, width: 874, height: 402)
+    XCTAssertEqual(d.x, 61)
+    XCTAssertEqual(d.y, 726)
+    let p = interfaceToDevicePoint(x: 10, y: 20, interfaceOrientation: 1, width: 402, height: 874)
+    XCTAssertEqual(p.x, 10)
+    XCTAssertEqual(p.y, 20)
+    let l = interfaceToDevicePoint(x: 100, y: 50, interfaceOrientation: 4, width: 874, height: 402)
+    XCTAssertEqual(l.x, 50)
+    XCTAssertEqual(l.y, 774)
+    let u = interfaceToDevicePoint(x: 2, y: 4, interfaceOrientation: 2, width: 402, height: 874)
+    XCTAssertEqual(u.x, 400)
+    XCTAssertEqual(u.y, 870)
   }
 
   func testNativeTypeNames() {

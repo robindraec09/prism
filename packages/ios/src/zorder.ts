@@ -206,7 +206,7 @@ export const PROBES: readonly ProbeSpec[] = [
   {
     name: 'landscape.tapMe',
     scenario: 'landscape',
-    question: 'App locked to landscape: frames and tap coordinates (§2.6)',
+    question: 'App locked to landscape right: frames and tap coordinates (§2.6)',
     waitFor: 'fixture.tapMe',
     subjects: ['fixture.tapMe'],
     point: (s) => centerOfId(s, 'fixture.tapMe'),
@@ -214,7 +214,23 @@ export const PROBES: readonly ProbeSpec[] = [
   {
     name: 'landscape.corner',
     scenario: 'landscape',
-    question: 'App locked to landscape: a button near the bottom-right corner',
+    question: 'App locked to landscape right: a button near the bottom-right corner',
+    waitFor: 'fixture.corner',
+    subjects: ['fixture.corner'],
+    point: (s) => centerOfId(s, 'fixture.corner'),
+  },
+  {
+    name: 'landscapeLeft.tapMe',
+    scenario: 'landscapeLeft',
+    question: 'App locked to landscape left: frames and tap coordinates (§2.6)',
+    waitFor: 'fixture.tapMe',
+    subjects: ['fixture.tapMe'],
+    point: (s) => centerOfId(s, 'fixture.tapMe'),
+  },
+  {
+    name: 'landscapeLeft.corner',
+    scenario: 'landscapeLeft',
+    question: 'App locked to landscape left: a button near the bottom-right corner',
     waitFor: 'fixture.corner',
     subjects: ['fixture.corner'],
     point: (s) => centerOfId(s, 'fixture.corner'),
@@ -251,7 +267,8 @@ export interface RecordedTouch {
  * ```
  */
 export function parseLastHit(text: string): RecordedTouch | undefined {
-  const m = /^(.*?)#(\d+)(?:#([^#]*))?(?:#(-?[\d.]+),(-?[\d.]+))?$/.exec(text.trim());
+  const num = '(-?[\\d.]+(?:[eE][-+]?\\d+)?)';
+  const m = new RegExp(`^(.*?)#(\\d+)(?:#([^#]*))?(?:#${num},${num})?$`).exec(text.trim());
   if (!m) return undefined;
   const touch: RecordedTouch = { id: m[1] ?? '', n: Number(m[2]), viewClass: m[3] ?? '' };
   if (m[4] !== undefined && m[5] !== undefined) touch.at = { x: Number(m[4]), y: Number(m[5]) };

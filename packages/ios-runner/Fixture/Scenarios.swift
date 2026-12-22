@@ -2,7 +2,8 @@
 // the touch recorder (AppDelegate.swift) and the runner's tree name the same things.
 //
 //   basic      button, counter, a 40-row table and a corner button (latency, taps)
-//   landscape  `basic`, with the app locked to landscape (rotation and tap coordinates)
+//   landscape  `basic`, with the app locked to landscape right (rotation and tap coordinates)
+//   landscapeLeft  `basic`, locked to landscape left
 //   navbar     translucent navigation bar over a scrolled button
 //   tabbar     translucent tab bar over a scrolled button
 //   sheet      medium-detent page sheet over two buttons

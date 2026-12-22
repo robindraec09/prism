@@ -16,7 +16,14 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { CallStats, RunnerClient } from './client.js';
 import { launchRunner, type RunningRunner } from './launcher.js';
-import { centerOf, findByTestId, walk, type Point, type Snapshot } from './protocol.js';
+import {
+  centerOf,
+  findByTestId,
+  walk,
+  type Point,
+  type Snapshot,
+  type UiNode,
+} from './protocol.js';
 import { pickSimulator, Simctl } from './simctl.js';
 import { summarize, type Summary } from './stats.js';
 import { buildForTestingArgs, FIXTURE_APP_ID } from './xcodebuild.js';
@@ -76,6 +83,22 @@ async function waitIdle(client: RunnerClient, timeoutMs = 60_000): Promise<void>
     if ((await client.health()).running === null) return;
     await sleep(250);
   }
+}
+
+/** One line per node of the first subtree with `role`: role, type, name, testId, bounds. */
+function describeSubtree(root: UiNode, role: string): string {
+  const start = [...walk(root)].find((w) => w.node.role === role)?.node;
+  if (!start) return `No ${role} in the tree`;
+  const out: string[] = [];
+  const visit = (node: UiNode, depth: number): void => {
+    const b = node.bounds;
+    out.push(
+      `${'  '.repeat(depth)}${node.role} ${node.nativeType} name=${JSON.stringify(node.name)} testId=${String(node.testId)} [${Math.round(b.x)},${Math.round(b.y)} ${Math.round(b.width)}x${Math.round(b.height)}]`,
+    );
+    for (const c of node.children) visit(c, depth + 1);
+  };
+  visit(start, 0);
+  return out.join('\n');
 }
 
 /** Polls `tree.get` until a node with `testId` exists. */
@@ -181,6 +204,8 @@ async function runProbes(
       await waitForTestId(client, spec.waitFor);
       await sleep(500); // let presentation animations end before the snapshot
       const snapshot = await client.treeGet();
+      if (spec.name === 'tabbar.barOverContent')
+        console.log(describeSubtree(snapshot.root, 'tablist'));
       point = spec.point(snapshot);
       if (!point) throw new Error('an element the probe needs is not in the tree');
       const file = join(
@@ -239,12 +264,12 @@ export function summaryMarkdown(r: Record<string, unknown>): string {
   if (env) lines.push(`Environment: \`${JSON.stringify(env)}\``, '');
   const fmt = (s: Summary | undefined): string =>
     s ? `median ${s.median}, p95 ${s.p95}, min ${s.min}, max ${s.max} (n=${s.n})` : 'n/a';
-  for (const key of ['privateApi', 'publicApi']) {
+  for (const key of ['privateApi', 'publicApi', 'privateApiHold0']) {
     const m = r[key] as Record<string, unknown> | undefined;
     if (!m) continue;
     const lat = m['latency'] as Record<string, unknown> | undefined;
     lines.push(
-      `### ${key === 'privateApi' ? 'Private XCTest API on (quiescence off, synthesised taps)' : 'Public XCTest API only'}`,
+      `### ${{ privateApi: 'Private XCTest API on (quiescence off, synthesised taps)', publicApi: 'Public XCTest API only', privateApiHold0: 'Private XCTest API, 0 ms tap hold' }[key] ?? key}`,
       '',
     );
     lines.push(
@@ -308,6 +333,7 @@ async function main(): Promise<void> {
       'device-name': { type: 'string' },
       iterations: { type: 'string', default: '30' },
       'compare-public-api': { type: 'boolean', default: false },
+      'tap-hold-experiment': { type: 'boolean', default: false },
       'skip-zorder': { type: 'boolean', default: false },
       out: { type: 'string', default: 'p0-10-results.json' },
       summary: { type: 'string' },
@@ -351,6 +377,7 @@ async function main(): Promise<void> {
     privateApi: boolean,
     iterations: number,
     probes: readonly ProbeSpec[],
+    tapHoldMs?: number,
   ): Promise<Record<string, unknown>> => {
     let runner: RunningRunner | undefined;
     const r: Record<string, unknown> = {};
@@ -359,6 +386,7 @@ async function main(): Promise<void> {
         ...buildOpts,
         udid: sim.udid,
         privateApi,
+        ...(tapHoldMs !== undefined ? { tapHoldMs } : {}),
         onLine: (line) => appendFileSync(log, `${line}\n`),
       });
       r['startupMs'] = Math.round(runner.startupMs);
@@ -415,11 +443,16 @@ async function main(): Promise<void> {
     const pub = await session(
       false,
       Math.min(n, 15),
-      values['skip-zorder'] ? [] : PROBES.filter((p) => p.scenario === 'landscape'),
+      values['skip-zorder'] ? [] : PROBES.filter((p) => p.scenario.startsWith('landscape')),
     );
     results['zorderPublicApi'] = pub['zorder'];
     delete pub['zorder'];
     results['publicApi'] = pub;
+  }
+  if (values['tap-hold-experiment']) {
+    // Same private path with a 0 ms hold: splits tap time into hold and XCTest overhead, and
+    // shows whether a zero-length touch still counts as a tap (the counter must match).
+    results['privateApiHold0'] = await session(true, Math.min(n, 15), [], 0);
   }
 
   writeFileSync(resolve(values.out), JSON.stringify(results, null, 2));

@@ -19,8 +19,13 @@ final class XCTestBackend: AgentBackend {
   /// Spike diagnostics of the last tap.
   var lastTapDebug: JSONObject = [:]
 
-  init(synthesizeTaps: Bool) {
+  /// Interface size at the last capture, for converting synthesised tap points.
+  private var lastScreen = (width: 0.0, height: 0.0)
+  private let tapHoldSeconds: Double
+
+  init(synthesizeTaps: Bool, tapHoldMs: Int) {
     self.synthesizeTaps = synthesizeTaps
+    self.tapHoldSeconds = Double(tapHoldMs) / 1000
   }
 
   func deviceInfo() throws -> JSONObject {
@@ -73,12 +78,19 @@ final class XCTestBackend: AgentBackend {
     if f.width > f.height && (rotation == 0 || rotation == 180) { rotation = 90 }
     if f.height > f.width && (rotation == 90 || rotation == 270) { rotation = 0 }
     if f.width > f.height {
-      // Synthesised events need the interface orientation; only landscape pays for the lookup.
+      // The app's own interface orientation (private) tells landscape left from right; only
+      // landscape pays for the lookup.
       let o = synthesizeTaps ? PrismInterfaceOrientation(target) : 0
-      interfaceOrientation = o > 0 ? o : (rotation == 270 ? 4 : 3)
+      if o == 3 || o == 4 {
+        interfaceOrientation = o
+        rotation = rotationFor(interfaceOrientation: o)
+      } else {
+        interfaceOrientation = rotation == 270 ? 4 : 3
+      }
     } else {
       interfaceOrientation = rotation == 180 ? 2 : 1
     }
+    lastScreen = (Double(f.width), Double(f.height))
     let screen = ScreenInfo(
       width: Double(f.width), height: Double(f.height), scale: Double(UIScreen.main.scale),
       rotation: rotation)
@@ -88,11 +100,16 @@ final class XCTestBackend: AgentBackend {
   func tap(x: Double, y: Double) throws {
     if synthesizeTaps {
       // Down, 50 ms, up (as on Android, §9.4), confirmed by XCTest before returning (§9.1).
+      // Synthesised events take device (portrait) coordinates; the tree uses interface ones.
+      let d = interfaceToDevicePoint(
+        x: x, y: y, interfaceOrientation: interfaceOrientation, width: lastScreen.width,
+        height: lastScreen.height)
       let timings = NSMutableDictionary()
       let failure = PrismSynthesizeTap(
-        CGPoint(x: x, y: y), interfaceOrientation, 0.05, 5.0, timings)
+        CGPoint(x: d.x, y: d.y), interfaceOrientation, tapHoldSeconds, 5.0, timings)
       lastTapDebug = [
-        "interfaceOrientation": interfaceOrientation,
+        "interfaceOrientation": interfaceOrientation, "devicePoint": ["x": d.x, "y": d.y],
+        "holdMs": Int(tapHoldSeconds * 1000),
         "submitMs": orNull(timings["submitMs"]), "confirmMs": orNull(timings["confirmMs"]),
       ]
       if let failure = failure {
