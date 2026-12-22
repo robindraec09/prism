@@ -22,6 +22,8 @@ export interface RunnerClientOptions {
   token: string;
   /** Defaults to `127.0.0.1`. */
   host?: string;
+  /** `timeoutMs` of commands that do not set one. Default 10 s (protocol.md §9.5). */
+  defaultTimeoutMs?: number;
 }
 
 /** Measurements of one HTTP exchange, for the P0-10 numbers. */
@@ -68,7 +70,7 @@ export class RunnerClient {
   lastStats: CallStats | undefined;
 
   constructor(opts: RunnerClientOptions) {
-    this.opts = { host: '127.0.0.1', ...opts };
+    this.opts = { host: '127.0.0.1', defaultTimeoutMs: DEFAULT_TIMEOUT_MS, ...opts };
   }
 
   close(): void {
@@ -162,8 +164,9 @@ export class RunnerClient {
     if (!['hello', 'session.start', 'device.info'].includes(cmd) && this.session !== undefined) {
       req.session = this.session;
     }
-    if (opts.timeoutMs !== undefined) req.timeoutMs = opts.timeoutMs;
-    const budget = (opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) + TRANSPORT_GRACE_MS;
+    const timeoutMs = opts.timeoutMs ?? this.opts.defaultTimeoutMs;
+    if (timeoutMs !== DEFAULT_TIMEOUT_MS) req.timeoutMs = timeoutMs;
+    const budget = timeoutMs + TRANSPORT_GRACE_MS;
     let res: RawResponse;
     try {
       res = await this.raw('POST', '/v1/command', JSON.stringify(req), budget);

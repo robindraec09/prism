@@ -31,11 +31,13 @@ final class XCTestBackend: AgentBackend {
   func deviceInfo() throws -> JSONObject {
     let env = ProcessInfo.processInfo.environment
     // Not `UIScreen.main.bounds`: the XCTRunner app has no launch screen, so it runs in the
-    // legacy 320 x 480 mode. Springboard's frame is the real screen.
-    let bounds = springboard.frame
+    // legacy 320 x 480 mode. The physical screen (native pixels / native scale) is right, and
+    // costs no XCTest call (resolving springboard once took over 10 s on CI).
+    let native = UIScreen.main.nativeBounds
+    let scale = UIScreen.main.nativeScale
     let screen = ScreenInfo(
-      width: Double(bounds.width), height: Double(bounds.height),
-      scale: Double(UIScreen.main.scale), rotation: XCTestBackend.deviceRotation())
+      width: Double(native.width / scale), height: Double(native.height / scale),
+      scale: Double(scale), rotation: XCTestBackend.deviceRotation())
     #if targetEnvironment(simulator)
       let emulator = true
     #else

@@ -62,6 +62,8 @@ export interface LaunchRunnerOptions {
   tapHoldMs?: number;
   /** Until `/version` answers. Default 300 s (the first launch installs the runner). */
   readyTimeoutMs?: number;
+  /** `timeoutMs` of the client's commands (default 10 s). */
+  commandTimeoutMs?: number;
   /** Every xcodebuild output line, token masked. */
   onLine?: (line: string) => void;
   /** Injected in tests. */
@@ -139,7 +141,11 @@ export async function launchRunner(o: LaunchRunnerOptions): Promise<RunningRunne
     exited = code;
   });
 
-  const client = new RunnerClient({ port, token });
+  const client = new RunnerClient({
+    port,
+    token,
+    ...(o.commandTimeoutMs !== undefined ? { defaultTimeoutMs: o.commandTimeoutMs } : {}),
+  });
   const stop = async (): Promise<void> => {
     try {
       await client.sessionStop();

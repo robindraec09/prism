@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import type { CallStats, RunnerClient } from './client.js';
+import { AgentError } from './protocol.js';
 import { launchRunner, type RunningRunner } from './launcher.js';
 import {
   centerOf,
@@ -120,6 +121,30 @@ async function waitForTestId(
   );
 }
 
+/** Commands that time out during a measurement: counted, then the loop goes on (CI stalls). */
+interface Stalls {
+  count: number;
+  where: string[];
+}
+
+/** Runs one measured call; a `timeout` is counted as a stall instead of ending the run. */
+async function sample<T>(
+  client: RunnerClient,
+  stalls: Stalls,
+  what: string,
+  fn: () => Promise<T>,
+): Promise<T | undefined> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (!(e instanceof AgentError) || e.code !== 'timeout') throw e;
+    stalls.count++;
+    stalls.where.push(what);
+    await waitIdle(client);
+    return undefined;
+  }
+}
+
 async function measureLatency(client: RunnerClient, n: number): Promise<Record<string, unknown>> {
   await client.sessionStart(
     { app: { id: FIXTURE_APP_ID, args: ['-prismScenario', 'basic'] } },
@@ -129,29 +154,34 @@ async function measureLatency(client: RunnerClient, n: number): Promise<Record<s
   const button = findByTestId(first.root, 'fixture.tapMe');
   if (!button) throw new Error('fixture.tapMe missing');
   const at = centerOf(button.bounds);
+  const stalls: Stalls = { count: 0, where: [] };
+  let landed = 0;
 
-  const tree = async (params: Record<string, unknown>): Promise<Series> => {
+  const tree = async (params: Record<string, unknown>, label: string): Promise<Series> => {
     const stats: CallStats[] = [];
     const counts: number[] = [];
     const capture: number[] = [];
-    await client.treeGet(params);
+    await sample(client, stalls, `${label} warm-up`, () => client.treeGet(params));
     for (let i = 0; i < n; i++) {
-      const s = await client.treeGet(params);
+      const s = await sample(client, stalls, label, () => client.treeGet(params));
+      if (!s) continue;
       if (client.lastStats) stats.push(client.lastStats);
       counts.push(s.nodeCount);
       if (s.captureMs !== undefined) capture.push(s.captureMs);
     }
     return series(stats, { nodeCounts: counts, captureMs: capture });
   };
-  const treeDefault = await tree({});
-  const treeNoRaw = await tree({ include: { raw: false } });
+  const treeDefault = await tree({}, 'tree.get');
+  const treeNoRaw = await tree({ include: { raw: false } }, 'tree.get without raw');
 
   const tapStats: CallStats[] = [];
   const submitMs: number[] = [];
   const confirmMs: number[] = [];
-  await client.tap(at.x, at.y);
+  if (await sample(client, stalls, 'tap warm-up', () => client.tap(at.x, at.y))) landed++;
   for (let i = 0; i < n; i++) {
-    const r = await client.tap(at.x, at.y);
+    const r = await sample(client, stalls, 'tap', () => client.tap(at.x, at.y));
+    if (!r) continue;
+    landed++;
     if (client.lastStats) tapStats.push(client.lastStats);
     if (r.debug?.submitMs !== undefined) submitMs.push(r.debug.submitMs);
     if (r.debug?.confirmMs !== undefined) confirmMs.push(r.debug.confirmMs);
@@ -159,14 +189,17 @@ async function measureLatency(client: RunnerClient, n: number): Promise<Record<s
   const findTap: number[] = [];
   for (let i = 0; i < n; i++) {
     const t0 = performance.now();
-    const s = await client.treeGet();
+    const s = await sample(client, stalls, 'find + tap: tree.get', () => client.treeGet());
+    if (!s) continue;
     const b = findByTestId(s.root, 'fixture.tapMe');
     if (!b) throw new Error('fixture.tapMe missing during find + tap');
     const p = centerOf(b.bounds);
-    await client.tap(p.x, p.y);
+    if (!(await sample(client, stalls, 'find + tap: tap', () => client.tap(p.x, p.y)))) continue;
+    landed++;
     findTap.push(performance.now() - t0);
   }
-  // Every tap must have landed: warm-up + n taps + n find-and-taps.
+  // Every tap that answered must have landed. A tap that timed out may still land later, so
+  // the check is only exact without stalls.
   await sleep(300);
   const after = await client.treeGet();
   const countText = findByTestId(after.root, 'fixture.count')?.name ?? null;
@@ -176,7 +209,8 @@ async function measureLatency(client: RunnerClient, n: number): Promise<Record<s
     tap: series(tapStats),
     tapSynthesis: { submitMs: summarize(submitMs), confirmMs: summarize(confirmMs) },
     findTapMs: summarize(findTap),
-    taps: { expected: `count:${2 * n + 1}`, actual: countText },
+    taps: { expected: `count:${landed}`, actual: countText },
+    stalls,
   };
 }
 
@@ -293,6 +327,7 @@ export function summaryMarkdown(r: Record<string, unknown>): string {
         `- find + tap (tree.get, host match, tap) (ms): ${fmt(lat['findTapMs'] as Summary)}`,
       );
       lines.push(`- taps landed: ${JSON.stringify(lat['taps'])}`);
+      lines.push(`- commands over 30 s (stalls): ${JSON.stringify(lat['stalls'])}`);
       const synth = lat['tapSynthesis'] as Record<string, Summary> | undefined;
       if (synth?.['confirmMs']?.n) {
         lines.push(`- tap synthesis, submit (ms): ${fmt(synth['submitMs'])}`);
@@ -386,6 +421,9 @@ async function main(): Promise<void> {
         ...buildOpts,
         udid: sim.udid,
         privateApi,
+        // CI virtual machines sometimes stall XCTest for over 10 s; measurements count those
+        // as stalls instead of failing (§5 of docs/design/ios-runner.md).
+        commandTimeoutMs: 30_000,
         ...(tapHoldMs !== undefined ? { tapHoldMs } : {}),
         onLine: (line) => appendFileSync(log, `${line}\n`),
       });
