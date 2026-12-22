@@ -402,7 +402,7 @@ model. Public API: `loadTest(options)` defines a test, `runLoadTest(module, opti
 
 | Part | What was built |
 | --- | --- |
-| Definition | `loadTest({ scenario, model, http?, data?, workers?, name? })` returns a frozen, branded value (`Symbol.for`, so a duplicated install still matches). The scenario gets `{ api, vu: { id, iterations, state }, data, signal, sleep }`. `data` row = `data[(vu.id - 1) % length]` (PERF-1). |
+| Definition | `loadTest({ scenario, model, http?, data?, workers?, name?, maxCookiePairs? })` (`maxCookiePairs`: P0-35, below) returns a frozen, branded value (`Symbol.for`, so a duplicated install still matches). The scenario gets `{ api, vu: { id, iterations, state }, data, signal, sleep }`. `data` row = `data[(vu.id - 1) % length]` (PERF-1). |
 | Loading | The coordinator and each worker **import the module** (default export or `exportName`), so scenarios, data and imported API flows are never serialised. Workers register the same `./x.js` → `./x.ts` resolve hook as the test runner and get `--experimental-strip-types` on Node 22.12–22.17. The coordinator's import is cached for the process: its model is what every worker runs. |
 | Load model | `constant-arrival-rate` first, because arrival-rate models are the default for latency (finding 6, group E): `{ rate, duration, vus, gracefulStop = 30 s }`. Arrival `j` is due at `t0 + j / rate`; worker `i` of `W` takes arrivals `i, i + W, …`, so the total is exact and each worker runs `rate / W`. At most `vus` iterations run at once (split across workers); an arrival that finds every user busy waits in a FIFO queue. Users are created lazily and reused LIFO. |
 | Scheduler | Timer-driven, one per worker: wakes at the next due arrival (Node timers: ≥ 1 ms) and starts everything due. Queued arrivals start from `setImmediate`, never from the finishing iteration's promise callback: a chain of synchronous iterations started from microtasks starved the end timer and the health samples (found by the saturation test). No adaptive spinning yet. |
@@ -682,6 +682,42 @@ if the 8-core runs still miss the target, the undici `Pool` transport option abo
 6. A 2-significant-digit histogram for per-key / per-second series (100 keys × 184 KiB per
    worker today), and re-calibrating the thresholds and worker-sizing constants on 8 cores (P0-22).
 7. CommonJS build once P0-16 lands.
+
+## Cookie-pair cap (P0-35)
+
+`@prismtest/api`'s cookie jar registers every cookie it stores as a `name=value` pair in core's
+process registry, so `sid=7` in an `expect()` failure message (and so in `LoadResult.errors`)
+shows as `sid=***` (runner.md §7). A worker thread has its own `globalThis`, so each load worker
+has its **own registry**. Until P0-35 those registries kept core's default cap of 10,000 pairs
+and nothing listened for it: past 10,000 cookies per thread, new pairs were masked only where
+they are structured data, silently.
+
+| Part | What it does |
+| --- | --- |
+| Setting | `maxCookiePairs`, a whole number >= 1: `runLoadTest(module, { maxCookiePairs })` wins over `loadTest({ maxCookiePairs })`, default 10,000 (core's default, the same as the test runner's). Checked by `loadTest()` and by `runLoadTest` before any worker starts. Load tests do not read `prism.config.ts`; the future `prism load` command should pass the config's value as the `runLoadTest` option. |
+| Workers | The coordinator puts the value in each worker's `workerData` (`WorkerInit.maxCookiePairs`). `worker-main.ts` calls core's internal `setCookiePairCap(limit, onReached)` at module start, before the scenario module is imported and before any jar exists, so every pair the thread registers is under the run's cap. |
+| Reporting | No new message type. The cap listener only sets a variable; the next `interval` or `done` message of that worker carries `cookieCap: <limit>` once. The coordinator emits one Node.js process warning per run, code `PRISM_COOKIE_PAIR_CAP` (core's `COOKIE_PAIR_CAP_WARNING_CODE`), however many threads reach the cap. The text names `maxCookiePairs`, the cap, the worker count, what stays masked and where to raise it. It goes to stderr and `process.on('warning')`; it is not a `LoadResult.warnings` entry (those are about trustworthy numbers) and does not fail the run. The warning can arrive up to one metrics interval (default 1 s) after the thread hit the cap. |
+| Cost | Nothing on the request path: `SecretRegistry.addCookie` is unchanged (it already compared the size with the cap on every new cookie), the listener runs once per thread, and each interval sample checks one variable. The coordinator does not import `@prismtest/core` (it would cost ~40 ms CPU and ~7 MB of heap at every start); it keeps a copy of the warning code, which the tests check against core's. |
+
+Benchmark (2026-12-22, `node packages/perf/bench/engine.mjs --runs 5000x1`, 10 s, 2,000 VUs,
+before = `origin/main` at `d122204`, after = this change, 8 interleaved pairs alternating which went
+first; host: the same 2-vCPU Intel Xeon @ 2.10 GHz KVM container, Node v22.23.5, unpinned, **load
+average 5.5–7.5 from other jobs** during the runs, so every run reported `generator-saturated` and
+the latency percentiles (service p95 260–610 ms) measure the host, not the engine):
+
+| Build | Iter/s | Gen CPU µs/iter, median (range) |
+| --- | --- | --- |
+| before | 4,904–4,999 | 115.0 (112.0–125.2) |
+| after | 4,955–4,999 | 116.4 (100.9–136.4) |
+
+No difference beyond the noise (after was lower in 3 of 8 pairs). The bench target sets no
+cookies, so a second run used a scratch target that sets a new `sid` value on every response
+(5,000/s, 10 s, 1 worker: 50,000 distinct pairs, so the default cap is reached after 10,000):
+`before` never warned; `after` with the default warned once (`PRISM_COOKIE_PAIR_CAP`) and
+`after` with `maxCookiePairs: 100_000` registered every pair and did not warn. In the first,
+least loaded round, CPU per iteration was 119.5 (before), 118.1 (after, default) and 115.6 µs
+(after, 100,000); later rounds ran at load average 7–11 and are not comparable. Re-check on the
+8-core machine (P0-22).
 
 ## Reference benchmark (P0-22)
 

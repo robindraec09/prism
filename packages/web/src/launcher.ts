@@ -871,6 +871,102 @@ const WINDOWS_LIST_LINES = [
 ];
 
 /**
+ * Access rights the teardown asks for when it opens a process to end: `PROCESS_TERMINATE |
+ * PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE` (0x101001): only what ending a process and
+ * waiting for it needs, rather than the full access that `Get-Process` asks for
+ * (`$p.Handle`). Windows CI (P0-27n) showed `Get-Process` opening a live sandboxed Chrome
+ * renderer with full access, but reporting Chrome's exiting children as gone or exited while
+ * they still had threads (P0-27j, P0-27n), so it is no proof that they have left; these
+ * handles are waited on until the process object is signalled.
+ */
+const LIMITED_PROCESS_ACCESS = 1_052_673;
+
+/**
+ * The PowerShell lines that define how a teardown script opens, checks, ends and waits for a
+ * process with only {@link LIMITED_PROCESS_ACCESS}, from `kernel32` (`OpenProcess`,
+ * `GetProcessTimes`, `TerminateProcess`; waits through the handle; `CloseHandle`):
+ *
+ * - `native`: through the P/Invoke type `$nt` that {@link WINDOWS_SNAPSHOT_LINES} emitted, when
+ *   it did;
+ * - `framework`: otherwise, in Full Language Mode, through the declarations .NET Framework
+ *   itself ships for its `Process` class (`Microsoft.Win32.NativeMethods` in `System.dll`, read
+ *   by reflection): nothing is emitted, so the `PRISM_WINDOWS_PROCESS_SNAPSHOT=cim` opt-out
+ *   and the profile-listing fallback get the same handles as the native walk.
+ *   Windows PowerShell 5.1 always runs on .NET Framework 4.x, whose `System.dll` has kept these
+ *   members since 2.0; if they cannot be found, `get-process` is used;
+ * - `get-process`: under Constrained Language Mode, which allows neither: `Get-Process` and
+ *   `$p.Handle`, which asks for full access. A process it cannot open is not ended, and one it
+ *   reports exited may still be exiting (`HasExited` is true once the exit code is set): the
+ *   scripts wait for both until they have left (Chrome's job object ends its sandboxed
+ *   processes once the browser has gone).
+ *
+ * Sets `$hk` to the kind. Expects `$nt` (or `$null`). Handles from `Open-Proc` are closed with
+ * `Close-Proc`.
+ */
+const WINDOWS_HANDLE_LINES = [
+  '$fx = $null',
+  "if ($null -eq $nt -and [string]$ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { try {",
+  "  $T = [System.Diagnostics.Process].Assembly.GetType('Microsoft.Win32.NativeMethods', $true)",
+  '  $fx = @{}',
+  "  foreach ($n in @('OpenProcess', 'GetProcessTimes', 'TerminateProcess')) {",
+  '    $ms = @($T.GetMethods() | Where-Object { $_.Name -eq $n })',
+  "    if ($ms.Count -ne 1) { throw ('NativeMethods.' + $n) }",
+  '    $fx[$n] = $ms[0]',
+  '  }',
+  '} catch { $fx = $null } }',
+  "$hk = $(if ($null -ne $nt) { 'native' } elseif ($null -ne $fx) { 'framework' } else { 'get-process' })",
+  // A handle, or $null when the process cannot be opened (access denied, or it has gone).
+  'function Open-Proc($id) {',
+  `  if ($null -ne $nt) { $h = $nt::OpenProcess(${String(LIMITED_PROCESS_ACCESS)}, $false, [int]$id); if ($h -eq [IntPtr]::Zero) { return $null }; return $h }`,
+  `  $h = $fx.OpenProcess.Invoke($null, [object[]]@([int]${String(LIMITED_PROCESS_ACCESS)}, $false, [int]$id))`,
+  '  if ($null -eq $h) { return $null }',
+  '  if ($h.IsInvalid) { $h.Dispose(); return $null }',
+  '  return $h',
+  '}',
+  // The creation time (FILETIME, UTC), or -1.
+  'function Get-Born($h) {',
+  '  if ($null -ne $nt) { $c = [long]0; $e = [long]0; $x = [long]0; $u = [long]0; if ($nt::GetProcessTimes($h, [ref]$c, [ref]$e, [ref]$x, [ref]$u)) { return $c }; return [long]-1 }',
+  '  $a = [object[]]@($h.psobject.BaseObject, [long]0, [long]0, [long]0, [long]0)',
+  '  if ($fx.GetProcessTimes.Invoke($null, $a)) { return [long]$a[1] }',
+  '  return [long]-1',
+  '}',
+  'function End-Proc($h) {',
+  '  if ($null -ne $nt) { return [bool]$nt::TerminateProcess($h, 1) }',
+  '  return [bool]$fx.TerminateProcess.Invoke($null, [object[]]@($h.psobject.BaseObject, [int]1))',
+  '}',
+  // Whether the process has exited, waiting up to $ms for it.
+  'function Test-Ended($h, $ms) {',
+  '  if ($null -ne $nt) { return ($nt::WaitForSingleObject($h, [int]$ms) -eq 0) }',
+  '  $ev = New-Object System.Threading.ManualResetEvent $false',
+  // ownsHandle $false: closing the event's wrapper leaves the process handle open.
+  '  try { $ev.SafeWaitHandle = New-Object Microsoft.Win32.SafeHandles.SafeWaitHandle -ArgumentList $h.psobject.BaseObject.DangerousGetHandle(), $false; return $ev.WaitOne([int]$ms) } finally { $ev.Close() }',
+  '}',
+  'function Close-Proc($h) {',
+  '  if ($null -eq $h) { return }',
+  '  if ($null -ne $nt) { $null = $nt::CloseHandle($h) } else { $h.psobject.BaseObject.Dispose() }',
+  '}',
+  // Milliseconds left until $deadline, at least 0.
+  'function Get-Left { $ms = [int](($deadline - (Get-Date)).TotalMilliseconds); if ($ms -lt 0) { 0 } else { $ms } }',
+];
+
+/**
+ * How a teardown script opened the processes it ended (see {@link WINDOWS_HANDLE_LINES}).
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import type { WindowsHandleKind } from './launcher.js'; // internal module
+ *
+ * const kind: WindowsHandleKind = 'framework';
+ * ```
+ */
+export type WindowsHandleKind = 'native' | 'framework' | 'get-process';
+
+function handleKind(value: unknown): WindowsHandleKind | undefined {
+  return value === 'native' || value === 'framework' || value === 'get-process' ? value : undefined;
+}
+
+/**
  * A process to end, as a listing showed it: its PID and creation time, which together say
  * which process it is (a PID alone may have been given to another program since).
  *
@@ -911,20 +1007,23 @@ export interface WindowsKillReport {
 
 /**
  * A PowerShell script that ends the given processes, each only if it is still the process the
- * listing showed, then optionally lists the process table again.
+ * listing showed, then optionally lists the process table again. It is the fallback for when
+ * the tree walk does not report (for example because AMSI blocked the walk's emitted
+ * P/Invoke), so it emits none.
  *
- * For each target it gets the process by PID and opens a handle to it (`$p.Handle`), which
- * .NET keeps on the object: from then on every call on that object (`StartTime`,
- * `Stop-Process -InputObject`, `HasExited`) acts on that one process, and Windows cannot give
- * its PID to another while the handle is open. It compares the creation time read through that
- * handle with the listed one and ends the process through the same handle only when they match
- * (within {@link SAME_PROCESS_TOLERANCE_US}). Then it waits, up to `waitMs` in all, for the
- * ended processes to exit, through their handles. It prints one line `K[…]` with
- * `{p, s}` per target ({@link WindowsKillReport}), then, when `list` is set, one line `T[…]`
- * with the table (see {@link parseWindowsProcessList}).
- *
- * Written with cmdlets and property reads where possible, rather than .NET method calls, for
- * Constrained Language Mode; that mode has not been tested.
+ * For each target it opens a handle to the process by PID ({@link WINDOWS_HANDLE_LINES}: with
+ * only {@link LIMITED_PROCESS_ACCESS} through .NET Framework's own `kernel32` declarations, or,
+ * under Constrained Language Mode, with `Get-Process` and `$p.Handle`). Windows cannot give the
+ * PID to another process while that handle is open. It compares the creation time read
+ * through the handle with the listed one and ends the process through the same handle only
+ * when they match (within {@link SAME_PROCESS_TOLERANCE_US}). Then it waits, up to `waitMs` in
+ * all, for the ended processes to exit, through their handles; a process that refused to be
+ * ended because it was already exiting is waited for too. Targets it could not open, or found
+ * gone, are waited for through `Get-CimInstance` until no process with their PID and creation
+ * time has threads left (or the wait runs out), since they may still be exiting. Every handle
+ * is closed before it prints one line `H…` (the {@link WindowsHandleKind}), one line `K[…]`
+ * with `{p, s}` per target ({@link WindowsKillReport}; `terminating` cannot remain), then, when
+ * `list` is set, one line `T[…]` with the table (see {@link parseWindowsProcessList}).
  *
  * @param targets - What to end; PIDs and creation times must be safe integers.
  * @param waitMs - How long to wait for the ended processes to exit, in all.
@@ -951,41 +1050,99 @@ export function windowsKillScript(
     }
   }
   if (!Number.isFinite(waitMs)) throw new TypeError(`not a wait: ${String(waitMs)}`);
+  const tol = String(SAME_PROCESS_TOLERANCE_US);
   return [
     "$ErrorActionPreference = 'Stop'",
     `$ids = [long[]]@(${targets.map((t) => String(t.pid)).join(',')})`,
     `$times = [long[]]@(${targets.map((t) => String(t.createdUs)).join(',')})`,
     `$deadline = (Get-Date) + [timespan][long]${String(Math.max(0, Math.round(waitMs)) * 10_000)}`,
+    // No emitted P/Invoke here: this script is the fallback for when the walk, which emits one,
+    // is blocked.
+    '$nt = $null',
+    ...WINDOWS_HANDLE_LINES,
     '$k = @()',
     '$held = @{}',
+    '$hh = @{}',
     'for ($i = 0; $i -lt $ids.Length; $i++) {',
     "  $s = 'gone'",
-    '  $p = Get-Process -Id $ids[$i] -ErrorAction SilentlyContinue',
-    '  if ($null -ne $p) {',
-    '    $pinned = $false',
+    '  if ($null -ne $fx) {',
+    '    $h = $null',
     '    try {',
-    '      $null = $p.Handle',
-    '      $pinned = $true',
-    '      $v = $p.StartTime.ToFileTimeUtc() - 116444736000000000',
-    '      $t = [long](($v - ($v % 10)) / 10)',
-    "      if ($times[$i] -le 0) { $s = 'unverified' }",
-    `      elseif (($t - $times[$i]) -gt ${String(SAME_PROCESS_TOLERANCE_US)} -or ($times[$i] - $t) -gt ${String(SAME_PROCESS_TOLERANCE_US)}) { $s = 'reused' }`,
-    "      elseif ($p.HasExited) { $s = 'gone' }",
-    "      else { Stop-Process -InputObject $p -Force; $held[$i] = $p; $s = 'alive' }",
-    '    } catch {',
-    "      $s = 'error: ' + $_.Exception.Message",
-    "      if ($pinned) { try { if ($p.HasExited) { $s = 'gone' } } catch {} }",
+    '      $h = Open-Proc $ids[$i]',
+    "      if ($null -eq $h) { $s = 'error: OpenProcess failed (access denied, or it exited)' }",
+    '      else {',
+    '        $c = Get-Born $h',
+    "        if ($c -lt 0) { $s = 'error: GetProcessTimes failed' }",
+    "        elseif ($times[$i] -le 0) { $s = 'unverified' }",
+    '        else {',
+    '          $v = $c - 116444736000000000',
+    '          $dt = [long](($v - ($v % 10)) / 10) - $times[$i]',
+    `          if ($dt -gt ${tol} -or $dt -lt -${tol}) { $s = 'reused' }`,
+    "          elseif (Test-Ended $h 0) { $s = 'gone' }",
+    "          elseif (End-Proc $h) { $s = 'alive' }",
+    // Refused for a process that is already exiting: waited for like the others.
+    "          else { $s = 'terminating' }",
+    "          if ($s -eq 'alive' -or $s -eq 'terminating') { $hh[$i] = $h; $h = $null }",
+    '        }',
+    '      }',
+    "    } catch { $s = 'error: ' + $_.Exception.Message }",
+    '    Close-Proc $h',
+    '  } else {',
+    '    $p = Get-Process -Id $ids[$i] -ErrorAction SilentlyContinue',
+    '    if ($null -ne $p) {',
+    '      $pinned = $false',
+    '      try {',
+    '        $null = $p.Handle',
+    '        $pinned = $true',
+    '        $v = $p.StartTime.ToFileTimeUtc() - 116444736000000000',
+    '        $t = [long](($v - ($v % 10)) / 10)',
+    "        if ($times[$i] -le 0) { $s = 'unverified' }",
+    `        elseif (($t - $times[$i]) -gt ${tol} -or ($times[$i] - $t) -gt ${tol}) { $s = 'reused' }`,
+    "        elseif ($p.HasExited) { $s = 'gone' }",
+    "        else { Stop-Process -InputObject $p -Force; $held[$i] = $p; $s = 'alive' }",
+    '      } catch {',
+    "        $s = 'error: ' + $_.Exception.Message",
+    "        if ($pinned) { try { if ($p.HasExited) { $s = 'gone' } } catch {} }",
+    '      }',
     '    }',
     '  }',
     '  $k += @{ p = $ids[$i]; s = $s }',
     '}',
     'try {',
+    '  foreach ($i in @($hh.Keys)) {',
+    "    if (Test-Ended $hh[$i] (Get-Left)) { $k[$i].s = 'exited' }",
+    "    elseif ($k[$i].s -eq 'terminating') { $k[$i].s = 'error: TerminateProcess failed, and it did not exit' }",
+    '  }',
     '  foreach ($i in @($held.Keys)) {',
     '    $p = $held[$i]',
     '    while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
     "    if ($p.HasExited) { $k[$i].s = 'exited' }",
     '  }',
-    '} catch {}',
+    '} catch {} finally {',
+    '  foreach ($i in @($hh.Keys)) { try { Close-Proc $hh[$i] } catch {} }',
+    '}',
+    // What could not be opened (or looked gone) may still be exiting: wait, up to the deadline,
+    // until no process with its PID and creation time has threads left. So may what
+    // Get-Process saw exit: .NET Framework's HasExited is true once the exit code is set, while
+    // the process may still have threads (Windows CI, P0-27n).
+    "$wait = @(for ($i = 0; $i -lt $ids.Length; $i++) { if ($times[$i] -gt 0 -and ($k[$i].s -eq 'gone' -or $k[$i].s -like 'error: *' -or ($hk -eq 'get-process' -and $k[$i].s -eq 'exited'))) { $i } })",
+    'while ($wait.Count -gt 0) {',
+    "  $f = 'ProcessId=' + (@($wait | ForEach-Object { $ids[$_] }) -join ' OR ProcessId=')",
+    '  $live = @{}',
+    '  try {',
+    '    foreach ($r in @(Get-CimInstance -ClassName Win32_Process -Filter $f)) {',
+    '      if ($r.ThreadCount -eq 0 -or -not $r.CreationDate) { continue }',
+    '      $v = $r.CreationDate.ToFileTimeUtc() - 116444736000000000',
+    '      $live[[long]$r.ProcessId] = [long](($v - ($v % 10)) / 10)',
+    '    }',
+    '  } catch { break }',
+    `  $still = @($wait | Where-Object { $t = $live[$ids[$_]]; $null -ne $t -and ($t - $times[$_]) -le ${tol} -and ($times[$_] - $t) -le ${tol} })`,
+    "  foreach ($i in $wait) { if ($still -notcontains $i -and $k[$i].s -like 'error: *') { $k[$i].s = 'gone' } }",
+    '  $wait = $still',
+    '  if ($wait.Count -eq 0 -or (Get-Date) -ge $deadline) { break }',
+    '  Start-Sleep -Milliseconds 50',
+    '}',
+    "'H' + $hk",
     "'K' + (ConvertTo-Json -InputObject @($k) -Compress)",
     ...(list ? WINDOWS_LIST_LINES : []),
   ].join('\n');
@@ -1038,9 +1195,9 @@ function parseJsonRows(output: string): Record<string, unknown>[] | undefined {
 }
 
 /**
- * Parses what {@link windowsKillScript} printed: the `K` line (what it did with each target)
- * and the `T` line (the process table). Either is `undefined` when missing or not that JSON
- * (the script failed before printing it).
+ * Parses what {@link windowsKillScript} printed: the `H` line (how it opened processes), the
+ * `K` line (what it did with each target) and the `T` line (the process table). Each is
+ * `undefined` when missing or not that JSON (the script failed before printing it).
  *
  * @param output - What PowerShell printed.
  * @returns The kill reports and the table.
@@ -1057,11 +1214,16 @@ function parseJsonRows(output: string): Record<string, unknown>[] | undefined {
 export function parseWindowsKillOutput(output: string): {
   readonly killed: WindowsKillReport[] | undefined;
   readonly processes: WindowsProcess[] | undefined;
+  /** How the processes were opened (the `H` line), when the script said. */
+  readonly handles?: WindowsHandleKind;
 } {
   let killed: WindowsKillReport[] | undefined;
   let processes: WindowsProcess[] | undefined;
+  let handles: WindowsHandleKind | undefined;
   for (const line of output.replace(/^\uFEFF/, '').split(/\r?\n/)) {
-    if (line.startsWith('K')) {
+    if (line.startsWith('H')) {
+      handles = handleKind(line.slice(1).trim());
+    } else if (line.startsWith('K')) {
       const rows = parseJsonRows(line.slice(1));
       killed = rows?.flatMap(({ p, s }) =>
         typeof p === 'number' && typeof s === 'string' ? [{ pid: p, status: s }] : [],
@@ -1070,7 +1232,7 @@ export function parseWindowsKillOutput(output: string): {
       processes = parseWindowsProcessList(line.slice(1));
     }
   }
-  return { killed, processes };
+  return { killed, processes, ...(handles === undefined ? {} : { handles }) };
 }
 
 /**
@@ -1249,6 +1411,8 @@ export interface WindowsScriptResult {
   readonly killed: readonly WindowsKillReport[] | undefined;
   /** The table, when asked for and read. */
   readonly processes: WindowsProcess[] | undefined;
+  /** How the script opened the processes it ended, when it said. */
+  readonly handles?: WindowsHandleKind;
   /** Set when the table (or, with targets, the kill report) is missing: why, how long, stderr. */
   readonly failure?: string;
   readonly elapsedMs: number;
@@ -1283,18 +1447,20 @@ export async function runWindowsProcessScript(
     options.timeoutMs,
   );
   const elapsedMs = Math.round(now() - started);
-  const { killed, processes } = parseWindowsKillOutput(out.stdout);
+  const { killed, processes, handles } = parseWindowsKillOutput(out.stdout);
+  const kind = handles === undefined ? {} : { handles };
   const missing =
     (options.list && processes === undefined) || (targets.length > 0 && killed === undefined);
-  if (!missing) return { killed, processes, elapsedMs };
+  if (!missing) return { killed, processes, ...kind, elapsedMs };
   const why =
     out.error ??
     `printed something other than expected (${JSON.stringify(out.stdout.trim().slice(0, 120))})`;
   const tail = out.stderr.trim().replace(/\s+/g, ' ').slice(-300);
-  const what = options.list ? 'Get-CimInstance Win32_Process' : 'Stop-Process';
+  const what = options.list ? 'Get-CimInstance Win32_Process' : 'ending processes';
   return {
     killed,
     processes,
+    ...kind,
     elapsedMs,
     failure: `Windows PowerShell (${what}) ${why}, after ${String(elapsedMs)} ms${tail === '' ? '' : `; stderr: ${tail}`}`,
   };
@@ -1520,12 +1686,60 @@ export interface WindowsTreeRoot {
 }
 
 /**
- * Set to `cim` to have the Windows tree walk read the process table with
- * `Get-CimInstance Win32_Process` instead of its native call (`NtQuerySystemInformation`
- * through a P/Invoke method emitted at run time). For machines where antivirus or EDR
- * software flags or blocks that pattern; slower, especially when WMI starts cold.
+ * Set to `cim` (any case, surrounding whitespace ignored) to have the Windows tree walk emit
+ * no P/Invoke method: it then reads the process table with `Get-CimInstance Win32_Process`
+ * instead of `NtQuerySystemInformation`, and opens processes through .NET Framework's own
+ * `kernel32` declarations instead of emitted ones (see {@link WINDOWS_HANDLE_LINES}). For
+ * machines where antivirus or EDR software flags or blocks the emitted pattern; slower,
+ * especially when WMI starts cold, and followed by a listing by profile folder. `native` or
+ * empty means the default; any other value is ignored with a warning
+ * ({@link WINDOWS_SNAPSHOT_WARNING_CODE}).
  */
 export const WINDOWS_SNAPSHOT_ENV = 'PRISM_WINDOWS_PROCESS_SNAPSHOT';
+
+/** Code of the Node warning for an unknown {@link WINDOWS_SNAPSHOT_ENV} value. */
+export const WINDOWS_SNAPSHOT_WARNING_CODE = 'PRISM_WINDOWS_PROCESS_SNAPSHOT';
+
+/**
+ * Reads {@link WINDOWS_SNAPSHOT_ENV}: whether to force the CIM snapshot, and a warning for a
+ * value that is neither `cim` nor `native` (nor empty), which is ignored.
+ *
+ * @param value - The variable's value.
+ * @returns `forceCim`, and `warning` when the value is not known.
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import { windowsSnapshotOptOut } from './launcher.js'; // internal module
+ *
+ * windowsSnapshotOptOut(' CIM '); // { forceCim: true }
+ * windowsSnapshotOptOut('wmi'); // { forceCim: false, warning: '...' }
+ * ```
+ */
+export function windowsSnapshotOptOut(value: string | undefined): {
+  readonly forceCim: boolean;
+  readonly warning?: string;
+} {
+  const v = (value ?? '').trim().toLowerCase();
+  if (v === 'cim') return { forceCim: true };
+  if (v === '' || v === 'native') return { forceCim: false };
+  return {
+    forceCim: false,
+    warning: `${WINDOWS_SNAPSHOT_ENV}=${JSON.stringify(value)} is not a known value (use cim, or native for the default); it is ignored and the native snapshot is used.`,
+  };
+}
+
+let snapshotWarned = false;
+
+/** {@link windowsSnapshotOptOut} of the environment; warns once per process for an unknown value. */
+function snapshotOptOutFromEnv(warn: boolean): boolean {
+  const { forceCim, warning } = windowsSnapshotOptOut(process.env[WINDOWS_SNAPSHOT_ENV]);
+  if (warning !== undefined && warn && !snapshotWarned) {
+    snapshotWarned = true;
+    process.emitWarning(warning, { code: WINDOWS_SNAPSHOT_WARNING_CODE });
+  }
+  return forceCim;
+}
 
 /**
  * What a tree walk did, and what its last snapshot still showed.
@@ -1541,6 +1755,8 @@ export const WINDOWS_SNAPSHOT_ENV = 'PRISM_WINDOWS_PROCESS_SNAPSHOT';
 export interface WindowsTreeWalkResult {
   /** How the process table was read: `native` (one system call) or `cim` (fallback). */
   readonly snapshot?: 'native' | 'cim';
+  /** How the walk opened the processes it ended ({@link WindowsHandleKind}). */
+  readonly handles?: WindowsHandleKind;
   /** What the walk did with the (first) browser itself ({@link WindowsKillReport} statuses). */
   readonly browser?: string;
   /** What the walk did with each browser, in request order. */
@@ -1739,12 +1955,19 @@ export function windowsTreeSelectionScript(
  *    process alive in the same snapshot created no earlier than it. A process of an earlier
  *    owner of the browser's PID, created before the browser, is left alone; that is what
  *    `taskkill /T` cannot promise.
- * 3. It ends each selected process through a handle whose creation time matched the snapshot
- *    (as {@link windowsKillScript} does), waits for them (`waitMs` in all, with the browsers),
- *    and snapshots again, up to {@link WINDOWS_WALK_ROUNDS} passes; a process started
- *    meanwhile is caught by the next pass.
- * 4. It prints one line `W{n, b, k, l}`: snapshot kind, browser statuses, the kill reports and
- *    the PIDs the last snapshot still showed in the trees ({@link parseWindowsTreeKillOutput}).
+ * 3. It ends each selected process through a handle whose creation time matched the snapshot,
+ *    opened with only {@link LIMITED_PROCESS_ACCESS} ({@link WINDOWS_HANDLE_LINES}: the emitted
+ *    `kernel32` calls, or .NET Framework's own when the snapshot is CIM; `Get-Process` under
+ *    Constrained Language Mode). It waits for them (`waitMs` in all, with the browsers), also
+ *    for a process that refused to be ended because it was already exiting, and closes their
+ *    handles. A process it could not open, or found gone, is waited for by snapshotting again
+ *    until no row has its PID and creation time (or the wait runs out), since it may still be
+ *    exiting; one that could not be opened and has left by then is reported `gone`. Then it
+ *    snapshots again, up to {@link WINDOWS_WALK_ROUNDS} passes; a process started meanwhile is
+ *    caught by the next pass.
+ * 4. It prints one line `W{n, h, b, k, l}`: snapshot kind, handle kind, browser statuses, the
+ *    kill reports and the PIDs the last snapshot still showed in the trees
+ *    ({@link parseWindowsTreeKillOutput}).
  *
  * Not reached: a process whose parent in the tree had already exited when it was looked at,
  * other than a browser (Chrome starts all of its processes from the browser process).
@@ -1801,35 +2024,41 @@ export function windowsTreeKillScript(
     '  }',
     '  $bk[[string]$P] = $bs',
     '}',
+    ...WINDOWS_HANDLE_LINES,
     '$k = @{}',
-    '$held = @{}',
-    '$nheld = @{}',
     '$left = @()',
     'for ($round = 0; ; $round++) {',
     '  $tree = @(Get-Tree @(Get-Snap))',
     `  if ($tree.Count -eq 0 -or $round -ge ${String(rounds)}) { $left = @($tree | ForEach-Object { $_.p }); break }`,
+    // Handles of this pass only: each is closed once the pass has waited for it.
+    '  $held = @{}',
+    '  $nheld = @{}',
     '  foreach ($r in $tree) {',
     "    $s = 'gone'",
-    // Native: open with only the rights needed. Chrome's sandboxed processes refuse the broad
-    // access that Get-Process (GetProcessById) asks for, and then look gone (Windows CI).
-    '    if ($null -ne $nt) {',
-    '      $h = $nt::OpenProcess(1052673, $false, [int]$r.p)',
-    "      if ($h -eq [IntPtr]::Zero) { $s = 'error: OpenProcess failed (access denied, or it exited)' }",
-    '      else {',
-    '        $c = [long]0; $e = [long]0; $x = [long]0; $u = [long]0',
-    "        if (-not $nt::GetProcessTimes($h, [ref]$c, [ref]$e, [ref]$x, [ref]$u)) { $s = 'error: GetProcessTimes failed' }",
+    // Open with only the rights needed (native or framework), and wait on the handle itself:
+    // Get-Process reports exiting processes as exited or gone too early (Windows CI).
+    "    if ($hk -ne 'get-process') {",
+    '      $h = $null',
+    '      try {',
+    '        $h = Open-Proc $r.p',
+    "        if ($null -eq $h) { $s = 'error: OpenProcess failed (access denied, or it exited)' }",
     '        else {',
-    '          $v = $c - 116444736000000000',
-    '          $dt = [long](($v - ($v % 10)) / 10) - $r.t',
-    `          if ($dt -gt ${tol} -or $dt -lt -${tol}) { $s = 'reused' }`,
-    "          elseif ($nt::WaitForSingleObject($h, 0) -eq 0) { $s = 'gone' }",
-    "          elseif ($nt::TerminateProcess($h, 1)) { $nheld[$r.p] = $h; $h = [IntPtr]::Zero; $s = 'alive' }",
+    '          $c = Get-Born $h',
+    "          if ($c -lt 0) { $s = 'error: GetProcessTimes failed' }",
+    '          else {',
+    '            $v = $c - 116444736000000000',
+    '            $dt = [long](($v - ($v % 10)) / 10) - $r.t',
+    `            if ($dt -gt ${tol} -or $dt -lt -${tol}) { $s = 'reused' }`,
+    "            elseif (Test-Ended $h 0) { $s = 'gone' }",
+    "            elseif (End-Proc $h) { $s = 'alive' }",
     // Fails (access denied) for a process that is already exiting, as Chrome's children do
     // once the browser has gone (its job object ends them): wait for it like for the others.
-    "          else { $nheld[$r.p] = $h; $h = [IntPtr]::Zero; $s = 'terminating' }",
+    "            else { $s = 'terminating' }",
+    "            if ($s -eq 'alive' -or $s -eq 'terminating') { Close-Proc $nheld[$r.p]; $nheld[$r.p] = $h; $h = $null }",
+    '          }',
     '        }',
-    '        if ($h -ne [IntPtr]::Zero) { $null = $nt::CloseHandle($h) }',
-    '      }',
+    "      } catch { $s = 'error: ' + $_.Exception.Message }",
+    '      Close-Proc $h',
     '      $k[[string]$r.p] = $s',
     '      continue',
     '    }',
@@ -1853,15 +2082,11 @@ export function windowsTreeKillScript(
     '  try {',
     '    foreach ($q in @($nheld.Keys)) {',
     '      $was = $k[[string]$q]',
-    "      if ($was -ne 'alive' -and $was -ne 'terminating') { continue }",
-    '      $h = $nheld[$q]',
-    '      while ($nt::WaitForSingleObject($h, 20) -ne 0 -and (Get-Date) -lt $deadline) {}',
-    "      if ($nt::WaitForSingleObject($h, 0) -eq 0) { $k[[string]$q] = 'exited' }",
+    "      if (Test-Ended $nheld[$q] (Get-Left)) { $k[[string]$q] = 'exited' }",
     "      elseif ($was -eq 'terminating') { $k[[string]$q] = 'error: TerminateProcess failed, and it did not exit' }",
     '    }',
     '    foreach ($q in @($held.Keys)) {',
     '      $p = $held[$q]',
-    "      if ($k[[string]$q] -ne 'alive') { continue }",
     '      while (-not $p.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
     "      if ($p.HasExited) { $k[[string]$q] = 'exited' }",
     '    }',
@@ -1870,11 +2095,41 @@ export function windowsTreeKillScript(
     '      while (-not $b.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
     "      if ($b.HasExited) { $bk[[string]$q] = 'exited' }",
     '    }',
-    '  } catch {}',
+    '  } catch {} finally {',
+    '    foreach ($q in @($nheld.Keys)) { try { Close-Proc $nheld[$q] } catch {} }',
+    '  }',
+    // A process this pass could not open (or that looked gone) and still in the tree may be
+    // exiting (Chrome's job object ends its sandboxed processes once the browser has gone):
+    // snapshot again until it has left, or the wait runs out, before the next pass. So may one
+    // that Get-Process saw exit: .NET Framework's HasExited is true once the exit code is set,
+    // while the process may still have threads (Windows CI, P0-27n).
+    '  $unheld = @{}',
+    "  foreach ($r in $tree) { $s = $k[[string]$r.p]; if ($s -eq 'gone' -or $s -like 'error: *' -or ($hk -eq 'get-process' -and $s -eq 'exited')) { $unheld[$r.p] = $r.t } }",
+    // Running means: a row with the same PID and creation time, with threads, in a snapshot.
+    '  $polled = $null',
+    '  while ($unheld.Count -gt 0 -and (Get-Date) -lt $deadline) {',
+    '    $polled = @{}',
+    '    foreach ($x in @(Get-Snap)) { $t = $unheld[$x.p]; if ($null -ne $t -and $x.t -eq $t) { $polled[$x.p] = $true } }',
+    '    if ($polled.Count -eq 0) { break }',
+    '    Start-Sleep -Milliseconds 50',
+    '  }',
+    // One that could not be opened and has since exited is gone, not an error (it exited
+    // between the snapshot and OpenProcess).
+    "  if ($null -ne $polled) { foreach ($q in @($unheld.Keys)) { if ($null -eq $polled[$q] -and $k[[string]$q] -like 'error: *') { $k[[string]$q] = 'gone' } } }",
     '}',
+    // A browser ended before a first snapshot with nothing left to end was not waited for in
+    // a pass: wait for it here (Windows CI, P0-27n).
+    'try {',
+    '  foreach ($q in @($bh.Keys)) {',
+    "    if ($bk[[string]$q] -ne 'alive') { continue }",
+    '    $b = $bh[$q]',
+    '    while (-not $b.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
+    "    if ($b.HasExited) { $bk[[string]$q] = 'exited' }",
+    '  }',
+    '} catch {}',
     "$n = $(if ($null -eq $nt) { 'cim' } else { 'native' })",
     // Hashtables, not [pscustomobject] casts, which Constrained Language Mode refuses.
-    '$out = @{ n = $n; b = @($order | ForEach-Object { @{ p = [long]$_; s = $bk[[string]$_] } }); k = @($k.Keys | ForEach-Object { @{ p = [long]$_; s = $k[$_] } }); l = @($left) }',
+    '$out = @{ n = $n; h = $hk; b = @($order | ForEach-Object { @{ p = [long]$_; s = $bk[[string]$_] } }); k = @($k.Keys | ForEach-Object { @{ p = [long]$_; s = $k[$_] } }); l = @($left) }',
     "'W' + (ConvertTo-Json -InputObject $out -Compress -Depth 4)",
   ].join('\n');
 }
@@ -1907,7 +2162,8 @@ export function parseWindowsTreeKillOutput(
       return undefined;
     }
     if (typeof parsed !== 'object' || parsed === null) return undefined;
-    const { n, b, k, l } = parsed as Record<string, unknown>;
+    const { n, h, b, k, l } = parsed as Record<string, unknown>;
+    const handles = handleKind(h);
     const list = (v: unknown): unknown[] =>
       Array.isArray(v) ? v : v === undefined || v === null ? [] : [v];
     if (!Array.isArray(l) && l !== undefined && l !== null && typeof l !== 'number') {
@@ -1924,6 +2180,7 @@ export function parseWindowsTreeKillOutput(
     const first = typeof b === 'string' ? b : browsers?.[0]?.status;
     return {
       ...(n === 'native' || n === 'cim' ? { snapshot: n } : {}),
+      ...(handles === undefined ? {} : { handles }),
       ...(first === undefined ? {} : { browser: first }),
       ...(browsers === undefined || browsers.length === 0 ? {} : { browsers }),
       killed,
@@ -2226,6 +2483,8 @@ export interface WindowsTreeKillResult {
   readonly walkFailure?: string;
   /** How the tree walk read the process table, when it reported. */
   readonly walkSnapshot?: 'native' | 'cim';
+  /** How the tree walk opened the processes it ended, when it said. */
+  readonly walkHandles?: WindowsHandleKind;
   /**
    * When the walk reported something left: the browser's walk status and each remaining
    * process's last walk status (`pid: status`), for diagnosis.
@@ -2266,8 +2525,9 @@ const SETTLED_KILL_STATUSES: ReadonlySet<string> = new Set(['exited', 'gone', 'r
  *   browser's handle, and its PID, for the whole walk. It ends the browser, then every process
  *   of its tree that a creation-time-checked walk finds, and checks with a last snapshot
  *   (`walked` mode). Then the browser is ended through Node's handle too.
- * - When the walk does not report (PowerShell blocked, timed out) or when diagnosing, read
- *   the process table (PowerShell, `Get-CimInstance`) and, if anything besides the browser
+ * - When the walk does not report (PowerShell blocked, timed out), when its snapshot was CIM
+ *   (local creation times, see {@link WINDOWS_SNAPSHOT_ENV}), after a clock step, or when
+ *   diagnosing, read the process table (PowerShell, `Get-CimInstance`) and, if anything besides the browser
  *   still names the profile ({@link windowsBrowserTreeRows}), end it in a second PowerShell
  *   run that checks each process's creation time against the listing through a handle it
  *   then kills through ({@link windowsKillScript}), waits for it, and lists again; at most
@@ -2389,8 +2649,10 @@ export async function killWindowsBrowserTree(
   const clock = stallTolerantClock({ now: realNow });
   const deadline = clock.now() + options.timeoutMs;
   // A walk that reported has checked the tree with its last snapshot: listing too would hold
-  // close() on another PowerShell run. Only diagnosing lists then.
-  const listing = diagnose || !walked || clockStepped;
+  // close() on another PowerShell run. Only diagnosing lists then, or after a clock step, or
+  // after a CIM snapshot: CIM gives creation times in local time, which can be an hour off
+  // around a daylight-saving change, so that walk may have missed a child.
+  const listing = diagnose || !walked || clockStepped || walk?.snapshot === 'cim';
   const terminateFailures = new Map<number, string>();
   let listFailure: string | undefined;
   let listedOnce = false;
@@ -2480,6 +2742,7 @@ export async function killWindowsBrowserTree(
     ...(listFailure === undefined ? {} : { listFailure }),
     ...(walkFailure === undefined ? {} : { walkFailure }),
     ...(walk?.snapshot === undefined ? {} : { walkSnapshot: walk.snapshot }),
+    ...(walk?.handles === undefined ? {} : { walkHandles: walk.handles }),
     ...(walk !== undefined && walk.remaining.length > 0
       ? {
           walkStatuses: [
@@ -2653,13 +2916,23 @@ export interface BrowserProcessOptions {
 
 /** Browsers not seen to exit yet, with `Date.now()` from just before each was spawned. */
 const live = new Map<ChildProcess, number>();
+/**
+ * Windows: browsers Node has seen exit whose teardown has not cleared their tree yet (`kill()`
+ * not called, still running, or it reported something left), with their launch and exit
+ * times. The exit hook walks what is left of their trees (P0-27m: the browser process exits
+ * before its children).
+ */
+const exitedUnchecked = new Map<
+  ChildProcess,
+  { readonly launchedAtMs: number; readonly exitSeenAtMs: number }
+>();
 /** Temporary profiles not removed yet; the exit hook removes what `kill()` did not. */
 const liveProfiles = new Set<string>();
 let exitHookInstalled = false;
 
 /**
- * A browser the Windows process-exit hook must end: its PID, whether Node has seen it exit,
- * when it was launched and how to end it through its handle.
+ * A browser the Windows process-exit hook must end: its PID, whether Node has seen it exit
+ * (and when), when it was launched and how to end it through its handle.
  *
  * @internal
  * @example
@@ -2673,17 +2946,32 @@ export interface ExitHookBrowser {
   readonly pid: number | undefined;
   readonly running: boolean;
   readonly launchedAtMs: number;
+  /**
+   * `Date.now()` when Node saw the browser exit, for a browser that exited on its own and
+   * whose teardown (`kill()`) has not finished: its children may still run (P0-27m).
+   */
+  readonly exitSeenAtMs?: number;
   readonly kill: () => void;
 }
 
 /**
  * The Windows half of the process-exit hook: ends every browser Node has not seen exit, and
- * their trees, in one blocking tree walk (one PowerShell run, no wait for exits, bounded by
+ * their trees, and what is left of the trees of browsers that exited on their own but whose
+ * teardown did not finish (`exitSeenAtMs`; Chrome's browser process exits before its children,
+ * P0-27m), in one blocking tree walk (one PowerShell run, no wait for exits, bounded by
  * {@link WINDOWS_TREE_WALK_TIMEOUT_MS} in all, however many browsers there are), then ends each
- * browser through its handle too.
+ * running browser through its handle too.
  *
- * @param browsers - The live browsers.
+ * An exited browser is walked like a clean exit in `kill()`: only processes created under its
+ * PID between its launch and Node's sight of its exit (each widened by
+ * {@link WINDOWS_CLOCK_SLACK_MS}) are taken, and nothing is ended through its PID. If its PID
+ * now belongs to another browser of this list (Windows reused it), the exited one is skipped:
+ * one walk holds one window per PID. An exited browser without `exitSeenAtMs` is skipped.
+ *
+ * @param browsers - The browsers whose teardown has not finished.
  * @param walk - The blocking walk. Default {@link runWindowsTreeKillSync}.
+ * @param forceCim - Read the table with CIM ({@link WINDOWS_SNAPSHOT_ENV}). Default: from the
+ *   environment.
  * @returns Why the trees may survive (the walk failed), or `undefined`.
  *
  * @internal
@@ -2700,22 +2988,39 @@ export function endWindowsBrowsersAtExit(
     req: WindowsTreeWalkRequest,
     timeoutMs: number,
   ) => WindowsTreeWalkResult = runWindowsTreeKillSync,
+  forceCim = snapshotOptOutFromEnv(false),
 ): string | undefined {
   const running = browsers.filter(
     (b): b is ExitHookBrowser & { pid: number } => b.running && b.pid !== undefined,
   );
-  const [first, ...rest] = running.map((b) => ({
-    pid: b.pid,
-    notBeforeUs: Math.round((b.launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000),
-  }));
+  const runningPids = new Set(running.map((b) => b.pid));
+  const exited = browsers.filter(
+    (b): b is ExitHookBrowser & { pid: number; exitSeenAtMs: number } =>
+      !b.running && b.pid !== undefined && b.exitSeenAtMs !== undefined && !runningPids.has(b.pid),
+  );
+  const seen = new Set<number>();
+  const roots: WindowsTreeRoot[] = [];
+  for (const b of [...running, ...exited]) {
+    if (seen.has(b.pid)) continue;
+    seen.add(b.pid);
+    roots.push({
+      pid: b.pid,
+      notBeforeUs: Math.round((b.launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000),
+      ...(b.running || b.exitSeenAtMs === undefined
+        ? {}
+        : { notAfterUs: Math.round((b.exitSeenAtMs + WINDOWS_CLOCK_SLACK_MS) * 1_000) }),
+    });
+  }
+  const [first, ...rest] = roots;
   if (first === undefined) return undefined;
   const result = walk(
     {
       browserPid: first.pid,
       notBeforeUs: first.notBeforeUs,
+      ...(first.notAfterUs === undefined ? {} : { notAfterUs: first.notAfterUs }),
       waitMs: 0,
       ...(rest.length === 0 ? {} : { others: rest }),
-      ...(process.env[WINDOWS_SNAPSHOT_ENV] === 'cim' ? { forceCim: true } : {}),
+      ...(forceCim ? { forceCim: true } : {}),
     },
     WINDOWS_TREE_WALK_TIMEOUT_MS,
   );
@@ -2759,14 +3064,20 @@ function installExitHook(): void {
   // work runs in an 'exit' handler.
   process.once('exit', () => {
     if (process.platform === 'win32') {
-      endWindowsBrowsersAtExit(
-        [...live].map(([child, launchedAtMs]) => ({
+      endWindowsBrowsersAtExit([
+        ...[...live].map(([child, launchedAtMs]) => ({
           pid: child.pid,
           running: child.exitCode === null && child.signalCode === null,
           launchedAtMs,
           kill: () => child.kill(),
         })),
-      );
+        ...[...exitedUnchecked].map(([child, times]) => ({
+          pid: child.pid,
+          running: false,
+          ...times,
+          kill: () => undefined,
+        })),
+      ]);
     } else {
       for (const child of live.keys()) killTree(child);
     }
@@ -2821,9 +3132,13 @@ export async function launchBrowserProcess(
   });
   live.set(child, launchedAtMs);
   let exitSeenAtMs: number | undefined;
+  let treeCleared = false;
   // Before Node releases the browser's handle (and so its PID) in the next turn of its loop.
   child.once('exit', () => {
     exitSeenAtMs = Date.now();
+    if (process.platform === 'win32' && !treeCleared) {
+      exitedUnchecked.set(child, { launchedAtMs, exitSeenAtMs });
+    }
   });
   liveProfiles.add(userDataDir);
   installExitHook();
@@ -2909,18 +3224,24 @@ export async function launchBrowserProcess(
             launchedAtMs,
             exitSeenAtMs: () => exitSeenAtMs,
             launchedAtMonotonicMs,
-            forceCimSnapshot: process.env[WINDOWS_SNAPSHOT_ENV] === 'cim',
+            forceCimSnapshot: snapshotOptOutFromEnv(true),
             timeoutMs: killWaitMs,
             diagnoseCleanExit: diagnose,
           });
           const elapsedMs = monotonicNow() - started;
           teardown = windowsTeardownReport(result, elapsedMs);
+          const outcome = windowsKillOutcome(pid, result, elapsedMs);
+          // What was not cleared is left for the exit hook to try again.
+          if (outcome.cleared) {
+            treeCleared = true;
+            exitedUnchecked.delete(child);
+          }
           await removeProfile();
           const report = diagnose ? windowsCleanExitReport(pid, result, elapsedMs) : undefined;
           if (report !== undefined) {
             process.emitWarning(report, { code: WINDOWS_CLOSE_DEBUG_WARNING_CODE });
           }
-          return windowsKillOutcome(pid, result, elapsedMs);
+          return outcome;
         }
         transport.close();
         const partial: string | undefined = killTree(child);
