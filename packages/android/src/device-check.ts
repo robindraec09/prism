@@ -674,6 +674,8 @@ async function main(): Promise<void> {
     });
 
     await step(`latency: tree.get variants (${n} iterations each)`, async () => {
+      // Measured on the Settings home (the tap step above left the "Network & internet" page open).
+      await resetHome();
       const variants: Record<string, Record<string, unknown>> = {
         default: {},
         noRaw: { include: { raw: false } },

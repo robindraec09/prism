@@ -6,6 +6,7 @@ Host side of the Prism Android driver (Node.js). Status: **P0-09 spike**. It con
 - `src/launcher.ts`: installs the on-device agent APK (`packages/android-agent`, one APK) and starts its `PrismInstrumentation` with a per-launch token, waits for its ready line, runs `adb forward tcp:0 tcp:7100` and performs `hello`.
 - `src/client.ts`: protocol client (`/version`, `/v1/health`, `hello`, `session.*`, `tree.get`, `action.tap`) on `node:http` with keep-alive and gzip.
 - `src/spike.ts`: the P0-09 measurement harness.
+- `src/device-check.ts`: the P0-09 device procedure as a script with pass/fail per step (P0-21). CI runs it on API 34 and API 29 emulators (`.github/workflows/android-emulator.yml`).
 
 The driver interface (P0-03) is not implemented yet.
 
@@ -40,6 +41,20 @@ node packages/android/dist/spike.js \
 `packages/android/.spike-out/` is gitignored, so tree dumps (which contain whatever is on screen) are never committed by accident. Leave out `--agent-apk` to skip installing. When installing, the launcher first removes the P0-09 spike's old test APK (`adb uninstall io.prismtest.agent.test`, errors ignored). `startupMs` in the report covers `am instrument` to the `hello` answer only; `launchWithInstallMs` includes the installs.
 
 `scripts/run-spike.sh` runs steps 2, 3 and 5. Add `--find-tap <testId>` to measure find + tap end to end. Pick a `testId` from `.spike-out/tree.json` whose tap does not change the screen (for example a static title). Add `--tap x,y` to measure bare taps at a point in DIP, and `--serial <serial>` when more than one device is attached.
+
+## Run the device procedure (P0-21)
+
+`device-check.js` runs the P0-09 device procedure on the Settings app of the connected device or emulator and reports each step as pass or fail: install the agent APK, check `pm list instrumentation`, check that a start without a token fails with `PRISM_AGENT_FAILED` and `INSTRUMENTATION_CODE: 0`, start the agent (ready line, `adb forward`, `hello`), check the app under test kept running, `tree.get`, the transport security checks (401 without a token, 403 for `Origin` and a foreign `Host`, listening on 127.0.0.1 only), a tap that must open the "Network & internet" page, latency series (`tree.get`, find + tap), the token never in logcat, and stop. It exits non-zero when a step fails.
+
+```sh
+(cd packages/android-agent && ./gradlew :agent:assembleDebug)
+pnpm --filter @prismtest/android build
+node packages/android/dist/device-check.js \
+  --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk \
+  --iterations 30 --out packages/android/.spike-out/device-check.json [--summary summary.md] [--serial <serial>]
+```
+
+It restarts the Settings task between taps, so do not run it on a device where that matters. To run it in CI by hand: **Actions → Android emulator → Run workflow**.
 
 ## Start the agent by hand
 
