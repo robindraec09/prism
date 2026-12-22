@@ -1,4 +1,7 @@
-import { join } from 'node:path';
+// xcodebuild runs only on macOS, so its paths are POSIX paths whatever OS builds the arguments.
+import { posix } from 'node:path';
+
+const { join } = posix;
 
 /** Xcode project generated from `packages/ios-runner/project.yml`. */
 export const RUNNER_PROJECT = 'PrismRunner.xcodeproj';
