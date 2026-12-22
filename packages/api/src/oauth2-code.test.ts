@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 import { maskSecrets } from '@prismtest/core';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   OAuth2Error,
@@ -35,6 +35,8 @@ interface FakeIdp {
   issueRefresh: boolean;
   /** Expected Basic credentials of a confidential client. */
   basic: string | undefined;
+  /** While set, token responses wait for it. */
+  tokenGate: Promise<void> | undefined;
   close(): Promise<void>;
 }
 
@@ -53,6 +55,7 @@ async function fakeIdp(): Promise<FakeIdp> {
     expiresIn: 3600,
     issueRefresh: true,
     basic: undefined,
+    tokenGate: undefined,
   };
   const json = (res: ServerResponse, status: number, body: unknown): void => {
     res.writeHead(status, { 'content-type': 'application/json' });
@@ -73,7 +76,7 @@ async function fakeIdp(): Promise<FakeIdp> {
   };
   const server: HandlerServer = await startHandlerServer(
     (req: IncomingMessage, res: ServerResponse) => {
-      void readRaw(req).then((raw) => {
+      void readRaw(req).then(async (raw) => {
         const url = new URL(req.url ?? '/', 'http://x');
         if (url.pathname === '/authorize') {
           const q = url.searchParams;
@@ -99,6 +102,7 @@ async function fakeIdp(): Promise<FakeIdp> {
           const form = new URLSearchParams(raw.toString('utf8'));
           const authorization = req.headers.authorization;
           idp.tokenRequests.push({ form, authorization });
+          await idp.tokenGate;
           if (idp.basic !== undefined && authorization !== `Basic ${idp.basic}`) {
             json(res, 401, { error: 'invalid_client' });
             return;
@@ -107,6 +111,21 @@ async function fakeIdp(): Promise<FakeIdp> {
             const code = form.get('code') ?? '';
             const entry = codes.get(code);
             codes.delete(code); // single use
+            // The client that exchanges a code must be the one it was issued to (RFC 6749 §4.1.3).
+            const basicUser =
+              authorization === undefined
+                ? undefined
+                : Buffer.from(authorization.replace(/^Basic /, ''), 'base64')
+                    .toString('utf8')
+                    .split(':')[0];
+            const client = form.get('client_id') ?? basicUser;
+            if (entry !== undefined && entry.clientId !== client) {
+              json(res, 400, {
+                error: 'invalid_grant',
+                error_description: 'code issued to another client',
+              });
+              return;
+            }
             const verifier = form.get('code_verifier') ?? '';
             const challenge = createHash('sha256').update(verifier).digest('base64url');
             if (
@@ -439,7 +458,7 @@ describe('oauth2AuthorizationCode', () => {
 
     // A code the server refuses (here: issued for another verifier).
     const other = await browser.get(
-      `${s.url}/authorize?response_type=code&code_challenge_method=S256&code_challenge=x&redirect_uri=${REDIRECT}`,
+      `${s.url}/authorize?response_type=code&client_id=orders-spa&code_challenge_method=S256&code_challenge=x&redirect_uri=${REDIRECT}`,
       { redirect: 'manual' },
     );
     const stolen = new URL(other.header('location') ?? '').searchParams.get('code') ?? '';
@@ -486,6 +505,125 @@ describe('oauth2AuthorizationCode', () => {
       form?.get('client_secret'),
       s.tokenRequests[1]?.authorization,
     ]).toEqual(['orders-web', secret, undefined]);
+  });
+
+  it('refuses a code issued to another client', async () => {
+    const s = (idp = await fakeIdp());
+    const other = await browser.get(
+      `${s.url}/authorize?response_type=code&client_id=someone-else&code_challenge_method=S256&code_challenge=x&redirect_uri=${REDIRECT}`,
+      { redirect: 'manual' },
+    );
+    const theirs = new URL(other.header('location') ?? '').searchParams.get('code') ?? '';
+    client = createHttpClient({
+      baseURL: s.url,
+      middleware: [
+        oauth2AuthorizationCode(
+          options(s, { authorize: ({ state }) => ({ code: theirs, state }) }),
+        ),
+      ],
+    });
+    expect((await oauthError(client.get('/a'))).message).toBe(
+      `The OAuth 2.0 token endpoint ${s.url}/token answered 400: invalid_grant (code issued to another client). Check clientId, clientSecret, redirectUri and tokenUrl.`,
+    );
+  });
+
+  it('says when authorize did not return the redirect to redirectUri', async () => {
+    const s = (idp = await fakeIdp());
+    const make = (authorize: OAuth2Authorize): HttpClient =>
+      createHttpClient({
+        baseURL: s.url,
+        middleware: [oauth2AuthorizationCode(options(s, { authorize }))],
+      });
+    // The documented `res.header('location') ?? ''` when the IdP showed a login page (200).
+    client = make(() => '');
+    const empty = await oauthError(client.get('/a'));
+    expect(empty.message).toBe(
+      `The OAuth 2.0 authorization step did not return the redirect to ${REDIRECT}: it returned ${REDIRECT} without code, state or error. ` +
+        'Check that authorize follows the authorization server until it redirects to redirectUri (a login or consent page must be completed first).',
+    );
+    expect(empty.error).toBe('no_redirect');
+    await client.close();
+    // A redirect to the IdP's own login page, carrying the IdP's state and a code-named parameter.
+    client = make(() => `${s.url}/login?state=idp-own-state&code=login-form-code-123`);
+    const login = await oauthError(client.get('/a'));
+    expect(login.message).toBe(
+      `The OAuth 2.0 authorization step did not return the redirect to ${REDIRECT}: it returned ${s.url}/login?state=idp-own-state&code=***. ` +
+        'Check that authorize follows the authorization server until it redirects to redirectUri (a login or consent page must be completed first).',
+    );
+    expect(s.tokenRequests).toEqual([]);
+  });
+
+  it('keeps the grant parameters when tokenParams names them, and keeps one copy of fixed authorization parameters', async () => {
+    const s = (idp = await fakeIdp());
+    s.expiresIn = 60;
+    let clock = 0;
+    const seen: URL[] = [];
+    const auth = oauth2AuthorizationCode(
+      options(s, {
+        authorizationUrl: `${s.url}/authorize?tenant=acme&state=stale&client_id=wrong&code_challenge=x`,
+        now: () => clock,
+        authorize: headless(seen),
+        tokenParams: {
+          grant_type: 'password',
+          code: 'x',
+          code_verifier: 'y',
+          redirect_uri: 'http://evil.test/',
+          refresh_token: 'z',
+          client_id: 'other',
+          audience: 'orders',
+        },
+      }),
+    );
+    client = createHttpClient({ baseURL: s.url, middleware: [auth] });
+    expect((await client.get('/a')).status).toBe(200);
+    const q = seen[0]?.searchParams;
+    expect([
+      q?.getAll('state').length,
+      q?.getAll('client_id'),
+      q?.getAll('code_challenge').length,
+      q?.get('tenant'),
+    ]).toEqual([1, ['orders-spa'], 1, 'acme']);
+    clock += 31_000;
+    expect((await client.get('/a')).status).toBe(200);
+    const forms = s.tokenRequests.map((r) => Object.fromEntries(r.form));
+    expect(forms[0]).toMatchObject({
+      grant_type: 'authorization_code',
+      redirect_uri: REDIRECT,
+      client_id: 'orders-spa',
+      audience: 'orders',
+    });
+    expect(forms[0]?.['code']).not.toBe('x');
+    expect(forms[1]).toMatchObject({
+      grant_type: 'refresh_token',
+      refresh_token: `refresh-token-2-${'r'.repeat(16)}`,
+      client_id: 'orders-spa',
+      audience: 'orders',
+    });
+  });
+
+  it('does not send a refresh token twice when invalidate() runs during its refresh', async () => {
+    const s = (idp = await fakeIdp());
+    const auth = oauth2AuthorizationCode(options(s));
+    client = createHttpClient({ baseURL: s.url, middleware: [auth] });
+    await client.get('/a');
+    auth.invalidate();
+    let open: () => void = () => undefined;
+    s.tokenGate = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const first = client.get('/a');
+    await vi.waitFor(() => expect(s.tokenRequests).toHaveLength(2));
+    auth.invalidate(); // drops the pending access-token request
+    const second = client.get('/a');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    open();
+    s.tokenGate = undefined;
+    expect([(await first).status, (await second).status]).toEqual([200, 200]);
+    expect(s.tokenRequests.map((r) => r.form.get('grant_type'))).toEqual([
+      'authorization_code',
+      'refresh_token',
+    ]);
+    expect(s.authorizations).toHaveLength(1);
   });
 
   it('checks its options', () => {

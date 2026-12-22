@@ -743,7 +743,11 @@ export type OAuth2Authorize = (
  * ```
  */
 export interface OAuth2AuthorizationCodeOptions {
-  /** The authorization endpoint. Query parameters already on it are kept. */
+  /**
+   * The authorization endpoint. Query parameters already on it are kept,
+   * except those Prism sets (`state`, `client_id`, `code_challenge`, …), which
+   * are replaced rather than sent twice.
+   */
   readonly authorizationUrl: string | URL;
   /** The token endpoint. */
   readonly tokenUrl: string | URL;
@@ -759,7 +763,12 @@ export interface OAuth2AuthorizationCodeOptions {
   readonly scope?: string | readonly string[];
   /** Extra authorization request parameters, for example `{ audience, prompt: 'login' }`. They cannot replace the PKCE, state, client or redirect parameters. */
   readonly params?: Readonly<Record<string, string>>;
-  /** Extra form parameters for token requests (code exchange and refresh). */
+  /**
+   * Extra form parameters for token requests (code exchange and refresh), for
+   * example `{ audience }`. They cannot replace `grant_type`, `code`,
+   * `redirect_uri`, `code_verifier`, `refresh_token`, `client_id` or
+   * `client_secret` (such entries are ignored).
+   */
   readonly tokenParams?: Readonly<Record<string, string>>;
   /** With `clientSecret`: `basic` (default) or `body`. See {@link OAuth2ClientCredentialsOptions.clientAuthentication}. */
   readonly clientAuthentication?: 'basic' | 'body';
@@ -812,8 +821,10 @@ function sameText(a: string, b: string): boolean {
  * replace the old one); when the refresh is refused with `invalid_grant`,
  * the authorization step runs again.
  *
- * Errors are {@link OAuth2Error}: a `state` that does not match (a forged or
- * mixed-up redirect), an `error` in the redirect (`access_denied`, with its
+ * Errors are {@link OAuth2Error}: a URL from `authorize` that is not the
+ * redirect to `redirectUri` (`error: 'no_redirect'`, typically a login or
+ * consent page that was not completed), a `state` that does not match (a
+ * forged or mixed-up redirect, `state_mismatch`), an `error` in the redirect (`access_denied`, with its
  * description), no `code`, a failing `authorize` callback, or a token error.
  * The code, the code verifier, the client secret, and the access and refresh
  * tokens are registered as secrets, so reports mask them; `code` and `state`
@@ -887,6 +898,20 @@ export function oauth2AuthorizationCode(
     hint: 'Check clientId, clientSecret, redirectUri and tokenUrl.',
   };
 
+  // `tokenParams` cannot replace the grant's own or the client's parameters.
+  const reserved = new Set([
+    'grant_type',
+    'code',
+    'redirect_uri',
+    'code_verifier',
+    'refresh_token',
+    'client_id',
+    'client_secret',
+  ]);
+  const tokenExtras = Object.fromEntries(
+    Object.entries(options.tokenParams ?? {}).filter(([k]) => !reserved.has(k)),
+  );
+
   /** Client identification for a token request (RFC 6749 §2.3, §3.2.1). */
   function clientFields(form: Record<string, string>): Record<string, string> {
     if (clientSecret === undefined) form['client_id'] = clientId;
@@ -913,6 +938,8 @@ export function oauth2AuthorizationCode(
     const extra = Object.fromEntries(
       Object.entries(options.params ?? {}).filter(([k]) => !(k in fixed)),
     );
+    // One copy of each: a `state` or `client_id` already on the endpoint URL is replaced.
+    for (const key of Object.keys(fixed)) url.searchParams.delete(key);
     appendQuery(url, { ...extra, ...fixed });
 
     let result: OAuth2AuthorizationResult;
@@ -935,7 +962,18 @@ export function oauth2AuthorizationCode(
           { cause: error },
         );
       }
-      fields = redirect.searchParams;
+      const where = (u: URL): string => `${u.protocol}//${u.host}${u.pathname}`;
+      const params = redirect.searchParams;
+      const answered = params.has('code') || params.has('state') || params.has('error');
+      if (where(redirect) !== where(new URL(redirectUri)) || !answered) {
+        // Most likely the step stopped at a login or consent page: say so, not "forged".
+        throw new OAuth2Error(
+          `The OAuth 2.0 authorization step did not return the redirect to ${maskUrl(redirectUri)}: it returned ${maskUrl(redirect)}${answered ? '' : ' without code, state or error'}. ` +
+            'Check that authorize follows the authorization server until it redirects to redirectUri (a login or consent page must be completed first).',
+          { error: 'no_redirect' },
+        );
+      }
+      fields = params;
     } else if (typeof result === 'object' && result !== null) {
       const { code, state: back } = result;
       fields = {
@@ -982,11 +1020,11 @@ export function oauth2AuthorizationCode(
     return requestToken(
       endpoint,
       clientFields({
+        ...tokenExtras,
         grant_type: 'authorization_code',
         code,
         redirect_uri: redirectUri,
         code_verifier: pair.verifier,
-        ...options.tokenParams,
       }),
     );
   }
@@ -994,6 +1032,24 @@ export function oauth2AuthorizationCode(
   let refreshToken: string | undefined;
   // Bumped by reset(): a token request started before it must not keep its refresh token.
   let epoch = 0;
+  // The refresh request in flight. `invalidate()` during it must not send the same
+  // refresh token again: a server that detects reuse would revoke the whole family.
+  let refreshing: { readonly token: string; readonly request: Promise<CachedToken> } | undefined;
+
+  function refreshWith(token: string): Promise<CachedToken> {
+    if (refreshing?.token === token) return refreshing.request;
+    const request = requestToken(
+      endpoint,
+      clientFields({ ...tokenExtras, grant_type: 'refresh_token', refresh_token: token }),
+    );
+    const entry = { token, request };
+    refreshing = entry;
+    const done = (): void => {
+      if (refreshing === entry) refreshing = undefined;
+    };
+    request.then(done, done);
+    return request;
+  }
 
   async function fetchToken(): Promise<CachedToken> {
     const started = epoch;
@@ -1003,14 +1059,7 @@ export function oauth2AuthorizationCode(
     let kept: string | undefined;
     if (refresh !== undefined) {
       try {
-        entry = await requestToken(
-          endpoint,
-          clientFields({
-            grant_type: 'refresh_token',
-            refresh_token: refresh,
-            ...options.tokenParams,
-          }),
-        );
+        entry = await refreshWith(refresh);
         kept = refresh;
       } catch (error) {
         if (!(error instanceof OAuth2Error && error.error === 'invalid_grant')) throw error;
