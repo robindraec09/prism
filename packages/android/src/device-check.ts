@@ -1,0 +1,596 @@
+/**
+ * Scripted P0-09 device procedure (P0-21), for CI emulators and local devices:
+ *
+ * ```
+ * node packages/android/dist/device-check.js --agent-apk <agent-debug.apk> \
+ *   [--serial emulator-5554] [--iterations 30] [--out results.json] [--summary summary.md]
+ * ```
+ *
+ * Runs on the Settings app, which every emulator image has. Steps, each reported pass/fail:
+ * install the agent APK, check the instrumentation is listed, check a start without a token fails
+ * cleanly, start the agent (`am instrument`, ready line, `adb forward`, `hello`), check the app under
+ * test kept running, `tree.get`, the §11 transport checks, a tap that must open a Settings page,
+ * latency series (`tree.get`, find + tap), the token never in logcat, and stop. Exits non-zero when
+ * any step fails. See docs/design/android-agent.md §5 for the results.
+ */
+import { appendFileSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import {
+  Adb,
+  AGENT_INSTRUMENTATION,
+  AGENT_PACKAGE,
+  DEFAULT_DEVICE_PORT,
+  parseFailedLine,
+} from './adb.js';
+import type { CallStats } from './client.js';
+import { launchAgent, type LauncherAdb, type RunningAgent } from './launcher.js';
+import type { Snapshot, UiNode } from './protocol.js';
+import { summarize, type Summary } from './stats.js';
+import { centerOf, walk } from './tree.js';
+
+/** Package of the app the procedure drives. */
+export const SETTINGS_PACKAGE = 'com.android.settings';
+/** Settings home entry that is tapped. Same title on API 29 and 34. */
+export const HOME_ENTRY = /^Network (&|and) internet$/i;
+/** Text on the page that {@link HOME_ENTRY} opens, on API 29 and 34. */
+export const DETAIL_ENTRY = /^Airplane mode$/i;
+
+/** One step of the procedure. */
+export interface StepResult {
+  name: string;
+  ok: boolean;
+  ms: number;
+  detail: string;
+}
+
+/**
+ * First native node whose `text` or `name` matches `pattern`, in document order.
+ *
+ * @example
+ * ```ts
+ * findByText(snapshot.root, /^Network & internet$/);
+ * ```
+ */
+export function findByText(root: UiNode, pattern: RegExp): UiNode | undefined {
+  for (const node of walk(root)) {
+    if (node.webContent || !node.visible || !node.onScreen) continue;
+    if (
+      (node.text !== null && pattern.test(node.text)) ||
+      (node.name !== null && pattern.test(node.name))
+    )
+      return node;
+  }
+  return undefined;
+}
+
+/**
+ * Checks the shape protocol.md §2.2 and §2.7 require of an Android snapshot: a `screen` root whose
+ * children are window nodes, one of them an application window of `appPackage`. Returns the
+ * problems found (empty when the shape is right) and a short description.
+ *
+ * @example
+ * ```ts
+ * const { problems, summary } = checkTreeShape(snapshot, 'com.android.settings');
+ * ```
+ */
+export function checkTreeShape(
+  snapshot: Snapshot,
+  appPackage: string,
+): { problems: string[]; summary: string } {
+  const problems: string[] = [];
+  const { root } = snapshot;
+  if (root.role !== 'screen') problems.push(`root role is ${root.role}, expected screen`);
+  const windows = root.children.map((w) => ({
+    role: w.role,
+    type: typeof w.raw?.['windowType'] === 'string' ? (w.raw['windowType'] as string) : '?',
+    pkg: typeof w.raw?.['package'] === 'string' ? (w.raw['package'] as string) : '?',
+  }));
+  if (windows.length === 0) problems.push('the screen node has no window children');
+  const notWindows = windows.filter((w) => !['window', 'dialog', 'keyboard'].includes(w.role));
+  if (notWindows.length > 0)
+    problems.push(
+      `screen children that are not windows: ${notWindows.map((w) => w.role).join(', ')}`,
+    );
+  if (!windows.some((w) => w.type === 'application' && w.pkg === appPackage))
+    problems.push(`no application window of ${appPackage}`);
+  if (snapshot.nodeCount < 10) problems.push(`only ${snapshot.nodeCount} nodes`);
+  const summary =
+    `${snapshot.nodeCount} nodes, screen ${snapshot.screen.width}x${snapshot.screen.height} dp ` +
+    `@${snapshot.screen.scale}x, windows: ${windows.map((w) => `${w.role}/${w.type}/${w.pkg}`).join(', ')}`;
+  return { problems, summary };
+}
+
+/**
+ * Local addresses listening on `port` in `/proc/net/tcp` or `/proc/net/tcp6` output, as
+ * `a.b.c.d` (IPv4) or the raw hex (IPv6).
+ *
+ * @example
+ * ```ts
+ * listeningAddresses('  0: 0100007F:1BBC 00000000:0000 0A ...', 7100); // ['127.0.0.1']
+ * ```
+ */
+export function listeningAddresses(procNetTcp: string, port: number): string[] {
+  const out: string[] = [];
+  const hexPort = port.toString(16).toUpperCase().padStart(4, '0');
+  for (const line of procNetTcp.split(/\r?\n/)) {
+    const cols = line.trim().split(/\s+/);
+    // sl local_address rem_address st ...; st 0A is LISTEN.
+    const local = cols[1];
+    if (cols[3] !== '0A' || local === undefined) continue;
+    const [addr, p] = local.split(':');
+    if (p?.toUpperCase() !== hexPort || addr === undefined) continue;
+    if (addr.length === 8) {
+      // Little-endian IPv4.
+      const bytes = addr.match(/../g)?.map((b) => parseInt(b, 16)) ?? [];
+      out.push(bytes.reverse().join('.'));
+    } else {
+      out.push(addr);
+    }
+  }
+  return out;
+}
+
+/**
+ * Checks the output of a start without a token (design note §7 step 2): the agent must print its
+ * failure line naming `prismToken` and end with `INSTRUMENTATION_CODE: 0`.
+ *
+ * @example
+ * ```ts
+ * checkNoTokenOutput('PRISM_AGENT_FAILED missing ... prismToken\nINSTRUMENTATION_CODE: 0\n');
+ * // [] (no problems)
+ * ```
+ */
+export function checkNoTokenOutput(output: string): string[] {
+  const problems: string[] = [];
+  const reason = output
+    .split(/\r?\n/)
+    .map((l) => parseFailedLine(l))
+    .find((r) => r !== undefined);
+  if (reason === undefined) problems.push('no PRISM_AGENT_FAILED line');
+  else if (!reason.includes('prismToken'))
+    problems.push(`failure reason does not name prismToken: ${reason}`);
+  if (!/INSTRUMENTATION_CODE: 0\b/.test(output)) problems.push('no INSTRUMENTATION_CODE: 0');
+  return problems;
+}
+
+/** Latency series of a sample of calls. */
+export interface CallSeries {
+  roundTripMs: Summary;
+  agentMs: Summary;
+  wireBytes: Summary;
+}
+
+/** Summarises the stats of a sample of calls. */
+export function callSeries(stats: readonly CallStats[]): CallSeries {
+  return {
+    roundTripMs: summarize(stats.map((s) => s.roundTripMs)),
+    agentMs: summarize(stats.map((s) => s.timing?.durationMs ?? NaN)),
+    wireBytes: summarize(stats.map((s) => s.wireBytes)),
+  };
+}
+
+/** What the procedure reports. */
+export interface DeviceCheckReport {
+  date: string;
+  device?: Record<string, unknown>;
+  steps: StepResult[];
+  measurements: Record<string, unknown>;
+  ok: boolean;
+}
+
+const fmt = (n: number): string => (Number.isFinite(n) ? String(Math.round(n * 10) / 10) : '-');
+
+/**
+ * Markdown summary of a report: device, one row per step, and the latency medians and p95s.
+ *
+ * @example
+ * ```ts
+ * appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatSummary(report));
+ * ```
+ */
+export function formatSummary(report: DeviceCheckReport): string {
+  const d = report.device ?? {};
+  const lines = [
+    `## Android device procedure: ${report.ok ? 'PASS' : 'FAIL'}`,
+    '',
+    `Device: API ${String(d['apiLevel'] ?? '?')}, Android ${String(d['osVersion'] ?? '?')}, ` +
+      `${String(d['model'] ?? '?')}, emulator ${String(d['emulator'] ?? '?')}`,
+    '',
+    '| Step | Result | ms | Detail |',
+    '| --- | --- | --- | --- |',
+    ...report.steps.map(
+      (s) =>
+        `| ${s.name} | ${s.ok ? 'pass' : '**FAIL**'} | ${fmt(s.ms)} | ${s.detail.replace(/\|/g, '\\|').replace(/\n/g, ' ')} |`,
+    ),
+  ];
+  const rows: string[] = [];
+  const add = (label: string, s: Summary | undefined): void => {
+    if (s && s.n > 0)
+      rows.push(
+        `| ${label} | ${s.n} | ${fmt(s.median)} | ${fmt(s.p95)} | ${fmt(s.min)} | ${fmt(s.max)} |`,
+      );
+  };
+  const m = report.measurements as Record<
+    string,
+    Record<string, CallSeries & { nodeCount?: Summary; totalMs?: Summary }>
+  >;
+  for (const [variant, s] of Object.entries(m['treeGet'] ?? {})) {
+    add(`tree.get ${variant}: agent ms`, s.agentMs);
+    add(`tree.get ${variant}: round trip ms`, s.roundTripMs);
+    add(`tree.get ${variant}: nodes`, s.nodeCount);
+    add(`tree.get ${variant}: wire bytes (gzip)`, s.wireBytes);
+  }
+  const tap = m['tap'] as unknown as CallSeries | undefined;
+  add('action.tap: agent ms', tap?.agentMs);
+  add('action.tap: round trip ms', tap?.roundTripMs);
+  const findTap = m['findTap'] as unknown as { totalMs?: Summary } | undefined;
+  add('find + tap: total ms (target median < 300)', findTap?.totalMs);
+  if (typeof report.measurements['startupMs'] === 'number')
+    rows.push(`| agent start-up ms | 1 | ${fmt(report.measurements['startupMs'])} | - | - | - |`);
+  if (rows.length > 0) {
+    lines.push(
+      '',
+      '| Measurement | n | median | p95 | min | max |',
+      '| --- | --- | --- | --- | --- | --- |',
+      ...rows,
+    );
+  }
+  return lines.join('\n') + '\n';
+}
+
+/** Sends one raw request to the agent's forwarded port and resolves with the HTTP status. */
+function rawStatus(hostPort: number, headers: Record<string, string>): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        host: '127.0.0.1',
+        port: hostPort,
+        method: 'GET',
+        path: '/v1/health',
+        headers,
+        agent: false,
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode ?? 0));
+      },
+    );
+    req.setTimeout(10_000, () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** Takes snapshots until `predicate` holds or `timeoutMs` passes; returns the last snapshot. */
+async function waitForTree(
+  agent: RunningAgent,
+  predicate: (s: Snapshot) => boolean,
+  timeoutMs: number,
+): Promise<{ ok: boolean; snapshot: Snapshot }> {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    const snapshot = await agent.client.treeGet({ settle: { maxWaitMs: 200, quietMs: 50 } });
+    if (predicate(snapshot)) return { ok: true, snapshot };
+    if (Date.now() > end) return { ok: false, snapshot };
+    await sleep(100);
+  }
+}
+
+class StepFailed extends Error {}
+
+async function main(): Promise<void> {
+  const { values } = parseArgs({
+    options: {
+      serial: { type: 'string' },
+      'agent-apk': { type: 'string' },
+      iterations: { type: 'string', default: '30' },
+      out: { type: 'string' },
+      summary: { type: 'string' },
+    },
+  });
+  const n = Number(values.iterations);
+  if (!Number.isInteger(n) || n < 1) throw new Error('--iterations must be a positive integer');
+  const apk = values['agent-apk'];
+  if (apk === undefined) throw new Error('--agent-apk is required');
+  const adb = new Adb(values.serial !== undefined ? { serial: values.serial } : {});
+  const log = (line: string): void => console.error(`[device-check] ${line}`);
+
+  // The launcher generates the token; keep it to check that it never reaches logcat.
+  const secrets: string[] = [];
+  const launcherAdb: LauncherAdb = {
+    serial: adb.serial,
+    addSecret: (s) => {
+      secrets.push(s);
+      adb.addSecret(s);
+    },
+    argsFor: (a) => adb.argsFor(a),
+    install: (p) => adb.install(p),
+    uninstall: (p) => adb.uninstall(p),
+    forceStop: (p) => adb.forceStop(p),
+    spawn: (a) => adb.spawn(a),
+    forward: (p) => adb.forward(p),
+    removeForward: (p) => adb.removeForward(p),
+  };
+
+  const report: DeviceCheckReport = {
+    date: new Date().toISOString(),
+    steps: [],
+    measurements: {},
+    ok: true,
+  };
+  const step = async (
+    name: string,
+    fn: () => Promise<string>,
+    opts: { fatal?: boolean } = {},
+  ): Promise<boolean> => {
+    const t0 = performance.now();
+    let ok = true;
+    let detail: string;
+    try {
+      detail = await fn();
+    } catch (e) {
+      ok = false;
+      detail = e instanceof Error ? e.message : String(e);
+    }
+    const ms = performance.now() - t0;
+    report.steps.push({ name, ok, ms, detail });
+    log(`${ok ? 'PASS' : 'FAIL'} ${name} (${Math.round(ms)} ms): ${detail}`);
+    if (!ok) {
+      report.ok = false;
+      if (opts.fatal) throw new StepFailed(name);
+    }
+    return ok;
+  };
+  // One device shell line; `adb shell` joins its arguments anyway.
+  const shell = (cmd: string): Promise<string> => adb.shell([cmd]);
+  const settingsPid = async (): Promise<string> =>
+    (await shell(`pidof ${SETTINGS_PACKAGE} || true`)).trim();
+
+  const ctx: { agent?: RunningAgent } = {};
+  try {
+    await step(
+      'device',
+      async () => {
+        const sdk = (await adb.shell(['getprop', 'ro.build.version.sdk'])).trim();
+        const release = (await adb.shell(['getprop', 'ro.build.version.release'])).trim();
+        return `API ${sdk}, Android ${release}`;
+      },
+      { fatal: true },
+    );
+    await step(
+      'install agent APK',
+      async () => {
+        await adb.uninstall('io.prismtest.agent.test').catch(() => undefined);
+        await adb.install(apk);
+        return `adb install -r -t ${apk}`;
+      },
+      { fatal: true },
+    );
+    await step('instrumentation listed', async () => {
+      const out = await adb.shell(['pm', 'list', 'instrumentation']);
+      const line = out.split(/\r?\n/).find((l) => l.includes(AGENT_PACKAGE));
+      const want = `instrumentation:${AGENT_PACKAGE}/.PrismInstrumentation (target=${AGENT_PACKAGE})`;
+      if (line?.trim() !== want)
+        throw new Error(`expected "${want}", got ${JSON.stringify(line ?? out.trim())}`);
+      return line.trim();
+    });
+    await step('start without token fails cleanly', async () => {
+      // `; true`: newer adb passes the exit status through, and only the output matters here.
+      const out = await shell(`am instrument -w ${AGENT_INSTRUMENTATION}; true`);
+      const problems = checkNoTokenOutput(out);
+      if (problems.length > 0) throw new Error(`${problems.join('; ')}. Output: ${out.trim()}`);
+      return out.trim().split(/\r?\n/).join(' / ');
+    });
+    let pidBefore = '';
+    await step(
+      'open Settings',
+      async () => {
+        await adb.shell(['input', 'keyevent', 'KEYCODE_WAKEUP']);
+        await adb.shell(['wm', 'dismiss-keyguard']).catch(() => '');
+        await adb.shell(['am', 'start', '-W', '-a', 'android.settings.SETTINGS']);
+        pidBefore = await settingsPid();
+        if (!pidBefore) throw new Error(`${SETTINGS_PACKAGE} is not running`);
+        return `pid ${pidBefore}`;
+      },
+      { fatal: true },
+    );
+    await step(
+      'start agent (am instrument, ready line, adb forward, hello)',
+      async () => {
+        const agent = await launchAgent({ adb: launcherAdb, log });
+        ctx.agent = agent;
+        const h = agent.hello;
+        report.device = { ...h.device };
+        report.measurements['startupMs'] = Math.round(agent.startupMs);
+        return (
+          `instance ${agent.ready.instanceId}, device port ${agent.ready.port}, host port ${agent.hostPort}, ` +
+          `protocol ${h.protocol.selected}, startup ${Math.round(agent.startupMs)} ms`
+        );
+      },
+      { fatal: true },
+    );
+    const running = ctx.agent;
+    if (!running) throw new StepFailed('no agent');
+    await step('hello fields', async () => {
+      const h = running.hello;
+      const sdk = Number((await adb.shell(['getprop', 'ro.build.version.sdk'])).trim());
+      const problems: string[] = [];
+      if (h.device.apiLevel !== sdk)
+        problems.push(`apiLevel ${String(h.device.apiLevel)} != ${sdk}`);
+      if (h.device.emulator !== true) problems.push(`emulator is ${String(h.device.emulator)}`);
+      if (h.device.platform !== 'android') problems.push(`platform ${h.device.platform}`);
+      if (h.protocol.selected !== '1.0') problems.push(`protocol ${h.protocol.selected}`);
+      if (problems.length > 0) throw new Error(problems.join('; '));
+      return `apiLevel ${sdk}, emulator true, model ${h.device.model}, capabilities ${h.capabilities.join(' ')}`;
+    });
+    await step('app under test kept running', async () => {
+      const pidAfter = await settingsPid();
+      if (pidAfter !== pidBefore)
+        throw new Error(`Settings pid ${pidBefore} before, ${pidAfter || 'none'} after`);
+      return `pid ${pidAfter} unchanged`;
+    });
+    await step('session.start', async () => `session ${await running.client.sessionStart()}`, {
+      fatal: true,
+    });
+    await step('tree.get', async () => {
+      const snap = await running.client.treeGet({ settle: { maxWaitMs: 1000, quietMs: 100 } });
+      const { problems, summary } = checkTreeShape(snap, SETTINGS_PACKAGE);
+      if (!findByText(snap.root, HOME_ENTRY))
+        problems.push(`no node with text ${String(HOME_ENTRY)}`);
+      if (problems.length > 0) throw new Error(`${problems.join('; ')} (${summary})`);
+      return summary;
+    });
+    await step(
+      'security: 401 without token, 403 for Origin and foreign Host, loopback only',
+      async () => {
+        const token = secrets[0] ?? '';
+        const auth = { Authorization: `Bearer ${token}` };
+        const results = {
+          noToken: await rawStatus(running.hostPort, {}),
+          withOrigin: await rawStatus(running.hostPort, { ...auth, Origin: 'http://x' }),
+          foreignHost: await rawStatus(running.hostPort, { ...auth, Host: 'evil.com' }),
+          valid: await rawStatus(running.hostPort, { ...auth }),
+        };
+        const tcp = await shell('cat /proc/net/tcp /proc/net/tcp6 2>/dev/null; true');
+        const listening = listeningAddresses(tcp, running.ready.port);
+        const problems: string[] = [];
+        if (results.noToken !== 401) problems.push(`no token: ${results.noToken}`);
+        if (results.withOrigin !== 403) problems.push(`Origin: ${results.withOrigin}`);
+        if (results.foreignHost !== 403) problems.push(`Host evil.com: ${results.foreignHost}`);
+        if (results.valid !== 200) problems.push(`valid request: ${results.valid}`);
+        if (listening.length === 0 || listening.some((a) => a !== '127.0.0.1'))
+          problems.push(`listening on ${listening.join(', ') || 'nothing'}`);
+        const detail = `401/403/403/200 as expected; listening on ${listening.join(', ')}`;
+        if (problems.length > 0) throw new Error(problems.join('; '));
+        return detail;
+      },
+    );
+    await step('tap opens a Settings page', async () => {
+      const snap = await running.client.treeGet({ settle: { maxWaitMs: 1000, quietMs: 100 } });
+      const node = findByText(snap.root, HOME_ENTRY);
+      if (!node) throw new Error(`no node with text ${String(HOME_ENTRY)}`);
+      const c = centerOf(node);
+      const res = await running.client.tap(c.x, c.y);
+      const opened = await waitForTree(
+        running,
+        (s) => findByText(s.root, DETAIL_ENTRY) !== undefined,
+        5000,
+      );
+      if (!opened.ok)
+        throw new Error(
+          `tapped ${fmt(c.x)},${fmt(c.y)} but ${String(DETAIL_ENTRY)} did not appear`,
+        );
+      await adb.shell(['input', 'keyevent', 'KEYCODE_BACK']);
+      const back = await waitForTree(
+        running,
+        (s) => findByText(s.root, HOME_ENTRY) !== undefined,
+        5000,
+      );
+      if (!back.ok) throw new Error('Settings home did not come back after BACK');
+      return `tapped "${node.text ?? node.name ?? ''}" at ${fmt(res.at.x)},${fmt(res.at.y)} (agent ${fmt(res.durationMs)} ms); page opened`;
+    });
+
+    await step(`latency: tree.get variants (${n} iterations each)`, async () => {
+      const variants: Record<string, Record<string, unknown>> = {
+        default: {},
+        noRaw: { include: { raw: false } },
+        settle50: { settle: { maxWaitMs: 200, quietMs: 50 } },
+      };
+      const treeGet: Record<string, unknown> = {};
+      for (const [name, params] of Object.entries(variants)) {
+        await running.client.treeGet(params); // warm-up, not counted
+        const stats: CallStats[] = [];
+        const counts: number[] = [];
+        for (let i = 0; i < n; i++) {
+          const snap = await running.client.treeGet(params);
+          if (running.client.lastStats) stats.push(running.client.lastStats);
+          counts.push(snap.nodeCount);
+        }
+        treeGet[name] = { ...callSeries(stats), nodeCount: summarize(counts) };
+      }
+      report.measurements['treeGet'] = treeGet;
+      const d = treeGet['default'] as CallSeries;
+      return `default: agent median ${fmt(d.agentMs.median)} ms, round trip median ${fmt(d.roundTripMs.median)} ms`;
+    });
+    await step(`latency: find + tap (${n} iterations)`, async () => {
+      const totals: number[] = [];
+      const taps: CallStats[] = [];
+      for (let i = 0; i < n; i++) {
+        // Timed like the spike's --find-tap: tree.get with settle, host-side match, tap the centre.
+        const t0 = performance.now();
+        const snap = await running.client.treeGet({ settle: { maxWaitMs: 200, quietMs: 50 } });
+        const node = findByText(snap.root, HOME_ENTRY);
+        if (!node) throw new Error(`iteration ${i}: no node with text ${String(HOME_ENTRY)}`);
+        const c = centerOf(node);
+        await running.client.tap(c.x, c.y);
+        totals.push(performance.now() - t0);
+        if (running.client.lastStats) taps.push(running.client.lastStats);
+        // Not timed: check the tap landed, then go back to the home screen.
+        const opened = await waitForTree(
+          running,
+          (s) => findByText(s.root, DETAIL_ENTRY) !== undefined,
+          5000,
+        );
+        if (!opened.ok) throw new Error(`iteration ${i}: the tap did not open the page`);
+        await adb.shell(['input', 'keyevent', 'KEYCODE_BACK']);
+        const back = await waitForTree(
+          running,
+          (s) => findByText(s.root, HOME_ENTRY) !== undefined,
+          5000,
+        );
+        if (!back.ok) throw new Error(`iteration ${i}: Settings home did not come back`);
+      }
+      const totalMs = summarize(totals);
+      report.measurements['findTap'] = { totalMs, targetMedianMs: 300 };
+      report.measurements['tap'] = callSeries(taps);
+      return `find + tap median ${fmt(totalMs.median)} ms, p95 ${fmt(totalMs.p95)} ms (every tap opened the page)`;
+    });
+    await step('token never in logcat', async () => {
+      const token = secrets[0];
+      if (!token) throw new Error('the launcher registered no token');
+      const logcat = await adb.run(['logcat', '-d'], 60_000);
+      if (logcat.includes(token)) throw new Error('the agent token appears in logcat');
+      return `${logcat.split('\n').length} logcat lines checked`;
+    });
+    await step('stop agent', async () => {
+      await running.stop();
+      delete ctx.agent;
+      await sleep(500);
+      const pid = (await shell(`pidof ${AGENT_PACKAGE} || true`)).trim();
+      if (pid) throw new Error(`agent process ${pid} still running`);
+      return 'session stopped, forward removed, agent process gone';
+    });
+  } catch (e) {
+    if (!(e instanceof StepFailed)) {
+      report.ok = false;
+      report.steps.push({
+        name: 'unexpected error',
+        ok: false,
+        ms: 0,
+        detail: e instanceof Error ? e.message : String(e),
+      });
+    }
+  } finally {
+    await ctx.agent?.stop().catch(() => undefined);
+  }
+
+  const json = JSON.stringify({ ...report, devicePort: DEFAULT_DEVICE_PORT }, null, 2);
+  if (values.out) writeFileSync(values.out, json);
+  const summary = formatSummary(report);
+  if (values.summary) appendFileSync(values.summary, summary);
+  console.log(json);
+  console.log(summary);
+  if (!report.ok) process.exitCode = 1;
+}
+
+// Run only when executed directly, not when imported by tests.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((e: unknown) => {
+    console.error(e instanceof Error ? e.message : e);
+    process.exitCode = 1;
+  });
+}

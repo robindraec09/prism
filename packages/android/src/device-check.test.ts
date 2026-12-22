@@ -1,0 +1,155 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import {
+  checkNoTokenOutput,
+  checkTreeShape,
+  findByText,
+  formatSummary,
+  listeningAddresses,
+  type DeviceCheckReport,
+} from './device-check.js';
+import type { Snapshot, UiNode } from './protocol.js';
+import { summarize } from './stats.js';
+
+/** Real Dispatcher output from the JVM run (see fixtures/README.md). */
+function snapshot(): Snapshot {
+  const body = JSON.parse(
+    readFileSync(new URL('./fixtures/tree-get.json', import.meta.url), 'utf8'),
+  ) as { result: Snapshot };
+  return body.result;
+}
+
+function findIn(root: UiNode, pred: (n: UiNode) => boolean): UiNode | undefined {
+  if (pred(root)) return root;
+  for (const c of root.children) {
+    const hit = findIn(c, pred);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+describe('findByText', () => {
+  it('matches text or name, in document order', () => {
+    const root = snapshot().root;
+    expect(findByText(root, /^Sign in$/)?.role).toBe('button');
+    expect(findByText(root, /^Email$/)?.role).toBe('textbox');
+    expect(findByText(root, /^Nope$/)).toBeUndefined();
+  });
+
+  it('skips nodes that are not visible or off screen', () => {
+    const snap = snapshot();
+    const button = findIn(snap.root, (n) => n.text === 'Sign in');
+    if (!button) throw new Error('fixture changed');
+    button.onScreen = false;
+    expect(findByText(snap.root, /^Sign in$/)).toBeUndefined();
+    button.onScreen = true;
+    button.visible = false;
+    expect(findByText(snap.root, /^Sign in$/)).toBeUndefined();
+  });
+});
+
+describe('checkTreeShape', () => {
+  it('accepts a screen root with an application window of the package', () => {
+    const snap = { ...snapshot(), nodeCount: 120 };
+    const { problems, summary } = checkTreeShape(snap, 'com.example.shop');
+    expect(problems).toEqual([]);
+    expect(summary).toContain('window/application/com.example.shop');
+  });
+
+  it('reports the wrong package, a missing screen root and tiny trees', () => {
+    const snap = snapshot();
+    expect(checkTreeShape(snap, 'com.android.settings').problems).toEqual([
+      'no application window of com.android.settings',
+      'only 6 nodes',
+    ]);
+    const noScreen = { ...snap, nodeCount: 120, root: { ...snap.root, role: 'generic' } };
+    expect(checkTreeShape(noScreen, 'com.example.shop').problems).toEqual([
+      'root role is generic, expected screen',
+    ]);
+    const empty = { ...snap, nodeCount: 120, root: { ...snap.root, children: [] } };
+    expect(checkTreeShape(empty, 'com.example.shop').problems).toContain(
+      'the screen node has no window children',
+    );
+  });
+});
+
+describe('listeningAddresses', () => {
+  const tcp = [
+    '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+    '   0: 0100007F:1BBC 00000000:0000 0A 00000000:00000000 00:00000000 00000000 10150        0 1',
+    '   1: 0100007F:1BBC 0100007F:A1B2 01 00000000:00000000 00:00000000 00000000 10150        0 2',
+    '   2: 00000000:1388 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 3',
+    '   3: 00000000000000000000000000000000:1BBC 00000000000000000000000000000000:0000 0A 0',
+  ].join('\n');
+
+  it('lists LISTEN sockets on the port, IPv4 decoded', () => {
+    expect(listeningAddresses(tcp, 7100)).toEqual([
+      '127.0.0.1',
+      '00000000000000000000000000000000',
+    ]);
+    expect(listeningAddresses(tcp, 5000)).toEqual(['0.0.0.0']);
+    expect(listeningAddresses(tcp, 80)).toEqual([]);
+  });
+});
+
+describe('checkNoTokenOutput', () => {
+  it('accepts the failure line and code 0, plain and -r forms', () => {
+    expect(
+      checkNoTokenOutput(
+        'PRISM_AGENT_FAILED missing or short instrumentation argument prismToken (need >= 32 characters)\nINSTRUMENTATION_CODE: 0\n',
+      ),
+    ).toEqual([]);
+    expect(
+      checkNoTokenOutput(
+        'INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED missing prismToken\r\nINSTRUMENTATION_CODE: 0\r\n',
+      ),
+    ).toEqual([]);
+  });
+
+  it('reports a missing line, a wrong reason and a wrong code', () => {
+    expect(checkNoTokenOutput('INSTRUMENTATION_CODE: -1\n')).toEqual([
+      'no PRISM_AGENT_FAILED line',
+      'no INSTRUMENTATION_CODE: 0',
+    ]);
+    expect(checkNoTokenOutput('PRISM_AGENT_FAILED bad port\nINSTRUMENTATION_CODE: 0')).toEqual([
+      'failure reason does not name prismToken: bad port',
+    ]);
+  });
+});
+
+describe('formatSummary', () => {
+  it('renders steps and latency rows as Markdown', () => {
+    const series = {
+      roundTripMs: summarize([10, 12, 14]),
+      agentMs: summarize([8, 9, 10]),
+      wireBytes: summarize([900, 900, 900]),
+    };
+    const report: DeviceCheckReport = {
+      date: '2026-12-22T00:00:00.000Z',
+      device: { apiLevel: 34, osVersion: '14', model: 'sdk_gphone64_x86_64', emulator: true },
+      ok: false,
+      steps: [
+        { name: 'tree.get', ok: true, ms: 41.26, detail: 'a | b' },
+        { name: 'tap', ok: false, ms: 5, detail: 'line1\nline2' },
+      ],
+      measurements: {
+        startupMs: 812,
+        treeGet: { default: { ...series, nodeCount: summarize([100, 100, 100]) } },
+        tap: series,
+        findTap: { totalMs: summarize([100, 120, 140]), targetMedianMs: 300 },
+      },
+    };
+    const md = formatSummary(report);
+    expect(md).toContain('## Android device procedure: FAIL');
+    expect(md).toContain('Device: API 34, Android 14, sdk_gphone64_x86_64, emulator true');
+    expect(md).toContain('| tree.get | pass | 41.3 | a \\| b |');
+    expect(md).toContain('| tap | **FAIL** | 5 | line1 line2 |');
+    expect(md).toContain('| tree.get default: agent ms | 3 | 9 | 10 | 8 | 10 |');
+    expect(md).toContain('| tree.get default: nodes | 3 | 100 | 100 | 100 | 100 |');
+    expect(md).toContain('| action.tap: round trip ms | 3 | 12 | 14 | 10 | 14 |');
+    expect(md).toContain(
+      '| find + tap: total ms (target median < 300) | 3 | 120 | 140 | 100 | 140 |',
+    );
+    expect(md).toContain('| agent start-up ms | 1 | 812 | - | - | - |');
+  });
+});
