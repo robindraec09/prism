@@ -385,6 +385,15 @@ function copySchema(
   const out: Json = {};
   for (const [key, value] of Object.entries(schema)) {
     if (ANNOTATIONS.has(key) || key.startsWith('x-')) continue;
+    // Draft 4's id keyword is not an OpenAPI 3.0 keyword: two schemas with the same
+    // `id` would otherwise clash ("Duplicate schema URI") when indexing.
+    if (ctx.v30 && key === 'id' && typeof value === 'string') continue;
+    if (key === '$ref' && typeof value === 'string' && (value === '#' || value.startsWith('#/'))) {
+      // One spelling for every local reference (raw `{`, RFC 6901 `%7B`, `a%b`, `a%25b`):
+      // the one schemas are indexed under, at any depth.
+      out[key] = `#${validatorPointer(pointerSteps(value))}`;
+      continue;
+    }
     if (SCHEMA_MAP.has(key) && isObject(value)) {
       out[key] = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, copySchema(ctx, v)]));
     } else if (key === 'allOf' && Array.isArray(value)) {
@@ -515,8 +524,13 @@ function schemaDocument(ctx: CopyContext): Json {
  */
 function schemaPositions(root: Json): string[][] {
   const out: string[][] = [];
+  // Objects, and arrays (`parameters` in the original document) by index.
   const entries = (node: unknown): [string, unknown][] =>
-    isObject(node) ? Object.entries(node) : [];
+    Array.isArray(node)
+      ? node.map((v, i): [string, unknown] => [String(i), v])
+      : isObject(node)
+        ? Object.entries(node)
+        : [];
   const holder = (node: unknown, steps: string[]): void => {
     if (!isObject(node)) return;
     if ('schema' in node) out.push([...steps, 'schema']);
@@ -546,6 +560,36 @@ function schemaPositions(root: Json): string[][] {
     pathItem(item, ['components', 'pathItems', name]);
   }
   return out;
+}
+
+function describeValue(value: unknown): string {
+  if (Array.isArray(value)) return 'an array';
+  if (value === undefined) return 'undefined';
+  return JSON.stringify(value);
+}
+
+/**
+ * Fails loading when a schema, or a subschema under a schema keyword, is
+ * neither an object nor a boolean (`schema: null`, `properties: { a: 'string' }`),
+ * with its location, instead of a validator error at the first validation.
+ */
+function checkSchema(schema: unknown, steps: readonly string[]): void {
+  if (typeof schema === 'boolean') return;
+  if (!isObject(schema)) {
+    throw invalid(
+      `The OpenAPI spec's schema at #${toPointer(steps)} is not a schema: it is ${describeValue(schema)}. ` +
+        'A schema is an object (or, in 3.1, true or false).',
+    );
+  }
+  for (const [key, value] of Object.entries(schema)) {
+    if (SCHEMA_MAP.has(key) && isObject(value)) {
+      for (const [name, sub] of Object.entries(value)) checkSchema(sub, [...steps, key, name]);
+    } else if ((SCHEMA_ARRAY.has(key) || key === 'items') && Array.isArray(value)) {
+      value.forEach((sub, i) => checkSchema(sub, [...steps, key, String(i)]));
+    } else if (SCHEMA_ONE.has(key)) {
+      checkSchema(value, [...steps, key]);
+    }
+  }
 }
 
 /** The validator's form of a pointer: each step escaped, then percent-encoded. */
@@ -863,8 +907,9 @@ type Lookup = { found: Found } | { error: string };
  * header and cookie parameters, body) against it. Compiled schemas are cached,
  * so load a spec once per file and reuse it.
  *
- * Supported: local `$ref`s (`#/components/...`) in schemas and in
- * parameters, request bodies, responses, headers and path items; OpenAPI 3.0
+ * Supported: local `$ref`s (`#/components/...`, written raw or
+ * percent-encoded as RFC 6901 allows) in schemas and in parameters, request
+ * bodies, responses, headers and path items; OpenAPI 3.0
  * schemas (validated as JSON Schema draft 4, with `nullable` turned into a
  * `null` type) and 3.1 schemas (2020-12, or the draft `jsonSchemaDialect`
  * names); `readOnly` properties are not required in requests nor `writeOnly`
@@ -933,6 +978,7 @@ export class OpenApiSpec {
         );
       }
     }
+    for (const steps of schemaPositions(document)) checkSchema(at(document, steps), steps);
     const paths = isObject(document['paths']) ? document['paths'] : {};
     this.#templates = Object.keys(paths)
       .filter((p) => p.startsWith('/'))
@@ -1102,9 +1148,9 @@ export class OpenApiSpec {
         for (const steps of schemaPositions(root)) {
           const schema = at(root, steps);
           if (typeof schema === 'boolean' || isObject(schema)) {
-            // Keyed as a `$ref` to it resolves: the URL parser's fragment encoding.
-            const pointer = new URL(`#${toPointer(steps)}`, base).hash.slice(1);
-            dereference(schema as Schema, lookup, base, pointer);
+            // Keyed like the validator keys nested schemas (escaped, then `encodeURI`),
+            // which is also how every local `$ref` is spelled in the copy (`copySchema`).
+            dereference(schema as Schema, lookup, base, validatorPointer(steps));
           }
         }
       } catch (error) {
@@ -1597,7 +1643,8 @@ function specLocation(
  * @param options - Base path of the API in request URLs.
  * @returns The spec, with compiled schemas cached on it.
  * @throws PrismError `invalid-request` when the file cannot be read or parsed,
- *   the document is not OpenAPI 3.0/3.1, or it refers to other files.
+ *   the document is not OpenAPI 3.0/3.1, it refers to other files, or a
+ *   schema in it is not an object or a boolean.
  *
  * @example
  * ```ts

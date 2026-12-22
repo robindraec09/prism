@@ -745,6 +745,112 @@ describe('OpenApiSpec: review findings (P0-25c-1 round 2)', () => {
     ]);
   });
 
+  it('resolves every spelling of a local $ref: raw, RFC 6901 percent-encoded, nested odd names', () => {
+    const spec = loadOpenApi({
+      openapi: '3.1.0',
+      paths: {
+        '/b/{id}': {
+          get: {
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }],
+            responses: {
+              '200': {
+                description: 'ok',
+                content: json({ $ref: '#/paths/~1b~1%7Bid%7D/get/parameters/0/schema' }),
+              },
+              '201': { description: 'ok', content: json({ $ref: '#/components/schemas/a%25b' }) },
+              '202': { description: 'ok', content: json({ $ref: '#/components/schemas/a%b' }) },
+              '203': {
+                description: 'ok',
+                content: json({ $ref: '#/components/schemas/A/properties/a{b}' }),
+              },
+              '204': {
+                description: 'ok',
+                content: json({ $ref: '#/components/schemas/A/properties/a%7Bb%7D' }),
+              },
+              '205': {
+                description: 'ok',
+                content: json({ $ref: '#/components/schemas/A/properties/sp%20ace' }),
+              },
+            },
+          },
+        },
+      },
+      components: {
+        schemas: {
+          'a%b': { type: 'boolean' },
+          A: {
+            type: 'object',
+            properties: { 'a{b}': { type: 'string' }, 'sp ace': { type: 'null' } },
+          },
+        },
+      },
+    });
+    const at = (status: number): string[] =>
+      lines(spec.validateResponse({ method: 'GET', url: '/b/1', status, json: 1.5 })).map((l) =>
+        l.replace(/^response body: Instance type "number" is invalid\. Expected /, ''),
+      );
+    vexpect(at(200)).toEqual(['"integer". (#/paths/~1b~1{id}/get/parameters/0/schema/type)']);
+    vexpect(at(201)).toEqual(['"boolean". (#/components/schemas/a%b/type)']);
+    vexpect(at(202)).toEqual(['"boolean". (#/components/schemas/a%b/type)']);
+    vexpect(at(203)).toEqual(['"string". (#/components/schemas/A/properties/a{b}/type)']);
+    vexpect(at(204)).toEqual(['"string". (#/components/schemas/A/properties/a{b}/type)']);
+    vexpect(at(205)).toEqual(['"null". (#/components/schemas/A/properties/sp ace/type)']);
+  });
+
+  it('ignores draft-4 `id` in OpenAPI 3.0 schemas, so repeated ids do not break indexing', () => {
+    const spec = loadOpenApi({
+      openapi: '3.0.3',
+      paths: {
+        '/a': {
+          get: {
+            responses: {
+              '200': { description: 'ok', content: json({ $ref: '#/components/schemas/A' }) },
+              '201': { description: 'ok', content: json({ id: 'thing', type: 'string' }) },
+            },
+          },
+        },
+      },
+      components: {
+        schemas: { A: { id: 'thing', type: 'integer' }, B: { id: 'thing', type: 'string' } },
+      },
+    });
+    vexpect(
+      lines(spec.validateResponse({ method: 'GET', url: '/a', status: 200, json: 1 })),
+    ).toEqual([]);
+    vexpect(
+      lines(spec.validateResponse({ method: 'GET', url: '/a', status: 201, json: 1 })),
+    ).toEqual([
+      'response body: Instance type "number" is invalid. Expected "string". (#/paths/~1a/get/responses/201/content/application~1json/schema/type)',
+    ]);
+  });
+
+  it('refuses a schema that is not an object (or a boolean) when loading', () => {
+    const doc = (schema: unknown): OpenApiDocument => ({
+      openapi: '3.1.0',
+      paths: {
+        '/a': {
+          get: {
+            parameters: [{ name: 'q', in: 'query', schema: { type: 'string' } }],
+            responses: { '200': { description: 'ok', content: json(schema) } },
+          },
+        },
+      },
+    });
+    vexpect(() => loadOpenApi(doc(null))).toThrow(
+      "The OpenAPI spec's schema at #/paths/~1a/get/responses/200/content/application~1json/schema is not a schema: it is null. A schema is an object (or, in 3.1, true or false).",
+    );
+    vexpect(() => loadOpenApi(doc({ properties: { a: 'string' } }))).toThrow(
+      'The OpenAPI spec\'s schema at #/paths/~1a/get/responses/200/content/application~1json/schema/properties/a is not a schema: it is "string".',
+    );
+    vexpect(() => loadOpenApi(doc({ allOf: [{ type: 'string' }, 7] }))).toThrow(
+      /schema\/allOf\/1 is not a schema: it is 7\./,
+    );
+    vexpect(() =>
+      loadOpenApi({ openapi: '3.0.3', paths: {}, components: { schemas: { A: [] } } }),
+    ).toThrow(/#\/components\/schemas\/A is not a schema: it is an array\./);
+    vexpect(loadOpenApi(doc(true)).version).toBe('3.1.0');
+  });
+
   it('reads parameter types through allOf, anyOf and oneOf', () => {
     const spec = loadOpenApi({
       openapi: '3.0.3',
