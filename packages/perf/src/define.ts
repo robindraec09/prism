@@ -108,6 +108,34 @@ export interface LoadTestOptions<TData = unknown> {
    * between 1 and `os.availableParallelism() - 1`.
    */
   readonly workers?: number;
+  /**
+   * The most cookie `name=value` pairs each worker thread keeps for masking (P0-35). Every cookie
+   * a virtual user's jar stores is registered as a pair, so `sid=7` in report text shows as
+   * `sid=***`; past the cap, new cookies are masked only where they are structured data (cookie
+   * objects, `Cookie` and `Set-Cookie` headers), and the run emits one Node.js warning with code
+   * `PRISM_COOKIE_PAIR_CAP`. Raise it when one thread's virtual users receive more distinct
+   * cookies; memory grows with it. A whole number >= 1. `runLoadTest`'s option of the same name
+   * overrides it. Default: 10,000.
+   *
+   * @example
+   * ```ts
+   * loadTest({ model, scenario, maxCookiePairs: 50_000 });
+   * ```
+   */
+  readonly maxCookiePairs?: number;
+}
+
+/** Default of `maxCookiePairs`: the same as the test runner's (core's registry default). */
+export const DEFAULT_MAX_COOKIE_PAIRS = 10_000;
+
+/** Checks a `maxCookiePairs` value: a whole number >= 1, as the test runner requires. */
+export function checkMaxCookiePairs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(
+      `maxCookiePairs must be a whole number >= 1, but got ${String(value)}. For example maxCookiePairs: 50_000 when virtual users receive more cookies.`,
+    );
+  }
+  return value;
 }
 
 const BRAND: unique symbol = Symbol.for('prismtest.perf.loadTest') as never;
@@ -209,6 +237,7 @@ export function loadTest<TData = unknown>(options: LoadTestOptions<TData>): Load
   ) {
     throw new RangeError(`workers must be an integer >= 1, but got ${String(options.workers)}.`);
   }
+  if (options.maxCookiePairs !== undefined) checkMaxCookiePairs(options.maxCookiePairs);
   if (options.data !== undefined && (!Array.isArray(options.data) || options.data.length === 0)) {
     throw new TypeError('`data` must be a non-empty array when given.');
   }

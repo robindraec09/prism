@@ -8,7 +8,14 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 
-import { isLoadTest, resolveModel, type LoadTest, type ResolvedModel } from './define.js';
+import {
+  checkMaxCookiePairs,
+  DEFAULT_MAX_COOKIE_PAIRS,
+  isLoadTest,
+  resolveModel,
+  type LoadTest,
+  type ResolvedModel,
+} from './define.js';
 import type { HostMessage, WorkerInit, WorkerMessage } from './messages.js';
 import { RunMetrics, type IterationStats, type RequestStats } from './metrics.js';
 import { autoWorkers, splitModel } from './plan.js';
@@ -43,6 +50,13 @@ export interface RunLoadTestOptions {
    * flags inherited from the host process are left out of the workers' flags instead.
    */
   readonly execArgv?: readonly string[];
+  /**
+   * The most cookie `name=value` pairs each worker thread keeps for masking; overrides the load
+   * test's `maxCookiePairs` (see `LoadTestOptions.maxCookiePairs`). The first thread that reaches
+   * it makes the run emit one Node.js warning, code `PRISM_COOKIE_PAIR_CAP`
+   * (`COOKIE_PAIR_CAP_WARNING_CODE` from `@prismtest/core`). A whole number >= 1. Default: 10,000.
+   */
+  readonly maxCookiePairs?: number;
 }
 
 /** The outcome of {@link runLoadTest} (PERF-3). Latencies are in milliseconds. */
@@ -68,6 +82,22 @@ export interface LoadResult {
   readonly warnings: readonly SaturationWarning[];
   /** Per-worker health over the run. */
   readonly health: readonly WorkerHealth[];
+}
+
+/**
+ * A copy of `@prismtest/core`'s `COOKIE_PAIR_CAP_WARNING_CODE` (the maxCookiePairs tests in
+ * run.test.ts listen for core's). Not imported: the coordinator never loads core otherwise, and
+ * importing it costs ~40 ms CPU and ~7 MB of heap at every start.
+ */
+const COOKIE_PAIR_CAP_WARNING_CODE = 'PRISM_COOKIE_PAIR_CAP';
+
+/**
+ * The text of the `PRISM_COOKIE_PAIR_CAP` warning of a load test (P0-35): what happened, what it
+ * means for reports and the setting to change.
+ */
+export function cookiePairCapWarning(limit: number, workers: number): string {
+  const n = limit.toLocaleString('en-US');
+  return `This load test reached maxCookiePairs (${n}): each of its ${workers} worker thread(s) keeps at most ${n} cookie name=value pairs for masking. Cookies registered after that are masked in reports only where they are structured data (cookie objects, Cookie and Set-Cookie headers), not where their name=value appears in other text (for example an expect() failure message the run lists among its errors). If such messages can show cookies, raise maxCookiePairs in loadTest() (or the runLoadTest option), which costs memory.`;
 }
 
 function moduleHref(module: string | URL): string {
@@ -178,6 +208,9 @@ export async function runLoadTest(
   if (!Number.isSafeInteger(wanted) || wanted < 1) {
     throw new RangeError(`workers must be an integer >= 1, but got ${String(wanted)}.`);
   }
+  const maxCookiePairs = checkMaxCookiePairs(
+    options.maxCookiePairs ?? test.options.maxCookiePairs ?? DEFAULT_MAX_COOKIE_PAIRS,
+  );
   const shares = splitModel(model, wanted);
   const intervalMs = options.intervalMs ?? 1000;
   const name = test.options.name ?? basename(fileURLToPath(href)).replace(/\.[^.]+$/, '');
@@ -215,6 +248,7 @@ export async function runLoadTest(
     let settled = false;
     let stopped = false;
     let cpuTimer: ReturnType<typeof setInterval> | undefined;
+    let cookieCapWarned = false;
 
     /** Stops timers and listeners; resolves once every worker has terminated. */
     const cleanup = async (): Promise<void> => {
@@ -292,7 +326,14 @@ export async function runLoadTest(
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
     for (const share of shares) {
-      const workerData: WorkerInit = { moduleUrl: href, exportName, model, share, intervalMs };
+      const workerData: WorkerInit = {
+        moduleUrl: href,
+        exportName,
+        model,
+        share,
+        intervalMs,
+        maxCookiePairs,
+      };
       let w: Worker;
       try {
         w = newWorker(workerData);
@@ -314,6 +355,13 @@ export async function runLoadTest(
             break;
           case 'interval':
           case 'done':
+            // Once per run, however many threads reach their cap.
+            if (m.cookieCap !== undefined && !cookieCapWarned) {
+              cookieCapWarned = true;
+              process.emitWarning(cookiePairCapWarning(m.cookieCap, shares.length), {
+                code: COOKIE_PAIR_CAP_WARNING_CODE,
+              });
+            }
             metrics.add(m.delta);
             monitor.observeWorker(i, {
               atMs: m.atMs,
