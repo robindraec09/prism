@@ -70,9 +70,14 @@ recorded parent is the browser's PID and it was created while that PID was the b
 (between just before the launch and Node's sight of the browser's exit, each widened by 50 ms
 for clock granularity), or if its parent is a live process of the tree and it was created
 after that parent. Each is ended through a handle whose creation time matched the snapshot,
-opened with only the rights that needs (terminate, limited query, synchronize: Chrome's
-sandboxed processes refuse more, so `Get-Process` cannot open them); then the walk waits for them (up to 2 s), snapshots again (up to three passes), and reports
-what its last snapshot still shows. `close()` reports the browser cleared only when Node has
+opened with only the rights that needs (terminate, limited query, synchronize); then the walk
+waits on those handles for them to exit (up to 2 s), closes the handles, snapshots again (up to
+three passes), and reports what its last snapshot still shows. A process that refuses to be
+ended because it is already exiting (Chrome's job object ends its sandboxed processes once the
+browser has gone), or that cannot be opened at all, is waited for: the walk snapshots again
+until it has left, within the same 2 s. (`Get-Process`, which the walk used before, reports
+such exiting processes as gone or exited while they still have threads, so it was no proof
+that they had left.) `close()` reports the browser cleared only when Node has
 seen it exit and that last snapshot shows nothing of its tree. A process that has exited but
 that some program still holds a handle to stays in Windows' process table with no threads; it
 is not running, so it does not count.
@@ -95,9 +100,12 @@ is not running, so it does not count.
   `--user-data-dir` to every child), or was started by such a process, is ended by a second
   PowerShell run, which opens each process, checks that its creation time matches the listing
   and ends it through that same handle. It then waits for the processes to exit and lists
-  again, at most two such runs. That second run opens processes with `Get-Process`, which
-  cannot open Chrome's sandboxed processes: what it cannot end is reported as left
-  (`cleared: false`), never as cleared.
+  again, at most two such runs. That second run emits no P/Invoke method (it is also the
+  fallback for when AMSI blocks the walk): it opens processes with the same limited rights
+  through the `kernel32` declarations that .NET Framework ships for its own `Process` class,
+  found by reflection. A process it cannot open, or that is already exiting, is waited for
+  until it has gone. What it cannot end is reported as left (`cleared: false`), never as
+  cleared.
 
 Set `PRISM_DEBUG_WINDOWS_CLOSE=1` to also list by profile folder after every close (with
 longer bounds) and, after a clean exit, get a warning with code `PRISM_WINDOWS_CLOSE_DEBUG`
@@ -126,23 +134,37 @@ once start one PowerShell each.
 **PowerShell blocked (Windows).** Where AppLocker or WDAC blocks `powershell.exe`, the walk and
 the listing fail (usually at once): `close()` still ends the browser through its handle and
 resolves with `cleared: false` and a `PRISM_BROWSER_SHUTDOWN` warning that the processes could
-not be checked, and nothing hangs. Under Constrained Language Mode the walk cannot emit its
-native call and reads the table through `Get-CimInstance` instead (slower when WMI starts
-cold; covered by a Windows CI test). The scripts are passed with `-EncodedCommand`, to which
+not be checked, and nothing hangs. Under Constrained Language Mode the walk can neither emit
+its native call nor use reflection: it reads the table through `Get-CimInstance` (slower when
+WMI starts cold) and opens processes with `Get-Process`, which asks for full access. A process
+it cannot open is not ended there, and one it reports exited may still be exiting: both are
+waited for until they have left (Chrome's job object ends its sandboxed processes once the
+browser has gone). Both the walk and the fallback listing under this mode are covered by
+Windows CI tests with real Chrome. The scripts are passed with `-EncodedCommand`, to which
 the PowerShell execution policy does not apply, so `ExecutionPolicy` settings do not block
 them.
 
 **Antivirus and EDR (Windows).** The walk runs a hidden `powershell.exe -EncodedCommand` that
-emits a P/Invoke method into `ntdll.dll` at run time, once per `close()`. Security products
-(AMSI, EDR) watch for exactly that pattern, so on a managed machine a close may raise a
-security alert, or AMSI may block the script ("This script contains malicious content and has
-been blocked by your antivirus software"). Prism only reads the process table this way and
-ends the browser's own processes. When the script is blocked, the walk prints no result,
-`close()` falls back to the `Get-CimInstance` listing by profile folder (slower, and
-`cleared: false` with a warning if WMI is too slow to answer within the budget), and nothing
-hangs. To avoid the pattern altogether, set `PRISM_WINDOWS_PROCESS_SNAPSHOT=cim`: the walk
-then reads the table with `Get-CimInstance` only, which is slower, especially on a cold
-start. A helper that needs no emitted P/Invoke is a possible follow-up.
+emits P/Invoke methods at run time, once per `close()`: `NtQuerySystemInformation` from
+`ntdll.dll` to read the process table, and `OpenProcess`, `GetProcessTimes`,
+`TerminateProcess`, `WaitForSingleObject` and `CloseHandle` from `kernel32.dll` to open, check,
+end and wait for processes of other programs' trees. Security products (AMSI, EDR) watch for
+exactly that pattern, and ending processes from encoded PowerShell is the part most likely to
+alert, so on a managed machine a close may raise a security alert, or AMSI may block the
+script ("This script contains malicious content and has been blocked by your antivirus
+software"). Prism ends only the browser's own processes, each checked by creation time. When
+the script is blocked, the walk prints no result, `close()` falls back to the
+`Get-CimInstance` listing by profile folder (slower, and `cleared: false` with a warning if
+WMI is too slow to answer within the budget), and nothing hangs. To avoid the emitted pattern
+altogether, set `PRISM_WINDOWS_PROCESS_SNAPSHOT=cim` (any case; other values are ignored with
+a `PRISM_WINDOWS_PROCESS_SNAPSHOT` warning): the walk then reads the table with
+`Get-CimInstance` and opens processes through .NET Framework's own `kernel32` declarations
+(`OpenProcess`, `GetProcessTimes`, `TerminateProcess`, found by reflection), with the same
+limited rights and waits as the native walk. It is slower, especially on a cold start, and is followed by a
+listing by profile folder, since CIM gives creation times in local time, which can be an
+hour off around a daylight-saving change. That still calls `OpenProcess` and
+`TerminateProcess` on other processes, which some products may watch too. A helper that needs
+no PowerShell is a possible follow-up.
 
 If the bound expires, or (Windows) neither the walk nor the listing could read the process
 table, so the children were not checked, `close()` still resolves, so it never hangs, and emits a Node
@@ -152,7 +174,10 @@ Warnings print to stderr by default and can be observed with `process.on('warnin
 The process-exit hook that kills browsers a test run forgot to close cannot wait (only
 synchronous work runs at exit), so it only sends the kill. On Windows that is one blocking tree
 walk for all the browsers still running (one PowerShell run, at most 5 s in all, not waiting
-for exits), then each browser through its handle (alone, if the walk fails).
+for exits), then each browser through its handle (alone, if the walk fails). The same walk
+also ends what is left of browsers that exited on their own but whose `close()` never ran or
+did not report them cleared: their children may outlive them (P0-27m). As in `close()`, only
+processes created under such a browser's PID between its launch and its exit are taken.
 
 **Limit: Chrome's crash handler (Linux, macOS).** `chrome_crashpad_handler` runs in a process group of its own,
 so `close()` neither kills nor waits for it; it exits by itself within about 2 s of the
