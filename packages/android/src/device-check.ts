@@ -351,6 +351,52 @@ async function waitForTree(
   }
 }
 
+/**
+ * Layout signature of a snapshot: every visible, on-screen node's role, text and bounds. Two
+ * snapshots with the same signature show the same layout.
+ *
+ * @example
+ * ```ts
+ * if (layoutSignature(a) === layoutSignature(b)) console.log('nothing moved');
+ * ```
+ */
+export function layoutSignature(snapshot: Snapshot): string {
+  const parts: string[] = [];
+  for (const node of walk(snapshot.root)) {
+    if (!node.visible || !node.onScreen) continue;
+    const b = node.bounds;
+    parts.push(`${node.role}|${node.text ?? ''}|${b.x},${b.y},${b.width},${b.height}`);
+  }
+  return parts.join('\n');
+}
+
+/**
+ * Takes snapshots until `predicate` holds and the layout ({@link layoutSignature}) has not changed
+ * for `quietMs`, or `timeoutMs` passes.
+ */
+async function waitForStableLayout(
+  agent: RunningAgent,
+  predicate: (s: Snapshot) => boolean,
+  quietMs: number,
+  timeoutMs: number,
+): Promise<{ ok: boolean; snapshot: Snapshot }> {
+  const end = Date.now() + timeoutMs;
+  let since = Date.now();
+  let last = '';
+  for (;;) {
+    const snapshot = await agent.client.treeGet();
+    const sig = predicate(snapshot) ? layoutSignature(snapshot) : '';
+    if (sig === '' || sig !== last) {
+      last = sig;
+      since = Date.now();
+    } else if (Date.now() - since >= quietMs) {
+      return { ok: true, snapshot };
+    }
+    if (Date.now() > end) return { ok: false, snapshot };
+    await sleep(250);
+  }
+}
+
 class StepFailed extends Error {}
 
 async function main(): Promise<void> {
@@ -557,11 +603,20 @@ async function main(): Promise<void> {
         throw new Error(
           `Settings home did not come up; on screen: ${describeScreen(home.snapshot)}`,
         );
-      return home.snapshot;
+      // The API 29 Settings home loads its suggestion cards after it is drawn, which moves the
+      // list down after a settled snapshot (seen in CI: a tap computed from the earlier layout
+      // opened Gmail's "Set up email" or Display). The measurement is find + tap on a static
+      // element, so wait (not timed) until the layout has stopped changing.
+      const stable = await waitForStableLayout(running, onHome, 1000, 10_000);
+      if (!stable.ok)
+        throw new Error(
+          `Settings home layout did not stop changing within 10 s; on screen: ${describeScreen(stable.snapshot)}`,
+        );
+      return stable.snapshot;
     };
     // The last activity starts, for failure messages: which app or page a tap opened.
     const recentStarts = async (): Promise<string> => {
-      const out = await shell('logcat -d -t 400 -s ActivityTaskManager:I ActivityManager:I; true');
+      const out = await shell('logcat -d -s ActivityTaskManager:I ActivityManager:I; true');
       const starts = out.split(/\r?\n/).filter((l) => l.includes('START u0'));
       return starts
         .slice(-3)

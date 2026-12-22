@@ -6,6 +6,7 @@ import {
   checkTreeShape,
   findByText,
   formatSummary,
+  layoutSignature,
   listeningAddresses,
   onHome,
   type DeviceCheckReport,
@@ -71,6 +72,36 @@ describe('onHome and describeScreen', () => {
     expect(describeScreen(screen(['a', 'b', 'c']), 2)).toBe(
       'windows [window/com.example.shop "Shop"], texts ["a", "b"]',
     );
+  });
+});
+
+describe('layoutSignature', () => {
+  it('changes when a visible node moves or its text changes, not for hidden nodes', () => {
+    const base = layoutSignature(snapshot());
+    expect(layoutSignature(snapshot())).toBe(base);
+
+    const moved = snapshot();
+    const button = findIn(moved.root, (n) => n.text === 'Sign in');
+    if (!button) throw new Error('fixture changed');
+    button.bounds = { ...button.bounds, y: button.bounds.y + 120 };
+    expect(layoutSignature(moved)).not.toBe(base);
+
+    const renamed = snapshot();
+    const b2 = findIn(renamed.root, (n) => n.text === 'Sign in');
+    if (!b2) throw new Error('fixture changed');
+    b2.text = 'Log in';
+    expect(layoutSignature(renamed)).not.toBe(base);
+
+    const hidden = snapshot();
+    const b3 = findIn(hidden.root, (n) => n.text === 'Sign in');
+    if (!b3) throw new Error('fixture changed');
+    b3.visible = false;
+    const hiddenMoved = snapshot();
+    const b4 = findIn(hiddenMoved.root, (n) => n.text === 'Sign in');
+    if (!b4) throw new Error('fixture changed');
+    b4.visible = false;
+    b4.bounds = { ...b4.bounds, y: 0 };
+    expect(layoutSignature(hiddenMoved)).toBe(layoutSignature(hidden));
   });
 });
 
