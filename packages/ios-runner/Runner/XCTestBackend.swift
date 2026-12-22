@@ -12,10 +12,20 @@ final class XCTestBackend: AgentBackend {
   private lazy var springboard = XCUIApplication(bundleIdentifier: XCTestBackend.springboardId)
 
   private var target: XCUIApplication { app ?? springboard }
+  /// Taps through the XCTest daemon (private, fast) instead of `XCUICoordinate.tap()`.
+  private let synthesizeTaps: Bool
+  /// `UIInterfaceOrientation` of the target at its last capture (1 = portrait).
+  private var interfaceOrientation = 1
+
+  init(synthesizeTaps: Bool) {
+    self.synthesizeTaps = synthesizeTaps
+  }
 
   func deviceInfo() throws -> JSONObject {
     let env = ProcessInfo.processInfo.environment
-    let bounds = UIScreen.main.bounds
+    // Not `UIScreen.main.bounds`: the XCTRunner app has no launch screen, so it runs in the
+    // legacy 320 x 480 mode. Springboard's frame is the real screen.
+    let bounds = springboard.frame
     let screen = ScreenInfo(
       width: Double(bounds.width), height: Double(bounds.height),
       scale: Double(UIScreen.main.scale), rotation: XCTestBackend.deviceRotation())
@@ -42,11 +52,13 @@ final class XCTestBackend: AgentBackend {
     let started = Date()
     a.launch()
     app = a
+    interfaceOrientation = 1
     return Clock.ms(since: started)
   }
 
   func resetTarget() {
     app = nil
+    interfaceOrientation = 1
   }
 
   func capture() throws -> CapturedTree {
@@ -58,6 +70,13 @@ final class XCTestBackend: AgentBackend {
     // device). Trust the application frame's shape for portrait vs landscape.
     if f.width > f.height && (rotation == 0 || rotation == 180) { rotation = 90 }
     if f.height > f.width && (rotation == 90 || rotation == 270) { rotation = 0 }
+    if f.width > f.height {
+      // Synthesised events need the interface orientation; only landscape pays for the lookup.
+      let o = synthesizeTaps ? PrismInterfaceOrientation(target) : 0
+      interfaceOrientation = o > 0 ? o : (rotation == 270 ? 4 : 3)
+    } else {
+      interfaceOrientation = rotation == 180 ? 2 : 1
+    }
     let screen = ScreenInfo(
       width: Double(f.width), height: Double(f.height), scale: Double(UIScreen.main.scale),
       rotation: rotation)
@@ -65,6 +84,18 @@ final class XCTestBackend: AgentBackend {
   }
 
   func tap(x: Double, y: Double) throws {
+    if synthesizeTaps {
+      // Down, 50 ms, up (as on Android, §9.4), confirmed by XCTest before returning (§9.1).
+      if let failure = PrismSynthesizeTap(
+        CGPoint(x: x, y: y), interfaceOrientation, 0.05, 5.0)
+      {
+        throw ProtocolError(
+          code: "internal", message: "The runner could not synthesise the tap: \(failure).",
+          retryable: false, details: ["reason": failure])
+      }
+      return
+    }
+    // Public API: resolves the app and checks for interrupting elements on every call.
     let origin = target.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
     origin.withOffset(CGVector(dx: x, dy: y)).tap()
   }

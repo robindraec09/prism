@@ -28,15 +28,18 @@ final class PrismRunnerTests: XCTestCase {
       return
     }
 
-    let quiescence: [String] = config.disableQuiescence ? PrivateXCTest.disableQuiescenceWaits() : []
-    let backend = XCTestBackend()
+    // Private XCTest API (R1): quiescence waits off and synthesised taps, each with a public
+    // fallback when the private classes are missing.
+    let swizzled = config.privateApi ? PrismDisableQuiescenceWaits() : []
+    let synthesis = config.privateApi && PrismCanSynthesizeEvents()
+    let backend = XCTestBackend(synthesizeTaps: synthesis)
     let dispatcher = Dispatcher(
       backend: backend, executor: MainQueueExecutor(),
-      capabilities: quiescence.isEmpty ? [] : ["idle.noImplicit"],
+      capabilities: swizzled.isEmpty ? [] : ["idle.noImplicit"],
       diagnostics: [
-        "quiescence": config.disableQuiescence ? (quiescence.isEmpty ? "public (private API missing)" : "off") : "public",
-        "swizzled": quiescence,
-        "xcode": orNull(Bundle(for: XCTestCase.self).infoDictionary?["CFBundleShortVersionString"]),
+        "privateApi": config.privateApi,
+        "quiescenceSwizzled": swizzled,
+        "tap": synthesis ? "synthesized" : "XCUICoordinate.tap",
       ])
     let agent = Agent(config: config, dispatcher: dispatcher)
     do {

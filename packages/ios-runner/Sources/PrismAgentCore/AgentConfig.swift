@@ -11,15 +11,15 @@ public struct AgentConfig: Equatable {
   public var port: UInt16
   public var token: String
   public var idleTimeoutMs: Int
-  /// Switch off XCTest's quiescence waits through private API (§9.1). `PRISM_QUIESCENCE=public`
-  /// keeps the public behaviour, for comparison runs.
-  public var disableQuiescence: Bool
+  /// Use private XCTest API (§9.1, R1): quiescence waits off and taps synthesised through the
+  /// XCTest daemon. `PRISM_PRIVATE_API=off` uses public API only, for comparison runs.
+  public var privateApi: Bool
 
-  public init(port: UInt16, token: String, idleTimeoutMs: Int, disableQuiescence: Bool) {
+  public init(port: UInt16, token: String, idleTimeoutMs: Int, privateApi: Bool) {
     self.port = port
     self.token = token
     self.idleTimeoutMs = idleTimeoutMs
-    self.disableQuiescence = disableQuiescence
+    self.privateApi = privateApi
   }
 
   public enum ConfigError: Error, CustomStringConvertible, Equatable {
@@ -30,8 +30,8 @@ public struct AgentConfig: Equatable {
   }
 
   /// Reads `PRISM_TOKEN` (required, at least 32 characters), `PRISM_PORT` (default 7100; 0 picks
-  /// a free port), `PRISM_IDLE_TIMEOUT_MS` (default 30 min) and `PRISM_QUIESCENCE`
-  /// (`off` (default) or `public`). Error messages never contain the token.
+  /// a free port), `PRISM_IDLE_TIMEOUT_MS` (default 30 min) and `PRISM_PRIVATE_API`
+  /// (`on` (default) or `off`). Error messages never contain the token.
   public static func parse(_ env: [String: String]) throws -> AgentConfig {
     guard let token = env["PRISM_TOKEN"], token.count >= minTokenLength else {
       throw ConfigError.invalid(
@@ -52,11 +52,11 @@ public struct AgentConfig: Equatable {
       }
       idle = n
     }
-    let q = env["PRISM_QUIESCENCE"] ?? "off"
-    guard q == "off" || q == "public" else {
-      throw ConfigError.invalid("PRISM_QUIESCENCE must be off or public, got \(q)")
+    let p = env["PRISM_PRIVATE_API"] ?? "on"
+    guard p == "on" || p == "off" else {
+      throw ConfigError.invalid("PRISM_PRIVATE_API must be on or off, got \(p)")
     }
-    return AgentConfig(port: port, token: token, idleTimeoutMs: idle, disableQuiescence: q == "off")
+    return AgentConfig(port: port, token: token, idleTimeoutMs: idle, privateApi: p == "on")
   }
 
   /// The ready line (same shape as Android's, protocol.md §4.3 step 2).

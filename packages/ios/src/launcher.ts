@@ -56,7 +56,8 @@ export interface LaunchRunnerOptions {
   udid: string;
   /** Defaults to a free port. */
   port?: number;
-  quiescence?: 'off' | 'public';
+  /** Private XCTest API (default on); see {@link runnerEnv}. */
+  privateApi?: boolean;
   /** Until `/version` answers. Default 300 s (the first launch installs the runner). */
   readyTimeoutMs?: number;
   /** Every xcodebuild output line, token masked. */
@@ -94,7 +95,11 @@ export interface RunningRunner {
 export async function launchRunner(o: LaunchRunnerOptions): Promise<RunningRunner> {
   const token = generateToken();
   const port = o.port ?? (await freePort());
-  const env = runnerEnv({ port, token, ...(o.quiescence ? { quiescence: o.quiescence } : {}) });
+  const env = runnerEnv({
+    port,
+    token,
+    ...(o.privateApi !== undefined ? { privateApi: o.privateApi } : {}),
+  });
   const args = testWithoutBuildingArgs({
     projectDir: o.projectDir,
     udid: o.udid,

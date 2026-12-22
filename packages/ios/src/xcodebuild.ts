@@ -75,8 +75,11 @@ export function testWithoutBuildingArgs(o: RunnerBuildOptions & { udid: string }
 export interface RunnerEnvOptions {
   port: number;
   token: string;
-  /** `off` (default) switches XCTest's quiescence waits off; `public` keeps them (§9.1). */
-  quiescence?: 'off' | 'public';
+  /**
+   * Private XCTest API (default `true`): quiescence waits off and synthesised taps (§9.1, R1).
+   * `false` runs on public API only, for comparison.
+   */
+  privateApi?: boolean;
   idleTimeoutMs?: number;
 }
 
@@ -97,7 +100,7 @@ export function runnerEnv(
     ...base,
     TEST_RUNNER_PRISM_PORT: String(o.port),
     TEST_RUNNER_PRISM_TOKEN: o.token,
-    TEST_RUNNER_PRISM_QUIESCENCE: o.quiescence ?? 'off',
+    TEST_RUNNER_PRISM_PRIVATE_API: o.privateApi === false ? 'off' : 'on',
   };
   if (o.idleTimeoutMs !== undefined)
     env['TEST_RUNNER_PRISM_IDLE_TIMEOUT_MS'] = String(o.idleTimeoutMs);

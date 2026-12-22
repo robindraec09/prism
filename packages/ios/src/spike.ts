@@ -5,7 +5,7 @@
  *
  * ```
  * node packages/ios/dist/spike.js --project-dir packages/ios-runner --build \
- *   [--udid <udid> | --device-name "iPhone 15"] [--iterations 30] [--compare-quiescence] \
+ *   [--udid <udid> | --device-name "iPhone 15"] [--iterations 30] [--compare-public-api] \
  *   [--skip-zorder] [--out results.json] [--summary summary.md] [--log xcodebuild.log]
  * ```
  */
@@ -62,6 +62,15 @@ function run(file: string, args: string[], cwd: string, log: string): Promise<nu
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** Waits until the runner's executor is free (after a `timeout`, protocol.md §4.2). */
+async function waitIdle(client: RunnerClient, timeoutMs = 60_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
+    if ((await client.health()).running === null) return;
+    await sleep(250);
+  }
+}
+
 /** Polls `tree.get` until a node with `testId` exists. */
 async function waitForTestId(
   client: RunnerClient,
@@ -84,7 +93,7 @@ async function waitForTestId(
 async function measureLatency(client: RunnerClient, n: number): Promise<Record<string, unknown>> {
   await client.sessionStart(
     { app: { id: FIXTURE_APP_ID, args: ['-prismScenario', 'basic'] } },
-    { replace: true },
+    { replace: true, timeoutMs: 60_000 },
   );
   const first = await waitForTestId(client, 'fixture.tapMe');
   const button = findByTestId(first.root, 'fixture.tapMe');
@@ -174,8 +183,14 @@ async function runProbes(
         actual = readLastHit(file);
       }
       if (actual.n === before.n) throw new Error('the fixture recorded no touch');
-      out.push(evaluateProbe(spec, snapshot, point, actual));
+      const outcome = evaluateProbe(spec, snapshot, point, actual);
+      console.log(
+        `Probe ${spec.name}: predicted ${outcome.predictedKey}, actual ${outcome.actualKey}`,
+      );
+      out.push(outcome);
     } catch (e) {
+      console.error(`Probe ${spec.name}: ${e instanceof Error ? e.message : String(e)}`);
+      await waitIdle(client).catch(() => undefined);
       out.push({
         name: spec.name,
         scenario: spec.scenario,
@@ -202,17 +217,20 @@ export function summaryMarkdown(r: Record<string, unknown>): string {
   if (env) lines.push(`Environment: \`${JSON.stringify(env)}\``, '');
   const fmt = (s: Summary | undefined): string =>
     s ? `median ${s.median}, p95 ${s.p95}, min ${s.min}, max ${s.max} (n=${s.n})` : 'n/a';
-  for (const key of ['quiescenceOff', 'quiescencePublic']) {
+  for (const key of ['privateApi', 'publicApi']) {
     const m = r[key] as Record<string, unknown> | undefined;
     if (!m) continue;
     const lat = m['latency'] as Record<string, unknown> | undefined;
     lines.push(
-      `### ${key === 'quiescenceOff' ? 'Quiescence waits off (private API)' : 'Quiescence waits on (public API)'}`,
+      `### ${key === 'privateApi' ? 'Private XCTest API on (quiescence off, synthesised taps)' : 'Public XCTest API only'}`,
       '',
     );
     lines.push(
       `- runner startup: ${String(m['startupMs'])} ms; capabilities ${JSON.stringify(m['capabilities'])}`,
     );
+    for (const k of ['error', 'latencyError']) {
+      if (m[k] !== undefined) lines.push(`- **${k}**: ${String(m[k])}`);
+    }
     if (lat) {
       const tree = lat['treeGet'] as Record<string, Series>;
       lines.push(`- tree.get round trip (ms): ${fmt(tree['default']?.roundTripMs)}`);
@@ -259,7 +277,7 @@ async function main(): Promise<void> {
       udid: { type: 'string' },
       'device-name': { type: 'string' },
       iterations: { type: 'string', default: '30' },
-      'compare-quiescence': { type: 'boolean', default: false },
+      'compare-public-api': { type: 'boolean', default: false },
       'skip-zorder': { type: 'boolean', default: false },
       out: { type: 'string', default: 'p0-10-results.json' },
       summary: { type: 'string' },
@@ -300,7 +318,7 @@ async function main(): Promise<void> {
   }
 
   const session = async (
-    quiescence: 'off' | 'public',
+    privateApi: boolean,
     iterations: number,
     zorder: boolean,
   ): Promise<Record<string, unknown>> => {
@@ -310,7 +328,7 @@ async function main(): Promise<void> {
       runner = await launchRunner({
         ...buildOpts,
         udid: sim.udid,
-        quiescence,
+        privateApi,
         onLine: (line) => appendFileSync(log, `${line}\n`),
       });
       r['startupMs'] = Math.round(runner.startupMs);
@@ -318,7 +336,7 @@ async function main(): Promise<void> {
       r['device'] = runner.hello.device;
       r['diagnostics'] = runner.hello.diagnostics;
       console.log(
-        `Runner up in ${r['startupMs']} ms (quiescence ${quiescence}), ${runner.hello.device.osVersion}`,
+        `Runner up in ${r['startupMs']} ms (private API ${privateApi ? 'on' : 'off'}), ${runner.hello.device.osVersion}`,
       );
 
       // A system screen: springboard, no app (also shows how the runner sees system UI).
@@ -335,11 +353,18 @@ async function main(): Promise<void> {
         { replace: true, timeoutMs: 60_000 },
       );
       r['appLaunchMs'] = launch.launchMs;
-      r['latency'] = await measureLatency(runner.client, iterations);
-      writeFileSync(
-        resolve(values.out + `.tree-${quiescence}.json`),
-        JSON.stringify(await runner.client.treeGet(), null, 2),
-      );
+      try {
+        r['latency'] = await measureLatency(runner.client, iterations);
+        console.log(`Latency measured: ${JSON.stringify(r['latency'])}`);
+        writeFileSync(
+          resolve(values.out + `.tree-${privateApi ? 'private' : 'public'}.json`),
+          JSON.stringify(await runner.client.treeGet(), null, 2),
+        );
+      } catch (e) {
+        r['latencyError'] = e instanceof Error ? e.message : String(e);
+        console.error(`Latency: ${String(r['latencyError'])}`);
+        await waitIdle(runner.client);
+      }
       if (zorder) r['zorder'] = await runProbes(runner.client, simctl, sim.udid);
     } catch (e) {
       r['error'] = e instanceof Error ? e.message : String(e);
@@ -350,19 +375,23 @@ async function main(): Promise<void> {
     return r;
   };
 
-  const off = await session('off', n, !values['skip-zorder']);
+  const off = await session(true, n, !values['skip-zorder']);
   results['zorder'] = off['zorder'];
   delete off['zorder'];
-  results['quiescenceOff'] = off;
-  if (values['compare-quiescence']) {
-    results['quiescencePublic'] = await session('public', Math.min(n, 15), false);
+  results['privateApi'] = off;
+  if (values['compare-public-api']) {
+    results['publicApi'] = await session(false, Math.min(n, 15), false);
   }
 
   writeFileSync(resolve(values.out), JSON.stringify(results, null, 2));
   const md = summaryMarkdown(results);
   console.log(md);
   if (values.summary) appendFileSync(resolve(values.summary), md + '\n');
-  if (off['error'] !== undefined || (results['zorder'] === undefined && !values['skip-zorder'])) {
+  if (
+    off['error'] !== undefined ||
+    off['latencyError'] !== undefined ||
+    (results['zorder'] === undefined && !values['skip-zorder'])
+  ) {
     process.exitCode = 1;
   }
 }

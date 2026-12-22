@@ -27,13 +27,13 @@ describe('xcodebuild arguments', () => {
       PATH: '/bin',
       TEST_RUNNER_PRISM_PORT: '8100',
       TEST_RUNNER_PRISM_TOKEN: token,
-      TEST_RUNNER_PRISM_QUIESCENCE: 'off',
+      TEST_RUNNER_PRISM_PRIVATE_API: 'on',
       TEST_RUNNER_PRISM_IDLE_TIMEOUT_MS: '1000',
     });
     expect(testWithoutBuildingArgs({ projectDir: '/r', udid: 'U' }).join(' ')).not.toContain(token);
-    expect(
-      runnerEnv({ port: 1, token, quiescence: 'public' }, {}).TEST_RUNNER_PRISM_QUIESCENCE,
-    ).toBe('public');
+    expect(runnerEnv({ port: 1, token, privateApi: false }, {}).TEST_RUNNER_PRISM_PRIVATE_API).toBe(
+      'off',
+    );
   });
 
   it('masks secrets and parses runner lines', () => {

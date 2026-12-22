@@ -44,6 +44,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.prismtest.runner
         PRODUCT_NAME: PrismRunner
         TEST_TARGET_NAME: PrismFixture
+        SWIFT_OBJC_BRIDGING_HEADER: Runner/PrismRunner-Bridging-Header.h
+        CLANG_ENABLE_OBJC_ARC: 'YES'
 schemes:
   PrismRunner:
     build:

@@ -24,7 +24,7 @@ certificate or signing: simulator builds are ad-hoc signed.
 ```sh
 pnpm install --frozen-lockfile
 pnpm --filter @prismtest/ios build
-node packages/ios/dist/spike.js --project-dir packages/ios-runner --build --compare-quiescence
+node packages/ios/dist/spike.js --project-dir packages/ios-runner --build --compare-public-api
 ```
 
 Options: `--udid <udid>` or `--device-name "iPhone 15"` (default: an available iPhone on the newest

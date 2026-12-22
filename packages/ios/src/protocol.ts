@@ -79,7 +79,7 @@ export interface HelloResult {
     locale?: string;
     timeZone?: string;
   };
-  /** Runner extension (not in protocol 1.0): quiescence switch and Xcode facts. */
+  /** Runner extension (not in protocol 1.0): private API switches. */
   diagnostics?: Record<string, unknown>;
 }
 

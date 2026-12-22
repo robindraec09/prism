@@ -202,7 +202,7 @@ final class ServerTests: XCTestCase {
     super.setUp()
     let d = Dispatcher(backend: FakeBackend(), executor: SerialQueueExecutor(), instanceId: "abcdefgh")
     agent = Agent(
-      config: AgentConfig(port: 0, token: token, idleTimeoutMs: 60_000, disableQuiescence: true),
+      config: AgentConfig(port: 0, token: token, idleTimeoutMs: 60_000, privateApi: true),
       dispatcher: d)
     XCTAssertNoThrow(try agent.start())
   }
