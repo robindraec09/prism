@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   assess,
   defaultCpuPlan,
+  doneArtifactName,
   engineRuns,
   FLOOR_STEP,
   formatCpuList,
@@ -204,20 +205,29 @@ describe('assess and renderSummary', () => {
 
 describe('target artifact names', () => {
   it('round-trips IPv4, host names and IPv6', () => {
-    expect(targetArtifactName('10.1.0.4', 18080)).toBe('bench-target--10.1.0.4--18080');
-    expect(targetUrlFromArtifact('bench-target--10.1.0.4--18080')).toBe('http://10.1.0.4:18080');
-    expect(targetUrlFromArtifact(targetArtifactName('xn--bench-host.lan', 80))).toBe(
+    expect(targetArtifactName('10.1.0.4', 18080, 1)).toBe('bench-target-1--10.1.0.4--18080');
+    expect(targetUrlFromArtifact('bench-target-1--10.1.0.4--18080', 1)).toBe(
+      'http://10.1.0.4:18080',
+    );
+    expect(targetUrlFromArtifact(targetArtifactName('xn--bench-host.lan', 80, 2), 2)).toBe(
       'http://xn--bench-host.lan:80',
     );
-    expect(targetArtifactName('fd00::1', 18080)).not.toContain(':');
-    expect(targetUrlFromArtifact(targetArtifactName('fd00::1', 18080))).toBe(
+    expect(targetArtifactName('fd00::1', 18080, 1)).not.toContain(':');
+    expect(targetUrlFromArtifact(targetArtifactName('fd00::1', 18080, 1), 1)).toBe(
       'http://[fd00::1]:18080',
     );
   });
 
+  it("ignores other attempts' announcements (re-runs list them too)", () => {
+    const first = targetArtifactName('10.1.0.4', 18080, 1);
+    expect(targetUrlFromArtifact(first, 2)).toBeNull();
+    expect(targetUrlFromArtifact(targetArtifactName('10.1.0.9', 18080, 12), 1)).toBeNull();
+    expect(doneArtifactName(1)).not.toBe(doneArtifactName(2));
+  });
+
   it('ignores other artifacts and rejects odd addresses', () => {
-    expect(targetUrlFromArtifact('bench-done')).toBeNull();
-    expect(targetUrlFromArtifact('bench-target--10.0.0.1--x')).toBeNull();
-    expect(() => targetArtifactName('a b', 1)).toThrow(/bad target address/);
+    expect(targetUrlFromArtifact(doneArtifactName(1), 1)).toBeNull();
+    expect(targetUrlFromArtifact('bench-target-1--10.0.0.1--x', 1)).toBeNull();
+    expect(() => targetArtifactName('a b', 1, 1)).toThrow(/bad target address/);
   });
 });

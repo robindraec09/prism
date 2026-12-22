@@ -766,14 +766,18 @@ discussed under the interim results.
 | `node-version` | `lts/*` | Node.js for both jobs |
 
 **Two hosts** (`target-runner` set): job `target` starts `server.ts --host 0.0.0.0 --impl raw` on
-its runner and announces its address by uploading an artifact named
-`bench-target--<address>--<port>`. Job `bench` (no `needs`, so both run at once) builds the engine,
-polls this run's artifact list (`ci-artifacts.ts`, REST API, `actions: read`) until the target is
-announced, waits until the target answers, and runs `reference.ts --target-url`. When it ends
-(also on failure) it uploads `bench-done`; the target job polls for it, prints the target's CPU time
-and stops. A job cannot read another job's outputs while both run, which is why artifacts carry
-the signals. Results: artifact `load-engine-reference-<run id>` (90 days); target notes:
-`load-engine-reference-target-<run id>`.
+its runner, waits until it answers (`curl --retry`, up to ~60 s on a cold machine) and announces
+its address by uploading an artifact named `bench-target-<attempt>--<address>--<port>`. Job
+`bench` (no `needs`, so both run at once) builds the engine, polls this run's artifact list
+(`ci-artifacts.ts`, REST API, `actions: read`) until the target is announced, waits until the
+target answers, and runs `reference.ts --target-url`. When it ends (also on failure) it uploads
+`bench-done-<attempt>`; the target job polls for it, prints the target's CPU time and stops. A job
+cannot read another job's outputs while both run, which is why artifacts carry the signals. Every
+name carries the run attempt (`github.run_attempt`): **Re-run all jobs** keeps listing the earlier
+attempts' artifacts, and without it a re-run's target would stop on the old `bench-done` at once
+and the generator could pick up a stale address. Results: artifact
+`load-engine-reference-<run id>-<attempt>` (90 days); target notes:
+`load-engine-reference-target-<run id>-<attempt>`.
 
 **GitHub-hosted runners cannot be the two hosts.** Tried with `ubuntu-latest` for both (run
 50945620749, jobs 157272206712 and 157272207161): discovery and the stop signal worked, but the

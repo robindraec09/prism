@@ -87,13 +87,15 @@ jobs:
           set -euo pipefail
           ulimit -n "$(ulimit -Hn)" || true
           strip=$(node -p 'process.features.typescript ? "" : "--experimental-strip-types"')
-          nohup node $strip benchmarks/load-engine/server.ts --host 0.0.0.0 --port "$TARGET_PORT" \
+          nohup node ${strip:+"$strip"} benchmarks/load-engine/server.ts --host 0.0.0.0 --port "$TARGET_PORT" \
             --impl raw > "$RUNNER_TEMP/target.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/target.pid"
-          sleep 2
-          curl -fsS "http://127.0.0.1:$TARGET_PORT/" > /dev/null
+          # Readiness wait: a cold machine can take several seconds to start Node with type
+          # stripping. Up to ~60 s, then the job fails before announcing a target.
+          curl -fsS --retry 60 --retry-delay 1 --retry-connrefused --max-time 2 \
+            "http://127.0.0.1:$TARGET_PORT/" > /dev/null
           address="${TARGET_ADDRESS:-$(hostname -I | awk '{print $1}')}"
-          name=$(node $strip benchmarks/load-engine/ci-artifacts.ts name --address "$address" --port "$TARGET_PORT")
+          name=$(node ${strip:+"$strip"} benchmarks/load-engine/ci-artifacts.ts name --address "$address" --port "$TARGET_PORT")
           echo "Target listening on $address:$TARGET_PORT ($(nproc) CPUs, $(node -v))"
           echo "artifact=$name" >> "$GITHUB_OUTPUT"
           { echo "address=$address"; echo "nproc=$(nproc)"; lscpu || true; } > "$RUNNER_TEMP/target-host.txt"
@@ -108,7 +110,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           strip=$(node -p 'process.features.typescript ? "" : "--experimental-strip-types"')
-          node $strip benchmarks/load-engine/ci-artifacts.ts wait --name bench-done --timeout-min 75
+          node ${strip:+"$strip"} benchmarks/load-engine/ci-artifacts.ts wait-done --timeout-min 75
       - name: Target CPU time
         if: always()
         run: |
@@ -122,7 +124,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: load-engine-reference-target-${{ github.run_id }}
+          name: load-engine-reference-target-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/target-host.txt
           if-no-files-found: ignore
 
@@ -151,7 +153,7 @@ jobs:
         run: |
           set -euo pipefail
           strip=$(node -p 'process.features.typescript ? "" : "--experimental-strip-types"')
-          url=$(node $strip benchmarks/load-engine/ci-artifacts.ts wait-target --timeout-min 30)
+          url=$(node ${strip:+"$strip"} benchmarks/load-engine/ci-artifacts.ts wait-target --timeout-min 30)
           echo "Target: $url"
           echo "url=$url" >> "$GITHUB_OUTPUT"
       - name: Run the reference benchmark
@@ -165,26 +167,28 @@ jobs:
           set -euo pipefail
           ulimit -n "$(ulimit -Hn)" || true
           strip=$(node -p 'process.features.typescript ? "" : "--experimental-strip-types"')
-          node $strip benchmarks/load-engine/reference.ts ${TARGET_URL:+--target-url "$TARGET_URL"} \
+          node ${strip:+"$strip"} benchmarks/load-engine/reference.ts ${TARGET_URL:+--target-url "$TARGET_URL"} \
             ${ENGINE_RUNS:+--engine-runs "$ENGINE_RUNS"} \
             --repeats "$REPEATS" --duration-ms "$DURATION_MS" --port "$TARGET_PORT" \
             --out "$RUNNER_TEMP/load-engine-reference" --note "$NOTE"
       # Lets the target job stop; also when the benchmark failed, so it does not wait 75 minutes.
       - name: Tell the target to stop
         if: always() && inputs.target-runner != ''
-        run: echo done > "$RUNNER_TEMP/bench-done.txt"
+        run: echo bench-done > "$RUNNER_TEMP/bench-done.txt"
       - name: Upload bench-done
         if: always() && inputs.target-runner != ''
         uses: actions/upload-artifact@v4
         with:
-          name: bench-done
+          # Carries the run attempt (ci-artifacts.ts done-name), so a re-run's target job does not
+          # stop on an earlier attempt's signal.
+          name: bench-done-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bench-done.txt
           retention-days: 1
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: load-engine-reference-${{ github.run_id }}
+          name: load-engine-reference-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/load-engine-reference/
           if-no-files-found: ignore
           retention-days: 90

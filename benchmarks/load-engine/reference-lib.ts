@@ -308,26 +308,41 @@ export function renderSummary(
 
 // ---- two-host CI run (.github/workflows/benchmark.yml) ------------------------------------
 
-const TARGET_PREFIX = 'bench-target--';
+const targetPrefix = (attempt: number | string): string => `bench-target-${attempt}--`;
 
 /**
  * Artifact name the target job uploads to announce its address: jobs of one workflow run cannot
  * pass outputs to a job that is already running, but artifacts are listed as soon as they are
- * uploaded. `:` is not allowed in artifact names, so IPv6 colons become `_`.
+ * uploaded. `:` is not allowed in artifact names, so IPv6 colons become `_`. The name carries the
+ * run attempt (`GITHUB_RUN_ATTEMPT`): a re-run still lists the earlier attempts' artifacts, and
+ * must not pick up their (possibly stale) address.
  */
-export function targetArtifactName(address: string, port: number | string): string {
+export function targetArtifactName(
+  address: string,
+  port: number | string,
+  attempt: number | string,
+): string {
   if (!/^[A-Za-z0-9.:-]+$/.test(address)) throw new Error(`bad target address: "${address}"`);
-  return `${TARGET_PREFIX}${address.replace(/:/g, '_')}--${port}`;
+  return `${targetPrefix(attempt)}${address.replace(/:/g, '_')}--${port}`;
 }
 
-/** The target URL announced by `targetArtifactName`, or `null` for any other artifact. */
-export function targetUrlFromArtifact(name: string): string | null {
-  if (!name.startsWith(TARGET_PREFIX)) return null;
-  const rest = name.slice(TARGET_PREFIX.length);
+/**
+ * The target URL announced by `targetArtifactName` in the given run attempt, or `null` for any
+ * other artifact (including another attempt's announcement).
+ */
+export function targetUrlFromArtifact(name: string, attempt: number | string): string | null {
+  const prefix = targetPrefix(attempt);
+  if (!name.startsWith(prefix)) return null;
+  const rest = name.slice(prefix.length);
   const cut = rest.lastIndexOf('--');
   if (cut <= 0) return null;
   const address = rest.slice(0, cut).replace(/_/g, ':');
   const port = rest.slice(cut + 2);
   if (!/^\d+$/.test(port)) return null;
   return `http://${address.includes(':') ? `[${address}]` : address}:${port}`;
+}
+
+/** Artifact the load-generator job uploads when it ends, in the given run attempt. */
+export function doneArtifactName(attempt: number | string): string {
+  return `bench-done-${attempt}`;
 }
