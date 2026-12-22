@@ -2117,6 +2117,16 @@ export function windowsTreeKillScript(
     // between the snapshot and OpenProcess).
     "  if ($null -ne $polled) { foreach ($q in @($unheld.Keys)) { if ($null -eq $polled[$q] -and $k[[string]$q] -like 'error: *') { $k[[string]$q] = 'gone' } } }",
     '}',
+    // A browser ended before a first snapshot with nothing left to end was not waited for in
+    // a pass: wait for it here (Windows CI, P0-27n).
+    'try {',
+    '  foreach ($q in @($bh.Keys)) {',
+    "    if ($bk[[string]$q] -ne 'alive') { continue }",
+    '    $b = $bh[$q]',
+    '    while (-not $b.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 20 }',
+    "    if ($b.HasExited) { $bk[[string]$q] = 'exited' }",
+    '  }',
+    '} catch {}',
     "$n = $(if ($null -eq $nt) { 'cim' } else { 'native' })",
     // Hashtables, not [pscustomobject] casts, which Constrained Language Mode refuses.
     '$out = @{ n = $n; h = $hk; b = @($order | ForEach-Object { @{ p = [long]$_; s = $bk[[string]$_] } }); k = @($k.Keys | ForEach-Object { @{ p = [long]$_; s = $k[$_] } }); l = @($left) }',

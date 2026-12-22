@@ -677,6 +677,10 @@ describe('Windows tree walk script (recorded output)', () => {
     // One that could not be opened and has left since is reported gone, not as an error.
     expect(script).toContain("$k[[string]$q] -like 'error: *') { $k[[string]$q] = 'gone' }");
     expect(script).toContain('h = $hk;');
+    // A browser ended before an empty first snapshot is still waited for (P0-27n).
+    expect(script.lastIndexOf("if ($bk[[string]$q] -ne 'alive') { continue }")).toBeGreaterThan(
+      script.indexOf('for ($round = 0; ; $round++) {'),
+    );
     // Constrained Language Mode refuses [pscustomobject] casts.
     expect(script).not.toContain('[pscustomobject]');
     // An exited process held open by someone has no threads: skipped.
