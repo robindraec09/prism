@@ -23,21 +23,28 @@ final class XCTestBackend: AgentBackend {
   private var lastScreen = (width: 0.0, height: 0.0)
   private let tapHoldSeconds: Double
 
+  /// Portrait screen size in points, read once by `primeScreenSize()`.
+  private var screenSize = (width: 0.0, height: 0.0)
+
   init(synthesizeTaps: Bool, tapHoldMs: Int) {
     self.synthesizeTaps = synthesizeTaps
     self.tapHoldSeconds = Double(tapHoldMs) / 1000
   }
 
+  /// Reads the screen size from springboard's frame, once, before the runner serves.
+  /// `UIScreen.main` cannot be used: the XCTRunner app has no launch screen, so it runs in the
+  /// legacy 320 x 480 mode, and `bounds` and `nativeBounds` both report that (P0-10 runs 1 and
+  /// 5). Resolving springboard once took over 10 s on CI (run 4), so it is not done per command.
+  func primeScreenSize() {
+    let f = springboard.frame
+    screenSize = (Double(min(f.width, f.height)), Double(max(f.width, f.height)))
+  }
+
   func deviceInfo() throws -> JSONObject {
     let env = ProcessInfo.processInfo.environment
-    // Not `UIScreen.main.bounds`: the XCTRunner app has no launch screen, so it runs in the
-    // legacy 320 x 480 mode. The physical screen (native pixels / native scale) is right, and
-    // costs no XCTest call (resolving springboard once took over 10 s on CI).
-    let native = UIScreen.main.nativeBounds
-    let scale = UIScreen.main.nativeScale
     let screen = ScreenInfo(
-      width: Double(native.width / scale), height: Double(native.height / scale),
-      scale: Double(scale), rotation: XCTestBackend.deviceRotation())
+      width: screenSize.width, height: screenSize.height,
+      scale: Double(UIScreen.main.scale), rotation: XCTestBackend.deviceRotation())
     #if targetEnvironment(simulator)
       let emulator = true
     #else

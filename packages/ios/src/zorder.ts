@@ -117,7 +117,10 @@ export const PROBES: readonly ProbeSpec[] = [
     subjects: ['fixture.tabbar', 'fixture.underTab'],
     point: (s) => {
       for (const { node } of walk(s.root)) {
-        if (node.role === 'tab' && node.name === 'First') return centerOf(node.bounds);
+        // iOS 26 nests tab buttons inside the floating group, so they map to `button`, not `tab`.
+        if ((node.role === 'tab' || node.role === 'button') && node.name === 'First') {
+          return centerOf(node.bounds);
+        }
       }
       return undefined;
     },

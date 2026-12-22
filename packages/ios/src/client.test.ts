@@ -86,6 +86,19 @@ describe('RunnerClient', () => {
     c.close();
   });
 
+  it('sends timeoutMs only when it differs from the protocol default', async () => {
+    const seen: Record<string, unknown>[] = [];
+    const { port } = await fakeRunner((_req, body) => {
+      if (body) seen.push(body);
+      return { v: '1.0', id: body?.['id'], ok: true, result: {}, timing };
+    });
+    const c = new RunnerClient({ port, token: 'x'.repeat(43), defaultTimeoutMs: 30_000 });
+    await c.command('device.info');
+    await c.command('device.info', {}, { timeoutMs: 10_000 });
+    expect(seen.map((b) => b['timeoutMs'])).toEqual([30_000, undefined]);
+    c.close();
+  });
+
   it('maps HTTP errors and transport failures', async () => {
     const { port } = await fakeRunner(() => 401);
     const c = new RunnerClient({ port, token: 'x'.repeat(43) });

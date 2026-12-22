@@ -33,6 +33,7 @@ final class PrismRunnerTests: XCTestCase {
     let swizzled = config.privateApi ? PrismDisableQuiescenceWaits() : []
     let synthesis = config.privateApi && PrismCanSynthesizeEvents()
     let backend = XCTestBackend(synthesizeTaps: synthesis, tapHoldMs: config.tapHoldMs)
+    backend.primeScreenSize()
     let dispatcher = Dispatcher(
       backend: backend, executor: MainQueueExecutor(),
       capabilities: swizzled.isEmpty ? [] : ["idle.noImplicit"],
