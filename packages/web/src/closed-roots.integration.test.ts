@@ -70,6 +70,24 @@ async function count(session: ChromiumSession, value: string): Promise<number> {
 }
 
 /**
+ * Warm-up, part of setup (as in `chromium.integration.test.ts`, P0-27; P0-39 here): the first
+ * navigation of a fresh browser to the test server starts a renderer process for its site,
+ * while Chrome is still starting the service workers of its component extensions. On Windows
+ * CI that one-off cold start took 0.6–1.5 s in each of 15 fresh browsers, and 9.5 s once under
+ * the full suite's load; inside a test's 5 s budget it failed the session's first navigating
+ * test, and the calls that test left running delayed the next one. Setup has a 60 s budget.
+ * Logged, so CI shows what a cold start costs.
+ */
+async function warmUp(session: ChromiumSession, url: string, what: string): Promise<void> {
+  const started = performance.now();
+  await session.navigate?.(url);
+  await count(session, 'warm-up');
+  console.info(
+    `[closed-roots.integration] ${what} warm-up (first navigate + find) took ${Math.round(performance.now() - started)} ms`,
+  );
+}
+
+/**
  * Finds until the cache answers from added subtrees (the document is clean), and checks that
  * it does: at most two finds after a navigation (the first reads the whole DOM).
  */
@@ -154,6 +172,7 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
     // Another site (localhost is not 127.0.0.1), so its frames are out of process.
     other = `http://localhost:${port}`;
     session = (await chromium.launch({ headless: true })) as ChromiumSession;
+    await warmUp(session, `${base}/?warm-up`, 'incremental check');
   }, 60_000);
 
   afterAll(async () => {
@@ -625,21 +644,28 @@ describe.skipIf(browserPath === undefined)(
       expect(cache(session).stats.incremental).toBe(stats.incremental);
     });
 
-    it('stops for good once a popup appears, whose realm can attach roots unseen', async () => {
-      await session.navigate?.(`${base}/`);
-      await primeClean(session);
-      await evaluate(
-        session,
-        `{ const w = window.open('about:blank', '_blank'); const root = w.Element.prototype.attachShadow.call(document.getElementById('host'), { mode: 'closed' }); ${FILL} } 1`,
-      );
-      expect(await count(session, 'inner')).toBe(1);
-      expect(cache(session).disabled).toMatch(/page target appeared/);
-      const stats = { ...cache(session).stats };
-      await session.navigate?.(`${base}/?again`);
-      expect(await count(session, 'inner')).toBe(0);
-      expect(await count(session, 'inner')).toBe(0);
-      expect(cache(session).stats.incremental).toBe(stats.incremental);
-      expect(cache(session).stats.whole - stats.whole).toBe(2);
+    // After the test above, which needs the launcher's first document: no warm-up before it.
+    describe('after the first navigation', () => {
+      beforeAll(async () => {
+        await warmUp(session, `${base}/?warm-up`, 'other targets');
+      }, 60_000);
+
+      it('stops for good once a popup appears, whose realm can attach roots unseen', async () => {
+        await session.navigate?.(`${base}/`);
+        await primeClean(session);
+        await evaluate(
+          session,
+          `{ const w = window.open('about:blank', '_blank'); const root = w.Element.prototype.attachShadow.call(document.getElementById('host'), { mode: 'closed' }); ${FILL} } 1`,
+        );
+        expect(await count(session, 'inner')).toBe(1);
+        expect(cache(session).disabled).toMatch(/page target appeared/);
+        const stats = { ...cache(session).stats };
+        await session.navigate?.(`${base}/?again`);
+        expect(await count(session, 'inner')).toBe(0);
+        expect(await count(session, 'inner')).toBe(0);
+        expect(cache(session).stats.incremental).toBe(stats.incremental);
+        expect(cache(session).stats.whole - stats.whole).toBe(2);
+      });
     });
   },
 );
