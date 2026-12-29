@@ -2899,7 +2899,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
 
     it(
       'the CIM walk ends a live browser’s sandboxed renderer through limited-rights handles',
-      { timeout: 120_000 },
+      { timeout: 120_000, repeats: 9 },
       async () => {
         const { browser, cdp, launchedAtMs, children } = await launch({ pagesOnly: true });
         try {
