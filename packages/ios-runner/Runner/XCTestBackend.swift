@@ -115,12 +115,20 @@ final class XCTestBackend: AgentBackend {
         height: lastScreen.height)
       let timings = NSMutableDictionary()
       let failure = PrismSynthesizeTap(
-        CGPoint(x: d.x, y: d.y), interfaceOrientation, tapHoldSeconds, 5.0, timings)
+        CGPoint(x: d.x, y: d.y), interfaceOrientation, tapHoldSeconds, 15.0, timings)
       lastTapDebug = [
         "interfaceOrientation": interfaceOrientation, "devicePoint": ["x": d.x, "y": d.y],
         "holdMs": Int(tapHoldSeconds * 1000),
         "submitMs": orNull(timings["submitMs"]), "confirmMs": orNull(timings["confirmMs"]),
       ]
+      if failure == PrismSynthesisTimedOut {
+        // XCTest stalled (seen on slow CI machines). The touch may still happen, so this is a
+        // non-retryable `timeout` (§6.3), not an agent bug.
+        throw ProtocolError(
+          code: "timeout",
+          message: "XCTest did not confirm the synthesised tap within 15 s; it may still happen.",
+          retryable: false, details: ["reason": failure ?? ""])
+      }
       if let failure = failure {
         throw ProtocolError(
           code: "internal", message: "The runner could not synthesise the tap: \(failure).",

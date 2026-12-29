@@ -48,6 +48,12 @@ describe('simulator selection', () => {
     expect(pickSimulator(d, { name: 'iPhone 15 Pro Max' })?.udid).toBe('PRO');
     expect(pickSimulator(d, { name: 'iPhone 14' })).toBeUndefined();
     expect(pickSimulator(d.filter((x) => x.runtime.endsWith('17-5')))?.udid).toBe('P15');
+    expect(
+      pickSimulator(
+        d.filter((x) => x.state !== 'Booted'),
+        { runtime: 'oldest' },
+      )?.udid,
+    ).toBe('P15');
   });
 });
 

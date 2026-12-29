@@ -5,7 +5,7 @@
  *
  * ```
  * node packages/ios/dist/spike.js --project-dir packages/ios-runner --build \
- *   [--udid <udid> | --device-name "iPhone 15"] [--iterations 30] [--compare-public-api] \
+ *   [--udid <udid> | --device-name "iPhone 15"] [--oldest-runtime] [--iterations 30] [--compare-public-api] \
  *   [--skip-zorder] [--out results.json] [--summary summary.md] [--log xcodebuild.log]
  * ```
  */
@@ -366,6 +366,7 @@ async function main(): Promise<void> {
       build: { type: 'boolean', default: false },
       udid: { type: 'string' },
       'device-name': { type: 'string' },
+      'oldest-runtime': { type: 'boolean', default: false },
       iterations: { type: 'string', default: '30' },
       'compare-public-api': { type: 'boolean', default: false },
       'tap-hold-experiment': { type: 'boolean', default: false },
@@ -385,7 +386,10 @@ async function main(): Promise<void> {
   const devices = await simctl.list();
   const sim = values.udid
     ? devices.find((d) => d.udid === values.udid)
-    : pickSimulator(devices, values['device-name'] ? { name: values['device-name'] } : {});
+    : pickSimulator(devices, {
+        ...(values['device-name'] ? { name: values['device-name'] } : {}),
+        ...(values['oldest-runtime'] ? { runtime: 'oldest' as const } : {}),
+      });
   if (!sim) throw new Error('No available iPhone simulator on iOS 16 or later');
   const bootStart = performance.now();
   await simctl.boot(sim.udid);

@@ -35,7 +35,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
+        include:
+          - os: macos-latest
+            spike-args: ''
+          # Its oldest iOS runtime (18.x when checked), closer to the IOS-2 floor (iOS 16).
+          - os: macos-15-intel
+            spike-args: --oldest-runtime
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -70,7 +75,7 @@ jobs:
         run: |
           mkdir -p "$OUT"
           node packages/ios/dist/spike.js --project-dir packages/ios-runner --build \
-            --iterations "${ITERATIONS:-30}" --compare-public-api --tap-hold-experiment \
+            --iterations "${ITERATIONS:-30}" --compare-public-api --tap-hold-experiment ${{ matrix.spike-args }} \
             --out "$OUT/p0-10-results.json" --log "$OUT/xcodebuild.log" \
             --summary "$GITHUB_STEP_SUMMARY"
         env:

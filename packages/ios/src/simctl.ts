@@ -62,7 +62,8 @@ function compareVersions(a: [number, number], b: [number, number]): number {
 
 /**
  * Picks the simulator to use: an available iPhone on iOS `minMajor` or later (IOS-2: 16+).
- * With `name`, only devices of that name. Prefers a booted device, then the newest runtime, then
+ * With `name`, only devices of that name. Prefers a booted device, then the newest runtime (the
+ * oldest with `runtime: 'oldest'`, to cover the low end of IOS-2), then
  * plain model names (`iPhone 15` before `iPhone 15 Pro Max`), then name order, so runs on the
  * same machine pick the same device.
  *
@@ -73,7 +74,7 @@ function compareVersions(a: [number, number], b: [number, number]): number {
  */
 export function pickSimulator(
   devices: readonly SimDevice[],
-  opts: { minMajor?: number; name?: string } = {},
+  opts: { minMajor?: number; name?: string; runtime?: 'newest' | 'oldest' } = {},
 ): SimDevice | undefined {
   const minMajor = opts.minMajor ?? 16;
   const candidates = devices.filter(
@@ -87,7 +88,8 @@ export function pickSimulator(
   candidates.sort(
     (a, b) =>
       Number(b.state === 'Booted') - Number(a.state === 'Booted') ||
-      compareVersions(b.iosVersion ?? [0, 0], a.iosVersion ?? [0, 0]) ||
+      (opts.runtime === 'oldest' ? -1 : 1) *
+        compareVersions(b.iosVersion ?? [0, 0], a.iosVersion ?? [0, 0]) ||
       plain(a) - plain(b) ||
       a.name.localeCompare(b.name, 'en'),
   );

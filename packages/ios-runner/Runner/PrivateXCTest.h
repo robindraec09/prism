@@ -7,6 +7,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// What `PrismSynthesizeTap` returns when XCTest does not confirm the event in time.
+extern NSString *const PrismSynthesisTimedOut;
+
 /// Replaces `-[XCUIApplicationProcess waitForQuiescenceIncludingAnimationsIdle:]` (and its newer
 /// `…isPreEvent:` variant) with no-ops, so snapshots and events do not wait for the app to be
 /// idle. Returns the selectors replaced; empty when the private API is missing.

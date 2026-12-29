@@ -25,6 +25,8 @@
 - (void)synthesizeEvent:(id)event completion:(void (^)(BOOL result, NSError *invokeError))completion;
 @end
 
+NSString *const PrismSynthesisTimedOut = @"XCTest did not confirm the event in time";
+
 static NSString *const PrismQuiescencePrefix = @"waitForQuiescenceIncludingAnimationsIdle:";
 
 NSArray<NSString *> *PrismDisableQuiescenceWaits(void) {
@@ -128,7 +130,7 @@ NSString *PrismSynthesizeTap(CGPoint point, NSInteger interfaceOrientation,
                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
   }
   timings[@"confirmMs"] = @(-started.timeIntervalSinceNow * 1000);
-  return done ? failure : @"XCTest did not confirm the event in time";
+  return done ? failure : PrismSynthesisTimedOut;
 }
 
 NSInteger PrismInterfaceOrientation(XCUIApplication *app) {
