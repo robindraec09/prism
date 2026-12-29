@@ -21,8 +21,11 @@
 - (void)addPointerEventPath:(id)path;
 @end
 
+// Returns an object on Xcode 16.4 (`@ @ @?`, seen by the signature check in P0-10); older
+// declarations return void. The result is not used, so both shapes are called the same way.
 @protocol PrismEventSynthesizing <NSObject>
-- (void)synthesizeEvent:(id)event completion:(void (^)(BOOL result, NSError *invokeError))completion;
+- (nullable id)synthesizeEvent:(id)event
+                    completion:(void (^)(BOOL result, NSError *invokeError))completion;
 @end
 
 NSString *const PrismSynthesisTimedOut = @"XCTest did not confirm the event in time";
@@ -140,7 +143,7 @@ static id<PrismEventSynthesizing> _Nullable PrismEventSynthesizer(void) {
   id synthesizer = ((id(*)(id, SEL))objc_msgSend)(device, sel);
   if (synthesizer == nil ||
       !PrismMethodMatches(object_getClass(synthesizer), @selector(synthesizeEvent:completion:),
-                          @[ @"v @ @?" ])) {
+                          @[ @"v @ @?", @"@ @ @?" ])) {
     return nil;
   }
   return synthesizer;
