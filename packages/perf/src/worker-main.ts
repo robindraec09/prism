@@ -9,6 +9,7 @@ import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { parentPort, workerData, type MessagePort } from 'node:worker_threads';
 
 import { createHttpClient, type MetricsHook } from '@prismtest/api';
+import { setCookiePairCap } from '@prismtest/core';
 
 import { ArrivalExecutor } from './arrival.js';
 import { isLoadTest } from './define.js';
@@ -27,6 +28,16 @@ function requirePort(): MessagePort {
 const port = requirePort();
 const post = (m: WorkerMessage): void => port.postMessage(m);
 const init = workerData as WorkerInit;
+
+// Every virtual user's cookie jar registers its cookies as pairs in this thread's own registry
+// (core's `registerCookiePair`): apply the run's cap before anything can register one. The
+// listener only runs on the first new pair refused, so the request path is unchanged; the flag
+// rides on the next interval message.
+let cookieCapReached: number | undefined;
+let cookieCapReported = false;
+setCookiePairCap(init.maxCookiePairs, (limit) => {
+  cookieCapReached = limit;
+});
 
 // Enabled now and reset at start: the first sample after enable() is measured from an older
 // timestamp and would show a bogus delay.
@@ -92,7 +103,15 @@ async function main(): Promise<void> {
       eventLoopDelayP99Ms,
       scheduleLagP99Ms: lag.total > 0 ? lag.percentile(99) / 1000 : Number.NaN,
     };
-    post({ type, atMs: performance.now() - t0, delta: metrics.flush(), health });
+    const cookieCap = cookieCapReported ? undefined : cookieCapReached;
+    if (cookieCap !== undefined) cookieCapReported = true;
+    post({
+      type,
+      atMs: performance.now() - t0,
+      delta: metrics.flush(),
+      health,
+      ...(cookieCap === undefined ? {} : { cookieCap }),
+    });
   };
 
   const started = new Promise<void>((resolve) => {

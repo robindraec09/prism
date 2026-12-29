@@ -15,6 +15,7 @@ import {
   maskSecrets,
   registerCookiePair,
   registerSecret,
+  setCookiePairCap,
 } from './secrets.js';
 import type { DriverSession } from './driver/driver.js';
 
@@ -282,6 +283,27 @@ describe('the process-wide registry', () => {
     const shared = (globalThis as Record<symbol, unknown>)[key] as SecretRegistry;
     expect(shared).toBe(globalSecrets());
     expect(shared.mask('shared-secret')).toBe('***');
+  });
+
+  it('takes a cap and a cap listener through setCookiePairCap (load worker threads, P0-35)', () => {
+    const reached: number[] = [];
+    let active = true;
+    setCookiePairCap(2, (limit) => {
+      if (active) reached.push(limit);
+    });
+    try {
+      registerCookiePair('a', '1');
+      registerCookiePair('b', '2');
+      registerCookiePair('c', '3');
+      registerCookiePair('d', '4');
+      expect(reached).toEqual([2]);
+      expect(maskSecrets('a=1 b=2 c=3')).toBe('a=*** b=*** c=3');
+      expect(() => setCookiePairCap(-1)).toThrow(RangeError);
+    } finally {
+      // The listener stays on the process registry; clear() resets the cap and the pairs.
+      active = false;
+      clearSecretsForTest();
+    }
   });
 });
 

@@ -258,6 +258,32 @@ export function registerCookiePair(name: string, value: string): void {
 }
 
 /**
+ * Sets the most cookie pairs this process's registry keeps (default
+ * 10,000) and, with `onReached`, calls it once, with the cap, when the
+ * registry first refuses a new pair because it is full. Every worker
+ * thread has its own registry: `@prismtest/perf` calls this in each load
+ * worker with the load test's `maxCookiePairs` (P0-35); the test runner
+ * sets its workers' cap through its own `init` message.
+ *
+ * @param limit - A whole number >= 0 (a `RangeError` otherwise).
+ * @param onReached - Called at most once per process, from the
+ *   `registerCookiePair` call that hit the cap.
+ *
+ * @example
+ * ```ts
+ * import { setCookiePairCap } from '@prismtest/core';
+ *
+ * setCookiePairCap(50_000, (limit) => console.warn(`cookie pair cap ${limit} reached`));
+ * ```
+ *
+ * @internal
+ */
+export function setCookiePairCap(limit: number, onReached?: (limit: number) => void): void {
+  global.setMaxCookiePairs(limit);
+  if (onReached !== undefined) global.onCookieCapReached(onReached);
+}
+
+/**
  * Replaces every registered secret (see {@link registerSecret}) with `***`
  * inside the strings of `value`, walking arrays and plain objects, and the
  * value of every registered cookie pair (see {@link registerCookiePair})

@@ -39,6 +39,10 @@ result.warnings; // generator saturated, VUs exhausted, dropped or interrupted i
 - Each virtual user has its own client (`extend({ cookies: true })`): sessions never leak between
   users. Response bodies are **discarded by default** (`responseBody: 'discard'`, no
   decompression); pass `responseBody: 'buffer'` on a request whose body the scenario reads.
+- Every cookie a user's jar stores is registered for masking (`sid=***` in error messages such as
+  `expect()` failures). Each worker thread keeps at most `maxCookiePairs` pairs (`loadTest()` or
+  `runLoadTest` option, default 10,000); the first thread to reach it makes the run emit one
+  `PRISM_COOKIE_PAIR_CAP` warning naming the setting.
 - Requests are grouped by their `name` option, else by method and URL without the query. Give
   requests with ids in the path a `name`, or they are capped at 100 keys (the rest count as
   `(other)`).

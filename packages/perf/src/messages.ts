@@ -10,6 +10,8 @@ export interface WorkerInit {
   readonly model: ResolvedModel;
   readonly share: WorkerShare;
   readonly intervalMs: number;
+  /** The most cookie pairs this thread's registry keeps (`maxCookiePairs`, P0-35). */
+  readonly maxCookiePairs: number;
 }
 
 /** One worker's health over an interval (see `saturation.ts`). */
@@ -31,6 +33,12 @@ export type WorkerMessage =
       readonly atMs: number;
       readonly delta: IntervalDelta;
       readonly health: IntervalHealth;
+      /**
+       * Set, to the cap, on the first message after this thread's cookie registry refused a new
+       * pair because it holds `maxCookiePairs` (P0-35); absent otherwise. The coordinator warns
+       * once per run.
+       */
+      readonly cookieCap?: number;
     }
   | { readonly type: 'error'; readonly message: string };
 

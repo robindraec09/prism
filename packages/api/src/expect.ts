@@ -22,6 +22,7 @@ import {
 import { HttpRequestError } from './errors.js';
 import { getJsonPath, parseJsonPath } from './json-path.js';
 import { MASK, isSensitiveHeader, isSensitiveName, maskHeaderValue } from './mask.js';
+import { OpenApiSpec, formatOpenApiError, type OpenApiError } from './openapi.js';
 import { HttpResponse, isMaskedResponseHeader } from './response.js';
 import { validateSchema, type JsonSchema } from './schema.js';
 
@@ -66,6 +67,26 @@ export type SendRequest = (signal: AbortSignal) => PromiseLike<HttpResponse>;
  * ```
  */
 export type ResponseSource = HttpResponse | PromiseLike<HttpResponse> | SendRequest;
+
+/**
+ * Options of {@link ResponseAssertions.toMatchOpenApi}: the usual
+ * `timeoutMs` and `signal`, and whether to check the request too.
+ *
+ * @example
+ * ```ts
+ * import type { OpenApiExpectOptions } from '@prismtest/api';
+ *
+ * const opts: OpenApiExpectOptions = { request: true, timeoutMs: 10_000 };
+ * ```
+ */
+export interface OpenApiExpectOptions extends ExpectOptions {
+  /**
+   * Also validate the request the response answers, as it was sent
+   * (parameters and body; a streamed body is not kept, so not checked).
+   * Default `false`.
+   */
+  readonly request?: boolean;
+}
 
 /**
  * Assertions on HTTP responses (API-3, API-4). Every matcher returns a
@@ -146,6 +167,21 @@ export interface ResponseAssertions {
    * ```
    */
   toMatchSchema(schema: JsonSchema, options?: ExpectOptions): Promise<void>;
+  /**
+   * The response matches the OpenAPI spec (API-4; see `loadOpenApi`): the
+   * operation for its method and URL documents its status, required headers
+   * are there and match, the content type is documented and a JSON body
+   * matches the schema. With `{ request: true }` the request must match too.
+   * A request the spec has no operation for fails, also under `.not`.
+   *
+   * @example
+   * ```ts
+   * const spec = loadOpenApi('./openapi.json');
+   * await expect(api.get('/orders/42')).toMatchOpenApi(spec);
+   * await expect((signal) => api.post('/orders', { json: order, signal })).toMatchOpenApi(spec, { request: true });
+   * ```
+   */
+  toMatchOpenApi(spec: OpenApiSpec, options?: OpenApiExpectOptions): Promise<void>;
   /**
    * The response arrived within `ms` milliseconds (`res.elapsed`: from the
    * first byte sent to the last body byte, redirects included).
@@ -405,6 +441,56 @@ function schemaChecker(schema: JsonSchema): Checker {
       expected: schema,
       actual: result.valid ? 'valid' : result.errors.map((e) => `${e.path}: ${e.message}`),
       details: { schemaErrors: result.errors },
+    };
+  };
+}
+
+function openApiChecker(spec: OpenApiSpec, request: boolean): Checker {
+  if (!(spec instanceof OpenApiSpec)) {
+    throw new PrismError({
+      code: 'invalid-request',
+      message:
+        "toMatchOpenApi() needs a spec from loadOpenApi(), for example toMatchOpenApi(loadOpenApi('./openapi.json')).",
+      retryable: false,
+    });
+  }
+  return (res) => {
+    const response = spec.validateResponse(res);
+    const sent = request ? spec.validateSentRequest(res) : undefined;
+    const errors: OpenApiError[] = [...(sent?.errors ?? []), ...response.errors];
+    const op = response.operation ?? sent?.operation;
+    const expectedText = `a ${request ? 'request and response' : 'response'} matching ${
+      op === undefined ? 'the OpenAPI spec' : `${op.method} ${op.path} in the OpenAPI spec`
+    }`;
+    // Without an operation nothing could be checked: fail with and without `.not`.
+    const missing = errors.find((e) => e.in === 'operation');
+    if (missing !== undefined) {
+      return {
+        pass: false,
+        unreadable: missing.message.replace(/\.$/, ''),
+        expectedText,
+        receivedText: missing.message,
+        expected: 'a documented operation',
+        actual: undefined,
+        details: { openApiErrors: errors },
+      };
+    }
+    const lines = errors.map(formatOpenApiError);
+    const shown = lines.slice(0, 5);
+    const more = lines.length > 5 ? ` (+${lines.length - 5} more)` : '';
+    return {
+      pass: errors.length === 0,
+      expectedText,
+      receivedText:
+        errors.length === 0
+          ? 'one that matches it'
+          : `${errors.length} error${errors.length === 1 ? '' : 's'}: ${shown.join('; ')}${more}`,
+      expected: op === undefined ? 'the OpenAPI spec' : `${op.method} ${op.path}`,
+      actual: errors.length === 0 ? 'valid' : lines,
+      details: {
+        openApiErrors: errors,
+        ...(op === undefined ? {} : { operation: op }),
+      },
     };
   };
 }
@@ -712,6 +798,18 @@ function responseAssertions(source: ResponseSource, negated: boolean): ResponseA
         options,
       );
     },
+    async toMatchOpenApi(spec, options) {
+      const request = options?.request === true;
+      return run(
+        source,
+        'toMatchOpenApi',
+        request ? 'spec, { request: true }' : 'spec',
+        negated,
+        openApiChecker(spec, request),
+        'a response matching the OpenAPI spec',
+        options,
+      );
+    },
     async toRespondWithin(ms, options) {
       return run(source, 'toRespondWithin', show(ms), negated, timeChecker(ms), ms, options);
     },
@@ -727,7 +825,7 @@ function responseAssertions(source: ResponseSource, negated: boolean): ResponseA
  * - `expect(response)`, `expect(api.get('/x'))` and
  *   `expect((signal) => api.get('/x', { signal }))` return
  *   {@link ResponseAssertions} (`toHaveStatus`, `toHaveHeader`,
- *   `toHaveJsonPath`, `toMatchSchema`, `toRespondWithin`). Only the function
+ *   `toHaveJsonPath`, `toMatchSchema`, `toMatchOpenApi`, `toRespondWithin`). Only the function
  *   form retries, because only it can send the request again.
  *
  * @example

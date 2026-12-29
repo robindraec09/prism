@@ -80,8 +80,8 @@ export interface PrismConfig {
    * The most cookie `name=value` pairs each test worker keeps for masking.
    * Past it, new cookies are masked only in cookie objects and headers, and
    * the run warns once (`PRISM_COOKIE_PAIR_CAP`). Raise it when tests
-   * register many distinct cookies. Not applied to load tests
-   * (`runLoadTest`) yet. Default: 10 000.
+   * register many distinct cookies. Load tests do not read this file: give
+   * `loadTest()` or `runLoadTest` their own `maxCookiePairs`. Default: 10 000.
    */
   readonly maxCookiePairs?: number;
   /** Extra Node.js flags for the worker processes. */

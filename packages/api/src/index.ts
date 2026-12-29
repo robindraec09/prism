@@ -2,7 +2,7 @@
  * `@prismtest/api`: Prism's HTTP engine and API testing layer. One request
  * pipeline (defaults, middleware, transport, metrics hooks) serves API tests
  * and load tests. On top of it: auth middleware (API-2), retrying response
- * assertions (API-3), JSON Schema validation (API-4), the `api` test fixture
+ * assertions (API-3), JSON Schema and OpenAPI 3.x validation (API-4), the `api` test fixture
  * and session sharing with UI tests (API-8). See
  * `docs/design/http-engine.md` and `docs/design/api-testing.md`.
  *
@@ -63,14 +63,23 @@ export {
   apiKeyAuth,
   basicAuth,
   bearerAuth,
+  oauth2AuthorizationCode,
   oauth2ClientCredentials,
+  pkce,
   type ApiKeyAuthOptions,
+  type OAuth2AuthorizationCodeMiddleware,
+  type OAuth2AuthorizationCodeOptions,
+  type OAuth2AuthorizationRequest,
+  type OAuth2AuthorizationResult,
+  type OAuth2Authorize,
   type OAuth2ClientCredentialsOptions,
   type OAuth2Middleware,
+  type PkcePair,
   type TokenSource,
 } from './auth.js';
 export {
   expect,
+  type OpenApiExpectOptions,
   type ResponseAssertions,
   type ResponseSource,
   type SendRequest,
@@ -93,6 +102,21 @@ export {
   type JsonPathResult,
   type JsonPathSegment,
 } from './json-path.js';
+export {
+  OpenApiSpec,
+  formatOpenApiError,
+  loadOpenApi,
+  type OpenApiDocument,
+  type OpenApiError,
+  type OpenApiErrorLocation,
+  type OpenApiHeaders,
+  type OpenApiOperation,
+  type OpenApiOptions,
+  type OpenApiRequest,
+  type OpenApiResponse,
+  type OpenApiResult,
+  type ValidateResponseOptions,
+} from './openapi.js';
 export {
   validateSchema,
   type JsonSchema,

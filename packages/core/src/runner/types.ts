@@ -478,8 +478,9 @@ export interface RunConfig {
    * distinct cookies; memory grows with it. A whole number >= 1. Default:
    * 10,000.
    *
-   * Not applied to `runLoadTest` yet: its virtual users run in worker threads
-   * whose registries keep the default cap and do not warn (runner.md §7).
+   * Load tests take their own `maxCookiePairs` (`loadTest()` or the
+   * `runLoadTest` option of `@prismtest/perf`), applied in each of their
+   * worker threads (runner.md §7).
    *
    * @example
    * ```ts

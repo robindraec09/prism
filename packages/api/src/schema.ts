@@ -140,15 +140,34 @@ function validatorFor(schema: JsonSchema, draft: SchemaDraft): Validator {
   return validator;
 }
 
-/** `#/items/0/id` → `$.items[0].id`. Digit-only steps are shown as indexes. */
-function pointerToPath(pointer: string): string {
+/**
+ * The steps of a validator location (`#/items/0/a%20b`): the validator
+ * percent-encodes each step (`encodeURI`) after the `~0`/`~1` escapes.
+ *
+ * @internal
+ */
+export function pointerSteps(pointer: string): string[] {
   const raw = pointer.replace(/^#/, '');
-  if (raw === '') return '$';
-  const segments: JsonPathSegment[] = raw
+  if (raw === '') return [];
+  return raw
     .slice(1)
     .split('/')
-    .map((s) => s.replace(/~1/g, '/').replace(/~0/g, '~'))
-    .map((s) => (/^(0|[1-9]\d*)$/.test(s) ? Number(s) : s));
+    .map((s) => {
+      let step = s;
+      try {
+        step = decodeURIComponent(s);
+      } catch {
+        // Not percent-encoded after all (a location built by hand).
+      }
+      return unescapePointer(step);
+    });
+}
+
+/** `#/items/0/id` → `$.items[0].id`. Digit-only steps are shown as indexes. */
+function pointerToPath(pointer: string): string {
+  const segments: JsonPathSegment[] = pointerSteps(pointer).map((s) =>
+    /^(0|[1-9]\d*)$/.test(s) ? Number(s) : s,
+  );
   return formatJsonPath(segments);
 }
 
@@ -191,7 +210,8 @@ const ITEM_WRAPPERS: ReadonlySet<string> = new Set([
   'unevaluatedItems',
 ]);
 
-interface OutputUnit {
+/** @internal One unit of the validator's output. */
+export interface OutputUnit {
   readonly instanceLocation: string;
   readonly keyword: string;
   readonly keywordLocation: string;
@@ -203,12 +223,25 @@ function unescapePointer(step: string): string {
 }
 
 /**
+ * A leaf failure before its instance location is formatted: `instance` is
+ * the validator's location (`#/items/0`).
+ *
+ * @internal
+ */
+export interface LeafError {
+  readonly instance: string;
+  readonly keyword: string;
+  readonly schemaPath: string;
+  readonly message: string;
+}
+
+/**
  * A `false` schema unit says only "False boolean schema." (and the validator
  * gives it the instance location as its schema location). The wrapper that
  * applied it, which the validator lists just before it, says which property or
  * item was refused.
  */
-function falseError(unit: OutputUnit, wrapper: OutputUnit | undefined): SchemaError {
+function falseError(unit: OutputUnit, wrapper: OutputUnit | undefined): LeafError {
   const parent = wrapper?.instanceLocation;
   const childStep =
     parent !== undefined && unit.instanceLocation.startsWith(`${parent}/`)
@@ -229,12 +262,12 @@ function falseError(unit: OutputUnit, wrapper: OutputUnit | undefined): SchemaEr
       message = `Item ${step} is not allowed.`;
     }
     if (message !== undefined) {
-      return { path: pointerToPath(parent ?? '#'), keyword: wrapper.keyword, schemaPath, message };
+      return { instance: parent ?? '#', keyword: wrapper.keyword, schemaPath, message };
     }
   }
   // `false` under allOf, $ref, if/then/else, dependentSchemas, or the root schema.
   return {
-    path: pointerToPath(unit.instanceLocation),
+    instance: unit.instanceLocation,
     keyword: 'false',
     schemaPath: wrapper?.keywordLocation ?? '#',
     message: 'No value is allowed here (the schema is false).',
@@ -253,8 +286,10 @@ const RECHECKED_PROPERTY =
  * `additionalProperties` / `unevaluatedProperties` (it only counts properties
  * that passed as evaluated); that second report and everything under it is
  * noise once the property's own failure is listed, so it is dropped.
+ *
+ * @internal
  */
-function leafErrors(units: readonly OutputUnit[]): SchemaError[] {
+export function leafErrors(units: readonly OutputUnit[]): LeafError[] {
   const failedProperties = new Set<string>();
   for (const u of units) {
     if (u.keyword === 'properties' || u.keyword === 'patternProperties') {
@@ -262,7 +297,7 @@ function leafErrors(units: readonly OutputUnit[]): SchemaError[] {
       if (key !== undefined) failedProperties.add(`${u.instanceLocation}\0${key}`);
     }
   }
-  const out: SchemaError[] = [];
+  const out: LeafError[] = [];
   const seen = new Set<string>();
   let wrapper: OutputUnit | undefined;
   // The instance location of a re-checked property whose units are skipped.
@@ -274,7 +309,7 @@ function leafErrors(units: readonly OutputUnit[]): SchemaError[] {
       }
       skipUnder = undefined;
     }
-    let error: SchemaError;
+    let error: LeafError;
     if (u.keyword === 'false') {
       error = falseError(u, wrapper);
     } else if (WRAPPERS.has(u.keyword)) {
@@ -282,20 +317,21 @@ function leafErrors(units: readonly OutputUnit[]): SchemaError[] {
       if (u.keyword === 'additionalProperties' || u.keyword === 'unevaluatedProperties') {
         const key = RECHECKED_PROPERTY.exec(u.error)?.[1];
         if (key !== undefined && failedProperties.has(`${u.instanceLocation}\0${key}`)) {
-          const escaped = key.replace(/~/g, '~0').replace(/\//g, '~1');
+          // The validator's locations are escaped, then percent-encoded (`encodeURI`).
+          const escaped = encodeURI(key.replace(/~/g, '~0').replace(/\//g, '~1'));
           skipUnder = `${u.instanceLocation}/${escaped}`;
         }
       }
       continue;
     } else {
       error = {
-        path: pointerToPath(u.instanceLocation),
+        instance: u.instanceLocation,
         keyword: u.keyword,
         schemaPath: u.keywordLocation,
         message: u.error,
       };
     }
-    const id = `${error.path}\0${error.schemaPath}\0${error.message}`;
+    const id = `${pointerSteps(error.instance).join('/')}\0${error.schemaPath}\0${error.message}`;
     if (seen.has(id)) continue;
     seen.add(id);
     out.push(error);
@@ -304,7 +340,7 @@ function leafErrors(units: readonly OutputUnit[]): SchemaError[] {
   // rather than report nothing.
   if (out.length === 0) {
     return units.map((u) => ({
-      path: pointerToPath(u.instanceLocation),
+      instance: u.instanceLocation,
       keyword: u.keyword,
       schemaPath: u.keywordLocation,
       message: u.error,
@@ -369,5 +405,11 @@ export function validateSchema(
   }
   return result.valid
     ? { valid: true, errors: [] }
-    : { valid: false, errors: leafErrors(result.errors) };
+    : {
+        valid: false,
+        errors: leafErrors(result.errors).map(({ instance, ...rest }) => ({
+          path: pointerToPath(instance),
+          ...rest,
+        })),
+      };
 }

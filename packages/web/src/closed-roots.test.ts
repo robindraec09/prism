@@ -300,6 +300,79 @@ describe('ClosedRootCache.noteFrame', () => {
     expect(done.wholeReads).toBe(0);
   });
 
+  it('ends a frame only with the DOMContentLoaded of its latest document', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const wholeReads = async (): Promise<number> => {
+      const io = fakeIo({ checks: [added('g')] });
+      await cache.hasClosedRoot(io);
+      return io.wholeReads;
+    };
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'F', name: 'init', loaderId: 'L1' });
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'F', name: 'init', loaderId: 'L2' });
+    // frameStartedLoading names no loader: it keeps L2.
+    cache.noteFrame('Page.frameStartedLoading', { frameId: 'F' });
+    cache.noteFrame('Page.lifecycleEvent', {
+      frameId: 'F',
+      name: 'DOMContentLoaded',
+      loaderId: 'L1',
+    });
+    expect(await wholeReads()).toBe(1);
+    cache.noteFrame('Page.frameNavigated', {
+      frame: { id: 'G', parentId: 'OWN', loaderId: 'M1' },
+    });
+    cache.noteFrame('Page.lifecycleEvent', {
+      frameId: 'F',
+      name: 'DOMContentLoaded',
+      loaderId: 'L2',
+    });
+    cache.noteFrame('Page.lifecycleEvent', {
+      frameId: 'G',
+      name: 'DOMContentLoaded',
+      loaderId: 'M0',
+    });
+    expect(await wholeReads()).toBe(1);
+    cache.noteFrame('Page.lifecycleEvent', {
+      frameId: 'G',
+      name: 'DOMContentLoaded',
+      loaderId: 'M1',
+    });
+    expect(await wholeReads()).toBe(0);
+  });
+
+  it('keeps the loader across events that name none, and only for the same session', async () => {
+    const cache = new ClosedRootCache('OWN');
+    const wholeReads = async (): Promise<number> => {
+      const io = fakeIo({ checks: [added('g')] });
+      await cache.hasClosedRoot(io);
+      return io.wholeReads;
+    };
+    const dcl = (frameId: string, loaderId?: string, session = ''): void =>
+      cache.noteFrame(
+        'Page.lifecycleEvent',
+        { frameId, name: 'DOMContentLoaded', ...(loaderId === undefined ? {} : { loaderId }) },
+        session,
+      );
+    // A frameNavigated without a loader keeps the init's L2.
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'F', name: 'init', loaderId: 'L2' });
+    cache.noteFrame('Page.frameNavigated', { frame: { id: 'F', parentId: 'OWN' } });
+    dcl('F', 'L1');
+    expect(await wholeReads()).toBe(1);
+    // A DOMContentLoaded that names no loader still ends the frame, as before P0-27o.
+    dcl('F');
+    expect(await wholeReads()).toBe(0);
+    // Another session's start does not inherit this session's loader.
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'H', name: 'init', loaderId: 'N1' });
+    cache.noteFrame('Page.frameAttached', { frameId: 'H' }, 'C1');
+    dcl('H', 'N1');
+    expect(await wholeReads()).toBe(1);
+    dcl('H', 'N0', 'C1');
+    expect(await wholeReads()).toBe(0);
+    // frameStoppedLoading ends a frame whatever its loader.
+    cache.noteFrame('Page.lifecycleEvent', { frameId: 'K', name: 'commit', loaderId: 'P2' });
+    cache.noteFrame('Page.frameStoppedLoading', { frameId: 'K' });
+    expect(await wholeReads()).toBe(0);
+  });
+
   it('forgets a frame that is detached while it loads', async () => {
     const cache = new ClosedRootCache('OWN');
     cache.noteFrame('Page.frameStartedLoading', { frameId: 'CHILD' });
@@ -416,6 +489,10 @@ describe('installClosedRootCheck', () => {
       'Runtime.runIfWaitingForDebugger',
     ]);
     expect(transport.sent.some((c) => c.sessionId === 'X1')).toBe(false);
+    expect(
+      transport.sent.find((c) => c.sessionId === 'C1' && c.method === 'Target.setAutoAttach')
+        ?.params,
+    ).toEqual({ autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
     expect(await loading()).toBe(true);
     // The child's own lifecycle event, then a frame its own child session reported.
     transport.emit('Page.lifecycleEvent', { frameId: 'F1', name: 'DOMContentLoaded' }, 'C1');

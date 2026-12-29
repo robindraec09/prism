@@ -6,6 +6,8 @@ import type { HttpTimings, PreparedRequest, SerializedRequest } from './types.js
 
 // Set by HttpResponse's static block: reads a response's private mask list.
 let maskNamesOf: ((res: HttpResponse) => ReadonlySet<string> | undefined) | undefined;
+// Set by HttpResponse's static block: reads a response's private request, unmasked.
+let requestOf: ((res: HttpResponse) => PreparedRequest | undefined) | undefined;
 
 /** @internal */
 export interface HttpResponseInit {
@@ -240,6 +242,7 @@ export class HttpResponse {
 
   static {
     maskNamesOf = (res) => (#maskNames in res ? res.#maskNames : undefined);
+    requestOf = (res) => (#request in res ? res.#request : undefined);
   }
 }
 
@@ -252,4 +255,15 @@ export class HttpResponse {
  */
 export function isMaskedResponseHeader(res: HttpResponse, name: string): boolean {
   return isSensitiveHeader(name.toLowerCase(), maskNamesOf?.(res));
+}
+
+/**
+ * The request `res` answers, as sent: real header values and the body. For
+ * checks only (OpenAPI request validation); never log or report it. A
+ * response from another copy of this package gives `undefined`.
+ *
+ * @internal
+ */
+export function rawRequestOf(res: HttpResponse): PreparedRequest | undefined {
+  return requestOf?.(res);
 }
