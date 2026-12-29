@@ -1976,7 +1976,10 @@ export function windowsTreeSelectionScript(
  *    until no row has its PID and creation time (or the wait runs out), since it may still be
  *    exiting; one that could not be opened and has left by then is reported `gone`. Then it
  *    snapshots again, up to {@link WINDOWS_WALK_ROUNDS} passes; a process started meanwhile is
- *    caught by the next pass.
+ *    caught by the next pass. A process a pass ended but could not see exit (the wait ran
+ *    out) keeps its report: a later pass does not open it again, and reports it `exited` once
+ *    a snapshot no longer shows it. So `gone` always means it had exited before the walk got
+ *    to it, never that this walk ended it.
  * 4. It prints one line `W{n, h, b, k, l}`: snapshot kind, handle kind, browser statuses, the
  *    kill reports and the PIDs the last snapshot still showed in the trees
  *    ({@link parseWindowsTreeKillOutput}).
@@ -2039,13 +2042,24 @@ export function windowsTreeKillScript(
     ...WINDOWS_HANDLE_LINES,
     '$k = @{}',
     '$left = @()',
+    // PID -> creation time of what a pass ended (or found exiting) and has not seen exit yet:
+    // its wait ran out first. A later pass must not open it again and report it as gone, or as
+    // an error once it has left, which hid that this walk ended it (Windows CI, P0-38).
+    '$ended = @{}',
     'for ($round = 0; ; $round++) {',
-    '  $tree = @(Get-Tree @(Get-Snap))',
+    '  $snap = @(Get-Snap)',
+    '  $live = @{}',
+    '  foreach ($x in $snap) { $live[$x.p] = $x.t }',
+    // Ended by this walk and no longer running (no row with its PID and creation time): exited.
+    "  foreach ($q in @($ended.Keys)) { if ($live[$q] -ne $ended[$q]) { $k[[string]$q] = 'exited'; $ended.Remove($q) } }",
+    '  $tree = @(Get-Tree $snap)',
     `  if ($tree.Count -eq 0 -or $round -ge ${String(rounds)}) { $left = @($tree | ForEach-Object { $_.p }); break }`,
     // Handles of this pass only: each is closed once the pass has waited for it.
     '  $held = @{}',
     '  $nheld = @{}',
     '  foreach ($r in $tree) {',
+    // Still exiting from an earlier pass: waited for below, by snapshot, not ended again.
+    '    if ($ended[$r.p] -eq $r.t) { continue }',
     "    $s = 'gone'",
     // Open with only the rights needed (native or framework), and wait on the handle itself:
     // Get-Process reports exiting processes as exited or gone too early (Windows CI).
@@ -2066,7 +2080,7 @@ export function windowsTreeKillScript(
     // Fails (access denied) for a process that is already exiting, as Chrome's children do
     // once the browser has gone (its job object ends them): wait for it like for the others.
     "            else { $s = 'terminating' }",
-    "            if ($s -eq 'alive' -or $s -eq 'terminating') { Close-Proc $nheld[$r.p]; $nheld[$r.p] = $h; $h = $null }",
+    "            if ($s -eq 'alive' -or $s -eq 'terminating') { Close-Proc $nheld[$r.p]; $nheld[$r.p] = $h; $h = $null; $ended[$r.p] = $r.t }",
     '          }',
     '        }',
     "      } catch { $s = 'error: ' + $_.Exception.Message }",
@@ -2083,7 +2097,7 @@ export function windowsTreeKillScript(
     `        $dt = (Get-Us $p.StartTime) - $r.t`,
     `        if ($dt -gt ${tol} -or $dt -lt -${tol}) { $s = 'reused' }`,
     "        elseif ($p.HasExited) { $s = 'gone' }",
-    "        else { Stop-Process -InputObject $p -Force; $held[$r.p] = $p; $s = 'alive' }",
+    "        else { Stop-Process -InputObject $p -Force; $held[$r.p] = $p; $s = 'alive'; $ended[$r.p] = $r.t }",
     '      } catch {',
     "        $s = 'error: ' + $_.Exception.Message",
     "        if ($pinned) { try { if ($p.HasExited) { $s = 'gone' } } catch {} }",
@@ -2110,13 +2124,15 @@ export function windowsTreeKillScript(
     '  } catch {} finally {',
     '    foreach ($q in @($nheld.Keys)) { try { Close-Proc $nheld[$q] } catch {} }',
     '  }',
+    // Seen exit through its handle: settled.
+    "  foreach ($q in @($nheld.Keys)) { if ($k[[string]$q] -eq 'exited') { $ended.Remove($q) } }",
     // A process this pass could not open (or that looked gone) and still in the tree may be
     // exiting (Chrome's job object ends its sandboxed processes once the browser has gone):
     // snapshot again until it has left, or the wait runs out, before the next pass. So may one
     // that Get-Process saw exit: .NET Framework's HasExited is true once the exit code is set,
     // while the process may still have threads (Windows CI, P0-27n).
     '  $unheld = @{}',
-    "  foreach ($r in $tree) { $s = $k[[string]$r.p]; if ($s -eq 'gone' -or $s -like 'error: *' -or ($hk -eq 'get-process' -and $s -eq 'exited')) { $unheld[$r.p] = $r.t } }",
+    "  foreach ($r in $tree) { $s = $k[[string]$r.p]; if ($s -eq 'gone' -or $s -like 'error: *' -or ($hk -eq 'get-process' -and $s -eq 'exited') -or $ended[$r.p] -eq $r.t) { $unheld[$r.p] = $r.t } }",
     // Running means: a row with the same PID and creation time, with threads, in a snapshot.
     '  $polled = $null',
     '  while ($unheld.Count -gt 0 -and (Get-Date) -lt $deadline) {',
@@ -2125,9 +2141,9 @@ export function windowsTreeKillScript(
     '    if ($polled.Count -eq 0) { break }',
     '    Start-Sleep -Milliseconds 50',
     '  }',
-    // One that could not be opened and has since exited is gone, not an error (it exited
-    // between the snapshot and OpenProcess).
-    "  if ($null -ne $polled) { foreach ($q in @($unheld.Keys)) { if ($null -eq $polled[$q] -and $k[[string]$q] -like 'error: *') { $k[[string]$q] = 'gone' } } }",
+    // One this walk ended and that has since left has exited. One that could not be opened and
+    // has since exited is gone, not an error (it exited between the snapshot and OpenProcess).
+    "  if ($null -ne $polled) { foreach ($q in @($unheld.Keys)) { if ($null -ne $polled[$q]) { continue }; if ($ended[$q] -eq $unheld[$q]) { $k[[string]$q] = 'exited'; $ended.Remove($q) } elseif ($k[[string]$q] -like 'error: *') { $k[[string]$q] = 'gone' } } }",
     '}',
     // A browser ended before a first snapshot with nothing left to end was not waited for in
     // a pass: wait for it here (Windows CI, P0-27n).
