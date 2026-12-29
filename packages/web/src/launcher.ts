@@ -894,6 +894,23 @@ const WINDOWS_LIST_LINES = [
 const LIMITED_PROCESS_ACCESS = 1_052_673;
 
 /**
+ * The exit code the teardown scripts give a process they end through a handle (`native` and
+ * `framework` handles): `0x50524D00`, "PRM" and a zero byte. Chrome ends its own children with
+ * small codes (`content::RESULT_CODE_KILLED` is 1), so this one tells a process Prism ended
+ * from one that Chrome ended or that exited on its own (P0-38). `Stop-Process`, used under
+ * Constrained Language Mode, cannot set a code.
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import { WINDOWS_KILL_EXIT_CODE } from './launcher.js'; // internal module
+ *
+ * const endedByPrism = (code: number) => code === WINDOWS_KILL_EXIT_CODE;
+ * ```
+ */
+export const WINDOWS_KILL_EXIT_CODE = 0x50_52_4d_00;
+
+/**
  * The PowerShell lines that define how a teardown script opens, checks, ends and waits for a
  * process with only {@link LIMITED_PROCESS_ACCESS}, from `kernel32` (`OpenProcess`,
  * `GetProcessTimes`, `TerminateProcess`; waits through the handle; `CloseHandle`):
@@ -943,8 +960,8 @@ const WINDOWS_HANDLE_LINES = [
   '  return [long]-1',
   '}',
   'function End-Proc($h) {',
-  '  if ($null -ne $nt) { return [bool]$nt::TerminateProcess($h, 1) }',
-  '  return [bool]$fx.TerminateProcess.Invoke($null, [object[]]@($h.psobject.BaseObject, [int]1))',
+  `  if ($null -ne $nt) { return [bool]$nt::TerminateProcess($h, ${String(WINDOWS_KILL_EXIT_CODE)}) }`,
+  `  return [bool]$fx.TerminateProcess.Invoke($null, [object[]]@($h.psobject.BaseObject, [int]${String(WINDOWS_KILL_EXIT_CODE)}))`,
   '}',
   // Whether the process has exited, waiting up to $ms for it.
   'function Test-Ended($h, $ms) {',
@@ -1769,7 +1786,10 @@ export interface WindowsTreeWalkResult {
   readonly snapshot?: 'native' | 'cim';
   /** How the walk opened the processes it ended ({@link WindowsHandleKind}). */
   readonly handles?: WindowsHandleKind;
-  /** What the walk did with the (first) browser itself ({@link WindowsKillReport} statuses). */
+  /**
+   * What the walk did with the (first) browser itself ({@link WindowsKillReport} statuses), or
+   * `skipped` for a browser given with `notAfterUs`, which the walk does not look at.
+   */
   readonly browser?: string;
   /** What the walk did with each browser, in request order. */
   readonly browsers?: readonly WindowsKillReport[];
@@ -1777,6 +1797,11 @@ export interface WindowsTreeWalkResult {
   readonly killed: readonly WindowsKillReport[];
   /** PIDs of the tree alive in the walk's last snapshot; empty when nothing was left. */
   readonly remaining: readonly number[];
+  /**
+   * When the walk's first snapshot had been taken (µs since the Unix epoch, wall clock): a
+   * process that had exited by then is not in it, so the walk neither reports nor ends it.
+   */
+  readonly firstSnapshotUs?: number;
   /** Set when the walk did not report (it could not run, failed, or timed out): why. */
   readonly failure?: string;
   readonly elapsedMs: number;
@@ -1979,10 +2004,14 @@ export function windowsTreeSelectionScript(
  *    caught by the next pass. A process a pass ended keeps its report: a later pass that still
  *    lists it (its wait ran out, or the snapshot still counts its threads) does not open it
  *    again but waits for it by snapshot, and it is reported `exited` once a snapshot no longer
- *    shows it. So `gone` always means it had exited before the walk got to it, never that
- *    this walk ended it.
- * 4. It prints one line `W{n, h, b, k, l}`: snapshot kind, handle kind, browser statuses, the
- *    kill reports and the PIDs the last snapshot still showed in the trees
+ *    shows it. So in the kill reports (`k`), `gone` always means the process had exited before
+ *    the walk got to it, never that this walk ended it; `exited` means the walk ended it, or
+ *    that it was already exiting when the walk tried (TerminateProcess refuses such a process,
+ *    and the walk waits for it). A browser given with `notAfterUs` is not looked at and is
+ *    reported `skipped`.
+ * 4. It prints one line `W{n, h, b, k, l, f}`: snapshot kind, handle kind, browser statuses,
+ *    the kill reports, the PIDs the last snapshot still showed in the trees and when the first
+ *    snapshot had been taken
  *    ({@link parseWindowsTreeKillOutput}).
  *
  * Not reached: a process whose parent in the tree had already exited when it was looked at,
@@ -2024,6 +2053,8 @@ export function windowsTreeKillScript(
     'foreach ($P in $order) {',
     "  $bs = 'gone'",
     '  $w = $roots[$P]',
+    // A browser with an upper bound has exited (or is left running on purpose): not looked at.
+    "  if ($w[1] -gt 0) { $bs = 'skipped' }",
     '  if ($w[1] -le 0) {',
     '    $b = Get-Process -Id $P -ErrorAction SilentlyContinue',
     '    if ($null -ne $b) {',
@@ -2049,8 +2080,11 @@ export function windowsTreeKillScript(
     // open it again and report it gone (or an error once it has left), which hid that this
     // walk ended it (Windows CI, P0-38).
     '$ended = @{}',
+    '$f = [long]0',
     'for ($round = 0; ; $round++) {',
     '  $snap = @(Get-Snap)',
+    // When the first snapshot had been taken: a process that was not running then is not in it.
+    '  if ($round -eq 0) { $f = Get-Us (Get-Date) }',
     '  $live = @{}',
     '  foreach ($x in $snap) { $live[$x.p] = $x.t }',
     // Ended by this walk and no longer running (no row with its PID and creation time): exited.
@@ -2158,7 +2192,7 @@ export function windowsTreeKillScript(
     '} catch {}',
     "$n = $(if ($null -eq $nt) { 'cim' } else { 'native' })",
     // Hashtables, not [pscustomobject] casts, which Constrained Language Mode refuses.
-    '$out = @{ n = $n; h = $hk; b = @($order | ForEach-Object { @{ p = [long]$_; s = $bk[[string]$_] } }); k = @($k.Keys | ForEach-Object { @{ p = [long]$_; s = $k[$_] } }); l = @($left) }',
+    '$out = @{ n = $n; h = $hk; b = @($order | ForEach-Object { @{ p = [long]$_; s = $bk[[string]$_] } }); k = @($k.Keys | ForEach-Object { @{ p = [long]$_; s = $k[$_] } }); l = @($left); f = $f }',
     "'W' + (ConvertTo-Json -InputObject $out -Compress -Depth 4)",
   ].join('\n');
 }
@@ -2191,7 +2225,7 @@ export function parseWindowsTreeKillOutput(
       return undefined;
     }
     if (typeof parsed !== 'object' || parsed === null) return undefined;
-    const { n, h, b, k, l } = parsed as Record<string, unknown>;
+    const { n, h, b, k, l, f } = parsed as Record<string, unknown>;
     const handles = handleKind(h);
     const list = (v: unknown): unknown[] =>
       Array.isArray(v) ? v : v === undefined || v === null ? [] : [v];
@@ -2214,6 +2248,7 @@ export function parseWindowsTreeKillOutput(
       ...(browsers === undefined || browsers.length === 0 ? {} : { browsers }),
       killed,
       remaining: list(l).filter((pid): pid is number => typeof pid === 'number'),
+      ...(typeof f === 'number' && f > 0 ? { firstSnapshotUs: f } : {}),
     };
   }
   return undefined;

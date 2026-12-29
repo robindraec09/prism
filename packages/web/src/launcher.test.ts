@@ -33,6 +33,7 @@ import {
   WINDOWS_CLOCK_SLACK_MS,
   WINDOWS_FIRST_LIST_TIMEOUT_MS,
   WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS,
+  WINDOWS_KILL_EXIT_CODE,
   WINDOWS_LIST_TIMEOUT_MS,
   WINDOWS_TREE_WALK_TIMEOUT_MS,
   windowsBrowserTree,
@@ -657,7 +658,10 @@ describe('Windows tree walk script (recorded output)', () => {
     // and SYNCHRONIZE (0x101001), and are waited on through those handles.
     expect(script).toContain('$nt::OpenProcess(1052673, $false, [int]$id)');
     expect(script).toContain('$nt::GetProcessTimes($h, [ref]$c');
-    expect(script).toContain('$nt::TerminateProcess($h, 1)');
+    // With an exit code Chrome does not use (0x50524D00), so a kill by Prism can be told apart.
+    expect(WINDOWS_KILL_EXIT_CODE).toBe(1_347_570_944);
+    expect(script).toContain('$nt::TerminateProcess($h, 1347570944)');
+    expect(script).toContain('[int]1347570944))');
     // The CIM snapshot (opt-out) uses .NET Framework's declarations, with the same rights.
     expect(script).toContain("GetType('Microsoft.Win32.NativeMethods', $true)");
     expect(script).toContain("if ($hk -ne 'get-process') {");
@@ -733,6 +737,11 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(after).toContain('$roots[[long]9500] = @([long]1765700001000000, [long]0)');
     expect(after).toContain('$order = @([long]9400, [long]9500)');
     expect(after).toContain('$forceCim = $true');
+    // A browser given an upper bound is not looked at, and says so (P0-38).
+    expect(after).toContain("if ($w[1] -gt 0) { $bs = 'skipped' }");
+    // When the first snapshot had been taken, for whoever checks what it could not have seen.
+    expect(after).toContain('if ($round -eq 0) { $f = Get-Us (Get-Date) }');
+    expect(after).toContain('l = @($left); f = $f }');
     expect(after).toContain('$round -ge 1');
     expect(() => windowsTreeKillScript({ ...req, notBeforeUs: 1.5 })).toThrow(TypeError);
     expect(() => windowsTreeKillScript({ ...req, browserPid: Number.NaN })).toThrow(TypeError);
@@ -784,6 +793,20 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(parseWindowsTreeKillOutput('W{"n":"native","b":"gone","k":[],"l":[]}')).toEqual({
       snapshot: 'native',
       browser: 'gone',
+      killed: [],
+      remaining: [],
+    });
+    expect(
+      parseWindowsTreeKillOutput('W{"n":"cim","b":"skipped","k":[],"l":[],"f":1765700001234567}'),
+    ).toEqual({
+      snapshot: 'cim',
+      browser: 'skipped',
+      killed: [],
+      remaining: [],
+      firstSnapshotUs: 1_765_700_001_234_567,
+    });
+    expect(parseWindowsTreeKillOutput('W{"n":"cim","k":[],"l":[],"f":0}')).toEqual({
+      snapshot: 'cim',
       killed: [],
       remaining: [],
     });
@@ -1060,7 +1083,7 @@ function fakeWindows(dir: string) {
     const P = req.browserPid;
     let low = req.notBeforeUs;
     const high = req.notAfterUs ?? 0;
-    let browserStatus = 'gone';
+    let browserStatus = high > 0 ? 'skipped' : 'gone';
     if (high <= 0) {
       const b = procs.get(P);
       if (b?.alive === true) {
@@ -2612,9 +2635,6 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         .map((r) => r.pid);
     }
 
-    /** The exit code the walk's `TerminateProcess` gives what it ends. */
-    const WALK_EXIT_CODE = 1;
-
     /** What {@link watchExits} saw of one process: its exit code and time, or still running. */
     interface WitnessedExit {
       readonly pid: number;
@@ -2941,7 +2961,6 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
           // An upper bound of now: the walk leaves the browser itself running, and each renderer
           // shows a live document (`pagesOnly`), so no renderer is expected to exit on its own.
           // (Its other children may: Chrome restarts its network service.)
-          const walkStartUs = Date.now() * 1_000;
           const walk = await runWindowsTreeKill(
             {
               browserPid: browser.pid ?? -1,
@@ -2955,29 +2974,38 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
           console.log(`[windows-teardown] CIM walk of a live browser: ${JSON.stringify(walk)}`);
           const exits = await witness.exits;
           console.log(`[windows-teardown] exits the witness saw: ${JSON.stringify(exits)}`);
-          expect(walk).toMatchObject({ snapshot: 'cim', handles: 'framework', remaining: [] });
+          // The live browser itself is not looked at (an upper bound was given): `skipped`.
+          expect(walk).toMatchObject({
+            snapshot: 'cim',
+            handles: 'framework',
+            browser: 'skipped',
+            remaining: [],
+          });
           expect(walk.failure).toBeUndefined();
           expect(walk.killed.filter((k) => k.status.startsWith('error'))).toEqual([]);
+          const firstSnapshotUs = walk.firstSnapshotUs ?? 0;
+          expect(firstSnapshotUs).toBeGreaterThan(0);
           // Nothing of the browser is left: every child the listing showed has exited.
           expect(exits.filter((x) => x.code === undefined).map((x) => x.pid)).toEqual([]);
           // Each child is one the walk ended (`exited`, with the walk's exit code) or one that
-          // left on its own (another exit code): before the walk started, so its snapshot did not
-          // show it; before the walk opened it (`gone`); or as it did (`exited`: TerminateProcess
-          // refuses a process already exiting). Anything else fails: a child the walk did not
-          // report though it ran when the walk started (missed), or one with the walk's exit code
-          // reported `gone` (ended by the walk, which the report hid, as on PR #108's Windows CI).
+          // left on its own (another exit code, Chrome's or its own): before the walk's first
+          // snapshot, so the walk never saw it; before the walk opened it (`gone`); or as it did
+          // (`exited`: TerminateProcess refuses a process already exiting). Anything else fails:
+          // a child the walk did not report though it still ran at its first snapshot (missed), or
+          // one with the walk's exit code reported `gone` (ended by the walk, which the report
+          // hid, as on PR #108's Windows CI).
           const verdict = (pid: number): string => {
             const status = walk.killed.find((k) => k.pid === pid)?.status;
             const exit = exits.find((x) => x.pid === pid);
             const code = exit?.code;
-            if (status === 'exited' && code === WALK_EXIT_CODE) return 'ended by the walk';
-            if (code !== undefined && code !== WALK_EXIT_CODE) {
+            if (status === 'exited' && code === WINDOWS_KILL_EXIT_CODE) return 'ended by the walk';
+            if (code !== undefined && code !== WINDOWS_KILL_EXIT_CODE) {
               if (status === 'gone' || status === 'exited') return 'left on its own';
-              if (status === undefined && (exit?.exitUs ?? Infinity) < walkStartUs) {
+              if (status === undefined && (exit?.exitUs ?? Infinity) < firstSnapshotUs) {
                 return 'left on its own';
               }
             }
-            return `walk said ${String(status)}, exit code ${String(code)}, exit at ${String(exit?.exitUs)} (walk started at ${String(walkStartUs)})`;
+            return `walk said ${String(status)}, exit code ${String(code)}, exit at ${String(exit?.exitUs)} (first snapshot at ${String(firstSnapshotUs)})`;
           };
           const verdicts = children.map((c) => ({ pid: c.pid, kind: kind(c), is: verdict(c.pid) }));
           console.log(`[windows-teardown] verdicts: ${JSON.stringify(verdicts)}`);
