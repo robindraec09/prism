@@ -6,6 +6,13 @@
  */
 
 /**
+ * Time limit for a test that measures growth with {@link doublingRatio}: it times dozens of
+ * calls, and CI's coverage run is several times slower than a plain run. It is not the check
+ * (the ratio is); it is long enough that slow code fails on the ratio, not on the timeout.
+ */
+export const GROWTH_TIMEOUT = 30_000;
+
+/**
  * How much slower `work` gets when its size doubles: the fastest timed call at `2 * size`
  * over the fastest at `size`, after one untimed warm-up call of each. The calls come in
  * `attempts` rounds of `runs` calls of each size, the two sizes taking turns. About 2 for

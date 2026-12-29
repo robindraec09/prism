@@ -11,15 +11,8 @@ import {
   maskCookieHeader,
   maskJsonCookieValues,
 } from './cookie-mask.js';
-import { doublingRatio } from './growth.test-helper.js';
+import { doublingRatio, GROWTH_TIMEOUT } from './growth.test-helper.js';
 import { serializeError } from './runner/serialize.js';
-
-/**
- * Time limit of a test that measures growth with {@link doublingRatio}: it times dozens of
- * runs, and CI's coverage run is several times slower than a plain run. It is not the check;
- * the ratio is.
- */
-const GROWTH_TIMEOUT = 30_000;
 
 /**
  * {@link doublingRatio} options for a linear check: under 3 passes (linear is about 2,
@@ -291,7 +284,9 @@ describe('cookies printed as JSON text (P0-33)', () => {
   // Brace-heavy text: before the cap and the check of what follows a brace, about 140 MB and
   // 0.5 s for 1 MB. Each unit, and how many make the smaller of the two timed sizes.
   it.each([
-    ['{', 10_000],
+    // 40,000: at 10,000 a brace check that calls indexOf to the end (quadratic, but fast)
+    // measured only 3.1; at 40,000 it is 4.5. Larger calls get cut up on a busy runner.
+    ['{', 40_000],
     ['{"a":', 4_000],
     ['{"', 3_000],
     // Every object fails after a known name, so each looks ahead for its value (bounded).
