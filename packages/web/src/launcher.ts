@@ -1976,10 +1976,11 @@ export function windowsTreeSelectionScript(
  *    until no row has its PID and creation time (or the wait runs out), since it may still be
  *    exiting; one that could not be opened and has left by then is reported `gone`. Then it
  *    snapshots again, up to {@link WINDOWS_WALK_ROUNDS} passes; a process started meanwhile is
- *    caught by the next pass. A process a pass ended but could not see exit (the wait ran
- *    out) keeps its report: a later pass does not open it again, and reports it `exited` once
- *    a snapshot no longer shows it. So `gone` always means it had exited before the walk got
- *    to it, never that this walk ended it.
+ *    caught by the next pass. A process a pass ended keeps its report: a later pass that still
+ *    lists it (its wait ran out, or the snapshot still counts its threads) does not open it
+ *    again but waits for it by snapshot, and it is reported `exited` once a snapshot no longer
+ *    shows it. So `gone` always means it had exited before the walk got to it, never that
+ *    this walk ended it.
  * 4. It prints one line `W{n, h, b, k, l}`: snapshot kind, handle kind, browser statuses, the
  *    kill reports and the PIDs the last snapshot still showed in the trees
  *    ({@link parseWindowsTreeKillOutput}).
@@ -2042,9 +2043,11 @@ export function windowsTreeKillScript(
     ...WINDOWS_HANDLE_LINES,
     '$k = @{}',
     '$left = @()',
-    // PID -> creation time of what a pass ended (or found exiting) and has not seen exit yet:
-    // its wait ran out first. A later pass must not open it again and report it as gone, or as
-    // an error once it has left, which hid that this walk ended it (Windows CI, P0-38).
+    // PID -> creation time of what a pass ended (or found exiting), kept until no snapshot shows
+    // it. A later pass can still see it: when its wait ran out first, and even once it has
+    // exited, since a snapshot counts threads whose objects are still held. That pass must not
+    // open it again and report it gone (or an error once it has left), which hid that this
+    // walk ended it (Windows CI, P0-38).
     '$ended = @{}',
     'for ($round = 0; ; $round++) {',
     '  $snap = @(Get-Snap)',
@@ -2058,7 +2061,7 @@ export function windowsTreeKillScript(
     '  $held = @{}',
     '  $nheld = @{}',
     '  foreach ($r in $tree) {',
-    // Still exiting from an earlier pass: waited for below, by snapshot, not ended again.
+    // Ended by an earlier pass and still listed: waited for below, by snapshot, not ended again.
     '    if ($ended[$r.p] -eq $r.t) { continue }',
     "    $s = 'gone'",
     // Open with only the rights needed (native or framework), and wait on the handle itself:
@@ -2124,8 +2127,6 @@ export function windowsTreeKillScript(
     '  } catch {} finally {',
     '    foreach ($q in @($nheld.Keys)) { try { Close-Proc $nheld[$q] } catch {} }',
     '  }',
-    // Seen exit through its handle: settled.
-    "  foreach ($q in @($nheld.Keys)) { if ($k[[string]$q] -eq 'exited') { $ended.Remove($q) } }",
     // A process this pass could not open (or that looked gone) and still in the tree may be
     // exiting (Chrome's job object ends its sandboxed processes once the browser has gone):
     // snapshot again until it has left, or the wait runs out, before the next pass. So may one

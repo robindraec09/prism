@@ -687,6 +687,9 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(script).toContain(
       "if ($ended[$q] -eq $unheld[$q]) { $k[[string]$q] = 'exited'; $ended.Remove($q) }",
     );
+    // Seen exit through its handle is not enough to forget it: a later snapshot can still
+    // count its threads (PR #108's Windows CI).
+    expect(script).not.toMatch(/-eq 'exited'\) \{ \$ended\.Remove/);
     expect(script.indexOf('    if ($ended[$r.p] -eq $r.t) { continue }')).toBeLessThan(
       script.indexOf('$h = Open-Proc $r.p'),
     );
