@@ -5,9 +5,9 @@
 | Task | P0-10 Spike: iOS runner (gate evidence that an XCTest-based on-device runner is feasible) |
 | Requirements | IOS-1, IOS-2 (also touches IOS-3, IOS-4, EMU-2, PRD "UI speed", PERF-9 groundwork) |
 | Protocol | Implements a subset of protocol 1.0 (`docs/design/protocol.md`). **No protocol change.** §6 proposes a replacement for the provisional iOS hit test of §9.2, for the maintainer to decide; the protocol is patched only after that |
-| Status | **Built and run on GitHub's `macos-latest` runners** (Xcode 26.6, iOS 26.5 simulator). Evidence in §4–§7. Go/no-go in §9 |
+| Status | **Built and run on GitHub's standard macOS runners**: `macos-latest` (Apple silicon, Xcode 26.6, iOS 26.5 simulator) and `macos-15-intel` (x64, Xcode 16.4, iOS 18.5 simulator). Evidence in §4–§7. Go/no-go in §9 |
 | Packages | `packages/ios-runner` (Swift, XCTest runner, fixture app), `packages/ios` (TypeScript host side) |
-| CI | `.github/workflows/ios-runner.yml` (`workflow_dispatch` and pushes to `P0-10*` branches; not in the per-PR set) |
+| CI | `.github/workflows/ios-runner.yml` (`workflow_dispatch` and pushes to `P0-10*` branches; not in the per-PR set). Matrix: `macos-latest` and `macos-15-intel` (§4.1) |
 
 ## 1. What was built
 
@@ -84,7 +84,7 @@ The driver interface (P0-03) for iOS is phase 2; nothing here registers a driver
 
 ## 4. CI runs
 
-All on `macos-latest` (standard, free for public repositories): macOS 26.7.3, **Xcode 26.6** (17F113), Swift 6.3.3, simulator **iPhone 17, iOS 26.5** (the image also has iOS 26.2 and 26.4 runtimes; no iOS 16–18 runtime is installed, see §10).
+Runs 1–6 on `macos-latest` (standard, free for public repositories): macOS 26.7.3, **Xcode 26.6** (17F113), Swift 6.3.3, simulator **iPhone 17, iOS 26.5** (that image also has iOS 26.2 and 26.4; no iOS 16–18 runtime). Run 7 adds `macos-15-intel`: macOS 15.8.3, **Xcode 16.4** (16F6), simulator **iPhone 16, iOS 18.5** (the oldest runtime on that image, picked with `--oldest-runtime`; it also has 18.6 and 26.2).
 
 | Run | Job ID | Commit | Outcome |
 | --- | --- | --- | --- |
@@ -94,6 +94,13 @@ All on `macos-latest` (standard, free for public repositories): macOS 26.7.3, **
 | 50958119416 | 157313704362 | `e9bdd62` | Failed: a slow machine (build 171 s instead of 90 s); `hello` timed out while XCTest resolved springboard for the screen size, and single taps and snapshots took over 10 s. Landscape left and right passed on public API. Led to the stall-tolerant harness (§5.2) |
 | 50960514049 | 157321525731 | `92578fe` | Green: all measurements and probes, no stalls, landscape fixed on the synthesised path, tab bar dump, hold experiment |
 | 51051141225 | 157623276239 | `3b61539` | Green: screen size fixed (`device.info` 402 × 874), tab-button probe added; numbers within the run 5 ranges (find + tap 489 ms, tap 293 ms, 0 stalls) |
+| 51057086775 (3 attempts) | 157644726013, 157655300816, 157741825006 | `cde62a6` | Never ran: "The job was not acquired by Runner of type hosted even after multiple attempts", with GitHub's notice "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times" (§4.1) |
+| 52477970478 | arm64 162345262893, Intel 162345263160 | `0b4126e` (after merging `main`) | arm64: cancelled again without a runner. Intel (`macos-15-intel`, iOS 26.2, Xcode 16.4): got a runner at once; probes complete; latency step aborted when one synthesised tap was not confirmed within 5 s, which the runner reported as `internal`. Now a non-retryable `timeout` after 15 s, counted as a stall |
+| **52485092847** (run 7) | **arm64 162368975583**, **Intel 162368975395** | `e33f176` | **Both green.** arm64 numbers within the run 5/6 ranges (find + tap 465 ms, tap 293 ms, 0 stalls); Intel on iOS 18.5 in §5.3 |
+
+### 4.1 Runner images
+
+The arm64 job went 4 attempts in a row without getting a runner (above), while GitHub flagged capacity constraints for macOS **arm64** runners. The workflow now runs a matrix of two standard (free) images: `macos-latest` (Apple silicon, where the numbers in §5 come from) and `macos-15-intel` (x64; separate capacity, an older Xcode, and older iOS runtimes, so it also covers the low end of IOS-2 better). The simulator build covers both architectures. In run 52477970478 the Intel job got a runner at once while the arm64 job was cancelled; in run 52485092847 both ran. GitHub's runner-images documentation could not be reached from the agent's environment, so the label was confirmed by the job itself (the log shows the image and Xcode above), not by the docs. Intel numbers are slower and not comparable with arm64 ones.
 
 Logs: `gh api repos/robindraec09/prism/actions/jobs/<job id>/logs`. The job prints the results JSON and a Markdown summary (also in the run's job summary) and uploads `p0-10-ios-runner` (results, the tree of the fixture's main screen, the full `xcodebuild` log).
 
@@ -126,7 +133,7 @@ What the numbers say:
 3. **Phase 0 find + tap is 472–496 ms on the CI virtual machine, over the PRD's 300 ms.** The phase 1 one-round-trip path (§9.3) saves one transport and one tree serialisation, not the snapshot or the tap, so it would land near 450 ms on this machine (430 ms with a 0 ms hold). GitHub's macOS runners are virtual machines on shared hardware; these numbers are an upper bound, and a developer Mac should be faster (§10, a human step). Risk R2 is confirmed in a new form: the tap, not the snapshot, dominates.
 4. **Start-up is slow on CI**: up to 2 minutes for the first runner launch on a fresh simulator, 8–40 s per app launch. Fine for a CI job that reuses the runner, too slow for per-test relaunches. The default agent-start timeout (§9.5, 120 s) is too short for a first launch on CI; the harness uses 300 s.
 
-### 5.1 Tap hold experiment (run 4)
+### 5.1 Tap hold experiment (runs 5–7)
 
 Run 5 ran the private path a third time with `TEST_RUNNER_PRISM_TAP_HOLD_MS=0`:
 
@@ -139,11 +146,25 @@ So about **220 ms per tap is XCTest's own cost** (runner → `testmanagerd` → 
 
 ### 5.2 Stalls
 
-On a slow CI machine (run 4) single XCTest calls took over 10 s: resolving springboard, one tap, one snapshot (also once in run 1). Command timeouts of 10 s are too short for CI. The harness now uses 30 s and counts commands that still time out as stalls instead of aborting; runs 5 and 6 had **0 stalls** in 255 measured commands each. Phase 2 must keep the runner's work per command small (no per-command springboard resolution) and choose iOS timeouts with this in mind.
+On a slow CI machine (run 4) single XCTest calls took over 10 s: resolving springboard, one tap, one snapshot (also once in run 1). Command timeouts of 10 s are too short for CI. The harness now uses 30 s and counts commands that still time out as stalls instead of aborting; runs 5, 6 and 7 (both images) had **0 stalls** in 255 measured commands each. A synthesised tap that XCTest does not confirm within 15 s now answers `timeout` (not retryable, because the touch may still happen) instead of `internal`. Phase 2 must keep the runner's work per command small (no per-command springboard resolution) and choose iOS timeouts with this in mind.
+
+### 5.3 Second environment: Intel, Xcode 16.4, iOS 18.5 (run 7, job 162368975395)
+
+Same fixture screen (216 nodes; 105 KB of JSON, larger than on iOS 26 because frames are fractional). Medians.
+
+| Measurement | Private API on | Public API only | Private, 0 ms hold |
+| --- | --- | --- | --- |
+| `tree.get` round trip | 776 ms (snapshot 747 ms) | 923 ms | 651 ms |
+| `action.tap` round trip | 317 ms (confirmed 309 ms) | 2265 ms | 255 ms (confirmed 239 ms) |
+| Find + tap | 1219 ms | 2875 ms | 1124 ms |
+| Taps landed | 61 of 61 | 31 of 31 | 31 of 31 |
+| Runner start (first / later) | 68 s / 20 s | 25 s | |
+
+The x64 VM is about 4–5× slower for snapshots than the arm64 one, but the tap costs about the same (~240 ms of XCTest overhead with a 0 ms hold), which supports §5 point 2: tap cost is XCTest's, not the machine's. Everything that worked on iOS 26.5 works on iOS 18.5 with Xcode 16.4: the quiescence switch (`idle.noImplicit` advertised), synthesised taps, landscape left and right, and every probe outcome below except the tab bar.
 
 ## 6. Z-order findings (protocol §9.2)
 
-Method: for each probe the host launches a fixture scenario, takes `tree.get`, computes the probe point from element frames, predicts the topmost element with the provisional rule (reverse pre-order, visible frames clipped to scrollable ancestors, transparent containers skipped; `packages/ios/src/hittest.ts`), taps the point and reads which view UIKit delivered the touch to. A prediction "agrees" when the nearest identifier on its ancestor chain equals the recorded one (the window and "no identifier" both count as background). Identical results in runs 2, 3, 5 and 6 (`tabbar.tabButton` and `landscapeLeft.*` from run 5/6 on).
+Method: for each probe the host launches a fixture scenario, takes `tree.get`, computes the probe point from element frames, predicts the topmost element with the provisional rule (reverse pre-order, visible frames clipped to scrollable ancestors, transparent containers skipped; `packages/ios/src/hittest.ts`), taps the point and reads which view UIKit delivered the touch to. A prediction "agrees" when the nearest identifier on its ancestor chain equals the recorded one (the window and "no identifier" both count as background). Identical results in runs 2, 3, 5, 6 and 7 on iOS 26.5, and in run 7 on iOS 18.5 except where noted (`tabbar.tabButton` and `landscapeLeft.*` from run 5/6 on).
 
 | Probe | What it checks | Snapshot order | Predicted | UIKit delivered to | Agree |
 | --- | --- | --- | --- | --- | --- |
@@ -151,7 +172,7 @@ Method: for each probe the host launches a fixture scenario, takes `tree.get`, c
 | `navbar.barOverContent` | **Translucent navigation bar** over a scrolled button, empty bar area | bar @6, content @26 | content | `NavigationBarContentView` (the bar) | **no** |
 | `navbar.barButton` | Bar button item over the same button | bar item @8, content @26 | content | `_UIButtonBarButton` | **no** |
 | `navbar.contentBelowBar` | Control: content below the bar | — | content | content | yes |
-| `tabbar.barOverContent` | **Translucent tab bar** over a scrolled button, at 25 % of the bar's width | content @20, bar @32 | tab bar | the content button | **no** |
+| `tabbar.barOverContent` | **Translucent tab bar** over a scrolled button, at 25 % of the bar's width | content @20, bar @32 | tab bar | the content button (iOS 26.5); `UITabBarButton` (iOS 18.5) | **no** on iOS 26.5, yes on iOS 18.5 |
 | `tabbar.tabButton` | Centre of the "First" tab button, over the same scrolled button | content @20, bar @32 | tab bar | `_UITabButton` | yes |
 | `tabbar.contentAboveBar` | Control: content above the bar | — | content | content | yes |
 | `sheet.coveredButton` | **Medium-detent sheet** over a presenting-screen button | presenting screen absent | sheet | sheet view | yes |
@@ -172,7 +193,7 @@ What does not hold:
 
 1. **Snapshot order is reading order, not drawing order.** UIKit orders an accessibility container's children geometrically (top to bottom, then left to right) unless the app sets `accessibilityElements`. For overlapping siblings, "later in the snapshot is in front" is true only when the front view also starts lower or further right. Pair B shows the failure; pair A only passes by geometry.
 2. **The navigation bar comes first.** It is at the top of the screen, so it is listed before the content scrolled under it, although it is drawn on top and takes the touch. Exactly the failure §9.2 warned about: content under a translucent navigation bar is wrongly reported **unobscured**, and a tap aimed at it goes to the bar.
-3. **The iOS 26 tab bar's frame is not its touch area.** The bar comes after the content (it is at the bottom), so the rule picks the bar, but UIKit delivered a touch at 25 % of the bar's width to the content underneath: with iOS 26's floating tab bar, the bar's accessibility frame spans the full width while only the floating group takes touches. The rule reports a false `obscured` here. The tree shows why (run 5 dump): `TabBar` [0, 791, 402 × 83] → `Other` [107, 791, 188 × 62] (the floating group) → buttons "First" [111, 795] and "Second" [197, 795], plus about ten nested unlabelled `Other`s. The probe at x = 101 is outside the group, so the touch goes through. The `tabbar.tabButton` probe (run 6), at the centre of the "First" button inside the group, agrees: UIKit delivers it to `_UITabButton`.
+3. **The iOS 26 tab bar's frame is not its touch area.** The bar comes after the content (it is at the bottom), so the rule picks the bar, but UIKit delivered a touch at 25 % of the bar's width to the content underneath: with iOS 26's floating tab bar, the bar's accessibility frame spans the full width while only the floating group takes touches. The rule reports a false `obscured` here. The tree shows why (run 5 dump): `TabBar` [0, 791, 402 × 83] → `Other` [107, 791, 188 × 62] (the floating group) → buttons "First" [111, 795] and "Second" [197, 795], plus about ten nested unlabelled `Other`s. The probe at x = 101 is outside the group, so the touch goes through. On iOS 18.5 with Xcode 16.4 the app gets the classic full-width tab bar, the bar takes the touch, and the rule agrees: the failure depends on the OS and on the SDK the app is built with. The `tabbar.tabButton` probe (run 6), at the centre of the "First" button inside the group, agrees: UIKit delivers it to `_UITabButton`.
 4. **`accessibilityElements` reordering** flips the result, as §9.2 listed.
 5. **Unlabelled overlays** are invisible, as §9.2 listed.
 
@@ -216,7 +237,7 @@ Options:
 | Can an XCTest runner we own serve the versioned protocol from a simulator? | `hello`, sessions, `tree.get`, `action.tap` over loopback HTTP with the §11 checks; green CI runs (§4) | **Go** |
 | Without Appium, WebDriverAgent code, signing or an Apple account? | No third-party runtime code; ad-hoc signed simulator build; free `macos-latest` runner | **Go** |
 | Built and launched automatically (IOS-1)? | `xcodegen` + `build-for-testing` + `test-without-building`, driven by `@prismtest/ios` | **Go** (simulator); real devices need signing (IOS-3, human) |
-| iOS 16 and later (IOS-2)? | Deployment target 16.0; runs on iOS 26.5. iOS 16–18 not run: no such runtime on the CI image | **Go with a gap**: run once on an iOS 16 or 17 simulator (§10) |
+| iOS 16 and later (IOS-2)? | Deployment target 16.0; runs on iOS 26.5 (Xcode 26.6) and iOS 18.5 (Xcode 16.4). iOS 16 and 17 not run: no such runtime on either CI image | **Go with a small gap**: run once on an iOS 16 or 17 simulator (§10) |
 | Normalised tree matches protocol §2? | Roles, fields, password masking, pruning unit-tested; real trees for the fixture and springboard | **Go** |
 | Latency target (median find + tap < 300 ms)? | 472–496 ms on the CI VM, of which about 220 ms is XCTest's fixed per-tap cost | **At risk**: measure on a developer Mac; set the iOS budget from that (§9.4 already says so) |
 | §9.2 provisional hit test? | Wrong for navigation bars, iOS 26 tab bars, overlapping siblings, reordering and unlabelled overlays; right for sheets (§6) | **No-go for the rule** as written; replace it (§6 proposal) before P0-05's `unobscured` reaches iOS |
@@ -228,7 +249,7 @@ Options:
 | Item | Why not here | Who |
 | --- | --- | --- |
 | Latency on a developer Mac (Apple silicon, not a VM) | CI runners are shared virtual machines | Human: `node packages/ios/dist/spike.js --build --compare-public-api --tap-hold-experiment` (packages/ios/README.md), then add the numbers to §5 |
-| An iOS 16 or 17 simulator (IOS-2 floor) | `macos-latest` has only iOS 26.x runtimes; downloading an old runtime costs about 7 GB per run | Human, once: `xcodebuild -downloadPlatform iOS -buildVersion 17.5` (or install in Xcode → Settings → Components), then the spike with `--device-name` |
+| An iOS 16 or 17 simulator (IOS-2 floor) | The CI images have iOS 18.5 and later only; downloading an old runtime costs about 7 GB per run | Human, once: `xcodebuild -downloadPlatform iOS -buildVersion 17.5` (or install in Xcode → Settings → Components), then the spike with `--device-name` |
 | Real device and usbmux to a loopback listener (§4.4, §14 Q4) | Needs signing, a provisioning profile and a device | Human only (IOS-3, P1) |
 | Springboard alerts grafted into the tree (§2.7, IOS-4) | Out of spike scope | Phase 2 |
 | `typeText` on a non-editable `TextView` (§7.4) | Typing is not in the spike | Phase 2 |
