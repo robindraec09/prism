@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   checkNoTokenOutput,
+  checkTarget,
   describeScreen,
   checkTreeShape,
   findByText,
@@ -223,5 +224,40 @@ describe('formatSummary', () => {
       '| find + tap: total ms (target median < 300) | 3 | 120 | 140 | 100 | 140 |',
     );
     expect(md).toContain('| agent start-up ms | 1 | 812 | - | - | - |');
+    expect(md).not.toContain('| Target |');
+  });
+
+  it('reports targets apart from the steps: met, missed as a warning, missed and enforced', () => {
+    const report: DeviceCheckReport = {
+      date: '2026-12-22T00:00:00.000Z',
+      ok: true,
+      steps: [{ name: 'latency: find + tap', ok: true, ms: 1, detail: '' }],
+      measurements: {},
+      targets: [
+        checkTarget('find + tap median', 222.2, 300, false),
+        checkTarget('find + tap median', 355.7, 300, false),
+        checkTarget('find + tap median', 355.7, 300, true),
+      ],
+    };
+    const md = formatSummary(report);
+    expect(md).toContain('| Target | Measured | Limit | Result |');
+    expect(md).toContain('| find + tap median | 222.2 | < 300 | met |');
+    expect(md).toContain('| find + tap median | 355.7 | < 300 | **MISSED** (warning only) |');
+    expect(md).toContain('| find + tap median | 355.7 | < 300 | **MISSED** (fails the run) |');
+  });
+});
+
+describe('checkTarget', () => {
+  it('is met only strictly below the limit, and never without a measurement', () => {
+    expect(checkTarget('t', 299.9, 300, false).met).toBe(true);
+    expect(checkTarget('t', 300, 300, false).met).toBe(false);
+    expect(checkTarget('t', 355.7, 300, true)).toEqual({
+      name: 't',
+      value: 355.7,
+      limit: 300,
+      met: false,
+      enforced: true,
+    });
+    expect(checkTarget('t', NaN, 300, false).met).toBe(false);
   });
 });

@@ -3,7 +3,8 @@
  *
  * ```
  * node packages/android/dist/device-check.js --agent-apk <agent-debug.apk> \
- *   [--serial emulator-5554] [--iterations 30] [--out results.json] [--summary summary.md]
+ *   [--serial emulator-5554] [--iterations 30] [--out results.json] [--summary summary.md] \
+ *   [--fail-on-target]
  * ```
  *
  * Runs on the Settings app, which every emulator image has. Steps, each reported pass/fail:
@@ -11,7 +12,9 @@
  * cleanly, start the agent (`am instrument`, ready line, `adb forward`, `hello`), check the app under
  * test kept running, `tree.get`, the §11 transport checks, a tap that must open a Settings page,
  * latency series (`tree.get`, find + tap), the token never in logcat, and stop. Exits non-zero when
- * any step fails. See docs/design/android-agent.md §5 for the results.
+ * any step fails. The PRD speed target (find + tap median < 300 ms) is reported separately as met or
+ * MISSED; a miss is a warning unless `--fail-on-target` is given. See
+ * docs/design/android-agent.md §5 for the results.
  */
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
@@ -249,7 +252,43 @@ export interface DeviceCheckReport {
   device?: Record<string, unknown>;
   steps: StepResult[];
   measurements: Record<string, unknown>;
+  /** Speed targets, reported apart from the steps (see {@link checkTarget}). */
+  targets?: TargetResult[];
   ok: boolean;
+}
+
+/** PRD "UI speed": median native find + tap below 300 ms on an emulator. */
+export const FIND_TAP_TARGET_MEDIAN_MS = 300;
+
+/** A speed target and whether a measured value met it. */
+export interface TargetResult {
+  name: string;
+  /** Measured value (ms). */
+  value: number;
+  /** The value must be below this (ms). */
+  limit: number;
+  met: boolean;
+  /** When true a missed target fails the run; otherwise it is reported as a warning only. */
+  enforced: boolean;
+}
+
+/**
+ * Compares a measured value with a "below `limit`" target. A value that is not a finite number
+ * (no measurement) never meets it.
+ *
+ * @example
+ * ```ts
+ * checkTarget('find + tap median', 355.7, 300, false);
+ * // { name: 'find + tap median', value: 355.7, limit: 300, met: false, enforced: false }
+ * ```
+ */
+export function checkTarget(
+  name: string,
+  value: number,
+  limit: number,
+  enforced: boolean,
+): TargetResult {
+  return { name, value, limit, met: Number.isFinite(value) && value < limit, enforced };
 }
 
 const fmt = (n: number): string => (Number.isFinite(n) ? String(Math.round(n * 10) / 10) : '-');
@@ -307,6 +346,19 @@ export function formatSummary(report: DeviceCheckReport): string {
       '| Measurement | n | median | p95 | min | max |',
       '| --- | --- | --- | --- | --- | --- |',
       ...rows,
+    );
+  }
+  if (report.targets && report.targets.length > 0) {
+    lines.push(
+      '',
+      '| Target | Measured | Limit | Result |',
+      '| --- | --- | --- | --- |',
+      ...report.targets.map(
+        (t) =>
+          `| ${t.name} | ${fmt(t.value)} | < ${fmt(t.limit)} | ${
+            t.met ? 'met' : `**MISSED** (${t.enforced ? 'fails the run' : 'warning only'})`
+          } |`,
+      ),
     );
   }
   return lines.join('\n') + '\n';
@@ -408,8 +460,10 @@ async function main(): Promise<void> {
       iterations: { type: 'string', default: '30' },
       out: { type: 'string' },
       summary: { type: 'string' },
+      'fail-on-target': { type: 'boolean', default: false },
     },
   });
+  const failOnTarget = values['fail-on-target'] === true;
   const n = Number(values.iterations);
   if (!Number.isInteger(n) || n < 1) throw new Error('--iterations must be a positive integer');
   const apk = values['agent-apk'];
@@ -468,6 +522,14 @@ async function main(): Promise<void> {
   const settingsPid = async (): Promise<string> =>
     (await shell(`pidof ${SETTINGS_PACKAGE} || true`)).trim();
 
+  const tokenNotInLogcat = async (): Promise<string> => {
+    const token = secrets[0];
+    if (!token) throw new Error('the launcher registered no token');
+    const logcat = await adb.run(['logcat', '-d'], 60_000);
+    if (logcat.includes(token)) throw new Error('the agent token appears in logcat');
+    return `${logcat.split('\n').length} logcat lines checked`;
+  };
+
   const ctx: { agent?: RunningAgent } = {};
   try {
     await step(
@@ -475,7 +537,13 @@ async function main(): Promise<void> {
       async () => {
         const sdk = (await adb.shell(['getprop', 'ro.build.version.sdk'])).trim();
         const release = (await adb.shell(['getprop', 'ro.build.version.release'])).trim();
-        return `API ${sdk}, Android ${release}`;
+        // A larger log buffer, so the token check at the end still sees the launch lines. Best
+        // effort: some images refuse to resize.
+        const resized = await adb.run(['logcat', '-G', '16M']).then(
+          () => 'logcat buffer 16M',
+          () => 'logcat buffer not resized',
+        );
+        return `API ${sdk}, Android ${release}, ${resized}`;
       },
       { fatal: true },
     );
@@ -533,6 +601,10 @@ async function main(): Promise<void> {
     );
     const running = ctx.agent;
     if (!running) throw new StepFailed('no agent');
+    // Checked right after the start too: the launch lines (ActivityManager's line for
+    // `am instrument`, the agent's own start-up log) are where a leak is most likely, and the end
+    // of the run may have pushed them out of the ring buffer.
+    await step('token never in logcat (after start)', () => tokenNotInLogcat());
     await step('hello fields', async () => {
       const h = running.hello;
       const sdk = Number((await adb.shell(['getprop', 'ro.build.version.sdk'])).trim());
@@ -682,17 +754,28 @@ async function main(): Promise<void> {
         noRaw: { include: { raw: false } },
         settle50: { settle: { maxWaitMs: 200, quietMs: 50 } },
       };
-      const treeGet: Record<string, unknown> = {};
+      // Interleaved (default, noRaw, settle50, default, ...) so that background activity on the
+      // emulator falls on all variants alike instead of on whichever series runs first.
+      const stats: Record<string, CallStats[]> = {};
+      const counts: Record<string, number[]> = {};
       for (const [name, params] of Object.entries(variants)) {
         await running.client.treeGet(params); // warm-up, not counted
-        const stats: CallStats[] = [];
-        const counts: number[] = [];
-        for (let i = 0; i < n; i++) {
+        stats[name] = [];
+        counts[name] = [];
+      }
+      for (let i = 0; i < n; i++) {
+        for (const [name, params] of Object.entries(variants)) {
           const snap = await running.client.treeGet(params);
-          if (running.client.lastStats) stats.push(running.client.lastStats);
-          counts.push(snap.nodeCount);
+          if (running.client.lastStats) stats[name]?.push(running.client.lastStats);
+          counts[name]?.push(snap.nodeCount);
         }
-        treeGet[name] = { ...callSeries(stats), nodeCount: summarize(counts) };
+      }
+      const treeGet: Record<string, unknown> = {};
+      for (const name of Object.keys(variants)) {
+        treeGet[name] = {
+          ...callSeries(stats[name] ?? []),
+          nodeCount: summarize(counts[name] ?? []),
+        };
       }
       report.measurements['treeGet'] = treeGet;
       const d = treeGet['default'] as CallSeries;
@@ -722,7 +805,11 @@ async function main(): Promise<void> {
         log(`interrupted, running again: ${t.why}`);
       }
       const totalMs = summarize(totals);
-      report.measurements['findTap'] = { totalMs, targetMedianMs: 300, interruptions };
+      report.measurements['findTap'] = {
+        totalMs,
+        targetMedianMs: FIND_TAP_TARGET_MEDIAN_MS,
+        interruptions,
+      };
       report.measurements['tap'] = callSeries(taps);
       return (
         `find + tap median ${fmt(totalMs.median)} ms, p95 ${fmt(totalMs.p95)} ms; every counted tap opened the page` +
@@ -731,19 +818,38 @@ async function main(): Promise<void> {
           : '')
       );
     });
-    await step('token never in logcat', async () => {
-      const token = secrets[0];
-      if (!token) throw new Error('the launcher registered no token');
-      const logcat = await adb.run(['logcat', '-d'], 60_000);
-      if (logcat.includes(token)) throw new Error('the agent token appears in logcat');
-      return `${logcat.split('\n').length} logcat lines checked`;
-    });
+    // The PRD speed target, reported on its own (not as part of the latency step, which only
+    // checks that every tap landed). Shared CI emulators have no GPU and noisy neighbours, so by
+    // default a miss is a warning; --fail-on-target makes it fail the run.
+    const findTap = report.measurements['findTap'] as { totalMs?: Summary } | undefined;
+    const target = checkTarget(
+      'find + tap median (PRD: < 300 ms on an emulator)',
+      findTap?.totalMs?.median ?? NaN,
+      FIND_TAP_TARGET_MEDIAN_MS,
+      failOnTarget,
+    );
+    report.targets = [target];
+    if (!target.met) {
+      const msg = `PRD target MISSED: find + tap median ${fmt(target.value)} ms, target < ${target.limit} ms`;
+      log(msg);
+      if (process.env['GITHUB_ACTIONS'] === 'true') console.log(`::warning::${msg}`);
+      if (failOnTarget) report.ok = false;
+    } else {
+      log(`PRD target met: find + tap median ${fmt(target.value)} ms < ${target.limit} ms`);
+    }
+    await step('token never in logcat (end of run)', () => tokenNotInLogcat());
     await step('stop agent', async () => {
       await running.stop();
       delete ctx.agent;
-      await sleep(500);
-      const pid = (await shell(`pidof ${AGENT_PACKAGE} || true`)).trim();
-      if (pid) throw new Error(`agent process ${pid} still running`);
+      // force-stop returns before the process is gone; poll for up to 5 s.
+      const end = Date.now() + 5000;
+      let pid = '';
+      for (;;) {
+        pid = (await shell(`pidof ${AGENT_PACKAGE} || true`)).trim();
+        if (!pid || Date.now() > end) break;
+        await sleep(200);
+      }
+      if (pid) throw new Error(`agent process ${pid} still running 5 s after force-stop`);
       return 'session stopped, forward removed, agent process gone';
     });
   } catch (e) {

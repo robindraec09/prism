@@ -55,7 +55,7 @@ node packages/android/dist/device-check.js \
   --iterations 30 --out packages/android/.spike-out/device-check.json [--summary summary.md] [--serial <serial>]
 ```
 
-It restarts the Settings task between taps, so do not run it on a device where that matters. To run it in CI by hand: **Actions → Android emulator → Run workflow**.
+The PRD speed target (median find + tap below 300 ms) is reported in its own table as met or **MISSED**. A miss is a warning (CI prints a `::warning::` annotation) and does not fail the run, because shared CI emulators are noisy; add `--fail-on-target` to make it fail. It restarts the Settings task between taps, so do not run it on a device where that matters. To run it in CI by hand: **Actions → Android emulator → Run workflow**.
 
 ## Start the agent by hand
 
