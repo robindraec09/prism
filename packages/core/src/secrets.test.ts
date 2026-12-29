@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { doublingRatio } from './growth.test-helper.js';
+import { doublingRatio, GROWTH_TIMEOUT } from './growth.test-helper.js';
 import { by } from './locator/by.js';
 import { act } from './wait/act.js';
 import { fakeSession, n, screen } from './wait/fake-session.test-helper.js';
@@ -224,25 +224,28 @@ describe('cookie pairs (P0-25e)', () => {
     expect(text).toContain('raise maxCookiePairs in prism.config.ts');
   });
 
-  it('adds 10,000 values of one name in bounded time (every virtual user of a load test)', () => {
-    // Before the fix each add re-sorted the name's values: about 2 s for 10,000. Now about
-    // 1 ms; checked by how it grows (P0-34), since a tight fixed bound failed on stalled runners.
-    const addValues = (n: number): SecretRegistry => {
-      const registry = new SecretRegistry();
-      for (let i = 0; i < n; i++) registry.addCookie('sid', `v${i}`);
-      return registry;
-    };
-    const start = performance.now();
-    const run = addValues(10_000);
-    // Generous: half the old 2 s, so the quadratic code fails here at once.
-    expect(performance.now() - start).toBeLessThan(1_000);
-    // Linear: doubling the values about doubles the time (quadratic: about 4x). 5,000 to
-    // 10,000, the registry's cap.
-    expect(doublingRatio(addValues, 5_000)).toBeLessThan(3);
-    expect(run.addCookie('sid', 'past-the-cap')).toBe(false);
-    expect(run.mask('sid=v1234; sid=v42;')).toBe('sid=***; sid=***;');
-    expect(run.maxLength).toBe('sid=v9999'.length + 2);
-  });
+  it(
+    'adds 10,000 values of one name in linear time (every virtual user of a load test)',
+    () => {
+      // Before the fix each add re-sorted the name's values: about 2 s for 10,000. Now about
+      // 1 ms; checked by how it grows (P0-34). No fixed bound (P0-37): one tight enough to
+      // matter fails on stalled runners, and the 1,000 ms one only just caught the old code.
+      const addValues = (n: number): SecretRegistry => {
+        const registry = new SecretRegistry();
+        for (let i = 0; i < n; i++) registry.addCookie('sid', `v${i}`);
+        return registry;
+      };
+      // Linear: doubling the values about doubles the time (quadratic: about 4x). 5,000 to
+      // 10,000, the registry's cap. 3 rounds, and up to 10 when a busy runner has not yet
+      // given both sizes a fast run.
+      expect(doublingRatio(addValues, 5_000, { attempts: 10, below: 3 })).toBeLessThan(3);
+      const run = addValues(10_000);
+      expect(run.addCookie('sid', 'past-the-cap')).toBe(false);
+      expect(run.mask('sid=v1234; sid=v42;')).toBe('sid=***; sid=***;');
+      expect(run.maxLength).toBe('sid=v9999'.length + 2);
+    },
+    GROWTH_TIMEOUT,
+  );
 
   it('masks the value of a registered cookie printed as JSON, not other JSON (P0-33)', () => {
     registerCookiePair('sid', '7');

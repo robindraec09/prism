@@ -6,23 +6,47 @@
  */
 
 /**
- * How much slower `work` gets when its size doubles: the fastest of `runs` timed calls at
- * `2 * size` over the fastest at `size`, the two sizes taking turns, after one untimed warm-up
- * call of each. The smallest ratio of `attempts` such measurements is returned, so a stall
- * that survives one does not decide. About 2 for linear work and about 4 for quadratic work
- * (every attempt sees the quadratic growth, so taking the smallest does not hide it).
+ * Time limit for a test that measures growth with {@link doublingRatio}: it times dozens of
+ * calls, and CI's coverage run is several times slower than a plain run. It is not the check
+ * (the ratio is); it is long enough that slow code fails on the ratio, not on the timeout.
+ */
+export const GROWTH_TIMEOUT = 30_000;
+
+/**
+ * How much slower `work` gets when its size doubles: the fastest timed call at `2 * size`
+ * over the fastest at `size`, after one untimed warm-up call of each. The calls come in
+ * `attempts` rounds of `runs` calls of each size, the two sizes taking turns. About 2 for
+ * linear work and about 4 for quadratic work.
+ *
+ * A stall only makes a call slower, so the fastest call of each size, over all rounds, is the
+ * closest to its real cost (P0-37). Comparing the fastest calls of one round at a time, and
+ * keeping the smallest of those ratios, let a round whose small calls were all slowed report
+ * a quadratic scan as 3.1.
+ *
+ * With `below`, it stops at the first round from the third on at which the ratio so far is
+ * under `below`, so a busy runner can be given many rounds and an idle one still needs only
+ * three: on a loaded runner, work of a few milliseconds per call may need several rounds
+ * before both sizes have had a fast call (P0-37). It does not stop sooner because the first
+ * round alone can be misleading: its small calls were seen to run as slowly as its large
+ * ones (a ratio near 1).
+ *
+ * @example
+ * ```ts
+ * const add = (n: number) => { const set = new Set<number>(); for (let i = 0; i < n; i++) set.add(i); };
+ * expect(doublingRatio(add, 5_000, { attempts: 10, below: 3 })).toBeLessThan(3);
+ * ```
  */
 export function doublingRatio(
   work: (size: number) => void,
   size: number,
-  { runs = 7, attempts = 3 } = {},
+  { runs = 7, attempts = 3, below = 0 } = {},
 ): number {
   work(size);
   work(2 * size);
+  let small = Number.POSITIVE_INFINITY;
+  let large = Number.POSITIVE_INFINITY;
   let ratio = Number.POSITIVE_INFINITY;
   for (let a = 0; a < attempts; a++) {
-    let small = Number.POSITIVE_INFINITY;
-    let large = Number.POSITIVE_INFINITY;
     for (let r = 0; r < runs; r++) {
       let start = performance.now();
       work(size);
@@ -32,7 +56,8 @@ export function doublingRatio(
       large = Math.min(large, performance.now() - start);
     }
     // A timer coarser than the work (a clamped clock) would divide by zero.
-    ratio = Math.min(ratio, large / Math.max(small, 0.001));
+    ratio = large / Math.max(small, 0.001);
+    if (a >= 2 && ratio < below) break;
   }
   return ratio;
 }

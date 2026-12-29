@@ -11,8 +11,25 @@ import {
   maskCookieHeader,
   maskJsonCookieValues,
 } from './cookie-mask.js';
-import { doublingRatio } from './growth.test-helper.js';
+import { doublingRatio, GROWTH_TIMEOUT } from './growth.test-helper.js';
 import { serializeError } from './runner/serialize.js';
+
+/**
+ * {@link doublingRatio} options for a linear check: under 3 passes (linear is about 2,
+ * quadratic about 4). It takes 3 rounds, and up to 10 when a busy runner has not yet given
+ * both sizes a fast run.
+ */
+const LINEAR = { attempts: 10, below: 3 } as const;
+
+/** `build`, remembered per size, so a growth check times the work and not the input. */
+function sized<T>(build: (size: number) => T): (size: number) => T {
+  const made = new Map<number, T>();
+  return (size) => {
+    let value = made.get(size);
+    if (value === undefined) made.set(size, (value = build(size)));
+    return value;
+  };
+}
 
 function pairSet(...pairs: [string, string][]): CookiePairSet {
   const set = new CookiePairSet();
@@ -109,34 +126,42 @@ describe('CookiePairSet.mask', () => {
     expect(set.longestPair).toBe('sid=7'.length);
   });
 
-  it('adds 10,000 values of one name and masks 1 MB with 10,000 names in bounded time', () => {
-    // Before P0-25e's review fixes: about 2 s to add, and about 10 s to mask (quadratic).
-    // Now both take a few milliseconds. Adding is checked by how it grows (P0-34): a fixed
-    // bound tight enough to matter failed when a shared CI runner stalled.
-    const addValues = (n: number): CookiePairSet => {
-      const set = new CookiePairSet();
-      for (let i = 0; i < n; i++) set.add('sid', `v${i}`);
-      return set;
-    };
-    let start = performance.now();
-    const values = addValues(10_000);
-    // Generous: half the old 2 s, so the quadratic code fails here at once.
-    expect(performance.now() - start).toBeLessThan(1_000);
-    // Linear: doubling the values about doubles the time (quadratic: about 4x).
-    expect(doublingRatio(addValues, 10_000)).toBeLessThan(3);
+  it(
+    'adds 10,000 values of one name, and masks 1 MB with 10,000 names, in linear time',
+    () => {
+      // Before P0-25e's review fixes: about 2 s to add, and about 10 s to mask (each name
+      // searched through the whole text: names x text). Now both take a few milliseconds.
+      // Both are checked by how they grow (P0-34, P0-37): fixed bounds failed when a shared
+      // CI runner stalled. Linear is about 2x per doubling, the old code about 4x.
+      const addValues = (n: number): CookiePairSet => {
+        const set = new CookiePairSet();
+        for (let i = 0; i < n; i++) set.add('sid', `v${i}`);
+        return set;
+      };
+      // The growth checks come first, so slow code fails there before the full-size runs.
+      expect(doublingRatio(addValues, 5_000, LINEAR)).toBeLessThan(LINEAR.below);
+      expect(addValues(10_000).mask('sid=v9999; sid=v10000')).toBe('sid=***; sid=v10000');
 
-    const names = new CookiePairSet();
-    for (let i = 0; i < 10_000; i++) names.add(`c${i}`, `v${i}`);
-    const line = (i: number) =>
-      `[vu ${i}] GET /orders/${i} 200, cookie c${i % 10_000}=v${i % 10_000}\n`;
-    const text = Array.from({ length: 20_000 }, (_, i) => line(i)).join('');
-    expect(text.length).toBeGreaterThan(1_000_000);
-    start = performance.now();
-    const masked = names.mask(text);
-    expect(performance.now() - start).toBeLessThan(1_000);
-    expect(masked).not.toMatch(/=v\d/);
-    expect(values.mask('sid=v9999; sid=v10000')).toBe('sid=***; sid=v10000');
-  });
+      // n names and 2n log lines of 50-odd characters: 10,000 names make 1 MB. Names and
+      // text grow together, so masking that costs names x text grows about 4x.
+      const logs = sized((n) => {
+        const names = pairSet(
+          ...Array.from({ length: n }, (_, i): [string, string] => [`c${i}`, `v${i}`]),
+        );
+        const line = (i: number) => `[vu ${i}] GET /orders/${i} 200, cookie c${i % n}=v${i % n}\n`;
+        return { names, text: Array.from({ length: 2 * n }, (_, i) => line(i)).join('') };
+      });
+      const maskLogs = (n: number): void => {
+        const { names, text } = logs(n);
+        if (names.mask(text).includes('=v')) throw new Error(`unmasked at ${n}`);
+      };
+      expect(doublingRatio(maskLogs, 500, LINEAR)).toBeLessThan(LINEAR.below);
+      const { names, text } = logs(10_000);
+      expect(text.length).toBeGreaterThan(1_000_000);
+      expect(names.mask(text)).not.toMatch(/=v\d/);
+    },
+    GROWTH_TIMEOUT,
+  );
 });
 
 describe('cookies printed as JSON text (P0-33)', () => {
@@ -256,21 +281,34 @@ describe('cookies printed as JSON text (P0-33)', () => {
     expect(pairs.mask(`${inside(70)} {"name":"sid","value":"8"}`)).not.toMatch(/"value":"[78]"/);
   });
 
-  it('stays cheap on brace-heavy text (this bounds time only; the cap is pinned above)', () => {
-    // About 140 MB and 0.5 s before the cap and the check of what follows a brace.
-    const marks = '"name" "value" ';
-    for (const filler of [
-      '{'.repeat(1_000_000),
-      '{"a":'.repeat(200_000),
-      '{"'.repeat(500_000),
-      // Every object fails after a known name, so each looks ahead for its value (bounded).
-      '{"name":"sid",#'.repeat(70_000),
-    ]) {
-      const start = performance.now();
-      expect(maskJsonCookieValues(marks + filler, known)).toBe(marks + filler);
-      expect(performance.now() - start).toBeLessThan(1_000);
-    }
-  });
+  // Brace-heavy text: before the cap and the check of what follows a brace, about 140 MB and
+  // 0.5 s for 1 MB. Each unit, and how many make the smaller of the two timed sizes.
+  it.each([
+    // 40,000: at 10,000 a brace check that calls indexOf to the end (quadratic, but fast)
+    // measured only 3.1; at 40,000 it is 4.5. Larger calls get cut up on a busy runner.
+    ['{', 40_000],
+    ['{"a":', 4_000],
+    ['{"', 3_000],
+    // Every object fails after a known name, so each looks ahead for its value (bounded).
+    ['{"name":"sid",#', 800],
+  ])(
+    'stays linear on brace-heavy text: %j (this checks time only; the cap is pinned above)',
+    (unit, size) => {
+      // Checked by how the time grows (P0-37): a 1,000 ms bound on 1 MB failed at 1,005 ms
+      // and 1,027 ms on CI's coverage run, where it takes about 1 s. Linear is about 2x per
+      // doubling; a look-ahead or brace check that scans to the end of the text, about 4x.
+      const marks = '"name" "value" ';
+      const text = sized((n) => marks + unit.repeat(n));
+      const scan = (n: number): void => {
+        if (maskJsonCookieValues(text(n), known) !== text(n)) throw new Error(`changed at ${n}`);
+      };
+      expect(doublingRatio(scan, size, LINEAR)).toBeLessThan(LINEAR.below);
+      // About 1 MB still comes back unchanged (not timed).
+      const large = marks + unit.repeat(Math.ceil(1_000_000 / unit.length));
+      expect(maskJsonCookieValues(large, known)).toBe(large);
+    },
+    GROWTH_TIMEOUT,
+  );
 
   it('masks an object with 100,000 value members before its name (no call-stack overflow)', () => {
     const text = `{${'"value":"v",'.repeat(100_000)}"name":"sid"}`;
@@ -358,19 +396,31 @@ describe('cookies printed as JSON text (P0-33)', () => {
     );
   });
 
-  it('masks 1 MB of JSON cookie lines with 10,000 names in bounded time', () => {
-    const names = new CookiePairSet();
-    for (let i = 0; i < 10_000; i++) names.add(`c${i}`, `v${i}`);
-    const line = (i: number) =>
-      `[vu ${i}] ${JSON.stringify({ name: `c${i % 10_000}`, value: `x${i}`, path: '/' })}\n`;
-    const text = Array.from({ length: 20_000 }, (_, i) => line(i)).join('');
-    expect(text.length).toBeGreaterThan(1_000_000);
-    const start = performance.now();
-    const masked = names.mask(text);
-    // A few milliseconds; the bound leaves room for slow CI machines.
-    expect(performance.now() - start).toBeLessThan(1_000);
-    expect(masked).not.toMatch(/"value":"x\d/);
-  });
+  it(
+    'masks 1 MB of JSON cookie lines with 10,000 names in linear time',
+    () => {
+      // A few milliseconds. Checked by how it grows (P0-37), not by a fixed bound: n names
+      // and 2n lines, growing together, so a name lookup that searched every name would
+      // grow about 4x per doubling instead of 2x.
+      const logs = sized((n) => {
+        const names = pairSet(
+          ...Array.from({ length: n }, (_, i): [string, string] => [`c${i}`, `v${i}`]),
+        );
+        const line = (i: number) =>
+          `[vu ${i}] ${JSON.stringify({ name: `c${i % n}`, value: `x${i}`, path: '/' })}\n`;
+        return { names, text: Array.from({ length: 2 * n }, (_, i) => line(i)).join('') };
+      });
+      const maskLogs = (n: number): void => {
+        const { names, text } = logs(n);
+        if (names.mask(text).includes('"value":"x')) throw new Error(`unmasked at ${n}`);
+      };
+      expect(doublingRatio(maskLogs, 250, LINEAR)).toBeLessThan(LINEAR.below);
+      const { names, text } = logs(10_000);
+      expect(text.length).toBeGreaterThan(1_000_000);
+      expect(names.mask(text)).not.toMatch(/"value":"x\d/);
+    },
+    GROWTH_TIMEOUT,
+  );
 });
 
 describe('maskCookieHeader', () => {
@@ -403,15 +453,28 @@ describe('maskCookieHeader', () => {
     expect(maskCookieHeader('cookie', '')).toBe('');
   });
 
-  it('takes linear time on long values without "="', () => {
-    // The former pattern /^(\s*[^=]*)=(.*)$/ backtracked: about 6 s for 100 KB of spaces.
-    const spaces = ' '.repeat(100_000);
-    const start = performance.now();
-    expect(maskCookieHeader('cookie', spaces)).toBe(spaces);
-    expect(maskCookieHeader('set-cookie', spaces)).toBe(spaces);
-    expect(maskCookieHeader('cookie', `${spaces}x`)).toBe(`${spaces}***`);
-    expect(performance.now() - start).toBeLessThan(200);
-  });
+  it(
+    'takes linear time on long values without "="',
+    () => {
+      // The former pattern /^(\s*[^=]*)=(.*)$/ backtracked: about 6 s for 100 KB of spaces,
+      // 0.3 s for 20 KB. Now well under 1 ms. Checked by how it grows (P0-37): a 200 ms bound
+      // can fail on a stalled runner (P0-34 saw 407 ms for 1 ms of work). The backtracking
+      // pattern grows about 4x per doubling.
+      const values = sized((n) => [' '.repeat(n), `${' '.repeat(n)}x`] as const);
+      const maskSpaces = (n: number): void => {
+        const [blank, tail] = values(n);
+        if (maskCookieHeader('cookie', blank) !== blank) throw new Error(`changed at ${n}`);
+        if (!maskCookieHeader('set-cookie', tail).endsWith('***'))
+          throw new Error(`unmasked at ${n}`);
+      };
+      expect(doublingRatio(maskSpaces, 20_000, LINEAR)).toBeLessThan(LINEAR.below);
+      const spaces = ' '.repeat(100_000);
+      expect(maskCookieHeader('cookie', spaces)).toBe(spaces);
+      expect(maskCookieHeader('set-cookie', spaces)).toBe(spaces);
+      expect(maskCookieHeader('cookie', `${spaces}x`)).toBe(`${spaces}***`);
+    },
+    GROWTH_TIMEOUT,
+  );
 
   it('leaves other headers alone and records what it masked', () => {
     expect(maskCookieHeader('accept', 'text/html')).toBe('text/html');
