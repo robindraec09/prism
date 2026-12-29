@@ -2726,61 +2726,65 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       }
     }, 120_000);
 
-    it('the CIM walk ends a live browser’s sandboxed renderer through limited-rights handles', async () => {
-      const { browser, cdp, launchedAtMs, children } = await launch({ pagesOnly: true });
-      try {
-        // Evidence for the docs, logged, not asserted: whether Get-Process can open a live
-        // sandboxed renderer with the full access `$p.Handle` asks for.
-        const renderer = children.find(isRenderer);
-        const probe = await runCommandAsync(
-          `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
-          [
-            '-NoLogo',
-            '-NoProfile',
-            '-NonInteractive',
-            '-EncodedCommand',
-            Buffer.from(
-              `try { $p = Get-Process -Id ${String(renderer?.pid ?? 0)} -ErrorAction Stop; $null = $p.Handle; 'PROBE opened ' + $p.StartTime.ToFileTimeUtc() } catch { 'PROBE ' + $_.Exception.Message }`,
-              'utf16le',
-            ).toString('base64'),
-          ],
-          30_000,
-        );
-        console.log(
-          `[windows-teardown] Get-Process on live renderer ${String(renderer?.pid)}: ${probe.stdout.trim()}`,
-        );
-        // An upper bound of now: the walk leaves the browser itself running, and each renderer
-        // shows a live document (`pagesOnly`), so no renderer exits on its own; each must be opened
-        // and ended by the walk. (Its other children may: Chrome restarts its network service.)
-        const walk = await runWindowsTreeKill(
-          {
-            browserPid: browser.pid ?? -1,
-            notBeforeUs: (launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
-            notAfterUs: Date.now() * 1_000,
-            waitMs: 2_000,
-            forceCim: true,
-          },
-          60_000,
-        );
-        console.log(`[windows-teardown] CIM walk of a live browser: ${JSON.stringify(walk)}`);
-        expect(walk).toMatchObject({ snapshot: 'cim', handles: 'framework', remaining: [] });
-        expect(walk.failure).toBeUndefined();
-        // Every renderer the settled listing showed was opened and ended by the walk: none is
-        // `gone` (that would be one it found already exited, or could not open), none missing.
-        const renderers = children.filter(isRenderer);
-        expect(renderers.length).toBeGreaterThan(0);
-        expect(
-          renderers.map((r) => ({
-            pid: r.pid,
-            status: walk.killed.find((k) => k.pid === r.pid)?.status,
-          })),
-        ).toEqual(renderers.map((r) => ({ pid: r.pid, status: 'exited' })));
-        expect(walk.killed.filter((k) => k.status.startsWith('error'))).toEqual([]);
-        expect(stillRunning(children, await table('after the CIM walk'))).toEqual([]);
-      } finally {
-        await finish(browser, cdp);
-      }
-    }, 120_000);
+    it(
+      'the CIM walk ends a live browser’s sandboxed renderer through limited-rights handles',
+      { timeout: 120_000, repeats: 9 },
+      async () => {
+        const { browser, cdp, launchedAtMs, children } = await launch({ pagesOnly: true });
+        try {
+          // Evidence for the docs, logged, not asserted: whether Get-Process can open a live
+          // sandboxed renderer with the full access `$p.Handle` asks for.
+          const renderer = children.find(isRenderer);
+          const probe = await runCommandAsync(
+            `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+            [
+              '-NoLogo',
+              '-NoProfile',
+              '-NonInteractive',
+              '-EncodedCommand',
+              Buffer.from(
+                `try { $p = Get-Process -Id ${String(renderer?.pid ?? 0)} -ErrorAction Stop; $null = $p.Handle; 'PROBE opened ' + $p.StartTime.ToFileTimeUtc() } catch { 'PROBE ' + $_.Exception.Message }`,
+                'utf16le',
+              ).toString('base64'),
+            ],
+            30_000,
+          );
+          console.log(
+            `[windows-teardown] Get-Process on live renderer ${String(renderer?.pid)}: ${probe.stdout.trim()}`,
+          );
+          // An upper bound of now: the walk leaves the browser itself running, and each renderer
+          // shows a live document (`pagesOnly`), so no renderer exits on its own; each must be opened
+          // and ended by the walk. (Its other children may: Chrome restarts its network service.)
+          const walk = await runWindowsTreeKill(
+            {
+              browserPid: browser.pid ?? -1,
+              notBeforeUs: (launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+              notAfterUs: Date.now() * 1_000,
+              waitMs: 2_000,
+              forceCim: true,
+            },
+            60_000,
+          );
+          console.log(`[windows-teardown] CIM walk of a live browser: ${JSON.stringify(walk)}`);
+          expect(walk).toMatchObject({ snapshot: 'cim', handles: 'framework', remaining: [] });
+          expect(walk.failure).toBeUndefined();
+          // Every renderer the settled listing showed was opened and ended by the walk: none is
+          // `gone` (that would be one it found already exited, or could not open), none missing.
+          const renderers = children.filter(isRenderer);
+          expect(renderers.length).toBeGreaterThan(0);
+          expect(
+            renderers.map((r) => ({
+              pid: r.pid,
+              status: walk.killed.find((k) => k.pid === r.pid)?.status,
+            })),
+          ).toEqual(renderers.map((r) => ({ pid: r.pid, status: 'exited' })));
+          expect(walk.killed.filter((k) => k.status.startsWith('error'))).toEqual([]);
+          expect(stillRunning(children, await table('after the CIM walk'))).toEqual([]);
+        } finally {
+          await finish(browser, cdp);
+        }
+      },
+    );
 
     it('the P0-27e fallback ends a live browser’s sandboxed renderer through limited-rights handles', async () => {
       const { browser, cdp, children } = await launch();
