@@ -100,7 +100,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # AGP 8.7 needs JDK 17; the project targets JVM 17.
+      # AGP 8.13 needs JDK 17; the project targets JVM 17.
       - uses: actions/setup-java@v6
         with:
           distribution: temurin

@@ -14,7 +14,7 @@
 
 A Gradle (Kotlin DSL) Android project with one module, `agent`:
 
-- **One APK** `io.prismtest.agent` (minSdk 29, targetSdk 35): no activities, only the `INTERNET` permission (needed to open the loopback socket). It holds all agent code and has no third-party runtime dependencies (Kotlin stdlib only). Since P0-20 there is no separate test APK and no JUnit runner (§9).
+- **One APK** `io.prismtest.agent` (minSdk 29, targetSdk 36, compileSdk 36; built with AGP 8.13.2 on Gradle 8.14.3 since P0-19c): no activities, only the `INTERNET` permission (needed to open the loopback socket). It holds all agent code and has no third-party runtime dependencies (Kotlin stdlib only). Since P0-20 there is no separate test APK and no JUnit runner (§9).
 - **Entry point** `io.prismtest.agent.PrismInstrumentation`, a plain `android.app.Instrumentation` declared in the APK's own manifest and started exactly as protocol §4.3 specifies (`am instrument -w ... io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`). Its instrumentation thread:
   1. reads `prismToken` (required, ≥ 32 characters), `prismPort` (default 7100, 1..65535) and `prismIdleTimeoutMs` (default 30 min, positive) from the instrumentation arguments (Decision D4; `AgentConfig.kt`, unit-tested). A bad argument ends the run with `PRISM_AGENT_FAILED <reason>` (protocol §4.3 step 5);
   2. (P0-09 also set the UiAutomator `Configurator` timeouts to 0. The agent never used `UiDevice`, so P0-20 dropped the UiAutomator library; protocol §9.1 now requires the `Configurator` calls only from an agent that uses it);

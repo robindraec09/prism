@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "io.prismtest.agent"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         // Package ID fixed by docs/design/protocol.md section 4.3 and Q3. The instrumentation
@@ -16,7 +16,7 @@ android {
         // is not a test APK and ships no test framework (docs/design/android-agent.md, "Licences").
         applicationId = "io.prismtest.agent"
         minSdk = 29 // AND-3: Android 10 and later
-        targetSdk = 35
+        targetSdk = 36 // Android 16; P0-19c, checked by the emulator job on API 34 and 29
         versionCode = 1
         versionName = "0.1.0"
     }
@@ -34,11 +34,6 @@ android {
         // narrowest scope (tools:ignore / @SuppressLint) with a comment saying why.
         warningsAsErrors = true
         abortOnError = true
-        // OldTargetApi only, and no baseline file: targetSdk stays at 35 until P0-19c (targetSdk
-        // bump plus AGP upgrade, with device verification after P0-21). Remove this line in
-        // P0-19c. Module-wide rather than a //noinspection comment on the targetSdk line: comment
-        // suppression in a .kts build file is not proven for this check, and CI is the only run.
-        disable += "OldTargetApi"
     }
 
     testOptions {

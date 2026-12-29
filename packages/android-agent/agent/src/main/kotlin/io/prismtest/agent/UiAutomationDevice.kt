@@ -90,7 +90,7 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
 
     override fun screen(): ScreenInfo {
         val dm = DisplayMetrics()
-        @Suppress("DEPRECATION") // getRealMetrics is the simplest API that covers 29..35.
+        @Suppress("DEPRECATION") // getRealMetrics is the simplest API that covers 29..36.
         display.getRealMetrics(dm)
         val rotation = when (display.rotation) {
             Surface.ROTATION_90 -> 90
