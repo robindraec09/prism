@@ -1,4 +1,4 @@
-import type { Point } from './geometry.js';
+import type { Point, Rect } from './geometry.js';
 import type { ResolvedLocator } from './locator.js';
 import type { OpenString } from './open-string.js';
 import type { Ancestor, Idle, NodeMatch, NodeRef, Role, Settle } from './tree.js';
@@ -536,4 +536,97 @@ export type Key = NamedKey | { readonly androidKeyCode: number };
 export interface HitTestResult {
   readonly snapshotId: string;
   readonly match: NodeMatch;
+}
+
+/**
+ * The option(s) {@link DriverSession.select} picks: by visible label, by the
+ * web `value` attribute, or by 0-based position among the options. Exactly
+ * one field.
+ *
+ * `label` is compared with each option's text after protocol.md §3.4
+ * normalisation, exact and case-sensitive. `value` exists on web only; native
+ * drivers answer `unsupported` for it.
+ *
+ * @example
+ * ```ts
+ * import type { SelectOption } from '@prismtest/core';
+ *
+ * const byLabel: SelectOption = { label: 'United Kingdom' };
+ * const byValue: SelectOption = { value: 'GB' };
+ * const third: SelectOption = { index: 2 };
+ * ```
+ */
+export type SelectOption =
+  | { readonly label: string; readonly value?: never; readonly index?: never }
+  | { readonly value: string; readonly label?: never; readonly index?: never }
+  | { readonly index: number; readonly label?: never; readonly value?: never };
+
+/**
+ * An option that is selected after {@link DriverSession.select}.
+ *
+ * @example
+ * ```ts
+ * import type { SelectedOption } from '@prismtest/core';
+ *
+ * const gb: SelectedOption = { label: 'United Kingdom', value: 'GB', index: 2 };
+ * ```
+ */
+export interface SelectedOption {
+  /** The option's normalised text. */
+  readonly label: string;
+  /** Web: the `value` attribute; native: `null`. */
+  readonly value: string | null;
+  /** 0-based position among the options. */
+  readonly index: number;
+}
+
+/**
+ * Result of {@link DriverSession.select}: the action result plus every option
+ * selected afterwards, in document order.
+ *
+ * @example
+ * ```ts
+ * import type { SelectResult } from '@prismtest/core';
+ *
+ * const labels = (r: SelectResult) => r.selected.map((o) => o.label);
+ * ```
+ */
+export interface SelectResult extends ActionResult {
+  readonly selected: readonly SelectedOption[];
+}
+
+/**
+ * The on-screen keyboard (protocol `keyboard.state`).
+ *
+ * @example
+ * ```ts
+ * import type { KeyboardState } from '@prismtest/core';
+ *
+ * const up: KeyboardState = { shown: true, bounds: { x: 0, y: 520, width: 360, height: 280 } };
+ * ```
+ */
+export interface KeyboardState {
+  readonly shown: boolean;
+  /** Keyboard frame in DIP, when shown. */
+  readonly bounds?: Rect;
+  /** A hardware keyboard is attached (the software keyboard may then stay hidden). */
+  readonly hardwareKeyboard?: boolean;
+}
+
+/**
+ * Result of {@link DriverSession.hideKeyboard} (protocol `keyboard.hide`).
+ *
+ * @example
+ * ```ts
+ * import type { HideKeyboardResult } from '@prismtest/core';
+ *
+ * const r: HideKeyboardResult = { hidden: true };
+ * ```
+ */
+export interface HideKeyboardResult {
+  /**
+   * `true` when no software keyboard is shown when the call returns (also
+   * when none was shown before); `false` when it is still shown.
+   */
+  readonly hidden: boolean;
 }
