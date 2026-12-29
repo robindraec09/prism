@@ -95,17 +95,21 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 
 ## 5. Measurements
 
-### 5.1 Results on emulators in CI (P0-21, 2026-12-22)
+### 5.1 Results on emulators in CI (P0-21, 2026-12-22 to 2026-12-29)
 
-**How.** The device procedure is scripted in `packages/android/src/device-check.ts` (README: "Run the device procedure") and runs in the `Android emulator` workflow (`.github/workflows/android-emulator.yml`): standard GitHub-hosted `ubuntu-latest` runners with KVM, `reactivecircus/android-emulator-runner` v2.38.0 (Apache-2.0, pinned by commit), `google_apis` x86_64 system images, `pixel_6` profile (1080x2400, 420 dpi: 411x914 dp at 2.625x), headless with `-gpu swiftshader_indirect`, **animations off** (the action's default). The app under test is Settings. Each latency series is 30 iterations after one warm-up.
+**How.** The device procedure is scripted in `packages/android/src/device-check.ts` (README: "Run the device procedure") and runs in the `Android emulator` workflow (`.github/workflows/android-emulator.yml`): standard GitHub-hosted `ubuntu-latest` runners with KVM, `reactivecircus/android-emulator-runner` v2.38.0 (Apache-2.0, pinned by commit), `google_apis` x86_64 system images, `pixel_6` profile (1080x2400, 420 dpi: 411x914 dp at 2.625x), headless with `-gpu swiftshader_indirect`, **animations off** (the action's default). The app under test is Settings. Each latency series is 30 iterations after one warm-up; since `ef1bc35` the three `tree.get` variants are interleaved per iteration.
 
-| | API 34 | API 29 |
-| --- | --- | --- |
-| Image | Android 14, `sdk_gphone64_x86_64` | Android 10, `Android SDK built for x86_64` |
-| Runs (all steps pass) | 50949892181 (job 157286393741), 50950967654 (job 157289969664) | 50949892181 (job 157286394311), 50950967654 (job 157289970754) |
-| Job time, boot included | 4.5–5.5 min | 3.5–5.5 min |
+**Runs.** Every run of the final procedure, both API levels, all steps pass in each. "Job" is the job ID of API 34, then API 29. Job time includes the emulator boot: 4.5–5.5 min (API 34), 3.5–5.5 min (API 29).
 
-**Pass/fail per step** (both API levels, in every run since commit `8e64df5`):
+| Run | Commit | Jobs (API 34; API 29) | Note |
+| --- | --- | --- | --- |
+| 50948954160 | `8e64df5` | 157283282817; 157283283285 | `tree.get` series measured on the "Network & internet" page (102 / 115 nodes), not the home; find + tap unaffected |
+| 50949892181 | `11533e7` | 157286393741; 157286394311 | |
+| 50950967654 | `11533e7` (`workflow_dispatch`) | 157289969664; 157289970754 | |
+| 50953487851 | `0962ba4` | 157298516126; 157298515719 | |
+| 52473197647 | `ef1bc35` (after the review fixes) | 162329591050; 162329590542 | **Final run**; `tree.get` variants interleaved; target reported separately |
+
+**Pass/fail per step** (both API levels, in every run above; the two logcat rows are separate steps since `ef1bc35`):
 
 | Step | API 34 | API 29 | What is checked |
 | --- | --- | --- | --- |
@@ -113,37 +117,60 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 | Instrumentation listed | pass | pass | `pm list instrumentation` shows exactly `instrumentation:io.prismtest.agent/.PrismInstrumentation (target=io.prismtest.agent)` |
 | Start without a token | pass | pass | `am instrument -w -r` prints `INSTRUMENTATION_RESULT: stream=PRISM_AGENT_FAILED missing or short instrumentation argument prismToken (need at least 32 characters)` and `INSTRUMENTATION_CODE: 0`, and exits at once |
 | Start the plain-Instrumentation agent | pass | pass | `am instrument -w -e prismPort 7100 -e prismToken *** ...PrismInstrumentation`, ready line, `adb forward tcp:0 tcp:7100`, `hello` from the same instance. `Instrumentation.getUiAutomation()` works from the plain `Instrumentation` subclass (§9.2, "to confirm on a device") |
+| Token never in logcat, after start | pass | pass | `adb logcat -d` right after the start (logcat buffer raised to 16M first) does not contain the token |
 | `hello` fields | pass | pass | `apiLevel` equals `ro.build.version.sdk`, `emulator: true`, protocol 1.0, capabilities `idle.signal idle.noImplicit state.focused` |
 | App under test kept running | pass | pass | Same Settings PID before and after the agent started |
-| `tree.get` | pass | pass | `screen` root; windows: Settings `application`, SystemUI `system` (status bar; on API 29 also the navigation bar as a separate window); 166 nodes (API 34) and 180 nodes (API 29) on the Settings home |
+| `tree.get` | pass | pass | `screen` root; windows: Settings `application`, SystemUI `system` (status bar; on API 29 also the navigation bar as a separate window); 166 nodes (API 34) and 179–183 nodes (API 29, varies by run) on the Settings home |
 | Transport security (§11) | pass | pass | 401 without a token, 403 with `Origin`, 403 with `Host: evil.com`, 200 with the token; the only listening socket on 7100 is 127.0.0.1 |
 | A tap | pass | pass | Tap the centre of "Network & internet" (point target); the "Network & internet" page must show "Airplane mode" |
-| Find + tap, 30 times | pass | pass | Every counted tap opened the page; no iteration was interrupted |
-| Token never in logcat | pass | pass | `adb logcat -d` does not contain the token |
-| Stop | pass | pass | `session.stop`, forward removed, `force-stop`; `pidof io.prismtest.agent` is empty |
+| Find + tap, 30 times | pass | pass | Every counted tap opened the page; no iteration was interrupted. This step does **not** judge speed; the target below does |
+| Token never in logcat, end of run | pass | pass | `adb logcat -d` at the end does not contain the token |
+| Stop | pass | pass | `session.stop`, forward removed, `force-stop`; `pidof io.prismtest.agent` empty within 5 s (polled every 200 ms) |
 
-**Latency** (ms; median / p95 over 30; two runs per API level, run 50949892181 first, then 50950967654):
+**PRD target: native find + tap median < 300 ms on an emulator.** Find + tap is `tree.get` with settle (200/50), the host-side match and `action.tap` on the centre, timed together, 30 times per run.
+
+| Run | API 34 median / p95 | API 29 median / p95 |
+| --- | --- | --- |
+| 50948954160 | 172.3 / 580.1 | 199.0 / 306.3 |
+| 50949892181 | 238.7 / 671.4 | 216.9 / 325.0 |
+| 50950967654 | 222.2 / 491.3 | 201.4 / 458.6 |
+| 50953487851 | **355.7** / 666.5 | 200.7 / 525.9 |
+| 52473197647 (final) | 263.4 / 607.0 | 169.9 / 461.1 |
+| **Target met** | **4 of 5 runs** (medians 172–356) | **5 of 5 runs** (medians 170–217) |
+
+**Verdict: met on API 29; not reliably met on API 34.** On API 34 the median missed the target in 1 of 5 runs (355.7 ms in run 50953487851), and three of the other four were within 80 ms of it (222–263 ms). The p95 is above 300 ms in every run on both API levels (306–671 ms). These are shared 4-vCPU runners without a GPU (`swiftshader_indirect`), so the misses may be the machine rather than the agent, but these runs do not show that. A device run, or an emulator on a quieter machine, has to settle it before the target can be called met.
+
+**How the script reports the target.** Since `ef1bc35` the target is its own result, apart from the steps: a "Target" table in the job summary (`met`, or `MISSED`) and a `::warning::` annotation when missed. **A miss is a warning and does not fail the job**, because on these runners it would make the workflow flaky; `device-check.js --fail-on-target` makes a miss fail the run (for a device or a quiet machine).
+
+**Other latency, final run 52473197647** (ms; median / p95 over 30; `tree.get` variants interleaved):
 
 | Measurement | API 34 | API 29 | Budget (§9.4) |
 | --- | --- | --- | --- |
-| Agent start-up (`am instrument` to `hello`) | 2,870; 3,682 | 2,178; 3,990 | < 30 s (§9.5) |
-| `tree.get` default, agent time | 81 / 176; 108 / 341 | 15 / 107; 41 / 100 | F = 150 for ≤ 1,000 nodes |
-| `tree.get` default, round trip | 146 / 293; 185 / 526 | 51 / 221; 62 / 146 | |
-| `tree.get` without `raw`, agent time | 28 / 74 | 13 / 31 | |
-| `tree.get` with settle (200/50), agent time | 32 / 212 | 11 / 36 | (S = 50 is the settle cost) |
-| `tree.get` size (nodes; gzip bytes on the wire, without `raw`) | 166; 6,434 (4,146) | 181; 6,704 (4,208) | |
-| `action.tap`, agent time (includes the 50 ms gesture) | 113 / 172; 113 / 202 | 110 / 157; 130 / 237 | A = 120 |
-| `action.tap`, round trip | 118 / 194; 123 / 208 | 120 / 204; 143 / 244 | |
-| Transport (`tap` round trip − agent time, medians) | ≈ 5–10 | ≈ 10–13 | T = 5 |
-| **Find + tap** (`tree.get` with settle, host match, tap) | **239 / 671; 222 / 491** | **217 / 325; 201 / 459** | PRD: median < 300 |
+| Agent start-up (`am instrument` to `hello`) | 2,614 | 4,351 | < 30 s (§9.5) |
+| `tree.get` default, agent time | 31 / 201 | 26 / 226 | F = 150 for ≤ 1,000 nodes |
+| `tree.get` default, round trip | 57 / 470 | 54 / 249 | |
+| `tree.get` without `raw`, agent time | 26 / 228 | 25 / 65 | |
+| `tree.get` with settle (200/50), agent time | 30 / 92 | 33 / 105 | S = 50 (settle cost) |
+| `tree.get` size: nodes; gzip bytes (without `raw`) | 166; 6,436 (4,139) | 181; 6,705 (4,208) | |
+| `action.tap`, agent time (includes the 50 ms gesture) | 123 / 239 | 99 / 135 | A = 120 |
+| `action.tap`, round trip | 136 / 243 | 113 / 155 | |
+| Transport (`tap` round trip − agent time, medians) | 13 | 13 | T = 5 |
+
+**Across runs** (medians only; the run order of the table above):
+
+| Measurement | API 34 | API 29 |
+| --- | --- | --- |
+| Agent start-up | 2,117; 2,870; 3,682; 4,594; 2,614 | 1,788; 2,178; 3,990; 3,343; 4,351 |
+| `action.tap`, agent time | 114; 113; 113; 124; 123 | 115; 110; 130; 108; 99 |
+| `tree.get` default, agent time (home screen; not run 50948954160) | 81; 108; 81; 31 | 15; 41; 28; 26 |
 
 **Reading the numbers.**
 
-- **Find + tap meets the PRD median target (< 300 ms) on both API levels in every run** (201–239 ms), but its p95 is 325–671 ms. The emulators run without a GPU (`swiftshader_indirect`) on a shared 4-vCPU runner, so the tails are mostly noise: the same series moved by 2–4x between runs (`tree.get` default agent time on API 34: p95 176 ms in one run, 341 ms in the next). Treat these as upper bounds; a physical device or a desktop emulator with a GPU should do better.
-- **`action.tap` sits at the A = 120 ms budget** (110–130 ms median) although the gesture itself is only 50 ms. The other ~60 ms is spent in the agent around the gesture: reading the display metrics (`device.screen()`) and the two synchronous `injectInputEvent(ev, true)` calls. How it splits was not measured. That leaves no room for re-resolve and checks in phase 1. Measure the split on a device before changing anything; if the injections dominate, inject the down event without waiting, or cache the display metrics.
-- **`tree.get` on API 34 is 2–6x slower than on API 29** for a similar node count (166 vs 181). The API 34 image is probably the busier one after boot (Google Play services and more system apps), so this is not yet an agent finding; the `getRoot(FLAG_PREFETCH_DESCENDANTS_HYBRID)` idea in §8 stays open until device numbers exist.
-- Dropping `raw` cuts wire bytes by about 37% and, on API 34, agent time by 2–3x.
-- **The settle cost (S) cannot be read from these runs**: on a quiet screen the settle series came out faster than the default series, so the difference is below the run-to-run noise. It needs a quieter machine.
+- **The tails are noise-dominated.** The same series moves 2–4x between runs (`tree.get` default agent median on API 34: 31–108 ms). Treat all of these as upper bounds for a GPU-less shared runner.
+- **`action.tap` sits around the A = 120 ms budget** (99–130 ms medians) although the gesture itself is only 50 ms. The other ~50–70 ms is spent in the agent around the gesture: reading the display metrics (`device.screen()`) and the two synchronous `injectInputEvent(ev, true)` calls. How it splits was not measured. Within find + tap, the tap is about half of the median, so it is the first thing to look at for the API 34 misses. Measure the split on a device before changing anything; if the injections dominate, inject the down event without waiting, or cache the display metrics.
+- **`tree.get` on API 34 vs API 29**: API 34 was 2–6x slower in the earlier runs, but in the final, interleaved run the two were close (31 vs 26 ms). That gap is not an agent finding yet; the `getRoot(FLAG_PREFETCH_DESCENDANTS_HYBRID)` idea in §8 stays open until device numbers exist.
+- Dropping `raw` cuts wire bytes by 36–37%; its effect on agent time is not consistent across runs.
+- **The settle cost (S)**, read from the interleaved final run (settle minus default, medians): about 7 ms on API 29 and none on API 34, below the run-to-run noise. Within the S = 50 ms budget as far as these runs can tell; the earlier, non-interleaved runs are not used for this.
 
 **API 29 vs API 34.** The agent behaves the same on API 29 (AND-3): every step passes, the tree has the same shape and roles, the security checks and the stop behave the same. The differences are in the platform, not the agent: API 29 reports the navigation bar as its own SystemUI window, and its Settings home loads suggestion cards after it is drawn (next list).
 
