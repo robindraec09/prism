@@ -1,0 +1,44 @@
+# Per-PR check of the iOS runner's platform-independent Swift code (packages/ios-runner,
+# PrismAgentCore: protocol, HTTP server, tree builder): `swift test` on the macOS host, about a
+# minute, no simulator. The full simulator job is ios-runner.yml. Runs only when the runner's
+# Swift code or this file changes.
+#
+# Path-filtered, so it is not suitable as a required check (a skipped workflow never reports).
+# Uses the Intel image: `swift test` needs no Apple silicon, and arm64 macOS runners have had
+# capacity constraints (docs/design/ios-runner.md §4.1).
+name: iOS runner core
+
+on:
+  pull_request:
+    paths:
+      - 'packages/ios-runner/**'
+      - '.github/workflows/ios-runner-core.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/ios-runner/**'
+      - '.github/workflows/ios-runner-core.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-runner-core-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  swift-test:
+    name: ios-runner core (swift test)
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: swift test (PrismAgentCore)
+        working-directory: packages/ios-runner
+        run: swift test

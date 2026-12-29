@@ -1,0 +1,56 @@
+# Xcode project for the Prism iOS runner (P0-10 spike). Generate it with XcodeGen
+# (https://github.com/yonaskolb/XcodeGen, MIT): `xcodegen generate` in this directory writes
+# PrismRunner.xcodeproj, which is not committed. Simulator builds only: they are ad-hoc signed
+# ("-"), so no certificate, team or provisioning profile is involved (IOS-3 needs those later).
+name: PrismRunner
+options:
+  bundleIdPrefix: io.prismtest
+  deploymentTarget:
+    iOS: '16.0'
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: '-'
+    DEVELOPMENT_TEAM: ''
+    SUPPORTED_PLATFORMS: 'iphonesimulator iphoneos'
+    TARGETED_DEVICE_FAMILY: '1'
+    GENERATE_INFOPLIST_FILE: 'YES'
+    ENABLE_USER_SCRIPT_SANDBOXING: 'YES'
+targets:
+  PrismFixture:
+    type: application
+    platform: iOS
+    sources: [Fixture]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.prismtest.fixture
+        PRODUCT_NAME: PrismFixture
+        INFOPLIST_KEY_UILaunchScreen_Generation: 'YES'
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: >-
+          UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft
+          UIInterfaceOrientationLandscapeRight
+  PrismRunner:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - Sources/PrismAgentCore
+      - Runner
+    dependencies:
+      - target: PrismFixture
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.prismtest.runner
+        PRODUCT_NAME: PrismRunner
+        TEST_TARGET_NAME: PrismFixture
+        SWIFT_OBJC_BRIDGING_HEADER: Runner/PrismRunner-Bridging-Header.h
+        CLANG_ENABLE_OBJC_ARC: 'YES'
+schemes:
+  PrismRunner:
+    build:
+      targets:
+        PrismFixture: all
+        PrismRunner: [test]
+    test:
+      targets: [PrismRunner]

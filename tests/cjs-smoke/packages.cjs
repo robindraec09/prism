@@ -8,6 +8,7 @@ module.exports = {
   '@prismtest/perf': 'runLoadTest',
   '@prismtest/web': 'chromium',
   '@prismtest/android': 'Adb',
+  '@prismtest/ios': 'RunnerClient',
   '@prismtest/reporter-html': 'htmlReporter',
   '@prismtest/reporter-junit': 'junitReporter',
   prismtest: 'defineConfig',
