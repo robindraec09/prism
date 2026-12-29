@@ -127,6 +127,11 @@ jobs:
       # --warning-mode all names each Gradle deprecation in the log (Gradle 9 readiness, P0-19b)
       # instead of only the one-line summary; it does not fail the build. No --stacktrace: with
       # --warning-mode all it prints a stack per deprecation and floods the log.
+      - name: TEMPORARY P0-19c list SDK platforms
+        run: |
+          ls -la "$ANDROID_HOME/platforms"
+          for f in "$ANDROID_HOME"/platforms/*/source.properties; do echo "== $f"; cat "$f"; done
+          ls "$ANDROID_HOME/build-tools"
       - run: ./gradlew --continue --warning-mode all testDebugUnitTest lintDebug assembleDebug
       # Licence guard (CLAUDE.md, P0-20). An allowlist: the APK's runtime classpath may hold only
       # the Kotlin standard library and its annotations (both Apache 2.0). JVM unit-test
