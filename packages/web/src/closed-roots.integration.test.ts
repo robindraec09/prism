@@ -525,6 +525,17 @@ describe.skipIf(browserPath === undefined)('incremental closed-root check (real 
     await primeClean(session);
   });
 
+  it('becomes clean with frames that loaded a second document (one loader per document, P0-27o)', async () => {
+    // Each frame's DOMContentLoaded ends it only for its latest loaderId: after a second
+    // navigation, that of the second document must still end it, in-process and cross-site.
+    await session.navigate?.(`${base}/?frames-reloaded`);
+    await evaluate(
+      session,
+      `new Promise((resolve) => { let n = 0; const twice = (f, second) => { let loads = 0; f.onload = () => { if (++loads === 1) f.src = second; else if (++n === 2) resolve(1); }; }; const c = document.createElement('iframe'); c.src = '/inner'; twice(c, '/inner?second'); const d = document.createElement('iframe'); d.src = '${other}/inner'; twice(d, '${other}/inner?second'); document.body.append(c, d); })`,
+    );
+    await primeClean(session);
+  });
+
   it('sees a parser in a removed frame’s document, which has no browsing context', async () => {
     await session.navigate?.(`${base}/?removed-frame`);
     await primeClean(session);

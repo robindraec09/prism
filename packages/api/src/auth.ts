@@ -1,3 +1,5 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+
 import { registerSecret } from '@prismtest/core';
 
 import { createHttpClient, type HttpClient } from './client.js';
@@ -298,6 +300,8 @@ interface CachedToken {
   readonly header: string;
   readonly token: string;
   readonly expiresAt: number;
+  /** The refresh token sent with the access token, if any. */
+  readonly refreshToken: string | undefined;
 }
 
 function formEncode(value: string): string {
@@ -305,15 +309,26 @@ function formEncode(value: string): string {
   return new URLSearchParams({ v: value }).toString().slice(2);
 }
 
-function oauthFields(res: HttpResponse): { error?: string; description?: string } {
+function basicCredentials(clientId: string, clientSecret: string): string {
+  return Buffer.from(`${formEncode(clientId)}:${formEncode(clientSecret)}`).toString('base64');
+}
+
+function oauthFields(fields: { get(name: string): unknown }): {
+  error?: string;
+  description?: string;
+} {
+  const error = fields.get('error');
+  const description = fields.get('error_description');
+  return {
+    ...(typeof error === 'string' && error !== '' ? { error } : {}),
+    ...(typeof description === 'string' && description !== '' ? { description } : {}),
+  };
+}
+
+function oauthBodyFields(res: HttpResponse): { error?: string; description?: string } {
   try {
     const body = res.json<Record<string, unknown>>();
-    return {
-      ...(typeof body['error'] === 'string' ? { error: body['error'] } : {}),
-      ...(typeof body['error_description'] === 'string'
-        ? { description: body['error_description'] }
-        : {}),
-    };
+    return oauthFields({ get: (name) => body[name] });
   } catch {
     return {};
   }
@@ -358,6 +373,157 @@ function untilAborted<T>(promise: Promise<T>, req: PreparedRequest): Promise<T> 
         reject(error);
       },
     );
+  });
+}
+
+/** How to reach a token endpoint, shared by the grants. */
+interface TokenEndpoint {
+  readonly url: URL;
+  readonly client: HttpClient | undefined;
+  readonly timeout: number | undefined;
+  /** Basic client credentials, when the client authenticates with them. */
+  readonly basic: string | undefined;
+  readonly margin: number;
+  readonly now: () => number;
+  /** Ends the message of an error status, for example "Check clientId, … and tokenUrl." */
+  readonly hint: string;
+}
+
+/**
+ * Sends one token request (RFC 6749 §3.2) and reads the token response
+ * (§5.1). The access and refresh tokens are registered as secrets.
+ */
+async function requestToken(
+  endpoint: TokenEndpoint,
+  form: Record<string, string>,
+): Promise<CachedToken> {
+  const client = endpoint.client ?? createHttpClient({ timeout: endpoint.timeout ?? 30_000 });
+  const where = maskUrl(endpoint.url);
+  let res: HttpResponse;
+  try {
+    res = await client.post(endpoint.url, {
+      form,
+      headers: {
+        accept: 'application/json',
+        ...(endpoint.basic === undefined ? {} : { authorization: `Basic ${endpoint.basic}` }),
+      },
+      name: 'oauth2 token',
+    });
+  } catch (error) {
+    throw new OAuth2Error(
+      `The OAuth 2.0 token request to ${where} failed: ${(error as Error).message}`,
+      { cause: error },
+    );
+  } finally {
+    if (endpoint.client === undefined) await client.close();
+  }
+  if (!res.ok) {
+    const fields = oauthBodyFields(res);
+    const what =
+      fields.error === undefined
+        ? ''
+        : `: ${fields.error}${fields.description === undefined ? '' : ` (${fields.description})`}`;
+    throw new OAuth2Error(
+      `The OAuth 2.0 token endpoint ${where} answered ${res.status}${what}. ${endpoint.hint}`,
+      { status: res.status, ...fields },
+    );
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = res.json<Record<string, unknown>>();
+  } catch (error) {
+    throw new OAuth2Error(
+      `The OAuth 2.0 token endpoint ${where} answered ${res.status} with a body that is not JSON (content-type ${res.header('content-type') ?? 'not set'}).`,
+      { status: res.status, cause: error },
+    );
+  }
+  const token = body['access_token'];
+  if (typeof token !== 'string' || token === '') {
+    throw new OAuth2Error(
+      `The OAuth 2.0 token endpoint ${where} answered ${res.status} without an access_token.`,
+      { status: res.status },
+    );
+  }
+  registerSecret(token);
+  const refresh = body['refresh_token'];
+  const refreshToken = typeof refresh === 'string' && refresh !== '' ? refresh : undefined;
+  if (refreshToken !== undefined) registerSecret(refreshToken);
+  const type = body['token_type'];
+  const scheme =
+    typeof type === 'string' && type !== '' && type.toLowerCase() !== 'bearer' ? type : 'Bearer';
+  const expiresIn = Number(body['expires_in']);
+  let expiresAt = Number.POSITIVE_INFINITY;
+  if (Number.isFinite(expiresIn) && expiresIn > 0) {
+    const lifetimeMs = expiresIn * 1000;
+    // A margin as long as the token's lifetime would make every request fetch a
+    // new token: refresh at half the lifetime at the latest instead.
+    expiresAt = endpoint.now() + lifetimeMs - Math.min(endpoint.margin, lifetimeMs / 2);
+  }
+  return { header: `${scheme} ${token}`, token, expiresAt, refreshToken };
+}
+
+/**
+ * The caching middleware both grants share: one token request for concurrent
+ * requests, the cached token until it is about to expire, and on `401` with
+ * a cached token, one more try with a new token.
+ */
+function tokenMiddleware(
+  fetchToken: () => Promise<CachedToken>,
+  now: () => number,
+): OAuth2Middleware {
+  let cached: CachedToken | undefined;
+  let pending: Promise<CachedToken> | undefined;
+  // Bumped by invalidate(): a token request started before it must not fill the cache.
+  let generation = 0;
+
+  function current(): Promise<{ entry: CachedToken; fresh: boolean }> {
+    if (cached !== undefined && now() < cached.expiresAt) {
+      return Promise.resolve({ entry: cached, fresh: false });
+    }
+    if (pending === undefined) {
+      const started = generation;
+      const request: Promise<CachedToken> = fetchToken().then(
+        (entry) => {
+          if (pending === request) pending = undefined;
+          if (generation === started) cached = entry;
+          return entry;
+        },
+        (error: unknown) => {
+          if (pending === request) pending = undefined;
+          throw error;
+        },
+      );
+      pending = request;
+    }
+    return pending.then((entry) => ({ entry, fresh: true }));
+  }
+
+  const middleware = async (
+    req: PreparedRequest,
+    next: (r: PreparedRequest) => Promise<HttpResponse>,
+  ): Promise<HttpResponse> => {
+    if (hasHeader(req, 'authorization')) return next(req);
+    // The token request is shared and keeps running for other requests; this
+    // request stops waiting for it when its own signal aborts (a timed-out test).
+    const { entry, fresh } = await untilAborted(current(), req);
+    req.headers['authorization'] = entry.header;
+    const res = await next(req);
+    if (res.status !== 401 || fresh || !replayable(req)) return res;
+    // The cached token was revoked or expired early: get a new one and try once more.
+    // Concurrent 401s on the same token drop it once and share one new token request.
+    if (cached === entry) cached = undefined;
+    const retry = await untilAborted(current(), req);
+    req.headers['authorization'] = retry.entry.header;
+    return next(req);
+  };
+  return Object.assign(middleware, {
+    getToken: async () => (await current()).entry.token,
+    invalidate: () => {
+      generation++;
+      cached = undefined;
+      // A token request in flight may return the token being invalidated: do not reuse it.
+      pending = undefined;
+    },
   });
 }
 
@@ -418,138 +584,500 @@ export function oauth2ClientCredentials(options: OAuth2ClientCredentialsOptions)
       "oauth2ClientCredentials() option clientAuthentication must be 'basic' or 'body'.",
     );
   }
-  const margin = options.refreshMarginMs ?? 30_000;
   const now = options.now ?? Date.now;
-  const basic = Buffer.from(`${formEncode(clientId)}:${formEncode(clientSecret)}`).toString(
-    'base64',
-  );
+  const basic = basicCredentials(clientId, clientSecret);
   registerSecrets(clientSecret, basic);
+  const endpoint: TokenEndpoint = {
+    url: tokenUrl,
+    client: options.client,
+    timeout: options.timeout,
+    basic: mode === 'basic' ? basic : undefined,
+    margin: options.refreshMarginMs ?? 30_000,
+    now,
+    hint: 'Check clientId, clientSecret, scope and tokenUrl.',
+  };
 
-  let cached: CachedToken | undefined;
-  let pending: Promise<CachedToken> | undefined;
-
-  async function fetchToken(): Promise<CachedToken> {
+  return tokenMiddleware(() => {
     const form: Record<string, string> = { grant_type: 'client_credentials' };
-    if (options.scope !== undefined) {
-      form['scope'] = typeof options.scope === 'string' ? options.scope : options.scope.join(' ');
-    }
+    if (options.scope !== undefined) form['scope'] = scopeText(options.scope);
     Object.assign(form, options.params);
     if (mode === 'body') {
       form['client_id'] = clientId;
       form['client_secret'] = clientSecret;
     }
-    const client = options.client ?? createHttpClient({ timeout: options.timeout ?? 30_000 });
-    const where = maskUrl(tokenUrl);
-    let res: HttpResponse;
+    return requestToken(endpoint, form);
+  }, now);
+}
+
+function scopeText(scope: string | readonly string[]): string {
+  return typeof scope === 'string' ? scope : scope.join(' ');
+}
+
+// ---------------------------------------------------------------------------
+// Authorization code grant with PKCE (RFC 6749 §4.1, RFC 7636).
+// ---------------------------------------------------------------------------
+
+/**
+ * A PKCE code verifier and its S256 challenge (RFC 7636).
+ *
+ * @example
+ * ```ts
+ * import type { PkcePair } from '@prismtest/api';
+ *
+ * const pair: PkcePair = { verifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk', challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM', method: 'S256' };
+ * ```
+ */
+export interface PkcePair {
+  /** The secret the client keeps and sends with the token request: 43 to 128 unreserved characters. */
+  readonly verifier: string;
+  /** `BASE64URL(SHA-256(verifier))`, sent with the authorization request. */
+  readonly challenge: string;
+  /** Always `S256`; the `plain` method is not offered. */
+  readonly method: 'S256';
+}
+
+const VERIFIER = /^[A-Za-z0-9\-._~]{43,128}$/;
+
+/**
+ * Makes a PKCE pair (RFC 7636): a random code verifier (32 random bytes,
+ * 43 base64url characters) and its S256 challenge. Pass a verifier to get
+ * its challenge. The verifier is registered as a secret.
+ * {@link oauth2AuthorizationCode} calls it for every authorization; use it
+ * directly when driving a flow by hand.
+ *
+ * @param verifier - An existing verifier: 43 to 128 characters of
+ *   `A-Z a-z 0-9 - . _ ~`.
+ * @returns The verifier, its challenge, and the method `S256`.
+ * @throws TypeError When `verifier` is not a valid code verifier.
+ *
+ * @example
+ * ```ts
+ * import { pkce } from '@prismtest/api';
+ *
+ * const { verifier, challenge } = pkce();
+ * pkce('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk').challenge; // 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'
+ * ```
+ */
+export function pkce(verifier?: string): PkcePair {
+  const v = verifier ?? randomBytes(32).toString('base64url');
+  if (typeof v !== 'string' || !VERIFIER.test(v)) {
+    throw new TypeError(
+      'pkce() needs a code verifier of 43 to 128 characters from A-Z, a-z, 0-9, "-", ".", "_" and "~" (RFC 7636 §4.1).',
+    );
+  }
+  registerSecret(v);
+  return {
+    verifier: v,
+    challenge: createHash('sha256').update(v, 'ascii').digest('base64url'),
+    method: 'S256',
+  };
+}
+
+/**
+ * What the authorization step of {@link oauth2AuthorizationCode} gets: the
+ * URL to open in a browser (or to request directly against a test server),
+ * the `state` sent with it, and the redirect URI the code will come back to.
+ *
+ * @example
+ * ```ts
+ * import type { OAuth2AuthorizationRequest } from '@prismtest/api';
+ *
+ * const show = (req: OAuth2AuthorizationRequest) => console.log(req.url.href);
+ * ```
+ */
+export interface OAuth2AuthorizationRequest {
+  /** The authorization URL with `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `code_challenge` and `code_challenge_method=S256`. */
+  readonly url: URL;
+  readonly state: string;
+  readonly redirectUri: string;
+}
+
+/**
+ * What the authorization step returns: the URL the authorization server
+ * redirected to (`https://app.test/callback?code=…&state=…`, as a string or
+ * `URL`, relative URLs resolved against `redirectUri`), or the `code` and
+ * `state` read from it. `state` is required either way, so it is always
+ * checked.
+ */
+export type OAuth2AuthorizationResult =
+  | string
+  | URL
+  | { readonly code: string; readonly state: string };
+
+/**
+ * The step that needs a browser or a user: open `request.url`, let the user
+ * (or a test) sign in and consent, and return where the authorization server
+ * redirected to. Headless tests can request the URL with
+ * `redirect: 'manual'` against a local fake server and return its
+ * `location` header.
+ *
+ * @example
+ * ```ts
+ * import type { OAuth2Authorize } from '@prismtest/api';
+ *
+ * const headless: OAuth2Authorize = async ({ url }) => {
+ *   const res = await api.get(url, { redirect: 'manual' });
+ *   return res.header('location') ?? '';
+ * };
+ * ```
+ */
+export type OAuth2Authorize = (
+  request: OAuth2AuthorizationRequest,
+) => OAuth2AuthorizationResult | Promise<OAuth2AuthorizationResult>;
+
+/**
+ * Options of {@link oauth2AuthorizationCode}.
+ *
+ * @example
+ * ```ts
+ * import type { OAuth2AuthorizationCodeOptions } from '@prismtest/api';
+ *
+ * const opts: OAuth2AuthorizationCodeOptions = {
+ *   authorizationUrl: 'https://auth.example.com/authorize',
+ *   tokenUrl: 'https://auth.example.com/oauth/token',
+ *   clientId: 'orders-spa',
+ *   redirectUri: 'http://localhost:3000/callback',
+ *   scope: ['openid', 'orders:read'],
+ *   authorize: async ({ url }) => (await api.get(url, { redirect: 'manual' })).header('location') ?? '',
+ * };
+ * ```
+ */
+export interface OAuth2AuthorizationCodeOptions {
+  /**
+   * The authorization endpoint. Query parameters already on it are kept,
+   * except those Prism sets (`state`, `client_id`, `code_challenge`, …), which
+   * are replaced rather than sent twice.
+   */
+  readonly authorizationUrl: string | URL;
+  /** The token endpoint. */
+  readonly tokenUrl: string | URL;
+  readonly clientId: string;
+  /**
+   * For a confidential client. Without it the client is public (PKCE alone
+   * protects the code) and sends `client_id` in the token request.
+   */
+  readonly clientSecret?: string;
+  /** Where the authorization server sends the browser back, registered for the client. */
+  readonly redirectUri: string;
+  /** Requested scopes, sent space-separated. */
+  readonly scope?: string | readonly string[];
+  /** Extra authorization request parameters, for example `{ audience, prompt: 'login' }`. They cannot replace the PKCE, state, client or redirect parameters. */
+  readonly params?: Readonly<Record<string, string>>;
+  /**
+   * Extra form parameters for token requests (code exchange and refresh), for
+   * example `{ audience }`. They cannot replace `grant_type`, `code`,
+   * `redirect_uri`, `code_verifier`, `refresh_token`, `client_id` or
+   * `client_secret` (such entries are ignored).
+   */
+  readonly tokenParams?: Readonly<Record<string, string>>;
+  /** With `clientSecret`: `basic` (default) or `body`. See {@link OAuth2ClientCredentialsOptions.clientAuthentication}. */
+  readonly clientAuthentication?: 'basic' | 'body';
+  /** The browser or user step: authorization URL in, redirect URL (or code and state) out. */
+  readonly authorize: OAuth2Authorize;
+  /** See {@link OAuth2ClientCredentialsOptions.refreshMarginMs}. Default 30 000. */
+  readonly refreshMarginMs?: number;
+  /** The client used for token requests. Default: a new client per token request (closed afterwards). */
+  readonly client?: HttpClient;
+  /** Time limit of a token request in ms. Default 30 000. Ignored with `client`. */
+  readonly timeout?: number;
+  /** Clock in epoch ms, for tests. Default `Date.now`. */
+  readonly now?: () => number;
+}
+
+/**
+ * The middleware {@link oauth2AuthorizationCode} returns.
+ *
+ * @example
+ * ```ts
+ * const auth: OAuth2AuthorizationCodeMiddleware = oauth2AuthorizationCode(options);
+ * auth.reset(); // the next request authorizes again, even with a refresh token
+ * ```
+ */
+export interface OAuth2AuthorizationCodeMiddleware extends OAuth2Middleware {
+  /**
+   * Forgets the access token and the refresh token, so the next request runs
+   * the authorization step again. `invalidate()` forgets only the access
+   * token (the next request uses the refresh token, when there is one).
+   */
+  reset(): void;
+}
+
+function sameText(a: string, b: string): boolean {
+  const x = Buffer.from(a, 'utf8');
+  const y = Buffer.from(b, 'utf8');
+  return x.length === y.length && timingSafeEqual(x, y);
+}
+
+/**
+ * OAuth 2.0 authorization code grant with PKCE (RFC 6749 §4.1, RFC 7636;
+ * API-2). The first request that needs a token builds the authorization URL
+ * (S256 `code_challenge`, a random `state`), hands it to `authorize`, the
+ * pluggable step that needs a browser or a user, checks the `state` that
+ * comes back, and exchanges the `code` (with the `code_verifier`) at the
+ * token endpoint. The token is then used like {@link oauth2ClientCredentials}
+ * uses its own: cached until shortly before it expires, shared by concurrent
+ * requests, sent once more with a new token after a `401`. A new token comes
+ * from the refresh token when the server sent one (rotated refresh tokens
+ * replace the old one); when the refresh is refused with `invalid_grant`,
+ * the authorization step runs again.
+ *
+ * Errors are {@link OAuth2Error}: a URL from `authorize` that is not the
+ * redirect to `redirectUri` (`error: 'no_redirect'`, typically a login or
+ * consent page that was not completed), a `state` that does not match (a
+ * forged or mixed-up redirect, `state_mismatch`), an `error` in the redirect (`access_denied`, with its
+ * description), no `code`, a failing `authorize` callback, or a token error.
+ * The code, the code verifier, the client secret, and the access and refresh
+ * tokens are registered as secrets, so reports mask them; `code` and `state`
+ * are not in any message, and `?code=` is masked in logged URLs.
+ *
+ * @param options - Endpoints, client, redirect URI, scope and the authorization step.
+ * @returns Middleware with `getToken()`, `invalidate()` and `reset()`.
+ * @throws TypeError When a required option is missing or invalid.
+ *
+ * @example
+ * ```ts
+ * import { createHttpClient, oauth2AuthorizationCode } from '@prismtest/api';
+ *
+ * // Headless, against a test authorization server that signs in without a page.
+ * const idp = createHttpClient();
+ * const api = createHttpClient({
+ *   baseURL: 'http://localhost:3000/api',
+ *   middleware: [
+ *     oauth2AuthorizationCode({
+ *       authorizationUrl: 'http://localhost:9000/authorize',
+ *       tokenUrl: 'http://localhost:9000/token',
+ *       clientId: 'orders-spa',
+ *       redirectUri: 'http://localhost:3000/callback',
+ *       scope: 'orders:read',
+ *       authorize: async ({ url }) => (await idp.get(url, { redirect: 'manual' })).header('location') ?? '',
+ *     }),
+ *   ],
+ * });
+ * ```
+ */
+export function oauth2AuthorizationCode(
+  options: OAuth2AuthorizationCodeOptions,
+): OAuth2AuthorizationCodeMiddleware {
+  const { clientId, clientSecret, redirectUri, authorize } = options;
+  if (typeof clientId !== 'string' || clientId === '') {
+    throw new TypeError('oauth2AuthorizationCode() needs a non-empty clientId.');
+  }
+  if (clientSecret !== undefined && (typeof clientSecret !== 'string' || clientSecret === '')) {
+    throw new TypeError(
+      'oauth2AuthorizationCode() option clientSecret must be a non-empty string when given (leave it out for a public client). Check that the environment variable or secret it reads is set.',
+    );
+  }
+  if (typeof redirectUri !== 'string' || !URL.canParse(redirectUri)) {
+    throw new TypeError('oauth2AuthorizationCode() needs redirectUri as an absolute URL.');
+  }
+  if (typeof authorize !== 'function') {
+    throw new TypeError(
+      'oauth2AuthorizationCode() needs an authorize function: it gets the authorization URL and returns the redirect URL with the code.',
+    );
+  }
+  const mode = options.clientAuthentication ?? 'basic';
+  if (mode !== 'basic' && mode !== 'body') {
+    throw new TypeError(
+      "oauth2AuthorizationCode() option clientAuthentication must be 'basic' or 'body'.",
+    );
+  }
+  const authorizationUrl = new URL(options.authorizationUrl);
+  const now = options.now ?? Date.now;
+  let basic: string | undefined;
+  if (clientSecret !== undefined) {
+    basic = basicCredentials(clientId, clientSecret);
+    registerSecrets(clientSecret, basic);
+  }
+  const endpoint: TokenEndpoint = {
+    url: new URL(options.tokenUrl),
+    client: options.client,
+    timeout: options.timeout,
+    basic: clientSecret !== undefined && mode === 'basic' ? basic : undefined,
+    margin: options.refreshMarginMs ?? 30_000,
+    now,
+    hint: 'Check clientId, clientSecret, redirectUri and tokenUrl.',
+  };
+
+  // `tokenParams` cannot replace the grant's own or the client's parameters.
+  const reserved = new Set([
+    'grant_type',
+    'code',
+    'redirect_uri',
+    'code_verifier',
+    'refresh_token',
+    'client_id',
+    'client_secret',
+  ]);
+  const tokenExtras = Object.fromEntries(
+    Object.entries(options.tokenParams ?? {}).filter(([k]) => !reserved.has(k)),
+  );
+
+  /** Client identification for a token request (RFC 6749 §2.3, §3.2.1). */
+  function clientFields(form: Record<string, string>): Record<string, string> {
+    if (clientSecret === undefined) form['client_id'] = clientId;
+    else if (mode === 'body') {
+      form['client_id'] = clientId;
+      form['client_secret'] = clientSecret;
+    }
+    return form;
+  }
+
+  async function authorizeAndExchange(): Promise<CachedToken> {
+    const pair = pkce();
+    const state = randomBytes(24).toString('base64url');
+    const url = new URL(authorizationUrl.href);
+    const fixed: Record<string, string> = {
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      ...(options.scope === undefined ? {} : { scope: scopeText(options.scope) }),
+      state,
+      code_challenge: pair.challenge,
+      code_challenge_method: pair.method,
+    };
+    const extra = Object.fromEntries(
+      Object.entries(options.params ?? {}).filter(([k]) => !(k in fixed)),
+    );
+    // One copy of each: a `state` or `client_id` already on the endpoint URL is replaced.
+    for (const key of Object.keys(fixed)) url.searchParams.delete(key);
+    appendQuery(url, { ...extra, ...fixed });
+
+    let result: OAuth2AuthorizationResult;
     try {
-      res = await client.post(tokenUrl, {
-        form,
-        headers: {
-          accept: 'application/json',
-          ...(mode === 'basic' ? { authorization: `Basic ${basic}` } : {}),
-        },
-        name: 'oauth2 token',
-      });
+      result = await authorize({ url, state, redirectUri });
     } catch (error) {
       throw new OAuth2Error(
-        `The OAuth 2.0 token request to ${where} failed: ${(error as Error).message}`,
+        `The OAuth 2.0 authorization step (the authorize option) failed: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       );
-    } finally {
-      if (options.client === undefined) await client.close();
     }
-    if (!res.ok) {
-      const fields = oauthFields(res);
-      const what =
-        fields.error === undefined
-          ? ''
-          : `: ${fields.error}${fields.description === undefined ? '' : ` (${fields.description})`}`;
+    let fields: { get(name: string): string | null };
+    if (typeof result === 'string' || result instanceof URL) {
+      let redirect: URL;
+      try {
+        redirect = new URL(result, redirectUri);
+      } catch (error) {
+        throw new OAuth2Error(
+          'The OAuth 2.0 authorization step returned something that is not a URL. It must return the URL the authorization server redirected to, or { code, state }.',
+          { cause: error },
+        );
+      }
+      const where = (u: URL): string => `${u.protocol}//${u.host}${u.pathname}`;
+      const params = redirect.searchParams;
+      const answered = params.has('code') || params.has('state') || params.has('error');
+      if (where(redirect) !== where(new URL(redirectUri)) || !answered) {
+        // Most likely the step stopped at a login or consent page: say so, not "forged".
+        throw new OAuth2Error(
+          `The OAuth 2.0 authorization step did not return the redirect to ${maskUrl(redirectUri)}: it returned ${maskUrl(redirect)}${answered ? '' : ' without code, state or error'}. ` +
+            'Check that authorize follows the authorization server until it redirects to redirectUri (a login or consent page must be completed first).',
+          { error: 'no_redirect' },
+        );
+      }
+      fields = params;
+    } else if (typeof result === 'object' && result !== null) {
+      const { code, state: back } = result;
+      fields = {
+        get: (name) =>
+          name === 'code' && typeof code === 'string'
+            ? code
+            : name === 'state' && typeof back === 'string'
+              ? back
+              : null,
+      };
+    } else {
       throw new OAuth2Error(
-        `The OAuth 2.0 token endpoint ${where} answered ${res.status}${what}. Check clientId, clientSecret, scope and tokenUrl.`,
-        { status: res.status, ...fields },
+        `The OAuth 2.0 authorization step returned ${String(result)}. It must return the URL the authorization server redirected to, or { code, state }.`,
       );
     }
-    let body: Record<string, unknown>;
-    try {
-      body = res.json<Record<string, unknown>>();
-    } catch (error) {
+
+    const code = fields.get('code');
+    if (code !== null && code !== '') registerSecret(code);
+    const returned = fields.get('state');
+    if (returned !== null && !sameText(returned, state)) {
       throw new OAuth2Error(
-        `The OAuth 2.0 token endpoint ${where} answered ${res.status} with a body that is not JSON (content-type ${res.header('content-type') ?? 'not set'}).`,
-        { status: res.status, cause: error },
+        'The OAuth 2.0 authorization response has a different state than the request (a forged or mixed-up redirect), so its code was not used.',
+        { error: 'state_mismatch' },
       );
     }
-    const token = body['access_token'];
-    if (typeof token !== 'string' || token === '') {
+    const error = oauthFields(fields);
+    if (error.error !== undefined) {
       throw new OAuth2Error(
-        `The OAuth 2.0 token endpoint ${where} answered ${res.status} without an access_token.`,
-        { status: res.status },
+        `The OAuth 2.0 authorization server refused the authorization: ${error.error}${error.description === undefined ? '' : ` (${error.description})`}.`,
+        error,
       );
     }
-    registerSecret(token);
-    const type = body['token_type'];
-    const scheme =
-      typeof type === 'string' && type !== '' && type.toLowerCase() !== 'bearer' ? type : 'Bearer';
-    const expiresIn = Number(body['expires_in']);
-    let expiresAt = Number.POSITIVE_INFINITY;
-    if (Number.isFinite(expiresIn) && expiresIn > 0) {
-      const lifetimeMs = expiresIn * 1000;
-      // A margin as long as the token's lifetime would make every request fetch a
-      // new token: refresh at half the lifetime at the latest instead.
-      expiresAt = now() + lifetimeMs - Math.min(margin, lifetimeMs / 2);
+    if (returned === null) {
+      throw new OAuth2Error(
+        'The OAuth 2.0 authorization response has no state, so it cannot be told from a forged redirect; its code was not used.',
+        { error: 'state_mismatch' },
+      );
     }
-    return { header: `${scheme} ${token}`, token, expiresAt };
+    if (code === null || code === '') {
+      throw new OAuth2Error(
+        'The OAuth 2.0 authorization response has no code. Check that authorize returns the URL the server redirected to.',
+      );
+    }
+    return requestToken(
+      endpoint,
+      clientFields({
+        ...tokenExtras,
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: redirectUri,
+        code_verifier: pair.verifier,
+      }),
+    );
   }
 
-  // Bumped by invalidate(): a token request started before it must not fill the cache.
-  let generation = 0;
+  let refreshToken: string | undefined;
+  // Bumped by reset(): a token request started before it must not keep its refresh token.
+  let epoch = 0;
+  // The refresh request in flight. `invalidate()` during it must not send the same
+  // refresh token again: a server that detects reuse would revoke the whole family.
+  let refreshing: { readonly token: string; readonly request: Promise<CachedToken> } | undefined;
 
-  function current(): Promise<{ entry: CachedToken; fresh: boolean }> {
-    if (cached !== undefined && now() < cached.expiresAt) {
-      return Promise.resolve({ entry: cached, fresh: false });
-    }
-    if (pending === undefined) {
-      const started = generation;
-      const request: Promise<CachedToken> = fetchToken().then(
-        (entry) => {
-          if (pending === request) pending = undefined;
-          if (generation === started) cached = entry;
-          return entry;
-        },
-        (error: unknown) => {
-          if (pending === request) pending = undefined;
-          throw error;
-        },
-      );
-      pending = request;
-    }
-    return pending.then((entry) => ({ entry, fresh: true }));
+  function refreshWith(token: string): Promise<CachedToken> {
+    if (refreshing?.token === token) return refreshing.request;
+    const request = requestToken(
+      endpoint,
+      clientFields({ ...tokenExtras, grant_type: 'refresh_token', refresh_token: token }),
+    );
+    const entry = { token, request };
+    refreshing = entry;
+    const done = (): void => {
+      if (refreshing === entry) refreshing = undefined;
+    };
+    request.then(done, done);
+    return request;
   }
 
-  const middleware = async (
-    req: PreparedRequest,
-    next: (r: PreparedRequest) => Promise<HttpResponse>,
-  ): Promise<HttpResponse> => {
-    if (hasHeader(req, 'authorization')) return next(req);
-    // The token request is shared and keeps running for other requests; this
-    // request stops waiting for it when its own signal aborts (a timed-out test).
-    const { entry, fresh } = await untilAborted(current(), req);
-    req.headers['authorization'] = entry.header;
-    const res = await next(req);
-    if (res.status !== 401 || fresh || !replayable(req)) return res;
-    // The cached token was revoked or expired early: get a new one and try once more.
-    // Concurrent 401s on the same token drop it once and share one new token request.
-    if (cached === entry) cached = undefined;
-    const retry = await untilAborted(current(), req);
-    req.headers['authorization'] = retry.entry.header;
-    return next(req);
-  };
+  async function fetchToken(): Promise<CachedToken> {
+    const started = epoch;
+    const refresh = refreshToken;
+    let entry: CachedToken | undefined;
+    // The refresh token that worked, kept when the server does not rotate it.
+    let kept: string | undefined;
+    if (refresh !== undefined) {
+      try {
+        entry = await refreshWith(refresh);
+        kept = refresh;
+      } catch (error) {
+        if (!(error instanceof OAuth2Error && error.error === 'invalid_grant')) throw error;
+        // Expired or revoked: authorize again.
+        if (refreshToken === refresh) refreshToken = undefined;
+      }
+    }
+    entry ??= await authorizeAndExchange();
+    if (epoch === started) refreshToken = entry.refreshToken ?? kept;
+    return entry;
+  }
+
+  const middleware = tokenMiddleware(fetchToken, now);
   return Object.assign(middleware, {
-    getToken: async () => (await current()).entry.token,
-    invalidate: () => {
-      generation++;
-      cached = undefined;
-      // A token request in flight may return the token being invalidated: do not reuse it.
-      pending = undefined;
+    reset: () => {
+      epoch++;
+      refreshToken = undefined;
+      middleware.invalidate();
     },
   });
 }

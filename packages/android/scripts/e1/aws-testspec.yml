@@ -1,0 +1,45 @@
+# AWS Device Farm custom test environment spec for cloud experiment E1 (P0-23).
+# See docs/design/cloud-farms.md, "E1 runbook". Uploaded as APPIUM_NODE_TEST_SPEC by
+# aws-devicefarm.sh; runs on the Device Farm test host next to one Android device (mode B).
+# The test package is a zip holding one `npm pack` tarball (package/ inside) with the built
+# @prismtest/android dist/ and the agent APK. Nothing here needs a credential.
+version: 0.1
+
+android_test_host: amazon_linux_2023
+
+phases:
+  install:
+    commands:
+      - devicefarm-cli use node 22
+      - node --version
+      - adb version
+      - cd "$DEVICEFARM_TEST_PACKAGE_PATH"
+      - tar -xzf *.tgz
+      - ls -la package package/dist
+
+  pre_test:
+    commands:
+      - adb devices -l
+      - adb -s "$DEVICEFARM_DEVICE_UDID" shell getprop ro.build.version.sdk
+      # A known, harmless screen to dump (same as the P0-09 procedure).
+      - adb -s "$DEVICEFARM_DEVICE_UDID" shell am start -a android.settings.SETTINGS
+      - sleep 3
+
+  test:
+    commands:
+      - cd "$DEVICEFARM_TEST_PACKAGE_PATH/package"
+      # The probe always writes its report, then exits 1 when a stage failed, which fails the run.
+      - >-
+        node dist/e1.js probe --provider aws-device-farm
+        --serial "$DEVICEFARM_DEVICE_UDID"
+        --agent-apk agent-debug.apk
+        --iterations 30
+        --out "$DEVICEFARM_LOG_DIR/e1-aws-device-farm.json"
+
+  post_test:
+    commands:
+      - adb -s "$DEVICEFARM_DEVICE_UDID" shell am force-stop io.prismtest.agent || true
+      - adb -s "$DEVICEFARM_DEVICE_UDID" forward --list || true
+
+artifacts:
+  - $DEVICEFARM_LOG_DIR

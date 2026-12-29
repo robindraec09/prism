@@ -7,6 +7,7 @@ Host side of the Prism Android driver (Node.js). Status: **P0-09 spike**. It con
 - `src/client.ts`: protocol client (`/version`, `/v1/health`, `hello`, `session.*`, `tree.get`, `action.tap`) on `node:http` with keep-alive and gzip.
 - `src/spike.ts`: the P0-09 measurement harness.
 - `src/device-check.ts`: the P0-09 device procedure as a script with pass/fail per step (P0-21). CI runs it on API 34 and API 29 emulators (`.github/workflows/android-emulator.yml`).
+- `src/e1.ts` and `scripts/e1/`: cloud experiment E1 (P0-23). They run the P0-09 start-up stage by stage on one AWS Device Farm or Google DDP device. The runbook is in `docs/design/cloud-farms.md` §4. They need accounts and secrets that only a maintainer can create.
 
 The driver interface (P0-03) is not implemented yet.
 

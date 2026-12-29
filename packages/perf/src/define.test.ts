@@ -20,6 +20,9 @@ describe('loadTest', () => {
     [{ model, scenario: noop, workers: 0 }, /workers must be an integer >= 1/],
     [{ model, scenario: noop, data: [] }, /`data` must be a non-empty array/],
     [{ model: { ...model, type: 'ramp' }, scenario: noop }, /Unknown load model type "ramp"/],
+    [{ model, scenario: noop, maxCookiePairs: 0 }, /maxCookiePairs must be a whole number >= 1/],
+    [{ model, scenario: noop, maxCookiePairs: 1.5 }, /maxCookiePairs must be a whole number >= 1/],
+    [{ model, scenario: noop, maxCookiePairs: '5' }, /maxCookiePairs must be a whole number >= 1/],
   ])('rejects invalid options %#', (options, message) => {
     expect(() => loadTest(options as never)).toThrow(message);
   });

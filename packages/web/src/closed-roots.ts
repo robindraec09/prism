@@ -378,9 +378,10 @@ export class ClosedRootCache {
   private report: { gen: string; closed: boolean } | undefined;
   /**
    * Child frames whose document may be parsing ({@link noteFrame}), with the CDP session
-   * that reported them (`''` for the page's own session).
+   * that reported them (`''` for the page's own session) and the loader of their latest
+   * document, when an event named it.
    */
-  private readonly loadingFrames = new Map<string, string>();
+  private readonly loadingFrames = new Map<string, { session: string; loaderId?: string }>();
 
   /**
    * @param ownTargetId - The session's page target, which {@link noteTarget} ignores.
@@ -444,7 +445,8 @@ export class ClosedRootCache {
    * events are on, and passes their events here with their session. Such a frame counts as
    * loading from the moment it is attached ({@link forgetSession} drops it on detach). A frame
    * belongs to the session whose event about it started its loading last; only that session's
-   * events end it.
+   * events end it. `DOMContentLoaded` ends it only for the document that started last (its
+   * `loaderId`), so a late one from the frame's previous document does not.
    *
    * @param method - The event's method.
    * @param params - The event's parameters.
@@ -452,12 +454,14 @@ export class ClosedRootCache {
    */
   noteFrame(method: string, params: Record<string, unknown>, session = ''): void {
     if (method === 'Page.frameNavigated') {
-      const frame = params['frame'] as { id?: unknown; parentId?: unknown } | undefined;
+      const frame = params['frame'] as
+        | { id?: unknown; parentId?: unknown; loaderId?: unknown }
+        | undefined;
       if (session === '' && frame?.parentId === undefined) {
         if (frame?.id === this.ownTargetId) this.loadingFrames.clear();
         return;
       }
-      if (typeof frame?.id === 'string') this.loadingFrames.set(frame.id, session);
+      if (typeof frame?.id === 'string') this.start(frame.id, session, frame.loaderId);
       return;
     }
     const frameId = params['frameId'];
@@ -472,19 +476,49 @@ export class ClosedRootCache {
       method === 'Page.frameStoppedLoading' ||
       method === 'Page.frameDetached' ||
       name === 'DOMContentLoaded';
-    if (starts) this.loadingFrames.set(frameId, session);
+    const loaderId = params['loaderId'];
+    if (starts) {
+      this.start(frameId, session, loaderId);
+      return;
+    }
+    const entry = this.loadingFrames.get(frameId);
     // Only from the session that reported the frame last: when a frame moves to another
     // process, the old one's detach (reason `swap`) or stop can arrive after the new one's
-    // start.
-    else if (ends && this.loadingFrames.get(frameId) === session) {
-      this.loadingFrames.delete(frameId);
+    // start. And a DOMContentLoaded only for the latest document the frame started.
+    if (!ends || entry?.session !== session) return;
+    if (
+      name === 'DOMContentLoaded' &&
+      entry.loaderId !== undefined &&
+      typeof loaderId === 'string' &&
+      loaderId !== entry.loaderId
+    ) {
+      return;
     }
+    this.loadingFrames.delete(frameId);
+  }
+
+  /**
+   * Marks a frame as maybe parsing, for a session. An event without a loader keeps the one
+   * the same session named last (`frameStartedLoading` can come before or after `init`).
+   */
+  private start(frameId: string, session: string, loaderId: unknown): void {
+    const previous = this.loadingFrames.get(frameId);
+    const known =
+      typeof loaderId === 'string'
+        ? loaderId
+        : previous?.session === session
+          ? previous.loaderId
+          : undefined;
+    this.loadingFrames.set(
+      frameId,
+      known === undefined ? { session } : { session, loaderId: known },
+    );
   }
 
   /** Forgets the frames a child target's session reported, once it is detached. */
   forgetSession(session: string): void {
-    for (const [frameId, owner] of this.loadingFrames) {
-      if (owner === session) this.loadingFrames.delete(frameId);
+    for (const [frameId, entry] of this.loadingFrames) {
+      if (entry.session === session) this.loadingFrames.delete(frameId);
     }
   }
 
@@ -623,7 +657,16 @@ export async function installClosedRootCheck(
   // workers and worklets) are resumed and let go at once, one round trip after they start. No
   // `filter` keeps them out: in Chrome 158 a worker that a filter excludes still waits for the
   // debugger, and nothing can resume it, so it never runs (the integration test checks this).
-  const autoAttach = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
+  // Pinned, for the page session and every frame target's session: Target.setAutoAttach
+  // replaces a session's whole setting, so any other call on these sessions (WEB-4 frames or
+  // workers, for example) must send these three flags and no `filter`. Without
+  // waitForDebuggerOnStart frame targets run before their frame events are on and the check can
+  // miss a parser; without flatten their sessions are not on this connection (README, "Frames").
+  const autoAttach = Object.freeze({
+    autoAttach: true,
+    waitForDebuggerOnStart: true,
+    flatten: true,
+  });
   const ignore = (): undefined => undefined;
   cdp.on('Target.attachedToTarget', (params, parent) => {
     const child = params['sessionId'];

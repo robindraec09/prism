@@ -200,9 +200,295 @@ This confirms Q12. **None of the modes needs remote agent binding**, because eve
 5. Confirm that `protocol.md` §11.8 (opt-in remote binding) can be closed as "not needed" per §3.1 above.
 6. Mode B: should `core-engineer` write a design note on remote runs (CORE-1 `launch()`, headless runner, report merging, bundle allowlist) before CLD-2 planning?
 
+## 4. E1 runbook (P0-23)
+
+Task: P0-23, approved by the maintainer on 2026-12-22. Requirement: CLD-1. Owner: `android-engineer`. Facts in this section are **as of 2026-12-22**. **Status: prepared, never run.** No account, secret or cloud resource exists for it yet, and nothing in this repository has called AWS or Google.
+
+E1 answers one question per provider: **can the host reach our own agent on a farm device?** The probe runs the P0-09 start-up procedure one stage at a time and records which stage worked and how long it took. Stages: install the agent APK, `am instrument` up to the ready line, `adb forward tcp:0 tcp:7100`, `hello`, `session.start`, 30 × `tree.get` and 30 × `device.info`. A failed stage is recorded with its (masked) error, and the later stages are marked skipped, so a negative result still says which link broke.
+
+| Piece | Path |
+| --- | --- |
+| Probe (Node, no dependencies): `e1.js probe` writes the report, `e1.js report` fills the results table (§5) | `packages/android/src/e1.ts` (tests: `e1.test.ts`) |
+| AWS Device Farm: builds the test package, uploads, runs one device, downloads the report, deletes the uploads | `packages/android/scripts/e1/build-aws-package.sh`, `aws-devicefarm.sh`, `aws-testspec.yml` |
+| Google DDP: reserves one device, runs the probe, cancels the reservation | `packages/android/scripts/e1/google-ddp.sh` |
+| Workflow (manual only) | `.github/workflows/cloud-e1.yml` |
+
+### 4.1 Mode per provider
+
+- **AWS Device Farm, mode B (remote host).** Device Farm installs the agent APK, then runs the custom test spec on its Amazon Linux 2023 host next to the device. The host runs `node dist/e1.js probe --serial $DEVICEFARM_DEVICE_UDID` and writes the report to `$DEVICEFARM_LOG_DIR`, which comes back as a customer artifact ([test spec][aws-spec], [env vars][aws-env]). Device selection is a filter with `maxDevices: 1`: one Android 10+ phone, highly available, picked by Device Farm. No device pool has to be created.
+- **Google DDP, mode A (remote device).** `android device remote create <codename>/<api>` reserves one physical device and connects it to the local adb. The CLI "starts a background process that forwards ADB traffic to a local port" ([remote device][ddp-remote]). The probe then runs on the GitHub runner, or on the maintainer's machine, against that serial.
+
+### 4.2 Fail-safe design
+
+- The workflow runs **only on `workflow_dispatch`**: never on push, pull request or schedule.
+- Every job that can see a secret uses the GitHub environment **`cloud-e1`**. The maintainer protects it with required reviewers, so each such job waits for approval. Approvals are per job, and pending jobs can be approved together.
+- A **gate job** checks that the secrets exist (presence only, never their values) and that the `accept_cost` input is ticked. Otherwise it prints a notice and every other job is skipped: no build and no cloud call. The scripts also exit before any cloud call when a variable is missing.
+- **No static cloud keys.** AWS and Google credentials are short-lived (1 hour at most), obtained through GitHub OIDC, and scoped to this repository and the `cloud-e1` environment.
+- **Nothing secret is printed.** The scripts never use `set -x`. ARNs, the job and run IDs and the pre-signed S3 URLs are masked with `::add-mask::`, and URLs reach `curl` on stdin, not on its command line. The agent token is masked as in the P0-09 launcher. The uploaded artifacts hold only the probe report and run metadata without ARNs or account IDs, because the repository is public. The Device Farm test-host log (`TESTSPEC_OUTPUT`) is **not** copied into the artifact; read it in the console.
+- **Bounded spend.** AWS: `jobTimeoutMinutes=15` (the script refuses values outside 5–30), the run is stopped by `stop-run` on any exit before it completed, and the job's timeout is 60 minutes. DDP: one reservation, never extended (it starts at 15 minutes and ends by itself). The script cancels it on every exit path once it knows the reservation ID, and the job's timeout is 30 minutes. `concurrency: cloud-e1` allows one E1 run at a time and never cancels one in progress.
+
+### 4.3 Exact steps: GitHub (once)
+
+1. Merge this PR. The environment below allows `main` only, so the workflow cannot run from a branch.
+2. Settings → Environments → **New environment** `cloud-e1`:
+   - **Required reviewers:** the maintainer. Tick "Prevent self-review" only if a second maintainer exists.
+   - **Deployment branches and tags:** "Selected branches and tags", add `main`.
+3. Add the **environment secrets** below once the provider steps have produced their values. Either use Settings → Environments → `cloud-e1` → Add secret, or run `gh secret set <NAME> --env cloud-e1 --repo robindraec09/prism` (it prompts for the value, so the value stays out of shell history).
+
+| GitHub secret (environment `cloud-e1`) | Value comes from | Sensitive? |
+| --- | --- | --- |
+| `AWS_E1_ROLE_ARN` | AWS step 4: `arn:aws:iam::<ACCOUNT_ID>:role/prism-e1-devicefarm` | Low (holds the account ID); kept secret so it is masked |
+| `AWS_E1_DEVICEFARM_PROJECT_ARN` | AWS step 5: the project ARN | Low; masked |
+| `GCP_E1_PROJECT_ID` | DDP step 1 | Low; masked |
+| `GCP_E1_WORKLOAD_IDENTITY_PROVIDER` | DDP step 5: `projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github/providers/prism` | Low; masked |
+| `GCP_E1_SERVICE_ACCOUNT` | DDP step 3: `prism-e1@<PROJECT_ID>.iam.gserviceaccount.com` | Low; masked |
+
+None of these are passwords or keys: OIDC means there is no long-lived credential to leak. Do **not** create `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or a service-account JSON key for E1.
+
+### 4.4 Exact steps: AWS Device Farm
+
+Device Farm exists only in **us-west-2**. Run these with an administrator profile in the AWS account that will pay. Every value in `<…>` is a placeholder.
+
+1. **Account.** Create or choose the AWS account. Device Farm trial minutes apply once per account ([pricing][aws-pricing]).
+2. **Budget alert** (before anything else). This alerts; it does not stop spending.
+
+   ```sh
+   aws budgets create-budget --account-id <ACCOUNT_ID> \
+     --budget '{"BudgetName":"prism-e1","BudgetLimit":{"Amount":"10","Unit":"USD"},"TimeUnit":"MONTHLY","BudgetType":"COST"}' \
+     --notifications-with-subscribers '[
+       {"Notification":{"NotificationType":"ACTUAL","ComparisonOperator":"GREATER_THAN","Threshold":50,"ThresholdType":"PERCENTAGE"},
+        "Subscribers":[{"SubscriptionType":"EMAIL","Address":"<maintainer email>"}]},
+       {"Notification":{"NotificationType":"ACTUAL","ComparisonOperator":"GREATER_THAN","Threshold":100,"ThresholdType":"PERCENTAGE"},
+        "Subscribers":[{"SubscriptionType":"EMAIL","Address":"<maintainer email>"}]}]'
+   ```
+
+   Console alternative: Billing and Cost Management → Budgets → Create budget → "Monthly cost budget", 10 USD, your email. Budget alerts lag actual usage by hours, so the job timeouts above are the real cap.
+3. **GitHub OIDC provider** (once per account; skip if `aws iam list-open-id-connect-providers` already shows `token.actions.githubusercontent.com`):
+
+   ```sh
+   aws iam create-open-id-connect-provider \
+     --url https://token.actions.githubusercontent.com --client-id-list sts.amazonaws.com
+   ```
+
+4. **Role for the workflow**, trusted only from this repository's `cloud-e1` environment. Save as `trust.json`:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Principal": {
+           "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+         },
+         "Action": "sts:AssumeRoleWithWebIdentity",
+         "Condition": {
+           "StringEquals": {
+             "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+             "token.actions.githubusercontent.com:sub": "repo:robindraec09/prism:environment:cloud-e1"
+           }
+         }
+       }
+     ]
+   }
+   ```
+
+   Then save the **minimum permissions** as `policy.json`. These are the eight Device Farm calls the script makes, limited to the E1 project's resources:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Sid": "PrismE1DeviceFarm",
+         "Effect": "Allow",
+         "Action": [
+           "devicefarm:CreateUpload",
+           "devicefarm:GetUpload",
+           "devicefarm:DeleteUpload",
+           "devicefarm:ScheduleRun",
+           "devicefarm:GetRun",
+           "devicefarm:StopRun",
+           "devicefarm:ListJobs",
+           "devicefarm:ListArtifacts"
+         ],
+         "Resource": [
+           "arn:aws:devicefarm:us-west-2:<ACCOUNT_ID>:project:<PROJECT_ID>",
+           "arn:aws:devicefarm:us-west-2:<ACCOUNT_ID>:*:<PROJECT_ID>/*",
+           "arn:aws:devicefarm:us-west-2::device:*"
+         ]
+       }
+     ]
+   }
+   ```
+
+   ```sh
+   aws iam create-role --role-name prism-e1-devicefarm \
+     --assume-role-policy-document file://trust.json --max-session-duration 3600
+   aws iam put-role-policy --role-name prism-e1-devicefarm \
+     --policy-name prism-e1-devicefarm --policy-document file://policy.json
+   ```
+
+   `<PROJECT_ID>` is the UUID at the end of the project ARN from step 5, so create the project first and attach the policy afterwards. **Unverified:** whether Device Farm authorises every one of these calls at the resource level as written. If a call is denied (the error names the action), widen only that action's `Resource` to `"*"`, keeping the action list as it is, and note it in the results.
+5. **Project** with a default job timeout of 15 minutes:
+
+   ```sh
+   aws devicefarm create-project --region us-west-2 --name prism-e1 --default-job-timeout-minutes 15
+   ```
+
+   The `project.arn` it prints is `AWS_E1_DEVICEFARM_PROJECT_ARN`, and its last segment is `<PROJECT_ID>` for step 4.
+6. Add `AWS_E1_ROLE_ARN` and `AWS_E1_DEVICEFARM_PROJECT_ARN` to the `cloud-e1` environment (§4.3).
+
+**Run it locally instead (optional).** With an AWS profile holding the same permissions, build as the workflow's `build` job does, then run:
+
+```sh
+AWS_PROFILE=<profile> AWS_E1_DEVICEFARM_PROJECT_ARN=<arn> \
+E1_APK=e1-bundle/agent-debug.apk E1_TEST_PACKAGE=e1-bundle/prism-e1-aws-test-package.zip \
+E1_OUT=packages/android/.spike-out/e1 packages/android/scripts/e1/aws-devicefarm.sh
+```
+
+### 4.5 Exact steps: Google Developer Device Platform
+
+DDP is in preview and needs a paid Google Cloud account with billing ([overview][ddp-overview]). The documented sign-in for the Android CLI is **`android auth login` in a browser**. The page mentions no service accounts or non-interactive use ([remote device][ddp-remote]). **So whether the workflow's federated credentials work is unverified.** The workflow tries them and stops *before reserving anything* if `android auth status` fails. In that case, use the local run in step 7, which is the documented path.
+
+1. **Project and billing:**
+
+   ```sh
+   gcloud projects create <PROJECT_ID>                  # or reuse a project
+   gcloud billing projects link <PROJECT_ID> --billing-account=<BILLING_ACCOUNT_ID>
+   gcloud services enable devicestreaming.googleapis.com testing.googleapis.com \
+     iamcredentials.googleapis.com sts.googleapis.com --project=<PROJECT_ID>
+   ```
+
+   The first two APIs are the ones the DDP page names. The other two are needed for workload identity federation.
+2. **Budget alert** (alerts only; it does not cap spending):
+
+   ```sh
+   gcloud billing budgets create --billing-account=<BILLING_ACCOUNT_ID> \
+     --display-name=prism-e1 --budget-amount=10USD \
+     --filter-projects=projects/<PROJECT_ID> \
+     --threshold-rule=percent=0.5 --threshold-rule=percent=1.0
+   ```
+
+   Console alternative: Billing → Budgets & alerts → Create budget, scope it to the project, 10 USD, alerts at 50% and 100%. Alerts go to the billing account's administrators by email.
+3. **Service account with the minimum roles** that the DDP page lists for the Android CLI: Device Streaming Admin and Service Usage Consumer ([remote device][ddp-remote]):
+
+   ```sh
+   gcloud iam service-accounts create prism-e1 --project=<PROJECT_ID> --display-name="Prism E1"
+   for role in roles/devicestreaming.admin roles/serviceusage.serviceUsageConsumer; do
+     gcloud projects add-iam-policy-binding <PROJECT_ID> \
+       --member="serviceAccount:prism-e1@<PROJECT_ID>.iam.gserviceaccount.com" --role="$role"
+   done
+   ```
+
+   For a local run (step 7), give the maintainer's own Google account the same two roles instead.
+4. **Workload identity pool**, limited to this repository and the `cloud-e1` environment:
+
+   ```sh
+   gcloud iam workload-identity-pools create github --project=<PROJECT_ID> \
+     --location=global --display-name="GitHub Actions"
+   gcloud iam workload-identity-pools providers create-oidc prism --project=<PROJECT_ID> \
+     --location=global --workload-identity-pool=github \
+     --issuer-uri=https://token.actions.githubusercontent.com \
+     --attribute-mapping="google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.environment=assertion.environment" \
+     --attribute-condition="assertion.repository=='robindraec09/prism' && assertion.environment=='cloud-e1'"
+   gcloud iam service-accounts add-iam-policy-binding \
+     prism-e1@<PROJECT_ID>.iam.gserviceaccount.com --project=<PROJECT_ID> \
+     --role=roles/iam.workloadIdentityUser \
+     --member="principalSet://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github/attribute.repository/robindraec09/prism"
+   ```
+
+5. `GCP_E1_WORKLOAD_IDENTITY_PROVIDER` is `projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/github/providers/prism` (`gcloud projects describe <PROJECT_ID> --format='value(projectNumber)'` prints the number). Add it, `GCP_E1_SERVICE_ACCOUNT` and `GCP_E1_PROJECT_ID` to the `cloud-e1` environment (§4.3).
+6. **Pick the device.** The workflow's `ddp_device` input takes `<codename>/<api>`, with API 29 or later. Leave it empty on the first run: the job then only prints `android device remote models` and reserves nothing. Or run that command locally after `android auth login`.
+7. **Local run** (the documented sign-in; use it if the workflow stops at `android auth status`). Install the Android CLI ([remote device][ddp-remote]): `curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash` (macOS: `darwin_arm64` or `darwin_x86_64`). Then:
+
+   ```sh
+   android auth login
+   cd packages/android-agent && ./gradlew :agent:assembleDebug && cd ../..
+   pnpm install --frozen-lockfile && pnpm --filter @prismtest/android build
+   GCP_E1_PROJECT_ID=<PROJECT_ID> E1_DDP_DEVICE=<codename>/<api> \
+   E1_APK=packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk \
+   E1_DIST=packages/android/dist E1_OUT=packages/android/.spike-out/e1 \
+   packages/android/scripts/e1/google-ddp.sh
+   node packages/android/dist/e1.js report packages/android/.spike-out/e1/e1-*.json
+   ```
+
+   `packages/android/.spike-out/` is gitignored.
+
+### 4.6 Running the workflow
+
+Actions → "Cloud experiment E1 (manual)" → Run workflow on `main`:
+
+- `provider`: `both`, `aws-device-farm` or `google-ddp`;
+- `accept_cost`: tick it, after reading §4.7. Unticked, nothing runs;
+- `ddp_device`: empty on the first run (lists models only), then one `<codename>/<api>`;
+- `iterations`: 30 (default) or 10.
+
+Approve the pending `cloud-e1` jobs. The `report` job writes the §5 table to the run summary and to the `e1-results` artifact. Copy it into §5 with the answers to the questions there.
+
+### 4.7 Cost
+
+| Item | Price as of 2026-12-22 | Expected per E1 run | Cap per E1 run |
+| --- | --- | --- | --- |
+| AWS Device Farm, metered device minutes | First 1,000 device minutes free (one-time trial "for a limited time", normally 250), then **$0.17 per device minute** ([pricing][aws-pricing], opened 2026-12-22) | About 5 device minutes, an estimate (install, test spec set-up, about 60 short requests), so **$0 inside the trial and about $0.85 after it** | `jobTimeoutMinutes=15`: **$2.55** |
+| Google DDP, one physical device reservation | Not published on the DDP pricing page: it says "pay-per-minute" and points to the product page ([DDP pricing][ddp-pricing], opened 2026-12-22). As of 2026-11-27, the Test Lab FAQ said DDP pricing matches Test Lab until 2027-04-30, that is **$5 per physical device hour** ([FAQ][ftl-faq], [Test Lab pricing][ftl-pricing]). **Verify on the pricing page** before the run | One 15-minute reservation: **about $1.25** if the Test Lab rate applies, or $0 if the monthly physical-device minute quota the remote-device page mentions covers it ([remote device][ddp-remote]) | 15 minutes, never extended. If the CLI bills a minimum of more than 15 minutes, the cap is that minimum |
+| GitHub Actions | Standard runners are free for public repositories | $0 | — |
+| AWS Budgets, Cloud Billing budgets | **Verify on the pricing page** | $0 expected for one budget each (not checked) | — |
+
+**Cost cap for the experiment:** 10 USD per provider per month, enforced by the job timeouts per run and watched by the budget alerts. A complete E1 (one run per provider, plus one retry each) stays below about **$8** worst case after the AWS trial (2 × $2.55 + 2 × $1.25). Expected: about **$1.25** while the AWS trial minutes last (DDP only), about **$2.10** after.
+
+The product page with DDP prices (`https://cloud.google.com/products/developer-device-platform#pricing`) could not be opened while preparing this note. Check it before the first DDP run and correct this table in the results PR.
+
+### 4.8 Known risks of the prepared run (unverified until it runs)
+
+| Risk | What happens | Fallback |
+| --- | --- | --- |
+| Device Farm rejects the agent APK as `ANDROID_APP` (an instrumentation APK has no launcher activity) | The upload fails processing; the script prints the reason and deletes the uploads. No device minutes are used | Upload any small open-source launcher APK as the app. The probe still installs the agent from the test package with `adb install -r -t` |
+| Device Farm's custom mode does not accept `APPIUM_NODE` with a package that has no Appium dependency | The run errors early | Use another custom-mode test type; record it in §5 |
+| `adb forward` blocked on either farm | The report shows `adbForward: failed` and the error. **This is a valid E1 result** (§1.4) | Mode C for that provider (§3.1) |
+| Android CLI does not accept federated credentials in CI | The DDP job stops at `android auth status` before reserving | Local run, §4.5 step 7 |
+| `android device remote create` prints the reservation ID in a format the script does not parse | The script prints `android device remote list` and warns; the reservation ends after 15 minutes | Remove it by hand: `android device remote remove <id> --project=<PROJECT_ID>` |
+| The Android CLI installs to a directory not on `PATH` in CI | The job stops at `android -V` before reserving | Add the directory to the workflow and re-run |
+
+## 5. E1 results (template)
+
+To be filled after the run. Paste the table that `e1.js report` printed (workflow summary or `e1-results` artifact) and answer the questions. Do not paste customer-artifact URLs, ARNs or account IDs.
+
+**Run:** `<date>`, workflow run `<link>` or "local", commit `<sha>`, by `<maintainer>`.
+
+| Measurement | aws-device-farm | google-ddp |
+| --- | --- | --- |
+| Date (UTC) | | |
+| Device | | |
+| Agent | | |
+| Install agent APK (`adb install -r -t`) | | |
+| `am instrument` to ready line | | |
+| `adb forward tcp:0 tcp:7100` | | |
+| `hello` | | |
+| `session.start` | | |
+| `tree.get` series | | |
+| `device.info` series | | |
+| `tree.get` round trip, median / p95 ms | | |
+| `tree.get` agent time, median / p95 ms | | |
+| `tree.get` transport, median / p95 ms | | |
+| `tree.get` nodes / wire bytes, median | | |
+| `device.info` round trip, median / p95 ms | | |
+| `device.info` transport, median / p95 ms | | |
+| Iterations per series | | |
+| Verdict | | |
+
+| Question | aws-device-farm | google-ddp |
+| --- | --- | --- |
+| Device minutes billed (AWS: `aws-run.json` `deviceMinutes.metered`; DDP: billing report) and cost | | |
+| Did the reservation or run end cleanly (no leftover reservation, run `COMPLETED`)? | | |
+| Anything the runbook got wrong (permissions widened, APK workaround, CLI path)? | | |
+| Transport median compared with the local budget T = 5 ms (`protocol.md` §9.4) | | |
+
+**Outcome for the gate (§1.4):** for each provider, one of: *own agent works* (every stage `ok`, so mode A or B can be planned for CLD-2), *blocked at `<stage>`* (that provider uses mode C), or *not run* (why). Update the §1.3 verdict table and §1.4 to match, citing this section.
+
 ## Sources
 
-Pages opened for this note (2026-11-27; decisive pages re-opened during review the same day):
+Pages opened for this note (2026-11-27; decisive pages re-opened during review the same day). For §4, `aws-pricing`, `ddp-overview` and `ddp-cli` were re-opened on 2026-12-22, and `ddp-remote` and `ddp-pricing` were added:
 
 **BrowserStack**
 
@@ -269,6 +555,8 @@ Pages opened for this note (2026-11-27; decisive pages re-opened during review t
 - `ddp-overview`: <https://docs.cloud.google.com/developer-device-platform/overview>
 - `ddp-cli`: <https://developer.android.com/tools/agents/android-cli/commands/device_remote>
 - `ddp-stream`: <https://developer.android.com/studio/run/android-device-streaming>
+- `ddp-remote` (opened 2026-12-22, for §4): <https://docs.cloud.google.com/developer-device-platform/device-streaming/android-remote-device>
+- `ddp-pricing` (opened 2026-12-22, for §4): <https://docs.cloud.google.com/developer-device-platform/pricing>
 
 **Kobiton, HeadSpin, TestingBot, Perfecto**
 
@@ -363,3 +651,5 @@ These pages could not be opened during research, so their content is **not** use
 [sl-cli]: https://docs.saucelabs.com/dev/cli/espresso-xcuitest/
 [aws-files]: https://docs.aws.amazon.com/devicefarm/latest/developerguide/custom-test-environments-extending-files.html
 [ddp-stream]: https://developer.android.com/studio/run/android-device-streaming
+[ddp-remote]: https://docs.cloud.google.com/developer-device-platform/device-streaming/android-remote-device
+[ddp-pricing]: https://docs.cloud.google.com/developer-device-platform/pricing

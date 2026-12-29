@@ -1,0 +1,272 @@
+# Cloud experiment E1 (P0-23): runs the P0-09 agent start-up procedure on one AWS Device Farm
+# device and one Google Developer Device Platform device, and collects the latency numbers.
+# Runbook, permissions, secrets and cost: docs/design/cloud-farms.md, "E1 runbook".
+#
+# Fail-safe by design:
+# - Manual only (workflow_dispatch). Never runs on push, pull_request or a schedule.
+# - Every job that can see a secret uses the `cloud-e1` environment, which a maintainer protects
+#   with required reviewers, so each such job waits for approval.
+# - The gate job checks that the secrets exist and that `accept_cost` is ticked. If not, it
+#   prints a notice and every other job is skipped: no build, no cloud call.
+# - No static cloud keys: AWS and Google credentials are short-lived, from GitHub OIDC.
+# - Scripts never print credentials, ARNs or pre-signed URLs, and stop/cancel what they started
+#   on every exit path. Job timeouts cap the device minutes.
+name: Cloud experiment E1 (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: Which provider to run
+        type: choice
+        options: [both, aws-device-farm, google-ddp]
+        default: both
+      accept_cost:
+        description: I have read the runbook cost section (about 2.55 USD per AWS run after the free trial, DDP per its pricing page)
+        type: boolean
+        default: false
+      ddp_device:
+        description: DDP device as <codename>/<api> (API 29+). Empty = list models only, reserve nothing
+        type: string
+        default: ''
+      iterations:
+        description: Measured calls per series
+        type: choice
+        options: ['30', '10']
+        default: '30'
+
+permissions:
+  contents: read
+
+# One E1 run at a time; never cancel a run in progress (it may hold a paid device).
+concurrency:
+  group: cloud-e1
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: gate (secrets and cost confirmation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: cloud-e1
+    outputs:
+      aws: ${{ steps.check.outputs.aws }}
+      ddp: ${{ steps.check.outputs.ddp }}
+    steps:
+      - id: check
+        name: Check secrets (presence only) and inputs
+        env:
+          PROVIDER: ${{ inputs.provider }}
+          ACCEPT_COST: ${{ inputs.accept_cost }}
+          HAS_AWS_ROLE: ${{ secrets.AWS_E1_ROLE_ARN != '' }}
+          HAS_AWS_PROJECT: ${{ secrets.AWS_E1_DEVICEFARM_PROJECT_ARN != '' }}
+          HAS_GCP_WIF: ${{ secrets.GCP_E1_WORKLOAD_IDENTITY_PROVIDER != '' }}
+          HAS_GCP_SA: ${{ secrets.GCP_E1_SERVICE_ACCOUNT != '' }}
+          HAS_GCP_PROJECT: ${{ secrets.GCP_E1_PROJECT_ID != '' }}
+        run: |
+          aws=false
+          ddp=false
+          if [ "$ACCEPT_COST" != "true" ]; then
+            echo "::notice::accept_cost is not ticked: nothing will run. Read the E1 runbook in docs/design/cloud-farms.md first."
+          else
+            if [ "$PROVIDER" = both ] || [ "$PROVIDER" = aws-device-farm ]; then
+              if [ "$HAS_AWS_ROLE" = true ] && [ "$HAS_AWS_PROJECT" = true ]; then
+                aws=true
+              else
+                echo "::notice::AWS secrets missing (AWS_E1_ROLE_ARN, AWS_E1_DEVICEFARM_PROJECT_ARN): AWS Device Farm skipped."
+              fi
+            fi
+            if [ "$PROVIDER" = both ] || [ "$PROVIDER" = google-ddp ]; then
+              if [ "$HAS_GCP_WIF" = true ] && [ "$HAS_GCP_SA" = true ] && [ "$HAS_GCP_PROJECT" = true ]; then
+                ddp=true
+              else
+                echo "::notice::Google secrets missing (GCP_E1_WORKLOAD_IDENTITY_PROVIDER, GCP_E1_SERVICE_ACCOUNT, GCP_E1_PROJECT_ID): Google DDP skipped."
+              fi
+            fi
+          fi
+          echo "aws=$aws" >> "$GITHUB_OUTPUT"
+          echo "ddp=$ddp" >> "$GITHUB_OUTPUT"
+          echo "AWS Device Farm: $aws, Google DDP: $ddp"
+
+  build:
+    name: build agent APK and host probe
+    needs: gate
+    if: needs.gate.outputs.aws == 'true' || needs.gate.outputs.ddp == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
+      - name: Build the agent APK
+        working-directory: packages/android-agent
+        run: ./gradlew --warning-mode all :agent:testDebugUnitTest :agent:assembleDebug
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @prismtest/android build
+      - name: Build the AWS Device Farm test package
+        run: |
+          mkdir -p e1-bundle
+          cp packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk e1-bundle/
+          cp -R packages/android/dist e1-bundle/dist
+          packages/android/scripts/e1/build-aws-package.sh \
+            e1-bundle/agent-debug.apk packages/android/dist e1-bundle
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e1-bundle
+          path: e1-bundle/
+          retention-days: 1
+
+  aws-device-farm:
+    name: AWS Device Farm (1 device)
+    needs: [gate, build]
+    if: needs.gate.outputs.aws == 'true'
+    runs-on: ubuntu-latest
+    # Job timeout 15 min + up to 30 min waiting for a device + uploads.
+    timeout-minutes: 60
+    environment: cloud-e1
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: e1-bundle
+          path: e1-bundle
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_E1_ROLE_ARN }}
+          role-session-name: prism-e1-${{ github.run_id }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+          role-duration-seconds: 3600
+      - name: Run E1 on AWS Device Farm
+        env:
+          AWS_E1_DEVICEFARM_PROJECT_ARN: ${{ secrets.AWS_E1_DEVICEFARM_PROJECT_ARN }}
+          E1_APK: e1-bundle/agent-debug.apk
+          E1_TEST_PACKAGE: e1-bundle/prism-e1-aws-test-package.zip
+          E1_OUT: e1-out
+          E1_JOB_TIMEOUT_MINUTES: '15'
+          E1_QUEUE_TIMEOUT_MINUTES: '30'
+        run: packages/android/scripts/e1/aws-devicefarm.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e1-result-aws-device-farm
+          path: e1-out/*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  google-ddp:
+    name: Google DDP (1 device)
+    needs: [gate, build]
+    if: needs.gate.outputs.ddp == 'true'
+    runs-on: ubuntu-latest
+    # One reservation starts at 15 minutes and is never extended.
+    timeout-minutes: 30
+    environment: cloud-e1
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: e1-bundle
+          path: e1-bundle
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_E1_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_E1_SERVICE_ACCOUNT }}
+          create_credentials_file: true
+      - name: Install the Android CLI
+        run: |
+          # Google's documented installer (developer device platform, android remote device page).
+          curl -fsSL https://dl.google.com/android/cli/latest/linux_x86_64/install.sh | bash
+          for d in "$HOME/.local/bin" "$HOME/bin" "$HOME/.android/cli/bin"; do
+            [ -d "$d" ] && echo "$d" >> "$GITHUB_PATH"
+          done
+      - name: Run E1 on Google DDP
+        env:
+          GCP_E1_PROJECT_ID: ${{ secrets.GCP_E1_PROJECT_ID }}
+          E1_DDP_DEVICE: ${{ inputs.ddp_device }}
+          E1_ITERATIONS: ${{ inputs.iterations }}
+          E1_APK: e1-bundle/agent-debug.apk
+          E1_DIST: e1-bundle/dist
+          E1_OUT: e1-out
+        run: |
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          android -V
+          timeout 25m packages/android/scripts/e1/google-ddp.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e1-result-google-ddp
+          path: e1-out/*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  report:
+    name: E1 results table
+    needs: [gate, aws-device-farm, google-ddp]
+    if: ${{ always() && (needs.gate.outputs.aws == 'true' || needs.gate.outputs.ddp == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: e1-bundle
+          path: e1-bundle
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: e1-result-*
+          path: e1-results
+          merge-multiple: true
+      - name: Fill the results template
+        run: |
+          shopt -s nullglob
+          files=(e1-results/e1-*.json)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No E1 report was produced; see the provider jobs." | tee e1-results.md
+          else
+            node e1-bundle/dist/e1.js report "${files[@]}" > e1-results.md
+          fi
+          fence='```'
+          for f in e1-results/aws-*.json; do
+            {
+              printf '\n%s:\n\n%sjson\n' "$(basename "$f")" "$fence"
+              cat "$f"
+              printf '\n%s\n' "$fence"
+            } >> e1-results.md
+          done
+          cat e1-results.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e1-results
+          path: |
+            e1-results.md
+            e1-results/
+          retention-days: 90
