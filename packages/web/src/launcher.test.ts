@@ -2591,7 +2591,8 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     }
 
     /**
-     * Chrome flags that leave only renderers hosting a live page (P0-38). Without them Chrome
+     * Chrome flags that leave only renderers showing a live document (P0-38): the pages and
+     * Chrome's own WebUI. Without them Chrome
      * also runs a spare renderer and its component extensions' service workers, and ends those
      * on its own while the browser lives: it replaces the spare, stops an idle worker, and ends
      * both kinds as soon as its network service is ended, which a walk of the live browser does
@@ -2617,7 +2618,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
      *
      * With `pagesOnly`, Chrome runs no renderer that it ends on its own
      * ({@link PAGE_RENDERERS_ONLY}), and this resolves once two listings in a row show the same
-     * renderers, no more of them than there are pages.
+     * renderers, no more of them than there are targets showing a document.
      */
     const launch = async (
       options: { pagesOnly?: boolean } = {},
@@ -2664,13 +2665,15 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
           {},
           { signal: AbortSignal.timeout(30_000) },
         )) as { targetInfos: { type: string; url: string }[] };
-        const pages = targetInfos.filter((t) => t.type === 'page');
+        // Targets that show a document: the pages, and Chrome's own WebUI (`browser_ui`, such
+        // as the omnibox popup Chrome keeps loaded on Windows).
+        const documents = targetInfos.filter((t) => t.type === 'page' || t.type === 'browser_ui');
         console.log(
           `[windows-teardown] targets: ${targetInfos.map((t) => `${t.type} ${t.url.slice(0, 40)}`).join(', ')}`,
         );
-        // Every renderer hosts a live page (Chrome may put two pages in one), so none of them
+        // Every renderer shows a live document (Chrome may put two in one), so none of them
         // ends unless something ends it.
-        expect(children.filter(isRenderer).length).toBeLessThanOrEqual(pages.length);
+        expect(children.filter(isRenderer).length).toBeLessThanOrEqual(documents.length);
       }
       return { browser, cdp, launchedAtMs, children };
     };
@@ -2747,7 +2750,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
           `[windows-teardown] Get-Process on live renderer ${String(renderer?.pid)}: ${probe.stdout.trim()}`,
         );
         // An upper bound of now: the walk leaves the browser itself running, and each renderer
-        // hosts a live page (`pagesOnly`), so no renderer exits on its own; each must be opened
+        // shows a live document (`pagesOnly`), so no renderer exits on its own; each must be opened
         // and ended by the walk. (Its other children may: Chrome restarts its network service.)
         const walk = await runWindowsTreeKill(
           {
