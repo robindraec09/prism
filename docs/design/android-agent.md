@@ -107,7 +107,8 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 | 50949892181 | `11533e7` | 157286393741; 157286394311 | |
 | 50950967654 | `11533e7` (`workflow_dispatch`) | 157289969664; 157289970754 | |
 | 50953487851 | `0962ba4` | 157298516126; 157298515719 | |
-| 52473197647 | `ef1bc35` (after the review fixes) | 162329591050; 162329590542 | **Final run**; `tree.get` variants interleaved; target reported separately |
+| 52473197647 | `ef1bc35` (after the review fixes) | 162329591050; 162329590542 | Last code change; `tree.get` variants interleaved; target reported separately. Source of the "final run" latency table |
+| 52474379360 | `9fb24e3` (docs only) | 162333435415; 162333435739 | Same code as `ef1bc35`. Later runs are not listed here; each job summary shows its own target result |
 
 **Pass/fail per step** (both API levels, in every run above; the two logcat rows are separate steps since `ef1bc35`):
 
@@ -135,10 +136,11 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 | 50949892181 | 238.7 / 671.4 | 216.9 / 325.0 |
 | 50950967654 | 222.2 / 491.3 | 201.4 / 458.6 |
 | 50953487851 | **355.7** / 666.5 | 200.7 / 525.9 |
-| 52473197647 (final) | 263.4 / 607.0 | 169.9 / 461.1 |
-| **Target met** | **4 of 5 runs** (medians 172–356) | **5 of 5 runs** (medians 170–217) |
+| 52473197647 (final code) | 263.4 / 607.0 | 169.9 / 461.1 |
+| 52474379360 | 139.8 / 474.5 | 158.1 / 366.7 |
+| **Target met** | **5 of 6 runs** (medians 140–356) | **6 of 6 runs** (medians 158–217) |
 
-**Verdict: met on API 29; not reliably met on API 34.** On API 34 the median missed the target in 1 of 5 runs (355.7 ms in run 50953487851), and three of the other four were within 80 ms of it (222–263 ms). The p95 is above 300 ms in every run on both API levels (306–671 ms). These are shared 4-vCPU runners without a GPU (`swiftshader_indirect`), so the misses may be the machine rather than the agent, but these runs do not show that. A device run, or an emulator on a quieter machine, has to settle it before the target can be called met.
+**Verdict: met on API 29; not reliably met on API 34.** On API 34 the median missed the target in 1 of 6 runs (355.7 ms in run 50953487851), and three of the other five were within 80 ms of it (222–263 ms). The p95 is above 300 ms in every run on both API levels (306–671 ms). These are shared 4-vCPU runners without a GPU (`swiftshader_indirect`), so the misses may be the machine rather than the agent, but these runs do not show that. A device run, or an emulator on a quieter machine, has to settle it before the target can be called met.
 
 **How the script reports the target.** Since `ef1bc35` the target is its own result, apart from the steps: a "Target" table in the job summary (`met`, or `MISSED`) and a `::warning::` annotation when missed. **A miss is a warning and does not fail the job**, because on these runners it would make the workflow flaky; `device-check.js --fail-on-target` makes a miss fail the run (for a device or a quiet machine).
 
