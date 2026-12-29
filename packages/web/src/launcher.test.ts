@@ -2591,10 +2591,37 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     }
 
     /**
+     * Chrome flags that leave only renderers hosting a live page (P0-38). Without them Chrome
+     * also runs a spare renderer and its component extensions' service workers, and ends those
+     * on its own while the browser lives: it replaces the spare, stops an idle worker, and ends
+     * both kinds as soon as its network service is ended, which a walk of the live browser does
+     * (seen on Linux: ending the network service ended the two extension renderers within
+     * 100 ms; the page renderers stayed). A walk that reaches such a renderer after it exited
+     * rightly reports it `gone` (main run #330).
+     */
+    const PAGE_RENDERERS_ONLY = [
+      '--disable-component-extensions-with-background-pages',
+      '--disable-features=SpareRendererForSitePerProcess',
+    ];
+
+    /** The renderers among `rows`, as `pid@createdUs`, sorted. */
+    const rendererKeys = (rows: readonly WindowsProcess[]): string[] =>
+      rows
+        .filter(isRenderer)
+        .map((r) => `${String(r.pid)}@${String(r.createdUs)}`)
+        .sort();
+
+    /**
      * Launches Chrome with a page, so a sandboxed renderer runs, and resolves once that
      * renderer is listed. The CDP connection stays open: closing it makes Chrome quit.
+     *
+     * With `pagesOnly`, Chrome runs no renderer that it ends on its own
+     * ({@link PAGE_RENDERERS_ONLY}), and this resolves once two listings in a row show the same
+     * renderers, no more of them than there are pages.
      */
-    const launch = async (): Promise<{
+    const launch = async (
+      options: { pagesOnly?: boolean } = {},
+    ): Promise<{
       browser: BrowserProcess;
       cdp: CdpConnection;
       launchedAtMs: number;
@@ -2605,7 +2632,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       const browser = await launchBrowserProcess({
         executablePath: chromePath,
         headless: true,
-        args: LAUNCH_ARGS,
+        args: options.pagesOnly === true ? [...LAUNCH_ARGS, ...PAGE_RENDERERS_ONLY] : LAUNCH_ARGS,
       });
       const cdp = new CdpConnection(browser.transport);
       await cdp.send('Browser.getVersion', {}, { signal: AbortSignal.timeout(30_000) });
@@ -2615,15 +2642,36 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         { signal: AbortSignal.timeout(30_000) },
       );
       let children: WindowsProcess[] = [];
-      for (let tries = 0; tries < 10 && !children.some(isRenderer); tries++) {
+      let previous: string[] | undefined;
+      for (let tries = 0; tries < 10; tries++) {
         children = windowsBrowserTreeRows(await table('launched'), browser.userDataDir).filter(
           (r) => r.pid !== browser.pid,
         );
+        const keys = rendererKeys(children);
+        if (keys.length > 0 && options.pagesOnly !== true) break;
+        // Settled: the same renderers (PID and creation time) as the listing before.
+        if (keys.length > 0 && previous?.join() === keys.join()) break;
+        previous = keys;
       }
       console.log(
         `[windows-teardown] browser ${String(browser.pid)}: ${children.map((r) => `${String(r.pid)} ${kind(r)}`).join(', ')}`,
       );
       expect(children.some(isRenderer)).toBe(true);
+      if (options.pagesOnly === true) {
+        expect(rendererKeys(children)).toEqual(previous);
+        const { targetInfos } = (await cdp.send(
+          'Target.getTargets',
+          {},
+          { signal: AbortSignal.timeout(30_000) },
+        )) as { targetInfos: { type: string; url: string }[] };
+        const pages = targetInfos.filter((t) => t.type === 'page');
+        console.log(
+          `[windows-teardown] targets: ${targetInfos.map((t) => `${t.type} ${t.url.slice(0, 40)}`).join(', ')}`,
+        );
+        // Every renderer hosts a live page (Chrome may put two pages in one), so none of them
+        // ends unless something ends it.
+        expect(children.filter(isRenderer).length).toBeLessThanOrEqual(pages.length);
+      }
       return { browser, cdp, launchedAtMs, children };
     };
 
@@ -2676,7 +2724,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     }, 120_000);
 
     it('the CIM walk ends a live browser’s sandboxed renderer through limited-rights handles', async () => {
-      const { browser, cdp, launchedAtMs, children } = await launch();
+      const { browser, cdp, launchedAtMs, children } = await launch({ pagesOnly: true });
       try {
         // Evidence for the docs, logged, not asserted: whether Get-Process can open a live
         // sandboxed renderer with the full access `$p.Handle` asks for.
@@ -2698,8 +2746,9 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         console.log(
           `[windows-teardown] Get-Process on live renderer ${String(renderer?.pid)}: ${probe.stdout.trim()}`,
         );
-        // An upper bound of now: the walk leaves the browser itself running, so its children
-        // are not exiting on their own; each must be opened and ended by the walk.
+        // An upper bound of now: the walk leaves the browser itself running, and each renderer
+        // hosts a live page (`pagesOnly`), so no renderer exits on its own; each must be opened
+        // and ended by the walk. (Its other children may: Chrome restarts its network service.)
         const walk = await runWindowsTreeKill(
           {
             browserPid: browser.pid ?? -1,
@@ -2713,15 +2762,16 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         console.log(`[windows-teardown] CIM walk of a live browser: ${JSON.stringify(walk)}`);
         expect(walk).toMatchObject({ snapshot: 'cim', handles: 'framework', remaining: [] });
         expect(walk.failure).toBeUndefined();
-        // Chrome replaces spare renderers on its own, so the walk's snapshot may not show every
-        // renderer the listing did; each one it shows must have been ended, and at least one.
-        const seen = children.filter(
-          (r) => isRenderer(r) && walk.killed.some((k) => k.pid === r.pid),
-        );
-        expect(seen.length).toBeGreaterThan(0);
-        for (const r of seen) {
-          expect(walk.killed.find((k) => k.pid === r.pid)?.status).toBe('exited');
-        }
+        // Every renderer the settled listing showed was opened and ended by the walk: none is
+        // `gone` (that would be one it found already exited, or could not open), none missing.
+        const renderers = children.filter(isRenderer);
+        expect(renderers.length).toBeGreaterThan(0);
+        expect(
+          renderers.map((r) => ({
+            pid: r.pid,
+            status: walk.killed.find((k) => k.pid === r.pid)?.status,
+          })),
+        ).toEqual(renderers.map((r) => ({ pid: r.pid, status: 'exited' })));
         expect(walk.killed.filter((k) => k.status.startsWith('error'))).toEqual([]);
         expect(stillRunning(children, await table('after the CIM walk'))).toEqual([]);
       } finally {
