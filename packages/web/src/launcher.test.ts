@@ -33,6 +33,7 @@ import {
   WINDOWS_CLOCK_SLACK_MS,
   WINDOWS_FIRST_LIST_TIMEOUT_MS,
   WINDOWS_FORCED_CLOSE_LIST_BUDGET_MS,
+  WINDOWS_KILL_EXIT_CODE,
   WINDOWS_LIST_TIMEOUT_MS,
   WINDOWS_TREE_WALK_TIMEOUT_MS,
   windowsBrowserTree,
@@ -657,7 +658,10 @@ describe('Windows tree walk script (recorded output)', () => {
     // and SYNCHRONIZE (0x101001), and are waited on through those handles.
     expect(script).toContain('$nt::OpenProcess(1052673, $false, [int]$id)');
     expect(script).toContain('$nt::GetProcessTimes($h, [ref]$c');
-    expect(script).toContain('$nt::TerminateProcess($h, 1)');
+    // With an exit code Chrome does not use (0x50524D00), so a kill by Prism can be told apart.
+    expect(WINDOWS_KILL_EXIT_CODE).toBe(1_347_570_944);
+    expect(script).toContain('$nt::TerminateProcess($h, 1347570944)');
+    expect(script).toContain('[int]1347570944))');
     // The CIM snapshot (opt-out) uses .NET Framework's declarations, with the same rights.
     expect(script).toContain("GetType('Microsoft.Win32.NativeMethods', $true)");
     expect(script).toContain("if ($hk -ne 'get-process') {");
@@ -676,6 +680,23 @@ describe('Windows tree walk script (recorded output)', () => {
     );
     // One that could not be opened and has left since is reported gone, not as an error.
     expect(script).toContain("$k[[string]$q] -like 'error: *') { $k[[string]$q] = 'gone' }");
+    // What a pass ended but could not see exit keeps its report (P0-38): a later pass does not
+    // open it again (which reported it gone, or an error), and it is `exited` once it has left.
+    expect(script).toContain('$ended[$r.p] = $r.t }');
+    expect(script).toContain("$s = 'alive'; $ended[$r.p] = $r.t }");
+    expect(script).toContain('    if ($ended[$r.p] -eq $r.t) { continue }');
+    expect(script).toContain(
+      "foreach ($q in @($ended.Keys)) { if ($live[$q] -ne $ended[$q]) { $k[[string]$q] = 'exited'; $ended.Remove($q) } }",
+    );
+    expect(script).toContain(
+      "if ($ended[$q] -eq $unheld[$q]) { $k[[string]$q] = 'exited'; $ended.Remove($q) }",
+    );
+    // Seen exit through its handle is not enough to forget it: a later snapshot can still
+    // count its threads (PR #108's Windows CI).
+    expect(script).not.toMatch(/-eq 'exited'\) \{ \$ended\.Remove/);
+    expect(script.indexOf('    if ($ended[$r.p] -eq $r.t) { continue }')).toBeLessThan(
+      script.indexOf('$h = Open-Proc $r.p'),
+    );
     expect(script).toContain('h = $hk;');
     // A browser ended before an empty first snapshot is still waited for (P0-27n).
     expect(script.lastIndexOf("if ($bk[[string]$q] -ne 'alive') { continue }")).toBeGreaterThan(
@@ -716,6 +737,11 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(after).toContain('$roots[[long]9500] = @([long]1765700001000000, [long]0)');
     expect(after).toContain('$order = @([long]9400, [long]9500)');
     expect(after).toContain('$forceCim = $true');
+    // A browser given an upper bound is not looked at, and says so (P0-38).
+    expect(after).toContain("if ($w[1] -gt 0) { $bs = 'skipped' }");
+    // When the first snapshot had been taken, for whoever checks what it could not have seen.
+    expect(after).toContain('if ($round -eq 0) { $f = Get-Us (Get-Date) }');
+    expect(after).toContain('l = @($left); f = $f }');
     expect(after).toContain('$round -ge 1');
     expect(() => windowsTreeKillScript({ ...req, notBeforeUs: 1.5 })).toThrow(TypeError);
     expect(() => windowsTreeKillScript({ ...req, browserPid: Number.NaN })).toThrow(TypeError);
@@ -767,6 +793,20 @@ describe('Windows tree walk script (recorded output)', () => {
     expect(parseWindowsTreeKillOutput('W{"n":"native","b":"gone","k":[],"l":[]}')).toEqual({
       snapshot: 'native',
       browser: 'gone',
+      killed: [],
+      remaining: [],
+    });
+    expect(
+      parseWindowsTreeKillOutput('W{"n":"cim","b":"skipped","k":[],"l":[],"f":1765700001234567}'),
+    ).toEqual({
+      snapshot: 'cim',
+      browser: 'skipped',
+      killed: [],
+      remaining: [],
+      firstSnapshotUs: 1_765_700_001_234_567,
+    });
+    expect(parseWindowsTreeKillOutput('W{"n":"cim","k":[],"l":[],"f":0}')).toEqual({
+      snapshot: 'cim',
       killed: [],
       remaining: [],
     });
@@ -1043,7 +1083,7 @@ function fakeWindows(dir: string) {
     const P = req.browserPid;
     let low = req.notBeforeUs;
     const high = req.notAfterUs ?? 0;
-    let browserStatus = 'gone';
+    let browserStatus = high > 0 ? 'skipped' : 'gone';
     if (high <= 0) {
       const b = procs.get(P);
       if (b?.alive === true) {
@@ -2478,6 +2518,47 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     }
   }, 120_000);
 
+  it('keeps reporting what it ended when its wait has run out, natively and through CIM (P0-38)', async () => {
+    for (const forceCim of [false, true]) {
+      const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
+      try {
+        const { browser, exited, children, launchedAtMs, exitSeenAtMs } = await startBrowser(
+          dir,
+          false,
+        );
+        await exited;
+        // No wait at all: the first pass ends both children and cannot see them exit. A later
+        // pass that still sees one exiting must not open it again and report it gone, nor as
+        // an error once it has left (main run #330, PR #108's Windows CI).
+        const walk = await runWindowsTreeKill(
+          {
+            browserPid: browser.pid ?? -1,
+            notBeforeUs: (launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+            notAfterUs: ((exitSeenAtMs() ?? Date.now()) + WINDOWS_CLOCK_SLACK_MS) * 1_000,
+            waitMs: 0,
+            forceCim,
+          },
+          30_000,
+        );
+        console.log(
+          `[launcher] walk without a wait (forceCim ${String(forceCim)}): ${JSON.stringify(walk)}`,
+        );
+        expect(walk.failure).toBeUndefined();
+        expect(walk.snapshot).toBe(forceCim ? 'cim' : 'native');
+        // Each was ended by the walk: `exited` once a snapshot no longer showed it, else
+        // `alive` (ended, still exiting at the last snapshot, so still listed as remaining).
+        expect(
+          [...children].sort().map((pid) => walk.killed.find((k) => k.pid === pid)?.status),
+        ).toEqual(
+          [...children].sort().map((pid) => (walk.remaining.includes(pid) ? 'alive' : 'exited')),
+        );
+        expect(await waitUntilGone(() => children.some(alive), { timeoutMs: 10_000 })).toBe(true);
+      } finally {
+        await cleanUp(dir);
+      }
+    }
+  }, 120_000);
+
   it('ends a process only when its creation time matches the listing (review B2)', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
     try {
@@ -2554,6 +2635,116 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         .map((r) => r.pid);
     }
 
+    /** What {@link watchExits} saw of one process: its exit code and time, or still running. */
+    interface WitnessedExit {
+      readonly pid: number;
+      /** Exit code, or `undefined` while it still ran when the witness stopped watching. */
+      readonly code?: number;
+      /** Exit time, µs since the Unix epoch. */
+      readonly exitUs?: number;
+    }
+
+    /**
+     * Opens each row (SYNCHRONIZE and PROCESS_QUERY_LIMITED_INFORMATION, creation time checked)
+     * in a separate PowerShell, resolves `held` with the PIDs it holds, then waits up to
+     * `watchMs` for them to exit and resolves `exits` with each one's exit code and time, once
+     * that PowerShell has exited and so closed its handles. Holding a process open keeps its exit
+     * code readable, whoever ends it; it has no threads once it has exited, so the walk's
+     * snapshots skip it like any other exited process.
+     */
+    async function watchExits(
+      rows: readonly WindowsProcess[],
+      watchMs = 30_000,
+    ): Promise<{ held: number[]; exits: Promise<WitnessedExit[]> }> {
+      const script = [
+        "$ErrorActionPreference = 'Stop'",
+        "$ab = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object System.Reflection.AssemblyName 'PrismWitness'), [System.Reflection.Emit.AssemblyBuilderAccess]::Run)",
+        "$tb = $ab.DefineDynamicModule('PrismWitness').DefineType('PrismWitness.Nt', [System.Reflection.TypeAttributes]'Public, Class, Abstract, Sealed')",
+        '$L = [long].MakeByRefType()',
+        'foreach ($f in @(',
+        "  @('OpenProcess', [IntPtr], [Type[]]@([int], [bool], [int])),",
+        "  @('GetProcessTimes', [bool], [Type[]]@([IntPtr], $L, $L, $L, $L)),",
+        "  @('GetExitCodeProcess', [bool], [Type[]]@([IntPtr], [int].MakeByRefType())),",
+        "  @('WaitForSingleObject', [int], [Type[]]@([IntPtr], [int])),",
+        "  @('CloseHandle', [bool], [Type[]]@([IntPtr])))) {",
+        "  $m = $tb.DefinePInvokeMethod($f[0], 'kernel32.dll', [System.Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [System.Reflection.CallingConventions]::Standard, $f[1], $f[2], [System.Runtime.InteropServices.CallingConvention]::Winapi, [System.Runtime.InteropServices.CharSet]::Unicode)",
+        '  $m.SetImplementationFlags([System.Reflection.MethodImplAttributes]::PreserveSig)',
+        '}',
+        '$nt = $tb.CreateType()',
+        'function Get-Us($ft) { $v = $ft - 116444736000000000; [long](($v - ($v % 10)) / 10) }',
+        `$rows = @(${rows.map((r) => `@{ p = [int]${String(r.pid)}; t = [long]${String(r.createdUs)} }`).join(', ')})`,
+        '$hs = @{}',
+        'foreach ($r in $rows) {',
+        // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        '  $h = $nt::OpenProcess(1052672, $false, $r.p)',
+        '  if ($h -eq [IntPtr]::Zero) { continue }',
+        '  $c = [long]0; $e = [long]0; $k = [long]0; $u = [long]0',
+        '  $ok = $nt::GetProcessTimes($h, [ref]$c, [ref]$e, [ref]$k, [ref]$u)',
+        '  if ($ok -and [math]::Abs((Get-Us $c) - $r.t) -le 1000) { $hs[$r.p] = $h } else { $null = $nt::CloseHandle($h) }',
+        '}',
+        "[Console]::Out.WriteLine('R' + (ConvertTo-Json -InputObject @($hs.Keys) -Compress))",
+        '[Console]::Out.Flush()',
+        `$end = (Get-Date).AddMilliseconds(${String(watchMs)})`,
+        '$out = @()',
+        'foreach ($p in @($hs.Keys)) {',
+        '  $left = [int][math]::Max(0, ($end - (Get-Date)).TotalMilliseconds)',
+        '  if ($nt::WaitForSingleObject($hs[$p], $left) -ne 0) { $out += @{ p = $p } }',
+        '  else {',
+        '    $code = [int]0; $null = $nt::GetExitCodeProcess($hs[$p], [ref]$code)',
+        '    $c = [long]0; $e = [long]0; $k = [long]0; $u = [long]0',
+        '    $null = $nt::GetProcessTimes($hs[$p], [ref]$c, [ref]$e, [ref]$k, [ref]$u)',
+        '    $out += @{ p = $p; c = $code; x = (Get-Us $e) }',
+        '  }',
+        '  $null = $nt::CloseHandle($hs[$p])',
+        '}',
+        "[Console]::Out.WriteLine('X' + (ConvertTo-Json -InputObject @($out) -Compress))",
+      ].join('\n');
+      const ps = spawn(
+        `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+        [
+          '-NoLogo',
+          '-NoProfile',
+          '-NonInteractive',
+          '-EncodedCommand',
+          Buffer.from(script, 'utf16le').toString('base64'),
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+      );
+      let stdout = '';
+      let stderr = '';
+      ps.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString('utf8')));
+      ps.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
+      const line = (tag: string): string | undefined =>
+        stdout
+          .split(/\r?\n/)
+          .find((l) => l.startsWith(tag))
+          ?.slice(1);
+      const closed = new Promise<void>((resolve) => ps.once('close', () => resolve()));
+      const held = await new Promise<number[]>((resolve, reject) => {
+        const check = (): void => {
+          const r = line('R');
+          if (r !== undefined) resolve((JSON.parse(r) as number[]).map(Number));
+        };
+        ps.stdout.on('data', check);
+        void closed.then(() => {
+          check();
+          reject(new Error(`the witness exited before it held anything: ${stdout} ${stderr}`));
+        });
+      });
+      const exits: Promise<WitnessedExit[]> = closed.then(() => {
+        const x = line('X');
+        if (x === undefined) throw new Error(`the witness printed no exits: ${stdout} ${stderr}`);
+        return (JSON.parse(x) as { p: number; c?: number; x?: number }[]).map((e) => ({
+          pid: Number(e.p),
+          ...(e.c === undefined ? {} : { code: e.c }),
+          ...(e.x === undefined ? {} : { exitUs: e.x }),
+        }));
+      });
+      // Awaited by the test; this only keeps a failed run from adding an unhandled rejection.
+      exits.catch(() => undefined);
+      return { held, exits };
+    }
+
     /** Runs a script with Windows PowerShell under Constrained Language Mode. */
     async function underClm(script: string): Promise<string> {
       expect(script).not.toMatch(/^'@/m);
@@ -2591,10 +2782,38 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
     }
 
     /**
+     * Chrome flags that leave only renderers showing a live document (P0-38): the pages and
+     * Chrome's own WebUI. Without them Chrome
+     * also runs a spare renderer and its component extensions' service workers, and ends those
+     * on its own while the browser lives: it replaces the spare, stops an idle worker, and ends
+     * both kinds as soon as its network service is ended, which a walk of the live browser does
+     * (seen on Linux: ending the network service ended the two extension renderers within
+     * 100 ms; the page renderers stayed). A walk that reaches such a renderer after it exited
+     * rightly reports it `gone` (main run #330).
+     */
+    const PAGE_RENDERERS_ONLY = [
+      '--disable-component-extensions-with-background-pages',
+      '--disable-features=SpareRendererForSitePerProcess',
+    ];
+
+    /** The renderers among `rows`, as `pid@createdUs`, sorted. */
+    const rendererKeys = (rows: readonly WindowsProcess[]): string[] =>
+      rows
+        .filter(isRenderer)
+        .map((r) => `${String(r.pid)}@${String(r.createdUs)}`)
+        .sort();
+
+    /**
      * Launches Chrome with a page, so a sandboxed renderer runs, and resolves once that
      * renderer is listed. The CDP connection stays open: closing it makes Chrome quit.
+     *
+     * With `pagesOnly`, Chrome runs no renderer that it ends on its own
+     * ({@link PAGE_RENDERERS_ONLY}), and this resolves once two listings in a row show the same
+     * renderers, no more of them than there are targets showing a document.
      */
-    const launch = async (): Promise<{
+    const launch = async (
+      options: { pagesOnly?: boolean } = {},
+    ): Promise<{
       browser: BrowserProcess;
       cdp: CdpConnection;
       launchedAtMs: number;
@@ -2605,7 +2824,7 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       const browser = await launchBrowserProcess({
         executablePath: chromePath,
         headless: true,
-        args: LAUNCH_ARGS,
+        args: options.pagesOnly === true ? [...LAUNCH_ARGS, ...PAGE_RENDERERS_ONLY] : LAUNCH_ARGS,
       });
       const cdp = new CdpConnection(browser.transport);
       await cdp.send('Browser.getVersion', {}, { signal: AbortSignal.timeout(30_000) });
@@ -2615,15 +2834,38 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
         { signal: AbortSignal.timeout(30_000) },
       );
       let children: WindowsProcess[] = [];
-      for (let tries = 0; tries < 10 && !children.some(isRenderer); tries++) {
+      let previous: string[] | undefined;
+      for (let tries = 0; tries < 10; tries++) {
         children = windowsBrowserTreeRows(await table('launched'), browser.userDataDir).filter(
           (r) => r.pid !== browser.pid,
         );
+        const keys = rendererKeys(children);
+        if (keys.length > 0 && options.pagesOnly !== true) break;
+        // Settled: the same renderers (PID and creation time) as the listing before.
+        if (keys.length > 0 && previous?.join() === keys.join()) break;
+        previous = keys;
       }
       console.log(
         `[windows-teardown] browser ${String(browser.pid)}: ${children.map((r) => `${String(r.pid)} ${kind(r)}`).join(', ')}`,
       );
       expect(children.some(isRenderer)).toBe(true);
+      if (options.pagesOnly === true) {
+        expect(rendererKeys(children)).toEqual(previous);
+        const { targetInfos } = (await cdp.send(
+          'Target.getTargets',
+          {},
+          { signal: AbortSignal.timeout(30_000) },
+        )) as { targetInfos: { type: string; url: string }[] };
+        // Targets that show a document: the pages, and Chrome's own WebUI (`browser_ui`, such
+        // as the omnibox popup Chrome keeps loaded on Windows).
+        const documents = targetInfos.filter((t) => t.type === 'page' || t.type === 'browser_ui');
+        console.log(
+          `[windows-teardown] targets: ${targetInfos.map((t) => `${t.type} ${t.url.slice(0, 40)}`).join(', ')}`,
+        );
+        // Every renderer shows a live document (Chrome may put two in one), so none of them
+        // ends unless something ends it.
+        expect(children.filter(isRenderer).length).toBeLessThanOrEqual(documents.length);
+      }
       return { browser, cdp, launchedAtMs, children };
     };
 
@@ -2675,59 +2917,116 @@ describe.runIf(process.platform === 'win32')('Windows teardown (real processes)'
       }
     }, 120_000);
 
-    it('the CIM walk ends a live browser’s sandboxed renderer through limited-rights handles', async () => {
-      const { browser, cdp, launchedAtMs, children } = await launch();
-      try {
-        // Evidence for the docs, logged, not asserted: whether Get-Process can open a live
-        // sandboxed renderer with the full access `$p.Handle` asks for.
-        const renderer = children.find(isRenderer);
-        const probe = await runCommandAsync(
-          `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
-          [
-            '-NoLogo',
-            '-NoProfile',
-            '-NonInteractive',
-            '-EncodedCommand',
-            Buffer.from(
-              `try { $p = Get-Process -Id ${String(renderer?.pid ?? 0)} -ErrorAction Stop; $null = $p.Handle; 'PROBE opened ' + $p.StartTime.ToFileTimeUtc() } catch { 'PROBE ' + $_.Exception.Message }`,
-              'utf16le',
-            ).toString('base64'),
-          ],
-          30_000,
-        );
-        console.log(
-          `[windows-teardown] Get-Process on live renderer ${String(renderer?.pid)}: ${probe.stdout.trim()}`,
-        );
-        // An upper bound of now: the walk leaves the browser itself running, so its children
-        // are not exiting on their own; each must be opened and ended by the walk.
-        const walk = await runWindowsTreeKill(
-          {
-            browserPid: browser.pid ?? -1,
-            notBeforeUs: (launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
-            notAfterUs: Date.now() * 1_000,
-            waitMs: 2_000,
-            forceCim: true,
-          },
-          60_000,
-        );
-        console.log(`[windows-teardown] CIM walk of a live browser: ${JSON.stringify(walk)}`);
-        expect(walk).toMatchObject({ snapshot: 'cim', handles: 'framework', remaining: [] });
-        expect(walk.failure).toBeUndefined();
-        // Chrome replaces spare renderers on its own, so the walk's snapshot may not show every
-        // renderer the listing did; each one it shows must have been ended, and at least one.
-        const seen = children.filter(
-          (r) => isRenderer(r) && walk.killed.some((k) => k.pid === r.pid),
-        );
-        expect(seen.length).toBeGreaterThan(0);
-        for (const r of seen) {
-          expect(walk.killed.find((k) => k.pid === r.pid)?.status).toBe('exited');
+    it(
+      'the CIM walk ends a live browser’s sandboxed renderer through limited-rights handles',
+      { timeout: 120_000 },
+      async () => {
+        const { browser, cdp, launchedAtMs, children } = await launch({ pagesOnly: true });
+        try {
+          // Evidence for the docs, logged, not asserted: whether Get-Process can open a live
+          // sandboxed renderer with the full access `$p.Handle` asks for.
+          const renderer = children.find(isRenderer);
+          const probe = await runCommandAsync(
+            `${process.env['SystemRoot'] ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+            [
+              '-NoLogo',
+              '-NoProfile',
+              '-NonInteractive',
+              '-EncodedCommand',
+              Buffer.from(
+                `try { $p = Get-Process -Id ${String(renderer?.pid ?? 0)} -ErrorAction Stop; $null = $p.Handle; 'PROBE opened ' + $p.StartTime.ToFileTimeUtc() } catch { 'PROBE ' + $_.Exception.Message }`,
+                'utf16le',
+              ).toString('base64'),
+            ],
+            30_000,
+          );
+          console.log(
+            `[windows-teardown] Get-Process on live renderer ${String(renderer?.pid)}: ${probe.stdout.trim()}`,
+          );
+          // What else ran before the walk, outside the browser's tree: none of it may be ended.
+          const before = await table('before the CIM walk');
+          const tree = windowsBrowserTreeRows(before, browser.userDataDir);
+          const unrelated = before.filter(
+            (r) =>
+              r.pid !== browser.pid &&
+              r.ppid !== browser.pid &&
+              !children.some((c) => c.pid === r.pid) &&
+              !tree.some((t) => t.pid === r.pid),
+          );
+          // A witness apart from the walk: it holds each child open from before the walk, so it
+          // sees every exit and its code, which tells what the walk ended (its TerminateProcess
+          // code) from what left on its own before the walk got to it.
+          const witness = await watchExits(children);
+          expect(witness.held.sort()).toEqual(children.map((c) => c.pid).sort());
+          // An upper bound of now: the walk leaves the browser itself running, and each renderer
+          // shows a live document (`pagesOnly`), so no renderer is expected to exit on its own.
+          // (Its other children may: Chrome restarts its network service.)
+          const walk = await runWindowsTreeKill(
+            {
+              browserPid: browser.pid ?? -1,
+              notBeforeUs: (launchedAtMs - WINDOWS_CLOCK_SLACK_MS) * 1_000,
+              notAfterUs: Date.now() * 1_000,
+              waitMs: 2_000,
+              forceCim: true,
+            },
+            60_000,
+          );
+          console.log(`[windows-teardown] CIM walk of a live browser: ${JSON.stringify(walk)}`);
+          const exits = await witness.exits;
+          console.log(`[windows-teardown] exits the witness saw: ${JSON.stringify(exits)}`);
+          // The live browser itself is not looked at (an upper bound was given): `skipped`.
+          expect(walk).toMatchObject({
+            snapshot: 'cim',
+            handles: 'framework',
+            browser: 'skipped',
+            remaining: [],
+          });
+          expect(walk.failure).toBeUndefined();
+          expect(walk.killed.filter((k) => k.status.startsWith('error'))).toEqual([]);
+          const firstSnapshotUs = walk.firstSnapshotUs ?? 0;
+          expect(firstSnapshotUs).toBeGreaterThan(0);
+          // Nothing of the browser is left: every child the listing showed has exited.
+          expect(exits.filter((x) => x.code === undefined).map((x) => x.pid)).toEqual([]);
+          // Each child is one the walk ended (`exited`, with the walk's exit code) or one that
+          // left on its own (another exit code, Chrome's or its own): before the walk's first
+          // snapshot, so the walk never saw it; before the walk opened it (`gone`); or as it did
+          // (`exited`: TerminateProcess refuses a process already exiting). Anything else fails:
+          // a child the walk did not report though it still ran at its first snapshot (missed), or
+          // one with the walk's exit code reported `gone` (ended by the walk, which the report
+          // hid, as on PR #108's Windows CI).
+          const verdict = (pid: number): string => {
+            const status = walk.killed.find((k) => k.pid === pid)?.status;
+            const exit = exits.find((x) => x.pid === pid);
+            const code = exit?.code;
+            if (status === 'exited' && code === WINDOWS_KILL_EXIT_CODE) return 'ended by the walk';
+            if (code !== undefined && code !== WINDOWS_KILL_EXIT_CODE) {
+              if (status === 'gone' || status === 'exited') return 'left on its own';
+              if (status === undefined && (exit?.exitUs ?? Infinity) < firstSnapshotUs) {
+                return 'left on its own';
+              }
+            }
+            return `walk said ${String(status)}, exit code ${String(code)}, exit at ${String(exit?.exitUs)} (first snapshot at ${String(firstSnapshotUs)})`;
+          };
+          const verdicts = children.map((c) => ({ pid: c.pid, kind: kind(c), is: verdict(c.pid) }));
+          console.log(`[windows-teardown] verdicts: ${JSON.stringify(verdicts)}`);
+          expect(
+            verdicts.filter((v) => v.is !== 'ended by the walk' && v.is !== 'left on its own'),
+          ).toEqual([]);
+          // The walk itself ended a live sandboxed renderer through its limited-rights handle.
+          expect(verdicts.some((v) => v.kind === 'renderer' && v.is === 'ended by the walk')).toBe(
+            true,
+          );
+          // Nothing unrelated was ended: a PID the walk ended that another process had before
+          // the walk must be a reuse, with that process still running.
+          const after = await table('after the CIM walk');
+          const hit = unrelated.filter((r) => walk.killed.some((k) => k.pid === r.pid));
+          expect(stillRunning(hit, after)).toEqual(hit.map((r) => r.pid));
+          expect(stillRunning(children, after)).toEqual([]);
+        } finally {
+          await finish(browser, cdp);
         }
-        expect(walk.killed.filter((k) => k.status.startsWith('error'))).toEqual([]);
-        expect(stillRunning(children, await table('after the CIM walk'))).toEqual([]);
-      } finally {
-        await finish(browser, cdp);
-      }
-    }, 120_000);
+      },
+    );
 
     it('the P0-27e fallback ends a live browser’s sandboxed renderer through limited-rights handles', async () => {
       const { browser, cdp, children } = await launch();
