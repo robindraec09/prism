@@ -146,10 +146,15 @@ public final class HttpServer {
     var chunk = [UInt8](repeating: 0, count: 64 * 1024)
     let separator = Data("\r\n\r\n".utf8)
     while !isStopped {
-      // Unauthorised connections get 5 s for their headers; authorised ones keep-alive 120 s.
-      HttpServer.setReadTimeout(c, seconds: authorised ? 120 : 5)
+      // Unauthorised connections get 5 s for their whole header, authorised ones 120 s
+      // (keep-alive). A deadline, not only a per-read timeout: a client that sends one byte
+      // every few seconds cannot hold a connection slot open.
+      let headerDeadline = Date().addingTimeInterval(authorised ? 120 : 5)
       var headEnd = buffer.range(of: separator)
       while headEnd == nil {
+        let remaining = headerDeadline.timeIntervalSinceNow
+        if remaining <= 0 { return }
+        HttpServer.setReadTimeout(c, seconds: Swift.max(1, Int(remaining.rounded(.up))))
         if buffer.count > HttpParser.maxHeadBytes {
           sendAll(c, HttpResponse.empty(431).serialised(keepAlive: false))
           return
@@ -171,7 +176,10 @@ public final class HttpServer {
         return
       }
       authorised = true
-      guard let length = HttpParser.contentLength(parsed.headers) else {
+      // Only Content-Length bodies are supported; refusing chunked bodies avoids ambiguity.
+      guard parsed.headers["transfer-encoding"] == nil,
+        let length = HttpParser.contentLength(parsed.headers)
+      else {
         sendAll(c, HttpResponse.empty(400).serialised(keepAlive: false))
         return
       }

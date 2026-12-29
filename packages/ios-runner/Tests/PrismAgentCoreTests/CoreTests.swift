@@ -79,6 +79,10 @@ final class HttpTests: XCTestCase {
     XCTAssertEqual(p.headers["host"], "127.0.0.1:8100")
     XCTAssertEqual(HttpParser.contentLength(p.headers), 12)
     XCTAssertNil(HttpParser.parseHead(Data("GARBAGE".utf8)))
+    XCTAssertNil(HttpParser.parseHead(Data("GET / HTTP/1.1\r\nHost: a\r\nHost: b".utf8)))
+    XCTAssertNil(
+      HttpParser.parseHead(Data("GET / HTTP/1.1\r\nAuthorization: x\r\nauthorization: y".utf8)))
+    XCTAssertNotNil(HttpParser.parseHead(Data("GET / HTTP/1.1\r\nAccept: a\r\nAccept: b".utf8)))
     XCTAssertNil(HttpParser.contentLength(["content-length": "-1"]))
   }
 

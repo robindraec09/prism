@@ -1,10 +1,13 @@
 # iOS runner (P0-10, IOS-1, IOS-2): builds the XCTest runner, boots an iOS simulator, starts the
 # runner with `xcodebuild test-without-building`, measures tree dump and tap latency and runs the
-# z-order probes (docs/design/ios-runner.md). Free standard `macos-latest` runner (public repo);
-# simulator builds only, so no signing, certificates or Apple account.
+# z-order probes (docs/design/ios-runner.md). Free standard macOS runners (public repo; if the
+# repository ever goes private, macOS minutes are billed at 10x); simulator builds only, so no
+# signing, certificates or Apple account.
 #
-# Not part of the per-PR checks: a run takes 15-25 minutes. It runs on demand and on pushes to
-# P0-10 branches. A workflow_dispatch button appears once this file is on main.
+# Not part of the per-PR checks: a run takes 20-35 minutes per image (Intel is the slower). It
+# runs on demand and on pushes to P0-10 branches that touch the iOS code or this file. A
+# workflow_dispatch button appears once this file is on main. Per-PR coverage of the Swift core
+# is `swift test` in ios-runner-core.yml.
 name: iOS runner
 
 on:
@@ -15,6 +18,10 @@ on:
         default: '30'
   push:
     branches: ['P0-10*']
+    paths:
+      - 'packages/ios/**'
+      - 'packages/ios-runner/**'
+      - '.github/workflows/ios-runner.yml'
 
 permissions:
   contents: read
@@ -26,11 +33,11 @@ concurrency:
 jobs:
   ios-runner:
     name: ios-runner (${{ matrix.os }}, simulator)
-    # Standard (free) runners only. `macos-latest` is Apple silicon (arm64), where all numbers in
-    # docs/design/ios-runner.md were measured. GitHub flags arm64 macOS capacity constraints, and
-    # in December 2026 this job was cancelled three times without getting a runner ("not acquired
-    # by Runner of type hosted"). `macos-15-intel` (x64) is a second standard image with separate
-    # capacity and an older Xcode and iOS runtime; the simulator build covers both architectures.
+    # Standard (free) runners only. `macos-latest` is Apple silicon (arm64): the main numbers in
+    # docs/design/ios-runner.md §5. GitHub flags arm64 macOS capacity constraints, and in
+    # December 2026 this job went several attempts without a runner ("not acquired by Runner of
+    # type hosted"). `macos-15-intel` (x64) is a second standard image with separate capacity and
+    # an older Xcode and iOS runtime (§5.3); the simulator build covers both architectures.
     # Either entry gives gate evidence; numbers from the two are not comparable.
     strategy:
       fail-fast: false

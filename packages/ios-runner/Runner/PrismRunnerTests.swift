@@ -41,6 +41,8 @@ final class PrismRunnerTests: XCTestCase {
         "privateApi": config.privateApi,
         "quiescenceSwizzled": swizzled,
         "tap": synthesis ? "synthesized" : "XCUICoordinate.tap",
+        // Type encodings of the private methods, and whether they matched (R1).
+        "privateSignatures": PrismCheckedSignatures(),
         // Input for replacing the provisional hit test (docs/design/ios-runner.md): which
         // point-based accessibility queries this Xcode's private classes offer. Names only.
         "privateSelectors": config.privateApi

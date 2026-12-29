@@ -284,5 +284,10 @@ final class ServerTests: XCTestCase {
 
     let big = "POST /v1/command HTTP/1.1\r\nHost: 127.0.0.1\r\n\(auth)\r\nContent-Length: 2000000\r\n\r\n"
     XCTAssertEqual(try exchange([big]).first?.0, 413)
+    let chunked =
+      "POST /v1/command HTTP/1.1\r\nHost: 127.0.0.1\r\n\(auth)\r\nTransfer-Encoding: chunked\r\n\r\n"
+    XCTAssertEqual(try exchange([chunked]).first?.0, 400)
+    let twoHosts = "GET /version HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.com\r\n\(auth)\r\n\r\n"
+    XCTAssertEqual(try exchange([twoHosts]).first?.0, 400)
   }
 }

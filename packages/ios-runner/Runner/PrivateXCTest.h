@@ -1,6 +1,10 @@
 // The only place that touches private XCTest API (docs/design/protocol.md §9.1, risk R1, §14 Q1).
-// Every function checks that the private classes and selectors exist first, so a new Xcode that
-// drops them makes the runner fall back to public API instead of crashing.
+// Before using a private method, every function checks that its class exists and that the
+// method's type encoding (return type and every argument type) is the shape this file calls. A
+// new Xcode that drops a selector or changes one of those types makes the runner fall back to
+// public API instead of passing wrong arguments. Not covered: the parameters of a block argument
+// (the runtime encodes any block as `@?`), here the completion of `synthesizeEvent:completion:`,
+// and changes in meaning that keep the types (docs/design/ios-runner.md §11).
 
 #import <Foundation/Foundation.h>
 #import <XCTest/XCTest.h>
@@ -27,6 +31,10 @@ BOOL PrismCanSynthesizeEvents(void);
 NSString *_Nullable PrismSynthesizeTap(CGPoint point, NSInteger interfaceOrientation,
                                        NSTimeInterval holdSeconds, NSTimeInterval timeout,
                                        NSMutableDictionary<NSString *, NSNumber *> *_Nullable timings);
+
+/// The type encodings checked so far, by `-[Class selector]`, as `<return> <arg> …` with type
+/// qualifiers removed, plus `ok` or `mismatch`. Spike diagnostics for `hello`.
+NSDictionary<NSString *, NSString *> *PrismCheckedSignatures(void);
 
 /// `-[XCUIApplication interfaceOrientation]` (private), or 0 when unavailable.
 NSInteger PrismInterfaceOrientation(XCUIApplication *app);

@@ -435,6 +435,13 @@ async function main(): Promise<void> {
       r['capabilities'] = runner.hello.capabilities;
       r['device'] = runner.hello.device;
       r['diagnostics'] = runner.hello.diagnostics;
+      // A private-API session that silently fell back to public API would make its numbers
+      // meaningless: fail loudly instead (the signatures are in the diagnostics).
+      if (privateApi && runner.hello.diagnostics?.['tap'] !== 'synthesized') {
+        throw new Error(
+          `private API unavailable, runner fell back to public API: ${JSON.stringify(runner.hello.diagnostics?.['privateSignatures'])}`,
+        );
+      }
       console.log(
         `Runner up in ${r['startupMs']} ms (private API ${privateApi ? 'on' : 'off'}), ${runner.hello.device.osVersion}`,
       );

@@ -29,6 +29,66 @@ NSString *const PrismSynthesisTimedOut = @"XCTest did not confirm the event in t
 
 static NSString *const PrismQuiescencePrefix = @"waitForQuiescenceIncludingAnimationsIdle:";
 
+static NSMutableDictionary<NSString *, NSString *> *PrismSignatureLog(void) {
+  static NSMutableDictionary<NSString *, NSString *> *log;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    log = [NSMutableDictionary dictionary];
+  });
+  return log;
+}
+
+NSDictionary<NSString *, NSString *> *PrismCheckedSignatures(void) {
+  NSMutableDictionary<NSString *, NSString *> *log = PrismSignatureLog();
+  @synchronized(log) {
+    return [log copy];
+  }
+}
+
+/// One runtime type encoding without leading qualifiers (const, in, out, inout, bycopy, byref,
+/// oneway).
+static NSString *PrismBareType(const char *type) {
+  while (*type != '\0' && strchr("rnNoORV", *type) != NULL) {
+    type++;
+  }
+  return @(type);
+}
+
+/// `<return> <arg> …` for a method, without `self` and `_cmd`, for example `@ {CGPoint=dd} d`.
+static NSString *PrismSignature(Method m) {
+  char buf[256];
+  method_getReturnType(m, buf, sizeof buf);
+  NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObject:PrismBareType(buf)];
+  unsigned int n = method_getNumberOfArguments(m);
+  for (unsigned int i = 2; i < n; i++) {
+    method_getArgumentType(m, i, buf, sizeof buf);
+    [parts addObject:PrismBareType(buf)];
+  }
+  return [parts componentsJoinedByString:@" "];
+}
+
+/// Whether the instance method `sel` of `cls` exists with one of the `accepted` signatures.
+/// Records what was seen for diagnostics.
+static BOOL PrismMethodMatches(Class cls, SEL sel, NSArray<NSString *> *accepted) {
+  if (cls == Nil) {
+    return NO;
+  }
+  NSString *key =
+      [NSString stringWithFormat:@"-[%@ %@]", NSStringFromClass(cls), NSStringFromSelector(sel)];
+  Method m = class_getInstanceMethod(cls, sel);
+  NSString *seen = m != NULL ? PrismSignature(m) : nil;
+  BOOL ok = seen != nil && [accepted containsObject:seen];
+  NSMutableDictionary<NSString *, NSString *> *log = PrismSignatureLog();
+  @synchronized(log) {
+    log[key] = seen == nil ? @"missing" : [NSString stringWithFormat:@"%@ (%@)", seen, ok ? @"ok" : @"mismatch"];
+  }
+  return ok;
+}
+
+// BOOL is `B` (C bool) on 64-bit iOS, simulators included; `c` is accepted in case it is a char.
+static NSArray<NSString *> *PrismOneBool(void) { return @[ @"v B", @"v c" ]; }
+static NSArray<NSString *> *PrismTwoBools(void) { return @[ @"v B B", @"v c c" ]; }
+
 NSArray<NSString *> *PrismDisableQuiescenceWaits(void) {
   Class cls = NSClassFromString(@"XCUIApplicationProcess");
   if (cls == Nil) {
@@ -43,13 +103,13 @@ NSArray<NSString *> *PrismDisableQuiescenceWaits(void) {
     if (![name hasPrefix:PrismQuiescencePrefix]) {
       continue;
     }
-    // Only void methods whose arguments are all BOOLs are known; leave anything else alone.
-    char returnType[16] = {0};
-    method_getReturnType(m, returnType, sizeof returnType);
-    if (strcmp(returnType, "v") != 0) {
+    // Only void methods with one or two BOOL arguments are known; leave anything else alone.
+    NSUInteger colons = [name componentsSeparatedByString:@":"].count - 1;
+    SEL sel = method_getName(m);
+    if (!(colons == 1 && PrismMethodMatches(cls, sel, PrismOneBool())) &&
+        !(colons == 2 && PrismMethodMatches(cls, sel, PrismTwoBools()))) {
       continue;
     }
-    NSUInteger colons = [name componentsSeparatedByString:@":"].count - 1;
     IMP imp = NULL;
     if (colons == 1) {
       imp = imp_implementationWithBlock(^(__unused id me, __unused BOOL animations) {
@@ -74,8 +134,13 @@ static id<PrismEventSynthesizing> _Nullable PrismEventSynthesizer(void) {
   if (![device respondsToSelector:sel]) {
     return nil;
   }
+  if (!PrismMethodMatches(object_getClass(device), sel, @[ @"@" ])) {
+    return nil;
+  }
   id synthesizer = ((id(*)(id, SEL))objc_msgSend)(device, sel);
-  if (![synthesizer respondsToSelector:@selector(synthesizeEvent:completion:)]) {
+  if (synthesizer == nil ||
+      !PrismMethodMatches(object_getClass(synthesizer), @selector(synthesizeEvent:completion:),
+                          @[ @"v @ @?" ])) {
     return nil;
   }
   return synthesizer;
@@ -84,12 +149,15 @@ static id<PrismEventSynthesizing> _Nullable PrismEventSynthesizer(void) {
 BOOL PrismCanSynthesizeEvents(void) {
   Class pathClass = NSClassFromString(@"XCPointerEventPath");
   Class recordClass = NSClassFromString(@"XCSynthesizedEventRecord");
-  return pathClass != Nil && recordClass != Nil &&
-         [pathClass instancesRespondToSelector:@selector(initForTouchAtPoint:offset:)] &&
-         [pathClass instancesRespondToSelector:@selector(liftUpAtOffset:)] &&
-         [recordClass instancesRespondToSelector:@selector(initWithName:interfaceOrientation:)] &&
-         [recordClass instancesRespondToSelector:@selector(addPointerEventPath:)] &&
-         PrismEventSynthesizer() != nil;
+  // Evaluate every check (no short circuit), so the diagnostics list them all.
+  BOOL initOk = PrismMethodMatches(pathClass, @selector(initForTouchAtPoint:offset:),
+                                   @[ @"@ {CGPoint=dd} d" ]);
+  BOOL liftOk = PrismMethodMatches(pathClass, @selector(liftUpAtOffset:), @[ @"v d" ]);
+  BOOL recordOk = PrismMethodMatches(recordClass, @selector(initWithName:interfaceOrientation:),
+                                     @[ @"@ @ q" ]);
+  BOOL addOk = PrismMethodMatches(recordClass, @selector(addPointerEventPath:), @[ @"v @" ]);
+  BOOL synthOk = PrismEventSynthesizer() != nil;
+  return initOk && liftOk && recordOk && addOk && synthOk;
 }
 
 NSString *PrismSynthesizeTap(CGPoint point, NSInteger interfaceOrientation,
@@ -135,7 +203,7 @@ NSString *PrismSynthesizeTap(CGPoint point, NSInteger interfaceOrientation,
 
 NSInteger PrismInterfaceOrientation(XCUIApplication *app) {
   SEL sel = NSSelectorFromString(@"interfaceOrientation");
-  if (![app respondsToSelector:sel]) {
+  if (!PrismMethodMatches(object_getClass(app), sel, @[ @"q" ])) {
     return 0;
   }
   return ((NSInteger(*)(id, SEL))objc_msgSend)(app, sel);

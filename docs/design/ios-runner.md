@@ -24,11 +24,11 @@ Code structure (mirrors the Android spike's `DeviceBackend` seam, `android-agent
 | --- | --- |
 | `Sources/PrismAgentCore/Protocol.swift` | Versions and negotiation (§5.1), `ProtocolError`, instance IDs, timestamps, typed `params` that answer `invalid-request` naming the parameter (§5.2) |
 | `Sources/PrismAgentCore/Dispatcher.swift` | Envelope validation, sessions, the single executor with `busy`, `timeout` and `cancelled` (§4.2, §6.3), the commands, `/version` and `/v1/health` |
-| `Sources/PrismAgentCore/Http.swift`, `HttpServer.swift` | HTTP/1.1 on POSIX sockets: keep-alive, 1 MiB body limit, the §11 checks on the headers before the body is read (`Origin` → 403, non-loopback `Host` → 403, token in constant time → 401), 5 s header timeout for unauthorised connections, `SO_NOSIGPIPE` so a closed connection cannot kill the runner |
+| `Sources/PrismAgentCore/Http.swift`, `HttpServer.swift` | HTTP/1.1 on POSIX sockets: keep-alive, 1 MiB body limit, the §11 checks on the headers before the body is read (`Origin` → 403, non-loopback `Host` → 403, token in constant time → 401), a header deadline per request (5 s for unauthorised connections, 120 s keep-alive), 400 for `Transfer-Encoding` and for a repeated `Host`, `Authorization` or `Content-Length`, `SO_NOSIGPIPE` so a closed connection cannot kill the runner |
 | `Sources/PrismAgentCore/Tree.swift` | Snapshot to normalised tree (§2): synthetic `screen` root, role mapping (§2.4), field sources (§2.5), `visible`/`onScreen` (§2.6.1), `webContent` pruning (§2.8), `raw` (§2.9), password masking, §3.4 normalisation of `text`, `maxDepth`/`maxNodes`/`visibleOnly`/`include.raw`. Children keep XCTest's snapshot order. Also the interface-to-device point conversion of §7 |
 | `Sources/PrismAgentCore/AgentConfig.swift` | Environment parsing, ready and failure lines, idle shutdown |
 | `Runner/XCTestBackend.swift` | The XCTest boundary: `XCUIApplication.snapshot()` converted to plain structs, taps, `XCUIApplication(bundleIdentifier:).launch()`, device facts |
-| `Runner/PrivateXCTest.{h,m}` | **All** private XCTest API (R1, §14 Q1), in Objective-C because it needs `objc_msgSend` and `init`-family ARC rules: quiescence waits off, taps synthesised through the XCTest daemon, the app's interface orientation, and (spike only) a list of private selectors. Each call checks that the class and selector exist and falls back to public API otherwise |
+| `Runner/PrivateXCTest.{h,m}` | **All** private XCTest API (R1, §14 Q1), in Objective-C because it needs `objc_msgSend` and `init`-family ARC rules: quiescence waits off, taps synthesised through the XCTest daemon, the app's interface orientation, and (spike only) a list of private selectors. Before each call it checks that the class exists and that the method's type encoding (return and argument types) is the shape it calls, and falls back to public API otherwise. The encodings seen are reported in `hello.diagnostics.privateSignatures`. Not checkable this way: a block's parameters (encoded as `@?`) and changes of meaning that keep the types (§11) |
 | `Runner/PrismRunnerTests.swift` | Entry point |
 | `Fixture/*.swift` | The fixture app |
 
@@ -48,6 +48,7 @@ Code structure (mirrors the Android spike's `DeviceBackend` seam, `android-agent
 | `action.tap` | Point targets; `node`/`locator` targets and `checks.within` answer `unsupported`. Extra `debug` (tap path timings) |
 | Other 1.0 commands | `unsupported`; names outside 1.0 give `unknown-command` |
 | `/v1/events`, `/v1/artifacts`, gzip | Not implemented (gzip is a SHOULD; the spike reports JSON sizes) |
+| Extra result fields | `hello.diagnostics`, `session.start` `launchMs`, `tree.get` `captureMs` and `action.tap` `debug` are **spike-only** measurement fields. They are harmless on the wire (receivers ignore unknown fields, §5.2 rule 1, and `protocol.md` is unchanged), but §5.1 counts a new result field as a minor change. They must be removed, or moved under a namespaced debug field that the protocol defines, before the runner leaves phase 0; the Android agent sends none |
 
 ### 1.3 Host side (`packages/ios`)
 
@@ -96,7 +97,7 @@ Runs 1–6 on `macos-latest` (standard, free for public repositories): macOS 26.
 | 51051141225 | 157623276239 | `3b61539` | Green: screen size fixed (`device.info` 402 × 874), tab-button probe added; numbers within the run 5 ranges (find + tap 489 ms, tap 293 ms, 0 stalls) |
 | 51057086775 (3 attempts) | 157644726013, 157655300816, 157741825006 | `cde62a6` | Never ran: "The job was not acquired by Runner of type hosted even after multiple attempts", with GitHub's notice "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times" (§4.1) |
 | 52477970478 | arm64 162345262893, Intel 162345263160 | `0b4126e` (after merging `main`) | arm64: cancelled again without a runner. Intel (`macos-15-intel`, iOS 26.2, Xcode 16.4): got a runner at once; probes complete; latency step aborted when one synthesised tap was not confirmed within 5 s, which the runner reported as `internal`. Now a non-retryable `timeout` after 15 s, counted as a stall |
-| **52485092847** (run 7) | **arm64 162368975583**, **Intel 162368975395** | `e33f176` | **Both green.** arm64 numbers within the run 5/6 ranges (find + tap 465 ms, tap 293 ms, 0 stalls); Intel on iOS 18.5 in §5.3 |
+| **52485092847** (run 7) | **arm64 162368975583**, **Intel 162368975395** | `e33f176` | **Both green.** arm64: tree 170 ms, tap 293 ms, find + tap 465 ms (the lowest so far), public tap 949 ms and find + tap 1,199 ms, first runner start 154 s (the slowest so far), 0 stalls; Intel on iOS 18.5 in §5.3 |
 
 ### 4.1 Runner images
 
@@ -106,32 +107,32 @@ Logs: `gh api repos/robindraec09/prism/actions/jobs/<job id>/logs`. The job prin
 
 ## 5. Measurements
 
-Fixture `basic` screen: 216 nodes, 97 KB of JSON per `tree.get` (78 KB without `raw`). Medians of 30 samples (15 on public API) after one warm-up, host and runner on the same CI virtual machine. Run 5; runs 2, 3 and 6 are within ±10 % (run 3: tree 175 ms, tap 290 ms, find + tap 472 ms; run 6: tree 170 ms, tap 293 ms, find + tap 489 ms). The VM's speed varies between runs: run 6's 0 ms-hold session saw `tree.get` at 110 ms and find + tap at 340 ms.
+Fixture `basic` screen: 216 nodes, 97 KB of JSON per `tree.get` (78 KB without `raw`). Medians of 30 samples (15 on public API) after one warm-up, host and runner on the same CI virtual machine. The table is run 5; ranges in the text cover runs 3, 5, 6 and 7 on arm64 (run 3: tree 175 ms, tap 290 ms, find + tap 472 ms; run 6: tree 170 ms, tap 293 ms, find + tap 489 ms; run 7: tree 170 ms, tap 293 ms, find + tap 465 ms, public tap 949 ms, public find + tap 1,199 ms). The VM's speed varies between runs: run 6's 0 ms-hold session saw `tree.get` at 110 ms and find + tap at 340 ms.
 
 | Measurement | Private API on (default) | Public API only | Budget (§9.4, Android) |
 | --- | --- | --- | --- |
 | `tree.get` round trip | **185 ms** (p95 250) | 161 ms (p95 256) | F = 150 ms for ≤ 1,000 nodes |
 | of which `XCUIApplication.snapshot()` | 171 ms | 148 ms | |
 | `tree.get` without `raw` | 163 ms | 193 ms | |
-| `action.tap` round trip (50 ms hold) | **291 ms** (p95 309) | 1075 ms (p95 2999) | A = 120 ms incl. checks |
+| `action.tap` round trip (50 ms hold) | **291 ms** (p95 309) | 1075 ms (p95 2999); 949 ms in run 7 | A = 120 ms incl. checks |
 | of which: submit / confirmed by XCTest | 0.5 ms / 288 ms | — | |
 | `action.tap` with a 0 ms hold | 225 ms (confirmed 220 ms) | — | |
-| Find + tap, phase 0 path (`tree.get`, host match, tap) | **496 ms** (p95 583) | 1166 ms (p95 1471) | PRD: median < 300 ms |
+| Find + tap, phase 0 path (`tree.get`, host match, tap) | **496 ms** (p95 583); runs 3–7: 465–496 ms | 1166 ms (p95 1471); runs 5–7: 1,112–1,199 ms | PRD: median < 300 ms |
 | Find + tap with a 0 ms hold | 455 ms | — | |
 | Transport (round trip − runner time; includes JSON parsing on the host) | 2 ms (tap), 13 ms (tree) | 3 ms, 11 ms | T = 5 ms |
-| Springboard `tree.get` (194 nodes, 91 KB) | 182–291 ms snapshot | 145–337 ms | |
-| Runner start, first launch on a fresh simulator (installs runner and fixture) | 81–136 s (94 s in run 6) | — | §9.5: 120 s |
+| Springboard `tree.get` (194 nodes, 91 KB) | 140–301 ms snapshot | 145–337 ms | |
+| Runner start, first launch on a fresh simulator (installs runner and fixture) | 81–154 s (94 s in run 6, 154 s in run 7) | — | §9.5: 120 s |
 | Runner start, later launches | 28–31 s | 27–46 s | |
-| App launch (`XCUIApplication.launch()`) | 10–40 s | 8–14 s | |
+| App launch (`XCUIApplication.launch()`) | 9–40 s | 8–14 s | |
 | Simulator boot (cold) | 103–140 s | | |
-| `xcodegen` + `build-for-testing` | 7–39 s + 87–171 s | | |
+| `xcodegen` + `build-for-testing` | 7–39 s + 76–171 s | | |
 
 What the numbers say:
 
 1. **The snapshot is not the problem** on a small screen: about 150–170 ms for 216 nodes, close to the Android traversal budget. Public and private paths cost the same, so on a quiet app the quiescence check is cheap; the switch matters for busy apps (an endless spinner stalls public XCTest, §9.1).
 2. **The tap is.** On the private path XCTest takes 288 ms from submitting a 50 ms touch to confirming it; our own code adds under 1 ms. About 220 ms of that is fixed XCTest daemon overhead (§5.1). The public `XCUICoordinate.tap()` is 3–4× slower again, because every call resolves the app and checks for interrupting elements.
-3. **Phase 0 find + tap is 472–496 ms on the CI virtual machine, over the PRD's 300 ms.** The phase 1 one-round-trip path (§9.3) saves one transport and one tree serialisation, not the snapshot or the tap, so it would land near 450 ms on this machine (430 ms with a 0 ms hold). GitHub's macOS runners are virtual machines on shared hardware; these numbers are an upper bound, and a developer Mac should be faster (§10, a human step). Risk R2 is confirmed in a new form: the tap, not the snapshot, dominates.
-4. **Start-up is slow on CI**: up to 2 minutes for the first runner launch on a fresh simulator, 8–40 s per app launch. Fine for a CI job that reuses the runner, too slow for per-test relaunches. The default agent-start timeout (§9.5, 120 s) is too short for a first launch on CI; the harness uses 300 s.
+3. **Phase 0 find + tap is 465–496 ms on the CI virtual machine, over the PRD's 300 ms.** The phase 1 one-round-trip path (§9.3) saves one transport and one tree serialisation, not the snapshot or the tap, so it would land near 450 ms on this machine (430 ms with a 0 ms hold). GitHub's macOS runners are virtual machines on shared hardware; these numbers are an upper bound, and a developer Mac should be faster (§10, a human step). Risk R2 is confirmed in a new form: the tap, not the snapshot, dominates.
+4. **Start-up is slow on CI**: up to 154 s for the first runner launch on a fresh simulator, 8–40 s per app launch. Fine for a CI job that reuses the runner, too slow for per-test relaunches. The default agent-start timeout (§9.5, 120 s) is too short for a first launch on CI; the harness uses 300 s.
 
 ### 5.1 Tap hold experiment (runs 5–7)
 
@@ -160,7 +161,7 @@ Same fixture screen (216 nodes; 105 KB of JSON, larger than on iOS 26 because fr
 | Taps landed | 61 of 61 | 31 of 31 | 31 of 31 |
 | Runner start (first / later) | 68 s / 20 s | 25 s | |
 
-The x64 VM is about 4–5× slower for snapshots than the arm64 one, but the tap costs about the same (~240 ms of XCTest overhead with a 0 ms hold), which supports §5 point 2: tap cost is XCTest's, not the machine's. Everything that worked on iOS 26.5 works on iOS 18.5 with Xcode 16.4: the quiescence switch (`idle.noImplicit` advertised), synthesised taps, landscape left and right, and every probe outcome below except the tab bar.
+The x64 VM is about 4–5× slower for snapshots than the arm64 one, but the tap costs about the same (~240 ms of XCTest overhead with a 0 ms hold), which supports §5 point 2: tap cost is XCTest's, not the machine's. Everything that worked on iOS 26.5 works on iOS 18.5 with Xcode 16.4: the quiescence switch (`idle.noImplicit` advertised), synthesised taps, landscape left and right, and every probe outcome below except the tab bar. GitHub lost the end of that job's log (the summary table stops after `tabbar.tabButton`, and the printed JSON is cut off), so the outcomes of `landscape.corner` and both `landscapeLeft.*` probes come from the harness's one-line `Probe <name>: predicted …, actual …` messages, which were printed earlier and are complete for all 19 probes.
 
 ## 6. Z-order findings (protocol §9.2)
 
@@ -239,7 +240,7 @@ Options:
 | Built and launched automatically (IOS-1)? | `xcodegen` + `build-for-testing` + `test-without-building`, driven by `@prismtest/ios` | **Go** (simulator); real devices need signing (IOS-3, human) |
 | iOS 16 and later (IOS-2)? | Deployment target 16.0; runs on iOS 26.5 (Xcode 26.6) and iOS 18.5 (Xcode 16.4). iOS 16 and 17 not run: no such runtime on either CI image | **Go with a small gap**: run once on an iOS 16 or 17 simulator (§10) |
 | Normalised tree matches protocol §2? | Roles, fields, password masking, pruning unit-tested; real trees for the fixture and springboard | **Go** |
-| Latency target (median find + tap < 300 ms)? | 472–496 ms on the CI VM, of which about 220 ms is XCTest's fixed per-tap cost | **At risk**: measure on a developer Mac; set the iOS budget from that (§9.4 already says so) |
+| Latency target (median find + tap < 300 ms)? | 465–496 ms on the CI VM, of which about 220 ms is XCTest's fixed per-tap cost | **At risk**: measure on a developer Mac; set the iOS budget from that (§9.4 already says so) |
 | §9.2 provisional hit test? | Wrong for navigation bars, iOS 26 tab bars, overlapping siblings, reordering and unlabelled overlays; right for sheets (§6) | **No-go for the rule** as written; replace it (§6 proposal) before P0-05's `unobscured` reaches iOS |
 
 **Overall: go** for the XCTest-runner approach, with two conditions for phase 2: replace the §9.2 rule (P0-10c), and confirm latency on real hardware before committing to the 300 ms target on iOS.
@@ -260,6 +261,8 @@ Options:
 
 1. **P0-10c — accessibility hit test spike**: implement option A of §6 behind `element.hitTest` and rerun the probes; then patch protocol §9.2 (decision by the maintainer first).
 2. **Tap cost**: try lowering what XCTest's confirmation waits for, or host-side HID injection for simulators (as Meta's `idb` does through CoreSimulator; private, simulator only), and measure against §5.
-3. **Start-up**: keep one runner per simulator for a whole run (EMU-3), and raise the iOS simulator agent-start default in §9.5 to cover a first launch on CI (about 140 s measured).
+3. **Start-up**: keep one runner per simulator for a whole run (EMU-3), and raise the iOS simulator agent-start default in §9.5 to cover a first launch on CI: 154 s was measured (run 7), so 120 s is too short; propose 240 s, which leaves about 50 % headroom, and keep the harness's 300 s on CI.
 4. **iOS 26 tab bars** in the role mapping (§2.4): map `Button` with a `TabBar` ancestor (not only parent) to `tab` (§8 item 5).
 5. Move the shared protocol types and the agent HTTP client of `@prismtest/android` and `@prismtest/ios` into `@prismtest/core` when the drivers implement P0-03 (both spikes keep local copies).
+6. **R1, what the signature checks cannot see**: the runner compares each private method's type encoding with the shape it calls (§1.1), but the runtime encodes every block as `@?`, so a changed completion block of `synthesizeEvent:completion:` would not be caught, nor would a change of meaning that keeps the types (for example `offset` becoming milliseconds). Phase 2: a start-up self-test that synthesises one tap on a known point and checks that it arrives (the fixture's recorder shows how), before advertising synthesised taps.
+7. Remove or namespace the spike-only result fields (§1.2) before the runner leaves phase 0.

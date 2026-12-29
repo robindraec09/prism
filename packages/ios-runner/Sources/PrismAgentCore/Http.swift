@@ -71,8 +71,12 @@ public enum HttpParser {
   /// Largest request body accepted (§4.1).
   public static let maxBodyBytes = 1024 * 1024
 
+  /// Headers that must not repeat: a second `Host`, `Authorization` or `Content-Length` makes the
+  /// request malformed (which copy would the checks and the body reader use?).
+  static let singleHeaders: Set<String> = ["host", "authorization", "content-length"]
+
   /// Parses a request head (everything before the blank line, without it). Returns `nil` for a
-  /// malformed head.
+  /// malformed head, including a repeated header from `singleHeaders`.
   public static func parseHead(_ head: Data) -> (method: String, path: String, headers: [String: String])? {
     guard let text = String(data: head, encoding: .utf8) else { return nil }
     var lines = text.components(separatedBy: "\r\n")
@@ -88,6 +92,7 @@ public enum HttpParser {
       let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
       let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
       guard !name.isEmpty else { return nil }
+      if singleHeaders.contains(name) && headers[name] != nil { return nil }
       headers[name] = value
     }
     return (method, target, headers)
