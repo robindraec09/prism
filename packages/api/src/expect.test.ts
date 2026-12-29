@@ -378,15 +378,37 @@ describe('expect(send): retries', () => {
       vexpect(calls).toBe(3);
       vexpect(dropper.connections()).toBe(2);
 
+      // The deadline is measured with Date, so the clock is frozen and only the requests
+      // move it, 25 ms each; the back-off pauses use the real setTimeout and do not move it.
+      // So the count depends on the 25 ms step alone, not on how fast the machine runs the
+      // test or on the back-off schedule (packages/core/src/wait/act.test.ts pins that, in
+      // "backs off 0, 50, 100, 250, 500 ms"). On the wall clock, one event-loop stall past
+      // 60 ms during the first request (a busy CI runner; Windows is the worst) ends the
+      // wait after that request, which is correct but leaves nothing to count (P0-36). The
+      // requests and connection drops stay real.
       const before = dropper.connections();
-      const e = await failure(expect(() => down.get('/x')).toHaveStatus(200, { timeoutMs: 60 }));
-      const attempts = e.details?.['attempts'] as number;
-      // Requests at 0 and 50 ms fit in 60 ms; then a last request at the deadline.
-      vexpect(attempts).toBeGreaterThanOrEqual(2);
-      vexpect(dropper.connections() - before).toBe(attempts);
+      let sent = 0;
+      let e: PrismAssertionError;
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() });
+      try {
+        e = await failure(
+          expect(() => {
+            sent++;
+            vi.advanceTimersByTime(25);
+            return down.get('/x');
+          }).toHaveStatus(200, { timeoutMs: 60 }),
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+      // Requests 1 and 2 end at 25 and 50 ms, before the 60 ms deadline; request 3 starts at
+      // 50 ms and ends past the deadline, at 75 ms, so the wait ends there.
+      vexpect(e.details).toMatchObject({ attempts: 3, elapsedMs: 75, timeoutMs: 60 });
+      vexpect(sent).toBe(3);
+      vexpect(dropper.connections() - before).toBe(3);
       vexpect(e.message).toMatch(
         new RegExp(
-          `^expect\\(request\\)\\.toHaveStatus\\(200\\) failed after \\d+ms \\(timeout 60ms, ${attempts} requests\\)\\. Received: no response; the last request failed: GET ${dropper.url}/x .*\\. Check that the server is running and reachable\\.$`,
+          `^expect\\(request\\)\\.toHaveStatus\\(200\\) failed after 75ms \\(timeout 60ms, 3 requests\\)\\. Received: no response; the last request failed: GET ${dropper.url}/x .*\\. Check that the server is running and reachable\\.$`,
         ),
       );
       vexpect(e.details?.['lastError']).toMatchObject({
