@@ -25,17 +25,27 @@ concurrency:
 
 jobs:
   ios-runner:
-    name: ios-runner (macos-latest, simulator)
-    runs-on: macos-latest
+    name: ios-runner (${{ matrix.os }}, simulator)
+    # Standard (free) runners only. `macos-latest` is Apple silicon (arm64), where all numbers in
+    # docs/design/ios-runner.md were measured. GitHub flags arm64 macOS capacity constraints, and
+    # in December 2026 this job was cancelled three times without getting a runner ("not acquired
+    # by Runner of type hosted"). `macos-15-intel` (x64) is a second standard image with separate
+    # capacity and an older Xcode and iOS runtime; the simulator build covers both architectures.
+    # Either entry gives gate evidence; numbers from the two are not comparable.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       OUT: ${{ github.workspace }}/p0-10-out
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 'lts/*'
           cache: pnpm
@@ -77,9 +87,9 @@ jobs:
           grep '^ *t = ' "$OUT/xcodebuild.log" | tail -n 120 || true
       - name: Upload results and logs
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: p0-10-ios-runner
+          name: p0-10-ios-runner-${{ matrix.os }}
           path: ${{ env.OUT }}/
           if-no-files-found: ignore
           retention-days: 14
