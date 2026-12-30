@@ -3,8 +3,10 @@ import { describe, expect, it } from 'vitest';
 import {
   checkNoTokenOutput,
   checkTarget,
+  currentFocus,
   describeScreen,
   checkTreeShape,
+  findAnrDialog,
   findByText,
   formatSummary,
   layoutSignature,
@@ -244,6 +246,15 @@ describe('formatSummary', () => {
     expect(md).toContain('| find + tap median | 222.2 | < 300 | met |');
     expect(md).toContain('| find + tap median | 355.7 | < 300 | **MISSED** (warning only) |');
     expect(md).toContain('| find + tap median | 355.7 | < 300 | **MISSED** (fails the run) |');
+
+    const withDialogs = formatSummary({
+      ...report,
+      systemDialogs: ['"X isn\'t responding" dismissed with Wait; ANR in x'],
+    });
+    expect(withDialogs).toContain(
+      'System ANR dialogs dismissed (from the emulator, not the agent): 1',
+    );
+    expect(withDialogs).toContain('- "X isn\'t responding" dismissed with Wait; ANR in x');
   });
 });
 
@@ -259,5 +270,63 @@ describe('checkTarget', () => {
       enforced: true,
     });
     expect(checkTarget('t', NaN, 300, false).met).toBe(false);
+  });
+});
+
+describe('findAnrDialog', () => {
+  /** The fixture plus a system_server window shaped like the API 34 ANR dialog seen in CI. */
+  function withAnr(title: string, buttons: string[], pkg = 'android'): Snapshot {
+    const snap = snapshot();
+    const app = snap.root.children[0];
+    const button = findIn(snap.root, (n) => n.text === 'Sign in');
+    if (!app || !button) throw new Error('fixture changed');
+    snap.root.children.push({
+      ...app,
+      id: 'anr',
+      name: title,
+      raw: { ...app.raw, package: pkg, windowType: 'system' },
+      children: [
+        { ...button, id: 't', role: 'text', text: title, name: title, children: [] },
+        ...buttons.map((b, i) => ({ ...button, id: `b${i}`, text: b, name: b, children: [] })),
+      ],
+    });
+    return snap;
+  }
+
+  it('finds the dialog and its Wait button', () => {
+    const anr = findAnrDialog(withAnr("Pixel Launcher isn't responding", ['Close app', 'Wait']));
+    expect(anr?.title).toBe("Pixel Launcher isn't responding");
+    expect(anr?.wait?.text).toBe('Wait');
+  });
+
+  it('accepts the typographic apostrophe and reports a missing Wait button', () => {
+    const anr = findAnrDialog(withAnr('Settings isn\u2019t responding', ['Close app']));
+    expect(anr?.title).toBe('Settings isn\u2019t responding');
+    expect(anr?.wait).toBeUndefined();
+  });
+
+  it('ignores app windows and screens without a dialog', () => {
+    expect(findAnrDialog(snapshot())).toBeUndefined();
+    expect(
+      findAnrDialog(withAnr("Pixel Launcher isn't responding", ['Wait'], 'com.example.shop')),
+    ).toBeUndefined();
+  });
+});
+
+describe('currentFocus', () => {
+  it('reads the focused window from dumpsys window', () => {
+    expect(
+      currentFocus(
+        '  mCurrentFocus=Window{5c1e2a7 u0 com.google.android.apps.nexuslauncher/com.google.android.apps.nexuslauncher.NexusLauncherActivity}\n',
+      ),
+    ).toBe(
+      'com.google.android.apps.nexuslauncher/com.google.android.apps.nexuslauncher.NexusLauncherActivity',
+    );
+    expect(
+      currentFocus(
+        '  mCurrentFocus=Window{9f0 u0 Application Not Responding: com.google.android.apps.nexuslauncher}',
+      ),
+    ).toBe('Application Not Responding: com.google.android.apps.nexuslauncher');
+    expect(currentFocus('  mCurrentFocus=null')).toBeUndefined();
   });
 });
