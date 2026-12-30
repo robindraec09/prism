@@ -18,15 +18,15 @@ on:
     paths:
       - 'packages/android/**'
       - 'packages/android-agent/**'
-      - 'packages/prismtest/src/doctor.ts'
       - '.github/workflows/android-emulator.yml'
+      - 'packages/prismtest/src/doctor.ts'
   push:
     branches: [main]
     paths:
       - 'packages/android/**'
       - 'packages/android-agent/**'
-      - 'packages/prismtest/src/doctor.ts'
       - '.github/workflows/android-emulator.yml'
+      - 'packages/prismtest/src/doctor.ts'
 
 permissions:
   contents: read
