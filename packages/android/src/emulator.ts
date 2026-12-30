@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import {
   closeSync,
   existsSync,
+  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -125,8 +126,11 @@ function compareVersionNames(a: string, b: string): number {
 
 /**
  * Where AVDs live: `ANDROID_AVD_HOME`, else `ANDROID_USER_HOME/avd`, else
- * `ANDROID_EMULATOR_HOME/avd` (deprecated by Google, still honoured), else `~/.android/avd`. The
- * same order as the SDK tools use.
+ * `ANDROID_EMULATOR_HOME/avd` (deprecated by Google, still honoured), else `~/.android/avd`.
+ * Outside Windows, newer SDK tools use `$XDG_CONFIG_HOME/.android/avd` when `XDG_CONFIG_HOME` is
+ * set (GitHub's Linux runners set it), so that directory wins when it exists and
+ * `~/.android/avd` does not. {@link Emulators} passes the result to every tool as
+ * `ANDROID_AVD_HOME`, so Prism and the tools always agree.
  *
  * @example
  * ```ts
@@ -138,6 +142,7 @@ export function avdHome(
   env: Readonly<Record<string, string | undefined>> = process.env,
   platform: NodeJS.Platform = process.platform,
   home: string = homedir(),
+  isDirectory: (path: string) => boolean = realFs.isDirectory,
 ): string {
   const path = platform === 'win32' ? win32 : posix;
   const set = (name: string) => {
@@ -148,7 +153,13 @@ export function avdHome(
   if (avd !== undefined) return avd;
   const user = set('ANDROID_USER_HOME') ?? set('ANDROID_EMULATOR_HOME');
   if (user !== undefined) return path.join(user, 'avd');
-  return path.join(home, '.android', 'avd');
+  const classic = path.join(home, '.android', 'avd');
+  const xdg = platform === 'win32' ? undefined : set('XDG_CONFIG_HOME');
+  if (xdg !== undefined) {
+    const xdgAvd = path.join(xdg, '.android', 'avd');
+    if (isDirectory(xdgAvd) && !isDirectory(classic)) return xdgAvd;
+  }
+  return classic;
 }
 
 /** An AVD as described by its `<name>.ini` and `config.ini`. */
@@ -374,7 +385,7 @@ export interface EmulatorsOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Tool paths, overriding {@link resolveSdkTools}. */
   readonly tools?: Partial<Omit<SdkTools, 'sdkRoot'>> & { readonly sdkRoot?: string };
-  /** AVD directory. Default {@link avdHome}; when set, the tools get it as `ANDROID_AVD_HOME`. */
+  /** AVD directory. Default {@link avdHome}. The tools always get it as `ANDROID_AVD_HOME`. */
   readonly avdHome?: string;
   /** Interval between adb polls while booting or shutting down. Default 1000 ms. */
   readonly pollIntervalMs?: number;
@@ -389,6 +400,13 @@ const FIRST_PORT = 5554;
 const LAST_PORT = 5682;
 
 const realFs = {
+  isDirectory(path: string): boolean {
+    try {
+      return statSync(path).isDirectory();
+    } catch {
+      return false;
+    }
+  },
   isFile(path: string): boolean {
     try {
       return statSync(path).isFile();
@@ -581,8 +599,8 @@ export class Emulators {
             avdmanager: opts.tools?.avdmanager ?? found?.avdmanager,
           };
     this.avdHome = opts.avdHome ?? avdHome(this.env, this.platform);
-    this.toolEnv =
-      opts.avdHome === undefined ? this.env : { ...this.env, ANDROID_AVD_HOME: opts.avdHome };
+    // Every tool gets the AVD home Prism uses, so avdmanager, the emulator and listAvds() agree.
+    this.toolEnv = { ...this.env, ANDROID_AVD_HOME: this.avdHome };
     this.pollMs = opts.pollIntervalMs ?? 1000;
     this.logDir = opts.logDir ?? tmpdir();
   }
@@ -760,6 +778,7 @@ export class Emulators {
         'Install the command-line tools: sdkmanager "cmdline-tools;latest" (or in Android Studio: SDK Manager > SDK Tools > Android SDK Command-line Tools).',
       );
     }
+    mkdirSync(this.avdHome, { recursive: true });
     const args = ['create', 'avd', '-n', opts.name, '-k', opts.systemImage];
     if (opts.device !== undefined) args.push('-d', opts.device);
     if (opts.force) args.push('--force');

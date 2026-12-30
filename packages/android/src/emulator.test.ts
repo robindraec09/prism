@@ -113,6 +113,29 @@ describe('avdHome', () => {
     expect(avdHome({}, 'darwin', '/Users/me')).toBe('/Users/me/.android/avd');
     expect(avdHome({}, 'win32', 'C:\\Users\\me')).toBe('C:\\Users\\me\\.android\\avd');
   });
+
+  it('uses $XDG_CONFIG_HOME/.android/avd when only that one exists (not on Windows)', () => {
+    const dirs =
+      (...d: string[]) =>
+      (p: string) =>
+        d.includes(p);
+    const env = { XDG_CONFIG_HOME: '/home/me/.config' };
+    expect(avdHome(env, 'linux', '/home/me', dirs('/home/me/.config/.android/avd'))).toBe(
+      '/home/me/.config/.android/avd',
+    );
+    expect(
+      avdHome(
+        env,
+        'linux',
+        '/home/me',
+        dirs('/home/me/.config/.android/avd', '/home/me/.android/avd'),
+      ),
+    ).toBe('/home/me/.android/avd');
+    expect(avdHome(env, 'linux', '/home/me', dirs())).toBe('/home/me/.android/avd');
+    expect(avdHome({ XDG_CONFIG_HOME: 'C:\\x' }, 'win32', 'C:\\me', () => true)).toBe(
+      'C:\\me\\.android\\avd',
+    );
+  });
 });
 
 describe('parseIni and avdInfoFromConfig', () => {
