@@ -18,7 +18,7 @@ import { WebSocketTransport } from './bidi/transport.js';
 import { SHUTDOWN_WARNING_CODE } from './driver.js';
 import { firefox } from './firefox.js';
 import { findFirefox, launchFirefoxProcess } from './firefox-launcher.js';
-import type { FirefoxSession } from './firefox-session.js';
+import { CANCELLED_NAVIGATION_URL, type FirefoxSession } from './firefox-session.js';
 import { imageSize } from './image.js';
 import { listWindowsProcesses, windowsBrowserTreeRows } from './launcher.js';
 import { web } from './web.js';
@@ -231,7 +231,7 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     const err = await session.navigate(`${url}hang`, { timeoutMs: 1_000 }).catch((e: unknown) => e);
     expect(isPrismError(err) && err.code).toBe('timeout');
     expect(hanging.length).toBeGreaterThan(waiting);
-    // The hung server answers late. The load was cancelled (the tab went to about:blank), so
+    // The hung server answers late. The load was cancelled (the tab went to an empty page), so
     // the answer cannot replace the page the next call works on.
     for (const res of hanging.slice(waiting)) {
       if (res.destroyed) continue;
@@ -241,7 +241,7 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     // A negative result: give a late load the time it would take to commit (a local server
     // answers in milliseconds).
     await new Promise((resolve) => setTimeout(resolve, 1_000));
-    expect(await page()).toBe('about:blank ');
+    expect(await page()).toBe(`${CANCELLED_NAVIGATION_URL} `);
     expect((await session.screenshot()).width).toBe(1280);
     const started = performance.now();
     await session.navigate(url);

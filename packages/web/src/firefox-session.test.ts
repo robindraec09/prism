@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import { BidiConnection } from './bidi/connection.js';
 import {
+  CANCELLED_NAVIGATION_URL,
   FirefoxSession,
   firefoxNavigationOutcome,
   fromBidiCookie,
@@ -207,11 +208,11 @@ describe('FirefoxSession.navigate', () => {
       'browsingContext.navigate',
       'session.unsubscribe',
     ]);
-    // A navigation to about:blank cancels the load, so a late response cannot replace the
+    // A navigation to an empty page cancels the load, so a late response cannot replace the
     // next page.
     expect(transport.sent[2]?.params).toEqual({
       context: CONTEXT,
-      url: 'about:blank',
+      url: CANCELLED_NAVIGATION_URL,
       wait: 'none',
     });
     transport.held.clear();
@@ -226,11 +227,11 @@ describe('FirefoxSession.navigate', () => {
     const answered: string[] = [];
     const { transport, session: s } = session({
       'browsingContext.navigate': async (params) => {
-        if (params['url'] === 'about:blank') {
+        if (params['url'] === CANCELLED_NAVIGATION_URL) {
           await new Promise((resolve) => setTimeout(resolve, 20));
           blanked = true;
         } else {
-          // The about:blank of the cancelled call has been answered before this one is sent.
+          // The empty page of the cancelled call has been answered before this one is sent.
           answered.push(`${String(params['url'])} after blank: ${String(blanked)}`);
         }
         return { navigation: 'n', url: params['url'] };
@@ -246,7 +247,7 @@ describe('FirefoxSession.navigate', () => {
     await s.navigate('data:text/html,<p>next</p>');
     expect(transport.sent.map((c) => c.params['url'])).toEqual([
       'data:text/html,<p>slow</p>',
-      'about:blank',
+      CANCELLED_NAVIGATION_URL,
       'data:text/html,<p>next</p>',
     ]);
     expect(answered).toEqual(['data:text/html,<p>next</p> after blank: true']);
@@ -260,7 +261,7 @@ describe('FirefoxSession.navigate', () => {
       code: 'navigation-failed',
     });
     await s.navigate('data:text/html,<p>ok</p>').catch(() => undefined);
-    expect(transport.sent.map((c) => c.params['url'])).not.toContain('about:blank');
+    expect(transport.sent.map((c) => c.params['url'])).not.toContain(CANCELLED_NAVIGATION_URL);
   });
 
   it('turns a closed connection into app-crashed and fails later calls the same way', async () => {
