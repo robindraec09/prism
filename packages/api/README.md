@@ -16,6 +16,25 @@ const order = await api.post('/orders', { json: { sku: 'TSHIRT-M', qty: 2 } }).j
 await api.close();
 ```
 
+## Retries
+
+```ts
+import { createHttpClient, retry } from '@prismtest/api';
+
+const api = createHttpClient({ baseURL, middleware: [retry({ maxRetries: 3 })] });
+const res = await api.get('/orders'); // 503, then 200: res.attempt === 2
+```
+
+`retry()` re-sends idempotent methods after 408, 429, 500, 502, 503, 504 or a network error or
+timeout, honours `Retry-After`, and otherwise backs off exponentially with full jitter. `POST` and
+`PATCH` are retried only with an `Idempotency-Key` header or when listed in `methods`. Each attempt
+is in the metrics (`attempt`) and in `res.attempt`.
+
+`api.graphql()` sends `POST`, so GraphQL operations are not retried by default, queries included.
+Retry queries with a client of their own (`api.extend({ middleware: [retry({ methods: ['POST'] })] })`),
+or send a query with `method: 'GET'` or an `Idempotency-Key` header; keep mutations on a client
+without `methods: ['POST']` unless the server deduplicates them.
+
 ## API tests
 
 ```ts

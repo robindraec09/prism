@@ -23,6 +23,7 @@ export class PreparedRequestImpl implements PreparedRequest {
   maxBodySize: number;
   responseBody: ResponseBodyMode;
   decompress: boolean;
+  attempt: number | undefined;
   readonly #maskNames: ReadonlySet<string> | undefined;
 
   constructor(init: PreparedRequest, maskNames: ReadonlySet<string> | undefined) {
@@ -39,6 +40,7 @@ export class PreparedRequestImpl implements PreparedRequest {
     this.maxBodySize = init.maxBodySize;
     this.responseBody = init.responseBody;
     this.decompress = init.decompress;
+    this.attempt = init.attempt;
     this.#maskNames = maskNames;
   }
 

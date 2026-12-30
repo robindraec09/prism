@@ -27,6 +27,7 @@ function record(over: Partial<RequestMetrics> & { totalMs?: number }): RequestMe
     encodedBodySize: 0,
     socketReused: true,
     retries: 0,
+    attempt: 1,
     tags: {},
     ...over,
   };

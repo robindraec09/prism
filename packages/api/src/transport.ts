@@ -193,6 +193,7 @@ function reportExchange(
     encodedBodySize: ex.encodedBodySize,
     socketReused: ex.socketReused,
     retries: ex.retries,
+    attempt: req.attempt ?? 1,
     tags: req.tags,
   });
 }
@@ -338,6 +339,7 @@ function exchange(
           encodedBodySize: encodedBytes,
           socketReused,
           retries: staleRetries,
+          attempt: req.attempt ?? 1,
           tags: req.tags,
         });
       }
