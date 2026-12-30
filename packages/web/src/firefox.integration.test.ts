@@ -215,14 +215,14 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     await session.navigate(url);
   });
 
-  it('times out a navigation to a hung server and stops its load, then navigates again at once', async () => {
+  it('times out a navigation to a hung server and cancels its load, then navigates again at once', async () => {
     await session.navigate(url);
     const bidi = (session as unknown as { bidi: BidiConnection }).bidi;
     const context = (session as unknown as { context: string }).context;
-    const title = async (): Promise<unknown> =>
+    const page = async (): Promise<unknown> =>
       (
         await bidi.send<{ result?: { value?: unknown } }>('script.evaluate', {
-          expression: 'document.title',
+          expression: "location.href + ' ' + document.title",
           target: { context },
           awaitPromise: false,
         })
@@ -231,8 +231,8 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     const err = await session.navigate(`${url}hang`, { timeoutMs: 1_000 }).catch((e: unknown) => e);
     expect(isPrismError(err) && err.code).toBe('timeout');
     expect(hanging.length).toBeGreaterThan(waiting);
-    // The hung server answers late. The load was stopped, so the answer cannot replace the
-    // page the next call works on.
+    // The hung server answers late. The load was cancelled (the tab went to about:blank), so
+    // the answer cannot replace the page the next call works on.
     for (const res of hanging.slice(waiting)) {
       if (res.destroyed) continue;
       res.writeHead(200, { 'content-type': 'text/html' });
@@ -241,12 +241,12 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     // A negative result: give a late load the time it would take to commit (a local server
     // answers in milliseconds).
     await new Promise((resolve) => setTimeout(resolve, 1_000));
-    expect(await title()).toBe('Prism Firefox page');
+    expect(await page()).toBe('about:blank ');
     expect((await session.screenshot()).width).toBe(1280);
     const started = performance.now();
     await session.navigate(url);
     expect(performance.now() - started).toBeLessThan(5_000);
-    expect(await title()).toBe('Prism Firefox page');
+    expect(await page()).toBe(`${url} Prism Firefox page`);
   });
 
   it('stops listening to network events when navigate returns', async () => {

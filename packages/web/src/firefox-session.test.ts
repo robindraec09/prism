@@ -194,7 +194,7 @@ describe('FirefoxSession.navigate', () => {
     expect(transport.methods()).toEqual(['session.subscribe', 'browsingContext.navigate']);
   });
 
-  it('times out, stops the load and unsubscribes without waiting, and the next call runs', async () => {
+  it('times out, cancels the load and unsubscribes without waiting, and the next call runs', async () => {
     const { transport, session: s } = session();
     transport.held.add('browsingContext.navigate');
     await expect(s.navigate('http://localhost/hang', { timeoutMs: 50 })).rejects.toMatchObject({
@@ -204,49 +204,55 @@ describe('FirefoxSession.navigate', () => {
     expect(transport.methods()).toEqual([
       'session.subscribe',
       'browsingContext.navigate',
-      'script.evaluate',
+      'browsingContext.navigate',
       'session.unsubscribe',
     ]);
-    // The load is stopped in the tab, so a late response cannot replace the next page.
-    expect(transport.sent[2]?.params).toMatchObject({
-      expression: 'window.stop()',
-      target: { context: CONTEXT },
+    // A navigation to about:blank cancels the load, so a late response cannot replace the
+    // next page.
+    expect(transport.sent[2]?.params).toEqual({
+      context: CONTEXT,
+      url: 'about:blank',
+      wait: 'none',
     });
     transport.held.clear();
-    await s.navigate('about:blank');
-    expect(transport.methods().slice(4)).toEqual(['browsingContext.navigate']);
+    await s.navigate('data:text/html,<p>next</p>');
+    expect(transport.sent.slice(4).map((c) => c.params['url'])).toEqual([
+      'data:text/html,<p>next</p>',
+    ]);
   });
 
-  it('stops the load of a cancelled navigate before the next navigate starts', async () => {
-    let stopped = false;
+  it('cancels the load of a cancelled navigate before the next navigate starts', async () => {
+    let blanked = false;
+    const answered: string[] = [];
     const { transport, session: s } = session({
-      'script.evaluate': async () => {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        stopped = true;
-        return { type: 'success', result: { type: 'undefined' } };
-      },
-      'browsingContext.navigate': () => {
-        // The stop of the cancelled call has been answered by the time this one is sent.
-        expect(stopped).toBe(true);
-        return { navigation: 'n', url: 'about:blank' };
+      'browsingContext.navigate': async (params) => {
+        if (params['url'] === 'about:blank') {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          blanked = true;
+        } else {
+          // The about:blank of the cancelled call has been answered before this one is sent.
+          answered.push(`${String(params['url'])} after blank: ${String(blanked)}`);
+        }
+        return { navigation: 'n', url: params['url'] };
       },
     });
     transport.held.add('browsingContext.navigate');
     const controller = new AbortController();
     const pending = s.navigate('data:text/html,<p>slow</p>', { signal: controller.signal });
     await new Promise((resolve) => setTimeout(resolve, 5));
+    transport.held.clear();
     controller.abort();
     await expect(pending).rejects.toMatchObject({ code: 'cancelled' });
-    transport.held.clear();
-    await s.navigate('about:blank');
-    expect(transport.methods()).toEqual([
-      'browsingContext.navigate',
-      'script.evaluate',
-      'browsingContext.navigate',
+    await s.navigate('data:text/html,<p>next</p>');
+    expect(transport.sent.map((c) => c.params['url'])).toEqual([
+      'data:text/html,<p>slow</p>',
+      'about:blank',
+      'data:text/html,<p>next</p>',
     ]);
+    expect(answered).toEqual(['data:text/html,<p>next</p> after blank: true']);
   });
 
-  it('does not stop anything after a navigation the browser answered', async () => {
+  it('does not cancel anything after a navigation the browser answered', async () => {
     const { transport, session: s } = session({
       'browsingContext.navigate': fails('navigateRefused'),
     });
@@ -254,7 +260,7 @@ describe('FirefoxSession.navigate', () => {
       code: 'navigation-failed',
     });
     await s.navigate('data:text/html,<p>ok</p>').catch(() => undefined);
-    expect(transport.methods()).not.toContain('script.evaluate');
+    expect(transport.sent.map((c) => c.params['url'])).not.toContain('about:blank');
   });
 
   it('turns a closed connection into app-crashed and fails later calls the same way', async () => {
