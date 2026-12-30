@@ -916,8 +916,11 @@ export class Emulators {
         batch ? (process.env['ComSpec'] ?? 'cmd.exe') : file,
         batch ? cmdArgs(file, args) : [...args],
         {
-          // Its own process group, so it outlives this process (reuse across runs, EMU-3).
-          detached: true,
+          // Its own process group (POSIX) or outside Node's kill-on-close job (Windows), so it
+          // outlives this process: reuse across runs (EMU-3). Not for a batch file on Windows: a
+          // detached cmd.exe has no console, so the program it starts gets a new console instead
+          // of the log file as its output. Real emulators are emulator.exe and always detach.
+          detached: !batch,
           stdio: ['ignore', fd, fd],
           env: { ...this.toolEnv },
           windowsHide: true,

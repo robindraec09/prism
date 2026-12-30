@@ -428,7 +428,7 @@ describe('emulator checks (EMU-5)', () => {
     });
     expect(await checkEmulator(broken)).toMatchObject({
       status: 'fail',
-      detail: `${emulator} could not run (exit code 1)`,
+      detail: `${emulator} could not run (exit code 1): boom`,
     });
     const good = fakeEnv({
       env: sdkEnv,
@@ -486,7 +486,7 @@ describe('emulator checks (EMU-5)', () => {
   it('checkAcceleration without the emulator: /dev/kvm on Linux, not checked elsewhere', async () => {
     expect(await checkAcceleration(fakeEnv({ readWrite: ['/dev/kvm'] }), false)).toMatchObject({
       status: 'ok',
-      detail: '/dev/kvm is usable (the emulator itself is not installed)',
+      detail: '/dev/kvm is usable (checked without the emulator)',
     });
     expect(await checkAcceleration(fakeEnv({}), false)).toMatchObject({
       status: 'warn',
@@ -495,7 +495,7 @@ describe('emulator checks (EMU-5)', () => {
     for (const platform of ['darwin', 'win32'] as const) {
       expect(await checkAcceleration(fakeEnv({ platform }), false)).toMatchObject({
         status: 'warn',
-        detail: 'not checked, because the emulator is not installed',
+        detail: 'not checked without a working emulator',
       });
     }
     const unrunnable = fakeEnv({ env: sdkEnv, emulatorPath: emulator });

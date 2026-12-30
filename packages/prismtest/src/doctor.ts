@@ -471,14 +471,25 @@ export async function checkEmulator(env: DoctorEnv): Promise<CheckResult> {
   const result = await env.run(path, ['-version']);
   const version = /Android emulator version (\S+)/.exec(`${result.stdout}\n${result.stderr}`)?.[1];
   if (result.error !== undefined || result.code !== 0 || version === undefined) {
+    const said = lastLine(result.stderr) ?? lastLine(result.stdout);
     return {
       ...base,
       status: 'fail',
-      detail: `${path} could not run (${result.error ?? `exit code ${String(result.code)}`})`,
+      detail: `${path} could not run (${result.error ?? `exit code ${String(result.code)}`})${said === undefined ? '' : `: ${said}`}`,
       fix: 'Reinstall it: sdkmanager "emulator".',
     };
   }
   return { ...base, status: 'ok', detail: `Android emulator ${version} (${path})` };
+}
+
+/** The last non-empty line of a tool's output, at most 200 characters. */
+function lastLine(text: string): string | undefined {
+  const line = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l !== '')
+    .pop();
+  return line === undefined ? undefined : line.slice(0, 200);
 }
 
 const ACCELERATION_FIX: Readonly<Partial<Record<NodeJS.Platform, string>>> = {
@@ -535,7 +546,7 @@ export async function checkAcceleration(
       ? {
           ...base,
           status: 'ok',
-          detail: '/dev/kvm is usable (the emulator itself is not installed)',
+          detail: '/dev/kvm is usable (checked without the emulator)',
         }
       : {
           ...base,
@@ -547,8 +558,8 @@ export async function checkAcceleration(
   return {
     ...base,
     status: 'warn',
-    detail: 'not checked, because the emulator is not installed',
-    fix: 'Install the emulator (see Emulator above), then run prism doctor again.',
+    detail: 'not checked without a working emulator',
+    fix: 'Install or repair the emulator (see Emulator above), then run prism doctor again.',
   };
 }
 
