@@ -20,7 +20,16 @@ import {
 } from '@prismtest/core';
 
 import { HttpRequestError } from './errors.js';
-import { getJsonPath, parseJsonPath } from './json-path.js';
+import {
+  formatGraphQLError,
+  formatGraphQLErrors,
+  formatGraphQLPath,
+  matchesGraphQLError,
+  readGraphQL,
+  type GraphQLErrorMatch,
+  type GraphQLFormattedError,
+} from './graphql.js';
+import { getJsonPath, parseJsonPath, type JsonPathSegment } from './json-path.js';
 import { MASK, isSensitiveHeader, isSensitiveName, maskHeaderValue } from './mask.js';
 import { OpenApiSpec, formatOpenApiError, type OpenApiError } from './openapi.js';
 import { HttpResponse, isMaskedResponseHeader } from './response.js';
@@ -192,6 +201,54 @@ export interface ResponseAssertions {
    * ```
    */
   toRespondWithin(ms: number, options?: ExpectOptions): Promise<void>;
+  /**
+   * The response is a GraphQL response (a JSON object with `data` and/or
+   * `errors`, whatever the HTTP status) without errors (API-5). A failure
+   * lists each error with its path and code:
+   * `Received: 1 GraphQL error (HTTP 200): order: Order 9 not found. (NOT_FOUND).`
+   * A body that is not a GraphQL response fails, also under `.not`.
+   *
+   * @example
+   * ```ts
+   * await expect(api.graphql({ query: '{ order(id: "42") { state } }' })).toHaveNoGraphQLErrors();
+   * ```
+   */
+  toHaveNoGraphQLErrors(options?: ExpectOptions): Promise<void>;
+  /**
+   * The GraphQL response has an error; with `expected`, one whose message
+   * equals the string or matches the RegExp, or that matches every property
+   * of a {@link GraphQLErrorMatch} (`message`, `path`, `code` from
+   * `extensions.code`). A body that is not a GraphQL response fails, also
+   * under `.not`.
+   *
+   * @example
+   * ```ts
+   * await expect(api.graphql({ query: '{ order(id: "9") { id } }' })).toHaveGraphQLError({
+   *   path: 'order',
+   *   code: 'NOT_FOUND',
+   * });
+   * await expect(res).toHaveGraphQLError(/not found/);
+   * ```
+   */
+  toHaveGraphQLError(
+    expected?: string | RegExp | GraphQLErrorMatch,
+    options?: ExpectOptions,
+  ): Promise<void>;
+  /**
+   * The GraphQL response's `data` has a value at `path` (`$.order.state`,
+   * the JSON-path subset of `toHaveJsonPath`, starting at `data`); with
+   * `expected`, the value deep-equals it (a RegExp tests a string). Errors
+   * next to the data do not fail it, but a failure message lists them. A
+   * body that is not a GraphQL response fails, also under `.not`.
+   *
+   * @example
+   * ```ts
+   * await expect((signal) =>
+   *   api.graphql({ query: '{ order(id: "42") { state } }', signal }),
+   * ).toHaveGraphQLData('$.order.state', 'PAID');
+   * ```
+   */
+  toHaveGraphQLData(path: string, expected?: unknown, options?: ExpectOptions): Promise<void>;
 }
 
 /** One check of one response. */
@@ -371,47 +428,219 @@ function shownHeaderExpected(name: string, expected: string | RegExp | undefined
     : expected;
 }
 
-function jsonPathChecker(path: string, expected: unknown): Checker {
-  const segments = parseJsonPath(path);
+/** Checks the value at a parsed JSON path of a JSON value; `label` prefixes the path. */
+function checkJsonValue(
+  value: unknown,
+  segments: readonly JsonPathSegment[],
+  path: string,
+  expected: unknown,
+  label: string,
+): Check {
   const withValue = expected !== undefined;
   const re = expected instanceof RegExp ? regexpOf(expected) : undefined;
-  const secretPath = isSecretPath(path);
   const shownExpected = shownJsonExpected(path, expected);
+  const expectedText = withValue
+    ? `${label}${path} = ${show(shownExpected)}`
+    : `a value at ${label}${path}`;
+  const found = getJsonPath(value, segments);
+  if (!found.found) {
+    return {
+      pass: false,
+      expectedText,
+      receivedText: `nothing at ${label}${path} (${label}${found.existing} exists)`,
+      expected: shownExpected,
+      actual: undefined,
+    };
+  }
+  const pass = !withValue
+    ? true
+    : re !== undefined
+      ? typeof found.value === 'string' && re.test(found.value)
+      : isDeepStrictEqual(found.value, expected);
+  const shown = redact(found.value, isSecretPath(path));
+  return {
+    pass,
+    expectedText,
+    receivedText: `${label}${path} = ${show(shown)}`,
+    expected: shownExpected,
+    actual: shown,
+  };
+}
+
+function jsonPathChecker(path: string, expected: unknown): Checker {
+  const segments = parseJsonPath(path);
   return (res) => {
     const body = readJson(res);
-    const expectedText = withValue ? `${path} = ${show(shownExpected)}` : `a value at ${path}`;
     if (!body.ok) {
+      const shownExpected = shownJsonExpected(path, expected);
       return {
         pass: false,
         unreadable: body.why,
-        expectedText,
+        expectedText:
+          expected !== undefined ? `${path} = ${show(shownExpected)}` : `a value at ${path}`,
         receivedText: body.why,
         expected: shownExpected,
         actual: undefined,
       };
     }
-    const found = getJsonPath(body.value, segments);
-    if (!found.found) {
+    return checkJsonValue(body.value, segments, path, expected, '');
+  };
+}
+
+function graphqlErrorCount(errors: readonly GraphQLFormattedError[], status: number): string {
+  return `${errors.length} GraphQL error${errors.length === 1 ? '' : 's'} (HTTP ${status})`;
+}
+
+function noGraphQLErrorsChecker(): Checker {
+  const expectedText = 'no GraphQL errors';
+  return (res) => {
+    const read = readGraphQL(res);
+    if (!read.ok) {
       return {
         pass: false,
+        unreadable: read.why,
         expectedText,
-        receivedText: `nothing at ${path} (${found.existing} exists)`,
+        receivedText: read.why,
+        expected: expectedText,
+        actual: undefined,
+      };
+    }
+    const errors = read.result.errors ?? [];
+    return {
+      pass: errors.length === 0,
+      expectedText,
+      receivedText:
+        errors.length === 0
+          ? `no GraphQL errors (HTTP ${res.status})`
+          : `${graphqlErrorCount(errors, res.status)}: ${formatGraphQLErrors(errors)}`,
+      expected: expectedText,
+      actual: errors.map(formatGraphQLError),
+      details: { graphqlErrors: errors },
+    };
+  };
+}
+
+function normaliseErrorMatch(
+  expected: string | RegExp | GraphQLErrorMatch | undefined,
+): GraphQLErrorMatch | undefined {
+  if (expected === undefined) return undefined;
+  if (typeof expected === 'string') return { message: expected };
+  if (expected instanceof RegExp) return { message: regexpOf(expected) };
+  const bad = (): never => {
+    throw new PrismError({
+      code: 'invalid-request',
+      message:
+        "toHaveGraphQLError() takes a message (string or RegExp) or { message?, path?, code? } with at least one of them, for example toHaveGraphQLError({ path: 'order', code: 'NOT_FOUND' }).",
+      retryable: false,
+    });
+  };
+  if (typeof expected !== 'object' || expected === null || Array.isArray(expected)) return bad();
+  const { message, path, code } = expected;
+  const known = new Set(['message', 'path', 'code']);
+  if (Object.keys(expected).some((key) => !known.has(key))) return bad();
+  if (message === undefined && path === undefined && code === undefined) return bad();
+  if (message !== undefined && typeof message !== 'string' && !(message instanceof RegExp)) {
+    return bad();
+  }
+  if (
+    path !== undefined &&
+    typeof path !== 'string' &&
+    !(Array.isArray(path) && path.every((p) => typeof p === 'string' || typeof p === 'number'))
+  ) {
+    return bad();
+  }
+  if (code !== undefined && typeof code !== 'string') return bad();
+  return {
+    ...(message === undefined
+      ? {}
+      : { message: message instanceof RegExp ? regexpOf(message) : message }),
+    ...(path === undefined ? {} : { path }),
+    ...(code === undefined ? {} : { code }),
+  };
+}
+
+function describeErrorMatch(match: GraphQLErrorMatch | undefined): string {
+  if (match === undefined) return 'a GraphQL error';
+  const parts: string[] = [];
+  if (match.message !== undefined) {
+    parts.push(
+      match.message instanceof RegExp
+        ? `message matching ${String(match.message)}`
+        : `message ${show(match.message)}`,
+    );
+  }
+  if (match.path !== undefined) {
+    parts.push(
+      `path ${show(typeof match.path === 'string' ? match.path : formatGraphQLPath(match.path))}`,
+    );
+  }
+  if (match.code !== undefined) parts.push(`code ${show(match.code)}`);
+  return `a GraphQL error with ${parts.join(', ')}`;
+}
+
+function graphqlErrorChecker(match: GraphQLErrorMatch | undefined): Checker {
+  const expectedText = describeErrorMatch(match);
+  return (res) => {
+    const read = readGraphQL(res);
+    if (!read.ok) {
+      return {
+        pass: false,
+        unreadable: read.why,
+        expectedText,
+        receivedText: read.why,
+        expected: expectedText,
+        actual: undefined,
+      };
+    }
+    const errors = read.result.errors ?? [];
+    const pass =
+      match === undefined ? errors.length > 0 : errors.some((e) => matchesGraphQLError(e, match));
+    return {
+      pass,
+      expectedText,
+      receivedText:
+        errors.length === 0
+          ? `no GraphQL errors (HTTP ${res.status})`
+          : `${graphqlErrorCount(errors, res.status)}: ${formatGraphQLErrors(errors)}`,
+      expected: expectedText,
+      actual: errors.map(formatGraphQLError),
+      details: { graphqlErrors: errors },
+    };
+  };
+}
+
+function graphqlDataChecker(path: string, expected: unknown): Checker {
+  const segments = parseJsonPath(path);
+  return (res) => {
+    const read = readGraphQL(res);
+    if (!read.ok) {
+      const shownExpected = shownJsonExpected(path, expected);
+      return {
+        pass: false,
+        unreadable: read.why,
+        expectedText:
+          expected !== undefined
+            ? `data ${path} = ${show(shownExpected)}`
+            : `a value at data ${path}`,
+        receivedText: read.why,
         expected: shownExpected,
         actual: undefined,
       };
     }
-    const pass = !withValue
-      ? true
-      : re !== undefined
-        ? typeof found.value === 'string' && re.test(found.value)
-        : isDeepStrictEqual(found.value, expected);
-    const shown = redact(found.value, secretPath);
+    const { data } = read.result;
+    const errors = read.result.errors ?? [];
+    const check = checkJsonValue(data ?? null, segments, path, expected, 'data ');
+    const noData = (data === undefined || data === null) && segments.length > 0;
+    const receivedText = noData
+      ? `data is ${data === undefined ? 'missing' : 'null'}`
+      : check.receivedText;
     return {
-      pass,
-      expectedText,
-      receivedText: `${path} = ${show(shown)}`,
-      expected: shownExpected,
-      actual: shown,
+      ...check,
+      receivedText:
+        errors.length === 0
+          ? receivedText
+          : `${receivedText}; ${graphqlErrorCount(errors, res.status)}: ${formatGraphQLErrors(errors)}`,
+      details: errors.length === 0 ? undefined : { graphqlErrors: errors },
     };
   };
 }
@@ -813,6 +1042,36 @@ function responseAssertions(source: ResponseSource, negated: boolean): ResponseA
     async toRespondWithin(ms, options) {
       return run(source, 'toRespondWithin', show(ms), negated, timeChecker(ms), ms, options);
     },
+    async toHaveNoGraphQLErrors(options) {
+      return run(
+        source,
+        'toHaveNoGraphQLErrors',
+        '',
+        negated,
+        noGraphQLErrorsChecker(),
+        'no GraphQL errors',
+        options,
+      );
+    },
+    async toHaveGraphQLError(expected, options) {
+      const match = normaliseErrorMatch(expected);
+      const args = expected === undefined ? '' : show(expected);
+      return run(
+        source,
+        'toHaveGraphQLError',
+        args,
+        negated,
+        graphqlErrorChecker(match),
+        describeErrorMatch(match),
+        options,
+      );
+    },
+    async toHaveGraphQLData(path, expected, options) {
+      const checker = graphqlDataChecker(path, expected);
+      const shown = shownJsonExpected(path, expected);
+      const args = expected === undefined ? show(path) : `${show(path)}, ${show(shown)}`;
+      return run(source, 'toHaveGraphQLData', args, negated, checker, shown, options);
+    },
   };
 }
 
@@ -825,8 +1084,10 @@ function responseAssertions(source: ResponseSource, negated: boolean): ResponseA
  * - `expect(response)`, `expect(api.get('/x'))` and
  *   `expect((signal) => api.get('/x', { signal }))` return
  *   {@link ResponseAssertions} (`toHaveStatus`, `toHaveHeader`,
- *   `toHaveJsonPath`, `toMatchSchema`, `toMatchOpenApi`, `toRespondWithin`). Only the function
- *   form retries, because only it can send the request again.
+ *   `toHaveJsonPath`, `toMatchSchema`, `toMatchOpenApi`, `toRespondWithin`,
+ *   and for GraphQL `toHaveNoGraphQLErrors`, `toHaveGraphQLError`,
+ *   `toHaveGraphQLData`). Only the function form retries, because only it
+ *   can send the request again.
  *
  * @example
  * ```ts

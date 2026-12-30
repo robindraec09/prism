@@ -2,8 +2,8 @@
 
 Prism's HTTP engine: one request pipeline (defaults, middleware, transport, metrics hooks) shared
 by API tests and load tests, built on `node:http`, `node:https` and `node:zlib`. On top of it, the
-API testing layer: auth middleware, retrying response assertions, JSON Schema validation, the
-`api` test fixture and session sharing with UI tests. Design:
+API testing layer: auth middleware, retrying response assertions, JSON Schema validation, a
+GraphQL client, the `api` test fixture and session sharing with UI tests. Design:
 [`docs/design/http-engine.md`](../../docs/design/http-engine.md) and
 [`docs/design/api-testing.md`](../../docs/design/api-testing.md). Users of `prismtest` import
 these helpers from `prismtest/api`.
@@ -37,6 +37,29 @@ are registered for masking). Matchers: `toHaveStatus`, `toHaveHeader`, `toHaveJs
 `toMatchSchema`, `toRespondWithin`, each with `.not`. Sessions: `api.session`, `exportSession`,
 `importSession`, `applySession(app, session)`, `readSession(app)` (web apps; native apps cannot
 share cookies yet).
+
+## GraphQL
+
+```ts
+import { expect, test } from 'prismtest';
+
+test('an order is paid', async ({ api }) => {
+  const created = api.graphql({
+    query: 'mutation Create($input: CreateOrderInput!) { createOrder(input: $input) { id } }',
+    variables: { input: { sku: 'TSHIRT-M', qty: 2 } },
+  });
+  await expect(created).toHaveNoGraphQLErrors(); // lists each error's path and code on failure
+  const { createOrder } = await created.data<{ createOrder: { id: string } }>();
+  await expect((signal) =>
+    api.graphql({ query: `{ order(id: "${createOrder.id}") { state } }`, signal }),
+  ).toHaveGraphQLData('$.order.state', 'PAID');
+});
+```
+
+`api.graphql()` sends `POST /graphql` (or `url`; `method: 'GET'` for queries) through the same
+pipeline as every request (auth middleware, cookies, metrics). `.data()` throws on GraphQL errors,
+`.result()` returns data and errors. Matchers: `toHaveNoGraphQLErrors`, `toHaveGraphQLError`,
+`toHaveGraphQLData`.
 
 ## Sharing sessions with UI tests
 

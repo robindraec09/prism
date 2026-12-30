@@ -585,6 +585,35 @@ describe('iterationClient', () => {
     await expect(e.text()).resolves.toBe('t');
   });
 
+  test('graphql() gets the same signals and keeps data() and result()', async () => {
+    const seen: { signal: AbortSignal }[] = [];
+    const reply = { data: { health: 'ok' } };
+    const base = {
+      graphql: (o: { signal: AbortSignal }) => {
+        seen.push(o);
+        const p = Promise.resolve({});
+        return Object.assign(p, {
+          data: () => Promise.resolve(reply.data),
+          result: () => Promise.resolve(reply),
+        });
+      },
+    } as unknown as HttpClient;
+    const fast = new AbortController();
+    const scope = new AbortController();
+    const { calls, signals } = counting(fast.signal, scope);
+    const c = iterationClient(base, signals);
+    await expect(c.graphql({ query: '{ health }' }).data()).resolves.toEqual({ health: 'ok' });
+    expect(seen[0]?.signal).toBe(fast.signal);
+    const own = new AbortController();
+    const held = c.graphql({ query: '{ health }', signal: own.signal });
+    expect(calls).toEqual({ plain: 1, hold: 1, release: 0 });
+    scope.abort(new Error('scoped'));
+    expect(seen[1]?.signal.aborted).toBe(true);
+    await expect(held.result()).resolves.toEqual(reply);
+    await expect(held.data()).resolves.toEqual({ health: 'ok' });
+    expect(calls).toEqual({ plain: 1, hold: 1, release: 1 });
+  });
+
   test('releases the scope when a held request rejects, and still rejects', async () => {
     const base = {
       get: () => Promise.reject(new Error('refused')),

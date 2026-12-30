@@ -2,10 +2,10 @@
 
 | | |
 | --- | --- |
-| Task | P0-25, split into **P0-25a**, **P0-25b** and **P0-25c** (§8); P0-25b adds driver cookies and `app.signInWith` (§6); P0-25c-1 adds OpenAPI validation (§10); P0-25c-2 adds the OAuth 2.0 authorization code grant with PKCE (§2) |
-| Requirements | API-2, API-3, API-4, API-8 (host side) |
+| Task | P0-25, split into **P0-25a**, **P0-25b** and **P0-25c** (§8); P0-25b adds driver cookies and `app.signInWith` (§6); P0-25c-1 adds OpenAPI validation (§10); P0-25c-2 adds the OAuth 2.0 authorization code grant with PKCE (§2); P1-42 adds the GraphQL client (§11) |
+| Requirements | API-2, API-3, API-4, API-5 (client; schema validation is P1-43), API-8 (host side) |
 | Status | Draft, for review. Config key name (§5) and the P0-25b split need human confirmation |
-| Code | `packages/api/src/{auth,expect,json-path,schema,openapi,session,fixture}.ts`; `prismtest`'s `test`, `expect` and `prismtest/api`; one key in core's launch options |
+| Code | `packages/api/src/{auth,expect,json-path,schema,openapi,graphql,session,fixture}.ts`; `prismtest`'s `test`, `expect` and `prismtest/api`; one key in core's launch options |
 
 ## 1. Public API
 
@@ -210,3 +210,42 @@ test('orders follow the contract', async ({ api }) => {
 **Fixed on the way.** The validator percent-encodes property names in its locations (`gift%20wrap`); `validateSchema` now decodes them (`$['gift wrap']`), and a property with such a name that failed its own schema no longer also yields an `additionalProperties` error.
 
 **Cost.** Nothing changes on the request path: validation runs only when a test calls it. Indexing a spec happens on first use per direction.
+
+## 11. GraphQL client (API-5, P1-42)
+
+```ts
+test('an order is paid', async ({ api }) => {
+  const created = api.graphql({
+    query: 'mutation Create($input: OrderInput!) { createOrder(input: $input) { id } }',
+    variables: { input: { sku: 'TSHIRT-M', qty: 2 } },
+    operationName: 'Create',
+  });
+  await expect(created).toHaveNoGraphQLErrors();
+  const { createOrder } = await created.data<{ createOrder: { id: string } }>();
+  await expect((signal) =>
+    api.graphql({ query: 'query($id: ID!) { order(id: $id) { status } }', variables: { id: createOrder.id }, signal }),
+  ).toHaveGraphQLData('$.order.status', 'PAID');
+});
+```
+
+**Request.** `HttpClient.graphql({ query, variables?, operationName?, extensions?, url?, method?, ...requestOptions })` is a method of every client (so of the `api` fixture and of load-test clients) and goes through the same pipeline: middleware (auth helpers), the cookie jar, timeouts, the signal, metrics. `POST` to `url` (default `/graphql`, joined to `baseURL` like any path) with the JSON body `{ query, variables, operationName, extensions }` (absent keys left out). `method: 'GET'` puts the same members in the URL query (`variables` and `extensions` as JSON), as GraphQL over HTTP allows for queries only. `accept: application/graphql-response+json, application/json` is sent unless the request sets `accept`. The metrics `name` (the PERF-3 grouping key) defaults to `operationName`. `json`, `body`, `form`, `multipart` and the HTTP `query` option are not accepted: the client builds the body, and `query` names the document. Other URL query parameters go into `url` (`url: '/graphql?tenant=a'`); with `GET` the GraphQL parameters are appended to them. URLs reach logs and reports, so with `GET`, `maskUrl` masks the values of secret-named variables (the query-key rule: `token`, `password`, `apiKey`, …, at any depth) inside the `variables` parameter; a secret under another name stays readable, so secret variables belong in a `POST`. Invalid options (no document, `method` other than `POST`/`GET`, non-object `variables`/`extensions`, an empty `operationName`) reject with a `TypeError` before anything is sent.
+
+**Breaking change to `HttpClient`.** `graphql()` is a new **required** member of the exported `HttpClient` interface. Code that calls a client is not affected, but code that *implements* `HttpClient` itself (a wrapper, or a fake in a user's tests) no longer compiles until it adds `graphql`; in this repository that was `iterationClient` in `@prismtest/perf`, updated in P1-42. The member is required rather than optional on purpose: with `graphql?()`, every `api.graphql(...)` call in a strict TypeScript test would need `!` or `?.`, which costs every user to spare the few who implement the interface. `@prismtest/api` is not published yet (0.x), so no released user is affected; the release notes of the first release that ships P1-42 must list it.
+
+**Mutations over GET.** A mutation or subscription sent with `GET` is refused before sending. The operation's type comes from a light scan of the document (`graphqlOperationType`, internal): comments, strings, block strings, nesting, fragments and directives are skipped, and the operation `operationName` selects (or the only one) gives the type. When the scan cannot tell (a syntax error, an unknown name, several operations without a name), the request is sent and the server decides; a conforming server answers a mutation over GET with 405.
+
+**Responses.** GraphQL errors usually come with HTTP 200, so they never reject the request promise. `ResponsePromise` gains two readers on the returned `GraphQLResponsePromise`: `.result()` returns `{ data, errors, extensions }` (partial data next to errors), `.data()` returns `data` and rejects with `GraphQLResponseError` when there are errors or no data. A body that is not a GraphQL response (not JSON, not an object, neither `data` nor `errors`, a malformed `errors` entry) rejects both with `GraphQLResponseError`, whatever the HTTP status, so a 400 with `application/graphql-response+json` errors is read like a 200. `parseGraphQLResponse(res)` does the same for a response sent by hand. `GraphQLResponseError` carries `errors`, `data`, `status` and the masked `request`; its message names the request, the status and each error as `path: message (CODE)` (`orders[0].sku: SKU hidden. (FORBIDDEN)`), goes through `maskSecrets`, and never quotes the body.
+
+**Assertions** (retrying with the function form, like the other matchers, §3):
+
+| Matcher | Passes when |
+| --- | --- |
+| `toHaveNoGraphQLErrors()` | the body is a GraphQL response with no `errors` (or an empty array). A failure lists up to five errors with their paths and codes; all are in `details.graphqlErrors` |
+| `toHaveGraphQLError(expected?)` | there is an error; with a string or RegExp, one whose message matches; with `{ message?, path?, code? }`, one error that matches all given (`path` as an array or as `formatGraphQLPath` writes it, `code` is `extensions.code`) |
+| `toHaveGraphQLData(path, expected?)` | `data` has a value at the JSON path (`$.order.status`, the subset of `toHaveJsonPath`), deep-equal to `expected` or matching a RegExp. Errors next to the data do not fail it; a failure lists them |
+
+A body that is not a GraphQL response fails all three with and without `.not`, as unreadable bodies do for `toHaveJsonPath`. Values under secret-looking keys are masked in messages as in §3.
+
+**Dependency (decision D4).** P1-42 adds none. Sending a document needs no parser; the only place the client looks inside the document is the GET guard above, where a scan of about 80 lines is enough and an unsure answer defers to the server. The `graphql` package (MIT, no dependencies), approved in D4, comes with P1-43, which needs a real parser and validator to check operations and responses against SDL or an introspection result; P1-43 can then replace the scan with `parse()`.
+
+**Not in P1-42.** Schema validation (P1-43), `DocumentNode` input (a `gql` tag result; pass `print(doc)` for now), persisted-query helpers beyond passing `extensions`, multipart file uploads (the GraphQL multipart request spec), subscriptions over WebSocket or SSE (API-6), and batching (an array of operations in one request).

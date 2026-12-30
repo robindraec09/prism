@@ -4,6 +4,13 @@ import https from 'node:https';
 import { destroyStreams, encodeForm, encodeMultipart } from './body.js';
 import { CookieJar } from './cookies.js';
 import { ACCEPT_ENCODING } from './decode.js';
+import {
+  graphqlData,
+  graphqlOperationType,
+  parseGraphQLResponse,
+  type GraphQLRequestOptions,
+  type GraphQLResult,
+} from './graphql.js';
 import { PreparedRequestImpl } from './request.js';
 import type { HttpResponse } from './response.js';
 import { createTransport } from './transport.js';
@@ -37,6 +44,33 @@ export interface ResponsePromise extends Promise<HttpResponse> {
 
 /** Options for methods that usually carry no body. */
 export type BodylessRequestOptions = Omit<RequestOptions, 'method'>;
+
+/**
+ * The promise returned by {@link HttpClient.graphql}: a {@link ResponsePromise}
+ * (await it for the HTTP response, or pass it to `expect`) with two GraphQL
+ * readers.
+ *
+ * @example
+ * ```ts
+ * const { order } = await api
+ *   .graphql({ query: 'query($id: ID!) { order(id: $id) { state } }', variables: { id: '42' } })
+ *   .data<{ order: { state: string } }>();
+ * ```
+ */
+export interface GraphQLResponsePromise extends ResponsePromise {
+  /**
+   * Waits for the response and returns its `data`. Rejects with
+   * `GraphQLResponseError` when the response has GraphQL errors (even with
+   * partial data), no data, or is not a GraphQL response.
+   */
+  data<TData = Record<string, unknown>>(): Promise<TData>;
+  /**
+   * Waits for the response and returns the whole GraphQL result (`data`,
+   * `errors`, `extensions`), errors included. Rejects with
+   * `GraphQLResponseError` only when the body is not a GraphQL response.
+   */
+  result<TData = Record<string, unknown>>(): Promise<GraphQLResult<TData>>;
+}
 
 /**
  * An HTTP client: one request pipeline (defaults, middleware, transport,
@@ -74,6 +108,36 @@ export interface HttpClient {
   delete(url: string | URL, options?: BodylessRequestOptions): ResponsePromise;
   /** Sends an `OPTIONS` request. @example `await api.options('/users')` */
   options(url: string | URL, options?: BodylessRequestOptions): ResponsePromise;
+  /**
+   * Sends a GraphQL request (API-5) to `/graphql` (or `options.url`) through
+   * the same pipeline as every other request: middleware (auth), cookies,
+   * timeouts, metrics. `POST` with a JSON body by default; `method: 'GET'`
+   * puts the request in the URL, for queries only (GraphQL over HTTP). Sends
+   * `accept: application/graphql-response+json, application/json` unless
+   * the request sets `accept`. The metrics `name` defaults to the
+   * `operationName`.
+   *
+   * GraphQL errors do not reject the promise (they usually come with HTTP
+   * 200): read them with `.result()`, let `.data()` throw on them, or assert
+   * with `expect(…).toHaveNoGraphQLErrors()`.
+   *
+   * @example
+   * ```ts
+   * const created = api.graphql({
+   *   query: 'mutation Create($input: CreateOrderInput!) { createOrder(input: $input) { id } }',
+   *   variables: { input: { sku: 'TSHIRT-M', qty: 2 } },
+   *   operationName: 'Create',
+   * });
+   * await expect(created).toHaveNoGraphQLErrors();
+   * const { createOrder } = await created.data<{ createOrder: { id: string } }>();
+   *
+   * // Retried until the order is paid or the timeout expires:
+   * await expect((signal) =>
+   *   api.graphql({ query: `{ order(id: "${createOrder.id}") { state } }`, signal }),
+   * ).toHaveGraphQLData('$.order.state', 'PAID');
+   * ```
+   */
+  graphql(options: GraphQLRequestOptions): GraphQLResponsePromise;
   /**
    * Returns a new client with these options layered over this client's:
    * headers and tags are merged, middleware, metrics hooks and masked header
@@ -196,6 +260,73 @@ function toResponsePromise(promise: Promise<HttpResponse>): ResponsePromise {
     json: <T>() => promise.then((res) => res.json<T>()),
     text: () => promise.then((res) => res.text()),
   });
+}
+
+const GRAPHQL_ACCEPT = 'application/graphql-response+json, application/json';
+const GRAPHQL_OPTIONS = [
+  'query',
+  'variables',
+  'operationName',
+  'extensions',
+  'url',
+  'method',
+] as const;
+
+function isPlainObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Checks `graphql()` options and splits them into the GraphQL request and HTTP options. */
+function graphqlRequest(options: GraphQLRequestOptions): {
+  url: string | URL;
+  method: 'GET' | 'POST';
+  payload: Record<string, unknown>;
+  http: RequestOptions;
+} {
+  if (!isPlainObject(options) || typeof options.query !== 'string' || options.query.trim() === '') {
+    throw new TypeError(
+      "graphql() needs a GraphQL document in `query`, for example api.graphql({ query: '{ health }' }).",
+    );
+  }
+  const method = options.method ?? 'POST';
+  if (method !== 'POST' && method !== 'GET') {
+    throw new TypeError(
+      `graphql() option method must be 'POST' or 'GET', but got ${String(method)}.`,
+    );
+  }
+  for (const key of ['variables', 'extensions'] as const) {
+    if (options[key] !== undefined && !isPlainObject(options[key])) {
+      throw new TypeError(`graphql() option ${key} must be a plain object.`);
+    }
+  }
+  if (
+    options.operationName !== undefined &&
+    (typeof options.operationName !== 'string' || options.operationName === '')
+  ) {
+    throw new TypeError('graphql() option operationName must be a non-empty string.');
+  }
+  for (const key of ['json', 'body', 'form', 'multipart'] as const) {
+    if ((options as unknown as Record<string, unknown>)[key] !== undefined) {
+      throw new TypeError(
+        `graphql() builds the request body itself; remove \`${key}\` and pass query, variables and operationName.`,
+      );
+    }
+  }
+  if (method === 'GET') {
+    const type = graphqlOperationType(options.query, options.operationName);
+    if (type === 'mutation' || type === 'subscription') {
+      throw new TypeError(
+        `graphql() cannot send a ${type} with method 'GET' (GraphQL over HTTP allows GET for queries only); use the default POST.`,
+      );
+    }
+  }
+  const payload: Record<string, unknown> = { query: options.query };
+  if (options.variables !== undefined) payload.variables = options.variables;
+  if (options.operationName !== undefined) payload.operationName = options.operationName;
+  if (options.extensions !== undefined) payload.extensions = options.extensions;
+  const http: Record<string, unknown> = { ...options };
+  for (const key of GRAPHQL_OPTIONS) Reflect.deleteProperty(http, key);
+  return { url: options.url ?? '/graphql', method, payload, http: http as RequestOptions };
 }
 
 /** Connection pools created by a root client, shared with clients made by `extend`. */
@@ -342,6 +473,40 @@ function buildClient(
     );
   }
 
+  function graphql(options: GraphQLRequestOptions): GraphQLResponsePromise {
+    let response: ResponsePromise;
+    try {
+      const { url, method, payload, http } = graphqlRequest(options);
+      const headers: Record<string, string | number | null | undefined> = {
+        ...http.headers,
+      };
+      if (!Object.keys(headers).some((name) => name.toLowerCase() === 'accept')) {
+        headers.accept = GRAPHQL_ACCEPT;
+      }
+      const opts: RequestOptions = {
+        ...http,
+        headers,
+        name: http.name ?? options.operationName,
+      };
+      if (method === 'GET') {
+        const query: Record<string, string> = { query: options.query };
+        if (payload.variables !== undefined) query.variables = JSON.stringify(payload.variables);
+        if (payload.operationName !== undefined)
+          query.operationName = String(payload.operationName);
+        if (payload.extensions !== undefined) query.extensions = JSON.stringify(payload.extensions);
+        response = send(url, { ...opts, query }, 'GET');
+      } else {
+        response = send(url, { ...opts, json: payload }, 'POST');
+      }
+    } catch (err) {
+      response = toResponsePromise(Promise.reject(err as Error));
+    }
+    return Object.assign(response, {
+      data: <TData>() => response.then((res) => graphqlData<TData>(res)),
+      result: <TData>() => response.then((res) => parseGraphQLResponse<TData>(res)),
+    });
+  }
+
   function send(
     url: string | URL,
     opts: RequestOptions | undefined,
@@ -375,6 +540,7 @@ function buildClient(
     patch: (url, opts) => send(url, opts, 'PATCH'),
     delete: (url, opts) => send(url, opts, 'DELETE'),
     options: (url, opts) => send(url, opts, 'OPTIONS'),
+    graphql,
     extend(more) {
       const headers: Record<string, string> = { ...defaultHeaders };
       mergeHeaders(headers, more.headers);
