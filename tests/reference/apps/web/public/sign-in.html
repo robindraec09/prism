@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign in</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Sign in</h1>
+      <form data-testid="sign-in-form" aria-label="Sign in" novalidate>
+        <label
+          >User name <input data-testid="username" name="username" autocomplete="username" required
+        /></label>
+        <label
+          >Password
+          <input
+            data-testid="password"
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+        /></label>
+        <label><input data-testid="remember" name="remember" type="checkbox" /> Remember me</label>
+        <button data-testid="sign-in" type="submit">Sign in</button>
+      </form>
+      <p data-testid="sign-in-error" role="alert" hidden></p>
+      <p data-testid="sign-in-status" role="status"></p>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const form = document.querySelector('[data-testid="sign-in-form"]');
+      const error = document.querySelector('[data-testid="sign-in-error"]');
+      const button = document.querySelector('[data-testid="sign-in"]');
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        error.hidden = true;
+        const data = new FormData(form);
+        if (!data.get('username') || !data.get('password')) {
+          error.textContent = 'Enter your user name and password';
+          error.hidden = false;
+          return;
+        }
+        button.disabled = true;
+        prism.show('sign-in-status', 'Signing in…');
+        try {
+          const response = await fetch('/api/sign-in', {
+            method: 'POST',
+            body: new URLSearchParams({
+              username: data.get('username'),
+              password: data.get('password'),
+            }),
+          });
+          const body = await response.json();
+          if (!response.ok) {
+            error.textContent = body.error;
+            error.hidden = false;
+            prism.show('sign-in-status', '');
+            return;
+          }
+          prism.show('sign-in-status', `Signed in as ${body.user}`);
+          // ?next= may name a page of this origin only.
+          const next = new URL(
+            new URLSearchParams(location.search).get('next') ?? '/orders.html',
+            location.href,
+          );
+          location.assign(next.origin === location.origin ? next.href : '/orders.html');
+        } finally {
+          button.disabled = false;
+        }
+      });
+      prism.ready();
+    </script>
+  </body>
+</html>

@@ -251,6 +251,24 @@ importers:
         specifier: ^5.6.0
         version: 5.9.3
 
+  tests/reference/apps/web:
+    devDependencies:
+      '@prismtest/core':
+        specifier: workspace:*
+        version: link:../../../../packages/core
+      '@prismtest/web':
+        specifier: workspace:*
+        version: link:../../../../packages/web
+      '@types/node':
+        specifier: ^22.10.0
+        version: 22.20.7
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^3.0.0
+        version: 3.2.7(@types/node@22.20.7)
+
 packages:
 
   '@algolia/abtesting@1.33.0':

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Shadow DOM</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      prism-open-card,
+      prism-closed-card,
+      .dsd {
+        display: block;
+        border: 1px solid #888;
+        padding: 8px;
+        margin: 8px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Shadow DOM</h1>
+      <p>Last action: <span data-testid="shadow-result" role="status">none</span></p>
+      <button data-testid="light-button" id="light-btn" type="button">Light DOM button</button>
+
+      <prism-open-card data-testid="open-host">
+        <button data-testid="slotted-button" slot="action" type="button">Slotted button</button>
+      </prism-open-card>
+      <prism-closed-card data-testid="closed-host"></prism-closed-card>
+
+      <div class="dsd" data-testid="dsd-host">
+        <template shadowrootmode="open">
+          <p>Declarative open shadow root</p>
+          <button data-testid="dsd-button" id="dsd-btn" type="button">
+            Declarative shadow button
+          </button>
+        </template>
+      </div>
+      <div class="dsd" data-testid="dsd-closed-host">
+        <template shadowrootmode="closed">
+          <p>Declarative closed shadow root</p>
+          <button data-testid="dsd-closed-button" id="dsd-closed-btn" type="button">
+            Declarative closed button
+          </button>
+        </template>
+      </div>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const report = (text) => prism.show('shadow-result', text);
+      function fill(root, kind) {
+        const cap = kind[0].toUpperCase() + kind.slice(1);
+        root.innerHTML = `
+          <h2>${cap} shadow card</h2>
+          <p data-testid="${kind}-shadow-text">Inside the ${kind} shadow root</p>
+          <label>${cap} input <input data-testid="${kind}-shadow-input" id="${kind}-input"></label>
+          <button data-testid="${kind}-shadow-button" id="${kind}-btn" type="button">${cap} shadow button</button>
+          <slot name="action"></slot>`;
+        root
+          .querySelector('button')
+          .addEventListener('click', () => report(`${kind} button clicked`));
+        root
+          .querySelector('input')
+          .addEventListener('input', (e) => report(`${kind} input: ${e.target.value}`));
+      }
+      customElements.define(
+        'prism-open-card',
+        class extends HTMLElement {
+          connectedCallback() {
+            if (this.shadowRoot) return;
+            fill(this.attachShadow({ mode: 'open' }), this.getAttribute('kind') ?? 'open');
+          }
+        },
+      );
+      customElements.define(
+        'prism-closed-card',
+        class extends HTMLElement {
+          #root;
+          connectedCallback() {
+            if (this.#root) return;
+            this.#root = this.attachShadow({ mode: 'closed' });
+            fill(this.#root, 'closed');
+            // An open root inside the closed one.
+            const nested = document.createElement('prism-open-card');
+            nested.setAttribute('kind', 'nested');
+            nested.dataset.testid = 'nested-host';
+            this.#root.append(nested);
+          }
+        },
+      );
+      document
+        .querySelector('[data-testid="light-button"]')
+        .addEventListener('click', () => report('light button clicked'));
+      document
+        .querySelector('[data-testid="slotted-button"]')
+        .addEventListener('click', () => report('slotted button clicked'));
+      document
+        .querySelector('[data-testid="dsd-host"]')
+        .shadowRoot.querySelector('button')
+        .addEventListener('click', () => report('declarative button clicked'));
+      // The closed declarative root is out of reach; its click arrives retargeted to the host.
+      document
+        .querySelector('[data-testid="dsd-closed-host"]')
+        .addEventListener('click', () => report('declarative closed button clicked'));
+      prism.ready();
+    </script>
+  </body>
+</html>

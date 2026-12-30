@@ -1,0 +1,16 @@
+{
+  "extends": "../../../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // server.mjs is plain JavaScript run by Node; it is checked through its JSDoc types.
+    "allowJs": true,
+    "checkJs": true,
+    // The browser test runs the web driver from its sources, as Vitest does (vitest.config.ts).
+    "paths": {
+      "@prismtest/core": ["../../../../packages/core/src/index.ts"],
+      "@prismtest/web": ["../../../../packages/web/src/index.ts"]
+    }
+  },
+  // public/ holds browser scripts, not Node code; contract.test.ts checks them.
+  "include": ["*.mjs", "*.ts"]
+}

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hover menu</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      .menu {
+        position: relative;
+        display: inline-block;
+      }
+      .menu-panel {
+        display: none;
+        position: absolute;
+        top: 100%;
+        left: 0;
+        min-width: 160px;
+        background: #f4f4f8;
+        border: 1px solid #888;
+        padding: 4px;
+        z-index: 1;
+      }
+      .menu:hover .menu-panel {
+        display: block;
+      }
+      .menu-panel button {
+        display: block;
+        width: 100%;
+        text-align: left;
+      }
+      .tooltip-wrap {
+        position: relative;
+        display: inline-block;
+        margin-top: 140px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Hover menu</h1>
+      <!-- The panel is shown by CSS :hover only: a click without hovering first cannot reach it. -->
+      <div class="menu" data-testid="menu">
+        <button data-testid="menu-button" type="button" aria-haspopup="menu">Products</button>
+        <div class="menu-panel" data-testid="menu-panel" role="menu" aria-label="Products">
+          <button data-testid="menu-item-alpha" type="button" role="menuitem">Alpha</button>
+          <button data-testid="menu-item-beta" type="button" role="menuitem">Beta</button>
+        </div>
+      </div>
+      <p>Chosen: <span data-testid="menu-result"></span></p>
+      <div class="tooltip-wrap">
+        <span data-testid="tooltip-target" tabindex="0">Hover for help</span>
+        <span data-testid="tooltip" role="tooltip" hidden>Help text shown on hover</span>
+      </div>
+      <p>Hover events: <span data-testid="hover-count">0</span></p>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      for (const item of document.querySelectorAll('[role="menuitem"]')) {
+        item.addEventListener('click', () => prism.show('menu-result', item.textContent));
+      }
+      const target = document.querySelector('[data-testid="tooltip-target"]');
+      const tooltip = document.querySelector('[data-testid="tooltip"]');
+      let hovers = 0;
+      target.addEventListener('mouseenter', () => {
+        tooltip.hidden = false;
+        prism.show('hover-count', String(++hovers));
+      });
+      target.addEventListener('mouseleave', () => {
+        tooltip.hidden = true;
+      });
+      prism.ready();
+    </script>
+  </body>
+</html>

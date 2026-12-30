@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Drag and drop</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      .card {
+        display: inline-block;
+        padding: 8px 12px;
+        background: #dde;
+        border: 1px solid #446;
+        cursor: grab;
+      }
+      .zone {
+        display: inline-block;
+        width: 220px;
+        min-height: 90px;
+        border: 2px dashed #446;
+        padding: 6px;
+        vertical-align: top;
+      }
+      .zone.over {
+        background: #efe;
+      }
+      .track {
+        position: relative;
+        width: 300px;
+        height: 24px;
+        background: #ddd;
+        border-radius: 12px;
+        touch-action: none;
+      }
+      .handle {
+        position: absolute;
+        top: 0;
+        width: 24px;
+        height: 24px;
+        border-radius: 12px;
+        background: #446;
+        touch-action: none;
+      }
+      .area {
+        position: relative;
+        width: 320px;
+        height: 200px;
+        border: 1px solid #888;
+      }
+      .movable {
+        position: absolute;
+        left: 10px;
+        top: 10px;
+        width: 50px;
+        height: 50px;
+        background: #c64;
+        touch-action: none;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Drag and drop</h1>
+      <section>
+        <h2>HTML5 drag and drop</h2>
+        <div class="row">
+          <div class="zone" data-testid="source-zone" aria-label="Source">
+            <span class="card" data-testid="drag-card" draggable="true">Card</span>
+          </div>
+          <div class="zone" data-testid="drop-zone" aria-label="Drop here">Drop here</div>
+        </div>
+        <p>Result: <span data-testid="drop-result">not dropped</span></p>
+        <ol data-testid="dnd-events" aria-label="Drag events"></ol>
+      </section>
+      <section>
+        <h2>Pointer drag</h2>
+        <div class="track" data-testid="slider-track">
+          <div
+            class="handle"
+            data-testid="slider-handle"
+            role="slider"
+            aria-label="Level"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          ></div>
+        </div>
+        <p>Level: <span data-testid="slider-value">0</span></p>
+        <div class="area" data-testid="move-area">
+          <div class="movable" data-testid="movable-box"></div>
+        </div>
+        <p>Box at: <span data-testid="box-position">10,10</span></p>
+      </section>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      const card = q('drag-card');
+      const zones = [q('source-zone'), q('drop-zone')];
+      // Logs each event type once in a row, so a drag reads dragstart, dragenter, dragover, drop, dragend.
+      let last = '';
+      const note = (type) => {
+        if (type !== last) prism.log('dnd-events', type);
+        last = type;
+      };
+      card.addEventListener('dragstart', (event) => {
+        event.dataTransfer.setData('text/plain', 'drag-card');
+        event.dataTransfer.effectAllowed = 'move';
+        note('dragstart');
+      });
+      card.addEventListener('dragend', () => note('dragend'));
+      for (const zone of zones) {
+        zone.addEventListener('dragenter', (event) => {
+          event.preventDefault();
+          zone.classList.add('over');
+          if (zone.dataset.testid === 'drop-zone') note('dragenter');
+        });
+        zone.addEventListener('dragover', (event) => {
+          event.preventDefault();
+          if (zone.dataset.testid === 'drop-zone') note('dragover');
+        });
+        zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+        zone.addEventListener('drop', (event) => {
+          event.preventDefault();
+          zone.classList.remove('over');
+          if (event.dataTransfer.getData('text/plain') !== 'drag-card') return;
+          zone.append(card);
+          if (zone.dataset.testid === 'drop-zone') note('drop');
+          prism.show(
+            'drop-result',
+            zone.dataset.testid === 'drop-zone' ? 'dropped' : 'not dropped',
+          );
+        });
+      }
+
+      // Pointer-driven: the handle follows the pointer while it is pressed.
+      function draggable(el, move) {
+        el.addEventListener('pointerdown', (event) => {
+          el.setPointerCapture(event.pointerId);
+          const onMove = (e) => move(e);
+          const onUp = () => {
+            el.removeEventListener('pointermove', onMove);
+            el.removeEventListener('pointerup', onUp);
+          };
+          el.addEventListener('pointermove', onMove);
+          el.addEventListener('pointerup', onUp);
+        });
+      }
+      const track = q('slider-track');
+      const handle = q('slider-handle');
+      draggable(handle, (event) => {
+        const box = track.getBoundingClientRect();
+        const x = Math.min(Math.max(event.clientX - box.left - 12, 0), box.width - 24);
+        const value = Math.round((x / (box.width - 24)) * 100);
+        handle.style.left = `${x}px`;
+        handle.setAttribute('aria-valuenow', String(value));
+        prism.show('slider-value', String(value));
+      });
+      const area = q('move-area');
+      const movable = q('movable-box');
+      draggable(movable, (event) => {
+        const box = area.getBoundingClientRect();
+        const x = Math.round(Math.min(Math.max(event.clientX - box.left - 25, 0), box.width - 52));
+        const y = Math.round(Math.min(Math.max(event.clientY - box.top - 25, 0), box.height - 52));
+        movable.style.left = `${x}px`;
+        movable.style.top = `${y}px`;
+        prism.show('box-position', `${x},${y}`);
+      });
+      prism.ready();
+    </script>
+  </body>
+</html>

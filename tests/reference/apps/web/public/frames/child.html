@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Same-origin frame</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      body {
+        background: #eef8ee;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <button data-testid="child-button" type="button">Child button</button>
+      <span>Child presses <b data-testid="child-count">0</b></span>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </div>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      let presses = 0;
+      document
+        .querySelector('[data-testid="child-button"]')
+        .addEventListener('click', () => prism.show('child-count', String(++presses)));
+      prism.ready();
+    </script>
+  </body>
+</html>

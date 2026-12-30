@@ -2,5 +2,7 @@ packages:
   - 'packages/*'
   # Private, never published: smoke tests of the built packages (tests/cjs-smoke, P0-16).
   - 'tests/*'
+  # Private, never published: apps the reference suite tests against (P1-48 web app).
+  - 'tests/reference/apps/*'
   # Private, never published: the docs site (P0-14, docs/design/docs-site.md).
   - 'docs/site'

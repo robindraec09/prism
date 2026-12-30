@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tabs and popups</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Tabs and popups</h1>
+      <div class="row">
+        <button data-testid="open-popup" type="button">Open popup window</button>
+        <a data-testid="open-tab-link" href="/popup-child.html?via=link" target="_blank"
+          >Open in a new tab</a
+        >
+        <a
+          data-testid="open-noopener-link"
+          href="/popup-child.html?via=noopener"
+          target="_blank"
+          rel="noopener"
+        >
+          New tab without opener
+        </a>
+        <button data-testid="open-cross-origin-popup" type="button">
+          Open popup on the other origin
+        </button>
+        <button data-testid="open-delayed-popup" type="button">Open popup in 500 ms</button>
+        <button data-testid="close-popup" type="button">Close the popup</button>
+      </div>
+      <p>Popup: <span data-testid="popup-state" role="status">none</span></p>
+      <ol data-testid="popup-messages" aria-label="Messages from popups"></ol>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      let popup = null;
+      const open = (url, name) => {
+        popup = window.open(url, name, 'popup,width=480,height=360');
+        prism.show('popup-state', popup ? 'open' : 'blocked');
+        const watch = setInterval(() => {
+          if (popup && popup.closed) {
+            clearInterval(watch);
+            prism.show('popup-state', 'closed');
+          }
+        }, 100);
+      };
+      q('open-popup').addEventListener('click', () =>
+        open('/popup-child.html?via=window.open', 'child'),
+      );
+      q('open-cross-origin-popup').addEventListener('click', () =>
+        open(prism.url('/popup-child.html?via=cross-origin'), 'cross-child'),
+      );
+      q('open-delayed-popup').addEventListener('click', () => {
+        setTimeout(() => open('/popup-child.html?via=delayed', 'delayed-child'), 500);
+      });
+      q('close-popup').addEventListener('click', () => popup?.close());
+      addEventListener('message', (event) => {
+        if (event.origin !== prism.ref.originA && event.origin !== prism.ref.originB) return;
+        prism.log('popup-messages', String(event.data));
+      });
+      prism.ready();
+    </script>
+  </body>
+</html>

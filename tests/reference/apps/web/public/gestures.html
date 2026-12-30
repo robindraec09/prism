@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Clicks and gestures</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      .target {
+        display: inline-block;
+        width: 220px;
+        padding: 16px;
+        border: 2px solid #446;
+        background: #eef;
+        user-select: none;
+        touch-action: none;
+      }
+      .context-menu {
+        position: fixed;
+        background: #fff;
+        border: 1px solid #888;
+        padding: 4px;
+      }
+      .wheel-area {
+        width: 300px;
+        height: 120px;
+        border: 2px dashed #446;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Clicks and gestures</h1>
+      <section class="row">
+        <button data-testid="click-target" type="button">Click me</button>
+        <span>Clicks: <b data-testid="click-count">0</b></span>
+      </section>
+      <section class="row">
+        <div class="target" data-testid="dbl-target">Double-click me</div>
+        <span>Double clicks: <b data-testid="dbl-count">0</b></span>
+      </section>
+      <section class="row">
+        <div class="target" data-testid="context-target">Right-click or long-press me</div>
+        <span data-testid="context-result"></span>
+      </section>
+      <div
+        class="context-menu"
+        data-testid="context-menu"
+        role="menu"
+        aria-label="Context menu"
+        hidden
+      >
+        <button data-testid="context-copy" type="button" role="menuitem">Copy</button>
+        <button data-testid="context-delete" type="button" role="menuitem">Delete</button>
+      </div>
+      <section class="row">
+        <div class="target" data-testid="hold-target">Press and hold (600 ms)</div>
+        <span data-testid="hold-result"></span>
+      </section>
+      <section>
+        <div class="wheel-area" data-testid="wheel-area">Scroll the wheel here</div>
+        <p>Wheel: <span data-testid="wheel-delta">0,0</span></p>
+      </section>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      let clicks = 0;
+      let doubles = 0;
+      q('click-target').addEventListener('click', () =>
+        prism.show('click-count', String(++clicks)),
+      );
+      q('dbl-target').addEventListener('dblclick', () =>
+        prism.show('dbl-count', String(++doubles)),
+      );
+
+      const menu = q('context-menu');
+      q('context-target').addEventListener('contextmenu', (event) => {
+        event.preventDefault();
+        menu.style.left = `${event.clientX}px`;
+        menu.style.top = `${event.clientY}px`;
+        menu.hidden = false;
+        prism.show('context-result', 'Menu open');
+      });
+      for (const item of menu.querySelectorAll('button')) {
+        item.addEventListener('click', () => {
+          menu.hidden = true;
+          prism.show('context-result', `Chose ${item.textContent}`);
+        });
+      }
+
+      // A press counts as held when the pointer stays down for 600 ms or more.
+      let downAt = 0;
+      q('hold-target').addEventListener('pointerdown', () => {
+        downAt = performance.now();
+      });
+      q('hold-target').addEventListener('pointerup', () => {
+        const held = Math.round(performance.now() - downAt);
+        prism.show('hold-result', held >= 600 ? 'Held' : 'Too short');
+      });
+
+      let dx = 0;
+      let dy = 0;
+      q('wheel-area').addEventListener(
+        'wheel',
+        (event) => {
+          event.preventDefault();
+          dx += event.deltaX;
+          dy += event.deltaY;
+          prism.show('wheel-delta', `${Math.round(dx)},${Math.round(dy)}`);
+        },
+        { passive: false },
+      );
+      prism.ready();
+    </script>
+  </body>
+</html>

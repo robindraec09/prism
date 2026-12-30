@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Frame level 2</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      body {
+        background: #f3f0ff;
+      }
+      iframe {
+        display: block;
+        border: 2px solid #864;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <button data-testid="press" type="button">Press</button>
+      <span
+        >Level <b data-testid="frame-level">2</b>, pressed <b data-testid="press-count">0</b></span
+      >
+      <span>Origin <b data-testid="origin">?</b></span>
+    </div>
+    <label>Level 2 input <input data-testid="frame-input" /></label>
+    <iframe data-testid="inner-frame" title="Level 3 frame" width="560" height="220"></iframe>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script src="/frames/level.js"></script>
+    <script>
+      // Level 3 is on the other origin again, so it is cross-origin to this frame.
+      document.querySelector('[data-testid="inner-frame"]').src = prism.url('/frames/level-3.html');
+      prism.ready();
+    </script>
+  </body>
+</html>

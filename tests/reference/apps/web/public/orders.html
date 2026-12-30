@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Orders</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+      <span data-testid="signed-in-user"></span>
+      <button data-testid="sign-out" type="button" hidden>Sign out</button>
+    </header>
+    <main>
+      <h1>Orders</h1>
+      <p data-testid="orders-source"></p>
+      <p data-testid="orders-status" role="status">Loading orders…</p>
+      <p data-testid="orders-signed-out" hidden>
+        You are not signed in. <a href="/sign-in.html">Sign in</a>
+      </p>
+      <p data-testid="orders-error" role="alert" hidden></p>
+      <p data-testid="orders-empty" hidden>No orders yet</p>
+      <table data-testid="orders-table" hidden>
+        <thead>
+          <tr>
+            <th>Order</th>
+            <th>Item</th>
+            <th>Quantity</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody data-testid="orders-list"></tbody>
+      </table>
+      <button data-testid="orders-reload" type="button">Reload</button>
+      <form data-testid="new-order-form" aria-label="New order" class="row">
+        <label>Item <input data-testid="new-order-item" name="item" /></label>
+        <label
+          >Quantity
+          <input data-testid="new-order-quantity" name="quantity" type="number" min="1" value="1"
+        /></label>
+        <button data-testid="add-order" type="submit">Add order</button>
+      </form>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      // Orders come from the reference API server when the app was started with apiOrigin
+      // (credentials included, so cookies an API test signed in with apply); otherwise from this
+      // server's /api/orders, which needs the sign-in page. ?delay=, ?fail=1 and ?empty=1 on this
+      // page are passed on.
+      const fromApi = Boolean(prism.ref.apiOrigin);
+      const base = fromApi ? `${prism.ref.apiOrigin}${prism.ref.ordersPath}` : '/api/orders';
+      const forwarded = new URLSearchParams();
+      for (const key of ['delay', 'fail', 'empty']) {
+        const value = new URLSearchParams(location.search).get(key);
+        if (value !== null) forwarded.set(key, value);
+      }
+      const ordersUrl = forwarded.size > 0 ? `${base}?${forwarded}` : base;
+      prism.show('orders-source', `Source: ${fromApi ? 'API server' : 'web app'}`);
+      // Orders are added through the API itself when it is the source.
+      document.querySelector('[data-testid="new-order-form"]').hidden = fromApi;
+      const el = (id) => document.querySelector(`[data-testid="${id}"]`);
+      let loads = 0;
+
+      function cell(testId, text) {
+        const td = document.createElement('td');
+        td.dataset.testid = testId;
+        td.textContent = String(text);
+        return td;
+      }
+
+      async function load() {
+        const ticket = ++loads;
+        for (const id of ['orders-signed-out', 'orders-error', 'orders-empty', 'orders-table'])
+          el(id).hidden = true;
+        el('orders-list').replaceChildren();
+        prism.show('orders-status', 'Loading orders…');
+        let response;
+        let body;
+        try {
+          response = await fetch(ordersUrl, { credentials: 'include' });
+          body = await response.json();
+        } catch (err) {
+          if (ticket !== loads) return;
+          prism.show('orders-status', 'Could not load orders');
+          el('orders-error').textContent = String(err);
+          el('orders-error').hidden = false;
+          return;
+        }
+        if (ticket !== loads) return;
+        if (response.status === 401) {
+          prism.show('orders-status', 'Not signed in');
+          el('orders-signed-out').hidden = false;
+          return;
+        }
+        if (!response.ok) {
+          prism.show('orders-status', 'Could not load orders');
+          el('orders-error').textContent = body.error ?? `HTTP ${response.status}`;
+          el('orders-error').hidden = false;
+          return;
+        }
+        // A bare array, { orders } or { items }; fields item or sku, quantity or qty, status or state.
+        const orders = Array.isArray(body) ? body : (body.orders ?? body.items ?? []);
+        for (const order of orders) {
+          const row = document.createElement('tr');
+          row.dataset.testid = `order-${order.id}`;
+          row.append(
+            cell('order-id', order.id),
+            cell('order-item', order.item ?? order.sku),
+            cell('order-quantity', order.quantity ?? order.qty),
+            cell('order-state', order.status ?? order.state),
+          );
+          el('orders-list').append(row);
+        }
+        el('orders-table').hidden = orders.length === 0;
+        el('orders-empty').hidden = orders.length !== 0;
+        prism.show('orders-status', `${orders.length} ${orders.length === 1 ? 'order' : 'orders'}`);
+      }
+
+      async function showUser() {
+        if (fromApi) return;
+        const response = await fetch('/api/session');
+        if (!response.ok) return;
+        prism.show('signed-in-user', `Signed in as ${(await response.json()).user}`);
+        el('sign-out').hidden = false;
+      }
+
+      el('orders-reload').addEventListener('click', () => void load());
+      el('sign-out').addEventListener('click', async () => {
+        await fetch('/api/sign-out', { method: 'POST' });
+        location.assign('/sign-in.html');
+      });
+      el('new-order-form').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const data = new FormData(event.target);
+        const response = await fetch(base, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ item: data.get('item'), quantity: Number(data.get('quantity')) }),
+        });
+        if (!response.ok) {
+          el('orders-error').textContent =
+            (await response.json()).error ?? `HTTP ${response.status}`;
+          el('orders-error').hidden = false;
+          return;
+        }
+        event.target.reset();
+        await load();
+      });
+      void load();
+      void showUser();
+      prism.ready();
+    </script>
+  </body>
+</html>

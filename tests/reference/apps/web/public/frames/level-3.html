@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Frame level 3</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      body {
+        background: #fff4e8;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <button data-testid="press" type="button">Press</button>
+      <span
+        >Level <b data-testid="frame-level">3</b>, pressed <b data-testid="press-count">0</b></span
+      >
+      <span>Origin <b data-testid="origin">?</b></span>
+    </div>
+    <label>Level 3 input <input data-testid="frame-input" /></label>
+    <p>Echo: <span data-testid="frame-echo"></span></p>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script src="/frames/level.js"></script>
+    <script>
+      document
+        .querySelector('[data-testid="frame-input"]')
+        .addEventListener('input', (e) => prism.show('frame-echo', e.target.value));
+      prism.ready();
+    </script>
+  </body>
+</html>

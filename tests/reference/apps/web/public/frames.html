@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Frames</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      iframe {
+        display: block;
+        border: 2px solid #446;
+        margin: 8px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <!-- Every level has a "Press" button with the same test ID, at the top left of its document:
+           a press meant for an inner frame that lands in a parent shows up in that parent's count. -->
+      <div class="row">
+        <button data-testid="press" type="button">Press</button>
+        <span
+          >Level <b data-testid="frame-level">1</b>, pressed
+          <b data-testid="press-count">0</b></span
+        >
+      </div>
+      <h1>Frames</h1>
+      <p>Presses reported by every level:</p>
+      <ol data-testid="frame-log" aria-label="Frame log"></ol>
+      <div class="row">
+        <button data-testid="detach-frame" type="button">Remove the cross-origin frame</button>
+        <button data-testid="reload-frames" type="button">Reload the frames</button>
+      </div>
+      <h2>Same-origin frame</h2>
+      <iframe
+        data-testid="same-origin-frame"
+        title="Same-origin frame"
+        width="520"
+        height="140"
+      ></iframe>
+      <h2>Cross-origin frames (level 2 on the other origin, level 3 back on this one)</h2>
+      <iframe
+        data-testid="cross-origin-frame"
+        title="Cross-origin frame"
+        width="640"
+        height="380"
+      ></iframe>
+      <h2>srcdoc frame</h2>
+      <iframe
+        data-testid="srcdoc-frame"
+        title="srcdoc frame"
+        width="520"
+        height="90"
+        srcdoc='<!doctype html><button data-testid="srcdoc-button" type="button" onclick="this.textContent = &apos;Pressed&apos;">srcdoc button</button>'
+      ></iframe>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script src="/frames/level.js"></script>
+    <script>
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      const sources = {
+        'same-origin-frame': '/frames/child.html',
+        'cross-origin-frame': prism.url('/frames/level-2.html'),
+      };
+      const load = () => {
+        for (const [id, src] of Object.entries(sources)) q(id).src = src;
+      };
+      load();
+      q('reload-frames').addEventListener('click', load);
+      q('detach-frame').addEventListener('click', () => q('cross-origin-frame')?.remove());
+      // ?detachAfter=<ms> removes the cross-origin frame on its own, to detach it mid-action.
+      const detachAfter = new URLSearchParams(location.search).get('detachAfter');
+      if (detachAfter !== null)
+        setTimeout(() => q('cross-origin-frame')?.remove(), Number(detachAfter));
+      addEventListener('message', (event) => {
+        if (event.origin !== prism.ref.originA && event.origin !== prism.ref.originB) return;
+        if (typeof event.data === 'string' && event.data.startsWith('level '))
+          prism.log('frame-log', event.data);
+      });
+      prism.ready();
+    </script>
+  </body>
+</html>
