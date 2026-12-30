@@ -313,7 +313,13 @@ export type {
   KnownCrashKind,
 } from './driver/events.js';
 
-export { KNOWN_EVENT_SOURCES, PROTOCOL_VERSION, toWireVersion } from './driver/wire.js';
+export {
+  KNOWN_EVENT_SOURCES,
+  PROTOCOL_RANGE,
+  PROTOCOL_VERSION,
+  negotiateProtocol,
+  toWireVersion,
+} from './driver/wire.js';
 export type {
   AgentInfo,
   GapFrame,
@@ -326,6 +332,7 @@ export type {
   ResumeFrame,
   Timing,
   VersionBody,
+  WireContextListResult,
   WireEvent,
   WireFailure,
   WireRequest,

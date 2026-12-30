@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FINAL_NOT_INTERACTABLE_REASONS,
   HOST_ERROR_CODES,
+  KNOWN_APP_STATES,
   KNOWN_CAPABILITIES,
   KNOWN_ERROR_CODES,
   KNOWN_EVENT_SOURCES,
@@ -18,7 +19,10 @@ import {
   PrismError,
   type FindResult,
   type UiSnapshot,
+  type WebViewDescriptor,
+  type WireContextListResult,
   type WireFailure,
+  type WireRequest,
   type WireSuccess,
 } from '../index.js';
 
@@ -77,8 +81,48 @@ describe('protocol schema sync', () => {
     ['KnownEventSource', KNOWN_EVENT_SOURCES],
     ['KnownNativeEngine', KNOWN_NATIVE_ENGINES],
     ['KnownCapability', KNOWN_CAPABILITIES],
+    ['KnownAppState', KNOWN_APP_STATES],
   ])('lists the same values as %s, in the same order', (name, values) => {
     expect([...values]).toEqual(knownValues(name));
+  });
+
+  it('defines the 1.1 context.list shapes with the fields of the core types', () => {
+    // Required<> makes this literal name every field of the core type, and the
+    // excess-property check rejects any field the type does not have, so its
+    // keys are the type's keys.
+    const everyField: Required<WebViewDescriptor> = {
+      nodeId: 'n14',
+      snapshotId: 'k7q2xm4p.s-31',
+      bounds: { x: 0, y: 80, width: 411, height: 786 },
+      pid: 4211,
+      appId: 'com.example.shop',
+      onScreen: true,
+    };
+    const descriptor = schema.$defs['WebViewDescriptor'] as {
+      required: string[];
+      properties: Record<string, unknown>;
+    };
+    expect(Object.keys(descriptor.properties).sort()).toEqual(Object.keys(everyField).sort());
+    expect(descriptor.required.sort()).toEqual(['appId', 'bounds', 'nodeId', 'snapshotId']);
+
+    const everyResultField: Required<WireContextListResult> = {
+      snapshotId: 'k7q2xm4p.s-31',
+      webviews: [everyField],
+    };
+    const result = schema.$defs['ContextListResult'] as {
+      required: string[];
+      properties: Record<string, unknown>;
+    };
+    expect(Object.keys(result.properties).sort()).toEqual(Object.keys(everyResultField).sort());
+    expect(result.required.sort()).toEqual(['snapshotId', 'webviews']);
+
+    const snapshot = schema.$defs['Snapshot'] as {
+      required: string[];
+      properties: Record<string, unknown>;
+    };
+    const attempts: Pick<Required<UiSnapshot>, 'captureAttempts'> = { captureAttempts: 2 };
+    expect(Object.keys(snapshot.properties)).toContain(Object.keys(attempts)[0]);
+    expect(snapshot.required).not.toContain('captureAttempts');
   });
 
   it('lists every capability in the normative table of protocol.md §5.4', () => {
@@ -462,7 +506,45 @@ const example123: UiSnapshot = {
   },
 };
 
+/** Parses every ```json block between the `### <section>` heading and the next heading. */
+function exampleBlocks(section: string): unknown[] {
+  const heading = protocolMd.indexOf(`### ${section}`);
+  const next = protocolMd.indexOf('\n### ', heading + 4);
+  const text = protocolMd.slice(heading, next < 0 ? undefined : next);
+  return [...text.matchAll(/```json\n([\s\S]*?)```/g)].map(
+    (m) => JSON.parse(m[1] ?? '') as unknown,
+  );
+}
+
 describe('protocol.md worked examples', () => {
+  it('§12.6: a context.list exchange fits WireRequest and WireSuccess<WireContextListResult>, verbatim', () => {
+    const exchange: [WireRequest<Record<string, never>>, WireSuccess<WireContextListResult>] = [
+      { v: '1.1', id: 'r-40', session: 'k7q2xm4p.sess-1', cmd: 'context.list', params: {} },
+      {
+        v: '1.1',
+        id: 'r-40',
+        ok: true,
+        result: {
+          snapshotId: 'k7q2xm4p.s-31',
+          webviews: [
+            {
+              nodeId: 'n14',
+              snapshotId: 'k7q2xm4p.s-31',
+              bounds: { x: 0, y: 80, width: 411, height: 786 },
+              appId: 'com.example.shop',
+              onScreen: true,
+            },
+          ],
+        },
+        timing: { startedAt: '2026-12-30T10:00:01.200Z', durationMs: 21 },
+      },
+    ];
+    expect(exampleBlocks('12.6')).toEqual(exchange);
+    for (const w of exchange[1].result.webviews) {
+      expect(w.snapshotId).toBe(exchange[1].result.snapshotId);
+    }
+  });
+
   it('§12.2: the Android tree.get response fits WireSuccess<UiSnapshot>, verbatim', () => {
     expect(example122).toEqual(exampleJson('12.2'));
   });

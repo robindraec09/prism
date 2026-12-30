@@ -1,6 +1,6 @@
 # Protocol conformance fixtures
 
-Shared test vectors for locator matching (protocol.md §3.3, §14 Q13, risk R5). Every implementation of §3.3 runs all of them and must produce exactly the expected matches:
+Shared test vectors for locator matching (protocol.md §3.3, §14 Q13, risk R5) and for the strings that are normalised on the wire (§2.2). Every implementation of §3.3 runs all of them and must produce exactly the expected matches:
 
 | Implementation | Runs them in |
 | --- | --- |
@@ -41,9 +41,9 @@ One JSON file per topic. Each file holds one snapshot and the cases that run aga
 
 **Running a case.** Search the case's context with no `scope` and the default `max`. Compare the IDs of the matches, in order, with `expect.matches`; the result's `total` with its length; and, when given, `path` and `searched`.
 
-**Who runs which file.** Core runs every file. Agents run the files whose snapshot has only `native` nodes (`innermost-combinators`, `text-fallback`, `web-content`); files with `web:*` contexts (`text-operands`, `frames`) are for the host and the web backends.
+**Who runs which file.** Core runs every file. Agents run the files whose snapshot has only `native` nodes (`innermost-combinators`, `text-fallback`, `web-content`, `wire-normalisation`); files with `web:*` contexts (`text-operands`, `frames`) are for the host and the web backends.
 
-**Checks on the fixtures themselves.** Core's test checks that every snapshot and node has the fields `protocol.schema.json` requires (read from the schema), that node IDs are unique and that `nodeCount` is right. It is a structural check, not full JSON Schema validation: the repository has no JSON Schema 2020-12 validator as a dependency.
+**Checks on the fixtures themselves.** Core's tests validate every snapshot against `$defs/Snapshot` and every locator against `$defs/Locator` of `protocol.schema.json` (JSON Schema 2020-12, with `@cfworker/json-schema`, a dev dependency of core since P1-02), and check that node IDs are unique and that `nodeCount` is right.
 
 **An empty `matches` list means "no match"** (§3.3). The host API returns an empty result (`total: 0`). An agent's `element.find` answers `element-not-found` instead, and the agent's runner treats that answer as the expected result.
 
@@ -57,6 +57,7 @@ One JSON file per topic. Each file holds one snapshot and the cases that run aga
 | [`text-fallback.json`](./text-fallback.json) | The `text` → `name` fallback decided per pool: under `and`, under `within`, before `filter` (L1, L2, §3.3.2); "no match" and `nth` out of range (L4, §3.3); Android `:id/` (L7) |
 | [`text-operands.json`](./text-operands.json) | `and` whose operands are all text leaves, and `or` with a non-text operand, on a web page (L2, L3) |
 | [`web-content.json`](./web-content.json) | `includeWebContent` on a leaf, inherited from `and` and `within`, a scope's own flag, and `searched` (L6, §2.8, §3.3), on a hybrid Android snapshot |
+| [`wire-normalisation.json`](./wire-normalisation.json) | Only `text` is normalised on the wire; `name` keeps the app's whitespace and matching normalises both sides, also in the `text` → `name` fallback (§2.2, §3.4, `android-agent.md` §3 F2). The snapshot carries `captureAttempts`, `raw.layer` and `raw.webContentPruned` (§2.1, §2.9, F1). Since protocol 1.1 |
 | [`frames.json`](./frames.json) | The default search context of a web snapshot (page and frames) versus an explicit `context`, with `path` and `searched` (L8, L9) |
 
 ## Adding a case

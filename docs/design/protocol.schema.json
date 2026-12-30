@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:prismtest:protocol:1.0.0",
-  "title": "Prism host-agent protocol 1.0.0",
-  "description": "Normalised UI tree, locator AST, message envelope, events and frames. Normative text: docs/design/protocol.md. Wire types are open: receivers ignore unknown fields and accept unknown enumerated strings (protocol.md section 5.2). The Known* definitions list the values defined in 1.0; producer conformance tests check against them for the negotiated version.",
+  "$id": "urn:prismtest:protocol:1.1.0",
+  "title": "Prism host-agent protocol 1.1.0",
+  "description": "Normalised UI tree, locator AST, message envelope, events and frames. Normative text: docs/design/protocol.md. Wire types are open: receivers ignore unknown fields and accept unknown enumerated strings (protocol.md section 5.2). The Known* definitions list the values defined in 1.1 (the same as in 1.0); producer conformance tests check against them for the negotiated version. Definitions and fields marked 'Since 1.1' are absent from 1.0 (protocol.md 5.5).",
   "oneOf": [
     { "$ref": "#/$defs/Request" },
     { "$ref": "#/$defs/Response" },
@@ -65,6 +65,10 @@
     "KnownImageFormat": { "enum": ["png", "jpeg"] },
     "KnownEventSource": { "enum": ["agent", "host"] },
     "KnownNativeEngine": { "enum": ["uiautomator", "nspredicate", "classchain"] },
+    "KnownAppState": {
+      "description": "App states defined in 1.0 (protocol.md 7.1 app.state, 8 app.stateChanged). App states on the wire stay open.",
+      "enum": ["notInstalled", "notRunning", "background", "foreground"]
+    },
     "KnownCapability": {
       "description": "Capabilities defined in 1.0 (protocol.md 5.4). Capability strings on the wire stay open.",
       "enum": [
@@ -282,7 +286,12 @@
         "idle": { "$ref": "#/$defs/Idle" },
         "root": { "$ref": "#/$defs/Node" },
         "nodeCount": { "type": "integer", "minimum": 0 },
-        "truncated": { "type": "boolean" }
+        "truncated": { "type": "boolean" },
+        "captureAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Since 1.1. Traversals the capture took: 2 when the UI changed during the first (protocol.md 2.1, 9.1). Diagnostics only."
+        }
       }
     },
 
@@ -525,6 +534,75 @@
       "oneOf": [{ "required": ["data"] }, { "required": ["artifactId"] }]
     },
 
+    "WebViewDescriptor": {
+      "description": "A webview node listed by context.list and carried by webview.created / webview.destroyed events (protocol.md 2.8).",
+      "type": "object",
+      "required": ["nodeId", "snapshotId", "bounds", "appId"],
+      "properties": {
+        "nodeId": { "type": "string", "minLength": 1 },
+        "snapshotId": { "$ref": "#/$defs/InstanceScopedId" },
+        "bounds": { "$ref": "#/$defs/Rect" },
+        "appId": { "type": "string", "minLength": 1 },
+        "pid": { "type": "integer", "minimum": 1 },
+        "onScreen": { "type": "boolean", "description": "Since 1.1." }
+      }
+    },
+    "ContextListResult": {
+      "description": "Since 1.1 (the 1.0 text did not define the result object). Result of context.list (protocol.md 7.1).",
+      "type": "object",
+      "required": ["snapshotId", "webviews"],
+      "properties": {
+        "snapshotId": { "$ref": "#/$defs/InstanceScopedId" },
+        "webviews": { "type": "array", "items": { "$ref": "#/$defs/WebViewDescriptor" } }
+      }
+    },
+    "Cookie": {
+      "description": "Since 1.1. A cookie in cookies.* commands; the shape of core's SessionCookie (protocol.md 7.5). Values are masked wherever they are recorded (protocol.md 11 rule 10).",
+      "type": "object",
+      "required": ["name", "value", "domain"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "value": { "type": "string" },
+        "domain": { "type": "string", "minLength": 1, "description": "Host name without a port." },
+        "hostOnly": { "type": "boolean" },
+        "path": { "type": "string" },
+        "expires": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Epoch milliseconds; absent for a session cookie."
+        },
+        "secure": { "type": "boolean" },
+        "httpOnly": { "type": "boolean" },
+        "sameSite": { "type": "string", "description": "Known values: Strict, Lax, None." }
+      }
+    },
+    "CookieFilterParams": {
+      "description": "Since 1.1. Params of cookies.get and cookies.clear (protocol.md 7.5).",
+      "type": "object",
+      "required": ["context"],
+      "properties": {
+        "context": { "$ref": "#/$defs/WebContextId" },
+        "urls": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "domain": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 }
+      }
+    },
+    "CookiesGetResult": {
+      "description": "Since 1.1. Result of cookies.get.",
+      "type": "object",
+      "required": ["cookies"],
+      "properties": {
+        "cookies": {
+          "type": "array",
+          "items": {
+            "allOf": [{ "$ref": "#/$defs/Cookie" }],
+            "required": ["hostOnly", "path"]
+          }
+        }
+      }
+    },
+    "WebContextId": { "type": "string", "pattern": "^web:[^/]+(/.+)?$" },
+
     "ProtocolRange": {
       "type": "object",
       "required": ["min", "max"],
@@ -661,9 +739,21 @@
       },
       "allOf": [
         {
+          "description": "session is required except for hello, session.start, device.info and the host-executed cookies.* (protocol.md 6.1, 7.5).",
           "if": {
             "properties": {
-              "cmd": { "not": { "enum": ["hello", "session.start", "device.info"] } }
+              "cmd": {
+                "not": {
+                  "enum": [
+                    "hello",
+                    "session.start",
+                    "device.info",
+                    "cookies.get",
+                    "cookies.set",
+                    "cookies.clear"
+                  ]
+                }
+              }
             }
           },
           "then": { "required": ["session"] }
@@ -781,6 +871,29 @@
                 "type": "object",
                 "required": ["value"],
                 "properties": { "value": { "type": ["number", "string"] } }
+              }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "cmd": { "pattern": "^cookies\\.(get|clear)$" } } },
+          "then": { "properties": { "params": { "$ref": "#/$defs/CookieFilterParams" } } }
+        },
+        {
+          "if": { "properties": { "cmd": { "const": "cookies.set" } } },
+          "then": {
+            "properties": {
+              "params": {
+                "type": "object",
+                "required": ["context", "cookies"],
+                "properties": {
+                  "context": { "$ref": "#/$defs/WebContextId" },
+                  "cookies": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "$ref": "#/$defs/Cookie" }
+                  }
+                }
               }
             }
           }
