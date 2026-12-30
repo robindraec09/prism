@@ -145,7 +145,7 @@ test('a UI login drives API calls', async ({ api, app }) => {
 });
 ```
 
-Token sessions (an `authorization` header) are not cookies and do not move this way; `signInWith` fails with a message saying so when the session has no cookies. Native/hybrid WebView cookies need agent commands (a protocol minor version); leaving them out of 1.0 is proposed, pending a maintainer decision (roadmap backlog B-09, hybrid WebView cookies).
+Token sessions (an `authorization` header) are not cookies and do not move this way; `signInWith` fails with a message saying so when the session has no cookies. Hybrid apps' WebView cookies go through the attached WebView's web backend, not agent commands (protocol 1.1 §4.5, **WebView cookies**; Android in P1-40, iOS in phase 2).
 
 ## 7. Testing
 

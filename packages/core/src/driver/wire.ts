@@ -1,5 +1,6 @@
 import type { Capability } from './capabilities.js';
-import type { WireError } from './errors.js';
+import type { WebViewDescriptor } from './contexts.js';
+import { PrismError, type WireError } from './errors.js';
 import type { Rect, Rotation } from './geometry.js';
 import type { OpenString } from './open-string.js';
 import type { ImageFormat } from './screenshot.js';
@@ -14,10 +15,10 @@ import type { Platform } from './tree.js';
  * ```ts
  * import { PROTOCOL_VERSION } from '@prismtest/core';
  *
- * PROTOCOL_VERSION; // '1.0.0'
+ * PROTOCOL_VERSION; // '1.1.0'
  * ```
  */
-export const PROTOCOL_VERSION = '1.0.0';
+export const PROTOCOL_VERSION = '1.1.0';
 
 /**
  * A `MAJOR.MINOR` protocol version, as negotiated in `hello` and sent as `v`.
@@ -50,7 +51,7 @@ const versionPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$
  * ```ts
  * import { PROTOCOL_VERSION, toWireVersion } from '@prismtest/core';
  *
- * toWireVersion(PROTOCOL_VERSION); // '1.0'
+ * toWireVersion(PROTOCOL_VERSION); // '1.1'
  * toWireVersion('1.3'); // '1.3'
  * ```
  */
@@ -78,6 +79,99 @@ export function toWireVersion(version: string): ProtocolVersion {
 export interface ProtocolRange {
   readonly min: ProtocolVersion;
   readonly max: ProtocolVersion;
+}
+
+/**
+ * The range a host built on this version of core offers in `hello`
+ * (protocol.md §5.1): every minor of major 1 up to {@link PROTOCOL_VERSION},
+ * so a 1.0 agent still negotiates with a 1.1 host.
+ *
+ * @example
+ * ```ts
+ * import { HOST_PROTOCOL_RANGE } from '@prismtest/core';
+ *
+ * HOST_PROTOCOL_RANGE; // { min: '1.0', max: '1.1' }
+ * ```
+ */
+export const HOST_PROTOCOL_RANGE: ProtocolRange = Object.freeze({
+  min: '1.0',
+  max: toWireVersion(PROTOCOL_VERSION),
+});
+
+function parseWire(version: string, side: string): [number, number] {
+  const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(version);
+  if (match === null) {
+    throw new RangeError(
+      `negotiateProtocol() got ${JSON.stringify(version)} as the ${side}'s version; expected MAJOR.MINOR such as "1.0".`,
+    );
+  }
+  return [Number(match[1]), Number(match[2])];
+}
+
+function compareWire(a: [number, number], b: [number, number]): number {
+  return a[0] - b[0] || a[1] - b[1];
+}
+
+/**
+ * Picks the protocol version two peers speak (protocol.md §5.1): the highest
+ * `MAJOR.MINOR` inside both ranges. Agents run this in `hello`; host drivers
+ * use it to check the agent's answer and to tell what they may send
+ * (§5.2 rule 4: only what exists in the selected version).
+ *
+ * @param host - The host's range, normally {@link HOST_PROTOCOL_RANGE}.
+ * @param agent - The agent's range (from `GET /version` or the `hello` result).
+ * @returns The selected version.
+ * @throws PrismError `version-mismatch` (not retryable) naming both ranges and
+ *   the fix, when the ranges do not overlap. A malformed version throws
+ *   `RangeError`.
+ *
+ * @example
+ * ```ts
+ * import { HOST_PROTOCOL_RANGE, negotiateProtocol } from '@prismtest/core';
+ *
+ * negotiateProtocol(HOST_PROTOCOL_RANGE, { min: '1.0', max: '1.0' }); // '1.0': a 1.0 agent
+ * negotiateProtocol(HOST_PROTOCOL_RANGE, { min: '1.0', max: '1.4' }); // '1.1': a newer agent
+ * ```
+ */
+export function negotiateProtocol(host: ProtocolRange, agent: ProtocolRange): ProtocolVersion {
+  const [hMin, hMax] = [parseWire(host.min, 'host'), parseWire(host.max, 'host')];
+  const [aMin, aMax] = [parseWire(agent.min, 'agent'), parseWire(agent.max, 'agent')];
+  const top = compareWire(hMax, aMax) <= 0 ? hMax : aMax;
+  const bottom = compareWire(hMin, aMin) >= 0 ? hMin : aMin;
+  if (compareWire(top, bottom) < 0 || compareWire(hMin, hMax) > 0 || compareWire(aMin, aMax) > 0) {
+    const agentIsOlder = compareWire(aMax, hMin) < 0;
+    throw new PrismError({
+      code: 'version-mismatch',
+      message:
+        `The host speaks protocol ${host.min} to ${host.max} and the agent ${agent.min} to ${agent.max}, so they have no version in common. ` +
+        (agentIsOlder
+          ? 'Reinstall the agent bundled with this Prism version (the host does this once by itself).'
+          : 'Update Prism on the host, or install the agent bundled with this Prism version.'),
+      retryable: false,
+      details: { expected: host, actual: agent },
+    });
+  }
+  return `${top[0]}.${top[1]}` as ProtocolVersion;
+}
+
+/**
+ * Result of `context.list` (wire type `ContextListResult`, protocol 1.1):
+ * the WebViews on screen. Host drivers join the descriptors with web
+ * targets (protocol.md §4.5) into `ContextInfo`s.
+ *
+ * @example
+ * ```ts
+ * import type { WireContextListResult } from '@prismtest/core';
+ *
+ * const r: WireContextListResult = {
+ *   snapshotId: 'k7q2xm4p.s-9',
+ *   webviews: [{ nodeId: 'n14', snapshotId: 'k7q2xm4p.s-9', bounds: { x: 0, y: 80, width: 360, height: 672 }, appId: 'com.example.shop' }],
+ * };
+ * ```
+ */
+export interface WireContextListResult {
+  readonly snapshotId: string;
+  readonly webviews: readonly WebViewDescriptor[];
 }
 
 /**

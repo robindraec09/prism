@@ -4,7 +4,7 @@
 | --- | --- |
 | Task | P0-10 Spike: iOS runner (gate evidence that an XCTest-based on-device runner is feasible) |
 | Requirements | IOS-1, IOS-2 (also touches IOS-3, IOS-4, EMU-2, PRD "UI speed", PERF-9 groundwork) |
-| Protocol | Implements a subset of protocol 1.0 (`docs/design/protocol.md`). **No protocol change.** §6 proposes a replacement for the provisional iOS hit test of §9.2, for the maintainer to decide; the protocol is patched only after that |
+| Protocol | Implements a subset of protocol 1.0 (`docs/design/protocol.md`). **No protocol change.** Protocol 1.1.0 (P1-02, 2026-12-30) is an additive minor: the runner keeps advertising `{ min: "1.0", max: "1.0" }` and a 1.1 host selects 1.0 (§5.1). It already sends `raw.webContentPruned`, now defined in §2.9; its spike-only `captureMs` is still not a protocol field (§1.2). `context.list`, WebView attach through WIP and WebView cookies (§4.5) are phase 2 work for the runner and `packages/ios`. §6 proposes a replacement for the provisional iOS hit test of §9.2, for the maintainer to decide; the protocol is patched only after that |
 | Status | **Built and run on GitHub's standard macOS runners**: `macos-latest` (Apple silicon, Xcode 26.6, iOS 26.5 simulator) and `macos-15-intel` (x64, Xcode 16.4, iOS 18.5 simulator). Evidence in §4–§7. Go/no-go in §9 |
 | Packages | `packages/ios-runner` (Swift, XCTest runner, fixture app), `packages/ios` (TypeScript host side) |
 | CI | `.github/workflows/ios-runner.yml` (`workflow_dispatch` and pushes to `P0-10*` branches; not in the per-PR set). Matrix: `macos-latest` and `macos-15-intel` (§4.1) |

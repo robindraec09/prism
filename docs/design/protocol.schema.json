@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:prismtest:protocol:1.0.0",
-  "title": "Prism host-agent protocol 1.0.0",
-  "description": "Normalised UI tree, locator AST, message envelope, events and frames. Normative text: docs/design/protocol.md. Wire types are open: receivers ignore unknown fields and accept unknown enumerated strings (protocol.md section 5.2). The Known* definitions list the values defined in 1.0; producer conformance tests check against them for the negotiated version.",
+  "$id": "urn:prismtest:protocol:1.1.0",
+  "title": "Prism host-agent protocol 1.1.0",
+  "description": "Normalised UI tree, locator AST, message envelope, events and frames. Normative text: docs/design/protocol.md. Wire types are open: receivers ignore unknown fields and accept unknown enumerated strings (protocol.md section 5.2). The Known* definitions list the values defined in 1.1 (1.1 additions are marked); producer conformance tests check against them for the negotiated version.",
   "oneOf": [
     { "$ref": "#/$defs/Request" },
     { "$ref": "#/$defs/Response" },
@@ -64,6 +64,10 @@
     "KnownOrientation": { "enum": ["portrait", "landscape"] },
     "KnownImageFormat": { "enum": ["png", "jpeg"] },
     "KnownEventSource": { "enum": ["agent", "host"] },
+    "KnownAppState": {
+      "description": "1.1. App states of app.state and app.stateChanged (protocol.md 7.1, 8).",
+      "enum": ["notInstalled", "notRunning", "background", "foreground"]
+    },
     "KnownNativeEngine": { "enum": ["uiautomator", "nspredicate", "classchain"] },
     "KnownCapability": {
       "description": "Capabilities defined in 1.0 (protocol.md 5.4). Capability strings on the wire stay open.",
@@ -84,7 +88,7 @@
       ]
     },
     "KnownErrorCode": {
-      "description": "Error codes defined in 1.0 (protocol.md 6.3). navigation-failed (revision 5) comes only from navigate in a web:* context: network or load failure, details.url (masked, protocol.md 11 rule 9) and details.errorText, not retryable. element-not-found with details.focused null: action.type without a target while nothing has focus (retryable).",
+      "description": "Error codes defined in 1.1 (protocol.md 6.3). install-failed (1.1) is host-synthesised by install tools; agents never send it. navigation-failed (revision 5) comes only from navigate in a web:* context: network or load failure, details.url (masked, protocol.md 11 rule 9) and details.errorText, not retryable. element-not-found with details.focused null: action.type without a target while nothing has focus (retryable).",
       "enum": [
         "invalid-request",
         "unknown-command",
@@ -106,6 +110,7 @@
         "app-not-running",
         "app-crashed",
         "agent-crashed",
+        "install-failed",
         "internal"
       ]
     },
@@ -282,7 +287,12 @@
         "idle": { "$ref": "#/$defs/Idle" },
         "root": { "$ref": "#/$defs/Node" },
         "nodeCount": { "type": "integer", "minimum": 0 },
-        "truncated": { "type": "boolean" }
+        "truncated": { "type": "boolean" },
+        "captureAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1.1. Captures the agent took to get a consistent tree (protocol.md 2.1, 9.1). Diagnostics only."
+        }
       }
     },
 
@@ -472,6 +482,27 @@
           "description": "Children of the parent, including this node."
         },
         "ancestors": { "type": "array", "items": { "$ref": "#/$defs/Ancestor" } }
+      }
+    },
+    "WebViewDescriptor": {
+      "type": "object",
+      "description": "1.1. One WebView as context.list and the webview.* events report it (protocol.md 7.1, 4.5). Android agents leave pid out; the host fills it.",
+      "required": ["nodeId", "snapshotId", "bounds", "appId"],
+      "properties": {
+        "nodeId": { "type": "string" },
+        "snapshotId": { "$ref": "#/$defs/InstanceScopedId" },
+        "bounds": { "$ref": "#/$defs/Rect" },
+        "appId": { "type": "string", "minLength": 1 },
+        "pid": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "ContextListResult": {
+      "type": "object",
+      "description": "1.1. Result of context.list (protocol.md 7.1). snapshotId is the snapshot the descriptors refer to; every descriptor repeats it.",
+      "required": ["snapshotId", "webviews"],
+      "properties": {
+        "snapshotId": { "$ref": "#/$defs/InstanceScopedId" },
+        "webviews": { "type": "array", "items": { "$ref": "#/$defs/WebViewDescriptor" } }
       }
     },
     "FindResult": {

@@ -304,7 +304,13 @@ export type {
   WaitForIdleOptions,
 } from './driver/driver.js';
 
-export { KNOWN_EVENT_SOURCES, PROTOCOL_VERSION, toWireVersion } from './driver/wire.js';
+export {
+  HOST_PROTOCOL_RANGE,
+  KNOWN_EVENT_SOURCES,
+  PROTOCOL_VERSION,
+  negotiateProtocol,
+  toWireVersion,
+} from './driver/wire.js';
 export type {
   AgentInfo,
   GapFrame,
@@ -317,6 +323,7 @@ export type {
   ResumeFrame,
   Timing,
   VersionBody,
+  WireContextListResult,
   WireEvent,
   WireFailure,
   WireRequest,

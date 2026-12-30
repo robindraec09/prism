@@ -74,14 +74,14 @@ The driver interface (P0-03) and the locator engine (P0-04) do not exist yet, so
 
 9. **Change detection for the consistent snapshot** uses each event's own `getEventTime()` (the `uptimeMillis` clock, the same one as the traversal start). An event raised during the traversal but delivered after it still triggers the retry.
 
-## 3. Points for protocol follow-up (no change made)
+## 3. Points for protocol follow-up
 
-These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they should be decided and written into `protocol.md`:
+These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9). F1 and F2 were written into `protocol.md` as protocol 1.1.0 (revision 8, P1-02); the agent already sends exactly what 1.1 defines, so it needs no code change and keeps advertising `{ min: "1.0", max: "1.0" }`, which a 1.1 host accepts (`protocol.md` §5.1). It may raise its `max` to `1.1` whenever convenient:
 
 | # | Point | Proposal |
 | --- | --- | --- |
-| F1 | The agent adds fields the note does not list: `raw.layer` on window nodes, `raw.webContentPruned: true` on `webview` nodes whose children were pruned, and `captureAttempts` (1 or 2) on `tree.get` results | Add the two `raw` keys to the §2.9 Android row, and either define `captureAttempts` as an optional Snapshot field or move it into `timing` (minor) |
-| F2 | §2.2 says `text` is "normalised as in §3.4". The agent normalises `text` only; `name`, `value` and `hint` are sent as the platform reports them (blank strings become `null`, except an empty editable `value`, which stays `""`) | Confirm that only `text` is normalised on the wire and that matching normalises everything (patch) |
+| F1 | The agent adds fields the note does not list: `raw.layer` on window nodes, `raw.webContentPruned: true` on `webview` nodes whose children were pruned, and `captureAttempts` (1 or 2) on `tree.get` results | Add the two `raw` keys to the §2.9 Android row, and either define `captureAttempts` as an optional Snapshot field or move it into `timing` (minor). **Done in protocol 1.1.0 (P1-02):** both `raw` keys in §2.9 (`webContentPruned` on iOS too), `captureAttempts` an optional Snapshot field (§2.1), as the agent sends it |
+| F2 | §2.2 says `text` is "normalised as in §3.4". The agent normalises `text` only; `name`, `value` and `hint` are sent as the platform reports them (blank strings become `null`, except an empty editable `value`, which stays `""`) | Confirm that only `text` is normalised on the wire and that matching normalises everything (patch). **Done in protocol 1.1.0 (P1-02):** §2.2, with the shared fixture `protocol-fixtures/normalisation.json` for the agent's `element.find` (P1-28) |
 | F3 | `AndroidJUnitRunner` brings `junit:junit` (EPL 1.0) and the androidx.test runner (Apache 2.0) into the instrumentation APK that Prism would ship. EPL 1.0 is not on the CLAUDE.md list (MIT, BSD, Apache 2.0, ISC). **Decided 2026-11-29: option (b). Done in P0-20 (§9)** | (a) Accept EPL 1.0 for the unmodified, test-only junit binary inside the instrumentation APK, with its licence notice. (b) Replace the runner with a plain `android.app.Instrumentation` subclass in a single APK (no JUnit, faster start). That changes the §4.3 start command and needs a protocol patch first |
 | F4 | A command still running when its session stops cannot be interrupted on Android (UiAutomation calls are not cancellable). The executor stays busy until it returns | Implemented as §4.2 says for the waiter: it gets `cancelled`, never the result. Phase 1 may add interruption where a platform call allows it |
 

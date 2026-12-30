@@ -1,7 +1,7 @@
 import type { OpenString } from './open-string.js';
 
 /**
- * Error codes defined by protocol 1.0 (protocol.md §6.3). Kept in sync with
+ * Error codes defined by protocol 1.1 (protocol.md §6.3). Kept in sync with
  * `KnownErrorCode` in `docs/design/protocol.schema.json` by a unit test.
  *
  * `navigation-failed` (revision 5): a navigation could not load the page
@@ -11,6 +11,10 @@ import type { OpenString } from './open-string.js';
  * requested and what the browser reported. Not retryable: auto-wait waits
  * for UI state, and waiting for a server to come up belongs in the runner's
  * configuration.
+ *
+ * `install-failed` (1.1): host-synthesised by install tools when the device
+ * refuses an app file; `details.reason` is the platform's code. Agents never
+ * send it. Not retryable.
  *
  * @example
  * ```ts
@@ -40,11 +44,12 @@ export const KNOWN_ERROR_CODES = [
   'app-not-running',
   'app-crashed',
   'agent-crashed',
+  'install-failed',
   'internal',
 ] as const;
 
 /**
- * An error code defined by protocol 1.0.
+ * An error code defined by protocol 1.1.
  *
  * @example
  * ```ts

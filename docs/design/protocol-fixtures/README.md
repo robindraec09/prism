@@ -41,7 +41,7 @@ One JSON file per topic. Each file holds one snapshot and the cases that run aga
 
 **Running a case.** Search the case's context with no `scope` and the default `max`. Compare the IDs of the matches, in order, with `expect.matches`; the result's `total` with its length; and, when given, `path` and `searched`.
 
-**Who runs which file.** Core runs every file. Agents run the files whose snapshot has only `native` nodes (`innermost-combinators`, `text-fallback`, `web-content`); files with `web:*` contexts (`text-operands`, `frames`) are for the host and the web backends.
+**Who runs which file.** Core runs every file. Agents run the files whose snapshot has only `native` nodes (`innermost-combinators`, `normalisation`, `text-fallback`, `web-content`); files with `web:*` contexts (`text-operands`, `frames`) are for the host and the web backends.
 
 **Checks on the fixtures themselves.** Core's test checks that every snapshot and node has the fields `protocol.schema.json` requires (read from the schema), that node IDs are unique and that `nodeCount` is right. It is a structural check, not full JSON Schema validation: the repository has no JSON Schema 2020-12 validator as a dependency.
 
@@ -54,6 +54,7 @@ One JSON file per topic. Each file holds one snapshot and the cases that run aga
 | File | Covers |
 | --- | --- |
 | [`innermost-combinators.json`](./innermost-combinators.json) | The innermost rule inside `and`, `or` and `within` (L3, §3.3.1), including the `or` exception, an operand with `nth`, provenance through a one-operand `and`, a `within` and a nested `or` (rule 5) but not through a two-operand `and` (`and(X)` differs from `and(X, X)`), and the root path `[]` (L9). Snapshot: protocol.md §12.3 |
+| [`normalisation.json`](./normalisation.json) | Protocol 1.1: only `text` is normalised on the wire; `name` with extra spaces, a tab or a newline still matches `role` names and the `text` → `name` fallback, exact or not, because matching normalises (§2.2, §3.4). The snapshot carries `captureAttempts`, `raw.layer` and `raw.webContentPruned`, which never change a match (§2.1, §2.9) |
 | [`text-fallback.json`](./text-fallback.json) | The `text` → `name` fallback decided per pool: under `and`, under `within`, before `filter` (L1, L2, §3.3.2); "no match" and `nth` out of range (L4, §3.3); Android `:id/` (L7) |
 | [`text-operands.json`](./text-operands.json) | `and` whose operands are all text leaves, and `or` with a non-text operand, on a web page (L2, L3) |
 | [`web-content.json`](./web-content.json) | `includeWebContent` on a leaf, inherited from `and` and `within`, a scope's own flag, and `searched` (L6, §2.8, §3.3), on a hybrid Android snapshot |

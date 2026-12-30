@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   FINAL_NOT_INTERACTABLE_REASONS,
   HOST_ERROR_CODES,
+  KNOWN_APP_STATES,
   KNOWN_CAPABILITIES,
   KNOWN_ERROR_CODES,
   KNOWN_EVENT_SOURCES,
@@ -17,6 +18,8 @@ import {
   PROTOCOL_VERSION,
   PrismError,
   type FindResult,
+  type WireContextListResult,
+  type WireRequest,
   type UiSnapshot,
   type WireFailure,
   type WireSuccess,
@@ -77,8 +80,29 @@ describe('protocol schema sync', () => {
     ['KnownEventSource', KNOWN_EVENT_SOURCES],
     ['KnownNativeEngine', KNOWN_NATIVE_ENGINES],
     ['KnownCapability', KNOWN_CAPABILITIES],
+    ['KnownAppState', KNOWN_APP_STATES],
   ])('lists the same values as %s, in the same order', (name, values) => {
     expect([...values]).toEqual(knownValues(name));
+  });
+
+  it('defines the 1.1 context.list shapes as the core types have them', () => {
+    const descriptor = schema.$defs['WebViewDescriptor'] as {
+      required: string[];
+      properties: object;
+    };
+    expect(descriptor.required).toEqual(['nodeId', 'snapshotId', 'bounds', 'appId']);
+    expect(Object.keys(descriptor.properties)).toEqual([
+      'nodeId',
+      'snapshotId',
+      'bounds',
+      'appId',
+      'pid',
+    ]);
+    const result = schema.$defs['ContextListResult'] as { required: string[] };
+    expect(result.required).toEqual(['snapshotId', 'webviews']);
+    const snapshot = schema.$defs['Snapshot'] as { required: string[]; properties: object };
+    expect(Object.keys(snapshot.properties)).toContain('captureAttempts');
+    expect(snapshot.required).not.toContain('captureAttempts');
   });
 
   it('lists every capability in the normative table of protocol.md §5.4', () => {
@@ -547,5 +571,56 @@ describe('protocol.md worked examples', () => {
     expect(error.code).toBe('stale-node');
     expect(error.retryable).toBe(true);
     expect(error.details['actual']).toEqual({ role: 'listitem', name: 'Order #1057' });
+  });
+  it('§12.6: a context.list exchange fits WireRequest and WireSuccess<WireContextListResult>, verbatim', () => {
+    const exchange: {
+      request: WireRequest<Record<string, never>>;
+      response: WireSuccess<WireContextListResult>;
+    } = {
+      request: {
+        v: '1.1',
+        id: 'r-31',
+        cmd: 'context.list',
+        session: 'k7q2xm4p.sess-1',
+        params: {},
+        timeoutMs: 10000,
+      },
+      response: {
+        v: '1.1',
+        id: 'r-31',
+        ok: true,
+        result: {
+          snapshotId: 'k7q2xm4p.s-9',
+          webviews: [
+            {
+              nodeId: 'n14',
+              snapshotId: 'k7q2xm4p.s-9',
+              bounds: { x: 0, y: 80, width: 360, height: 672 },
+              appId: 'com.example.shop',
+            },
+          ],
+        },
+        timing: { startedAt: '2026-12-30T10:00:00.120Z', durationMs: 21 },
+      },
+    };
+    expect(exampleJson('12.6')).toEqual(exchange);
+    for (const w of exchange.response.result.webviews) {
+      expect(w.snapshotId).toBe(exchange.response.result.snapshotId);
+    }
+  });
+
+  it('§12.7: WebView cookies go through CDP and never show a value', () => {
+    const messages = exampleJson('12.7') as {
+      method?: string;
+      params?: unknown;
+      result?: unknown;
+    }[];
+    expect(messages.filter((m) => m.method !== undefined).map((m) => m.method)).toEqual([
+      'Network.setCookies',
+      'Network.getAllCookies',
+    ]);
+    const values = JSON.stringify(messages).match(/"value":"[^"]*"/g) ?? [];
+    expect(values.length).toBeGreaterThan(0);
+    expect(values.every((v) => v === '"value":"***"')).toBe(true);
   });
 });

@@ -520,9 +520,10 @@ export interface DriverSession {
   /**
    * Reads the cookies of the browser (web) or WebView cookie store, for
    * example to hand a UI login to API calls (API-8). Partitioned (CHIPS)
-   * cookies are left out. Web only for now: there is no agent command, so
-   * native drivers leave it out until WebView cookies get one (a protocol
-   * change). Core fails with `unsupported` when it is missing.
+   * cookies are left out. Hybrid drivers implement it through an attached
+   * WebView's web backend, never an agent command (protocol.md §4.5,
+   * WebView cookies), and reject with `context-not-found` while the app has
+   * no WebView. Core fails with `unsupported` when it is missing.
    *
    * @param filter - Which cookies to return (see {@link CookieFilter}); every cookie when absent.
    *   An invalid filter rejects with `invalid-request` (drivers check it with `compileCookieFilter`).
