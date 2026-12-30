@@ -164,6 +164,29 @@ describe('graphql()', () => {
     vexpect(seen).toHaveLength(1);
   });
 
+  it('appends GET parameters to the query string of url, and masks secret-named variables', async () => {
+    const res = await api().graphql({
+      url: '/graphql?tenant=a',
+      query: 'query Me($token: String!) { me(token: $token) { id } }',
+      variables: { token: 'gql-var-secret-1', id: '7' },
+      method: 'GET',
+    });
+    const url = new URL(seen[0]?.url ?? '', 'http://x');
+    vexpect([...url.searchParams.keys()]).toEqual(['tenant', 'query', 'variables']);
+    vexpect(url.searchParams.get('tenant')).toBe('a');
+    vexpect(JSON.parse(url.searchParams.get('variables') ?? '')).toEqual({
+      token: 'gql-var-secret-1',
+      id: '7',
+    });
+    // The server got the value; logs and reports do not.
+    const logged = new URL(res.request.url);
+    vexpect(JSON.parse(logged.searchParams.get('variables') ?? '')).toEqual({
+      token: '***',
+      id: '7',
+    });
+    vexpect(JSON.stringify(res)).not.toContain('gql-var-secret-1');
+  });
+
   it('takes another endpoint, keeps a user accept header and other request options', async () => {
     const other = createHttpClient({ baseURL: `${server.url}/api` });
     await other.graphql({

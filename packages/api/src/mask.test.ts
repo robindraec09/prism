@@ -63,6 +63,27 @@ describe('maskUrl', () => {
     expect(maskUrl('http://h/?token=a&token=b')).toBe('http://h/?token=***&token=***');
   });
 
+  it('masks secret-named GraphQL variables in a variables parameter, at any depth', () => {
+    const variables = JSON.stringify({
+      id: '42',
+      input: { password: 'pw-1', note: 'keep', items: [{ apiKey: 'k-1', sku: 'S' }] },
+      token: null,
+    });
+    const masked = new URL(
+      maskUrl(`http://h/graphql?query=q&variables=${encodeURIComponent(variables)}`),
+    );
+    expect(JSON.parse(masked.searchParams.get('variables') ?? '')).toEqual({
+      id: '42',
+      input: { password: '***', note: 'keep', items: [{ apiKey: '***', sku: 'S' }] },
+      token: null,
+    });
+    expect(masked.searchParams.get('query')).toBe('q');
+    // Nothing secret, or not JSON: unchanged.
+    const plain = `http://h/graphql?variables=${encodeURIComponent('{"id":"42"}')}`;
+    expect(maskUrl(plain)).toBe(new URL(plain).href);
+    expect(maskUrl('http://h/?variables=not-json')).toBe('http://h/?variables=not-json');
+  });
+
   it('returns URLs without secrets unchanged', () => {
     expect(maskUrl('http://h/path?q=a%20b')).toBe('http://h/path?q=a%20b');
     expect(maskUrl(new URL('http://h/'))).toBe('http://h/');
