@@ -164,9 +164,11 @@ describe.skipIf(browserPath === undefined)('Firefox over WebDriver BiDi (real br
     url = `http://127.0.0.1:${String((server.address() as AddressInfo).port)}/`;
     const started = performance.now();
     session = await firefox.launch({ headless: true });
+    const launched = performance.now();
     await session.navigate?.(url);
+    // Logged, so CI shows what a cold start costs and which Firefox ran.
     console.info(
-      `[firefox.integration] launch and first navigate took ${String(Math.round(performance.now() - started))} ms`,
+      `[firefox.integration] ${String(browserPath)} ${String(session.info.device.browser?.version)}: launch took ${String(Math.round(launched - started))} ms, first navigate ${String(Math.round(performance.now() - launched))} ms`,
     );
   }, 60_000);
 

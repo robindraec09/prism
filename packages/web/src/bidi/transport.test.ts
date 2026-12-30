@@ -75,11 +75,18 @@ describe('WebSocketTransport (scripted socket)', () => {
     b.socket.fire('close', { code: 1006, reason: '' });
     b.socket.fire('close', { code: 1006, reason: '' });
     expect(b.closes.map((r) => r?.message)).toEqual(['WebSocket closed with code 1006']);
-    // Node's WebSocket may send an error without the close that should follow it.
+    // An error followed by its close reports the close code (Node 24 sends both).
     const c = await open();
     c.socket.fire('error', { message: 'read ECONNRESET' });
     c.socket.fire('close', { code: 1006, reason: '' });
-    expect(c.closes.map((r) => r?.message)).toEqual(['WebSocket error (read ECONNRESET)']);
+    expect(c.closes.map((r) => r?.message)).toEqual(['WebSocket closed with code 1006']);
+    // Node's WebSocket may send an error without the close that should follow it.
+    const d = await open();
+    d.socket.fire('error', { message: 'read ECONNRESET' });
+    d.socket.fire('error', { message: 'again' });
+    expect(d.closes).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(d.closes.map((r) => r?.message)).toEqual(['WebSocket error (read ECONNRESET)']);
   });
 
   it('close() closes the socket with 1000 once, reports once, and drops later sends', async () => {

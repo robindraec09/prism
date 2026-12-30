@@ -51,6 +51,9 @@ function errorText(event: unknown): string {
   return typeof message === 'string' && message !== '' ? ` (${message})` : '';
 }
 
+/** How long an `error` event waits for the `close` event that should follow it. */
+const ERROR_CLOSE_WAIT_MS = 100;
+
 /** `WebSocket.OPEN`. */
 const OPEN = 1;
 
@@ -73,6 +76,7 @@ export class WebSocketTransport implements BidiTransport {
   onMessage?: (message: string) => void;
   onClose?: (reason?: Error) => void;
   private closed = false;
+  private errorTimer: NodeJS.Timeout | undefined;
   private readonly decoder = new TextDecoder();
 
   private constructor(private readonly socket: WebSocketLike) {
@@ -81,6 +85,7 @@ export class WebSocketTransport implements BidiTransport {
       if (message !== undefined) this.onMessage?.(message);
     });
     socket.addEventListener('close', (event) => {
+      clearTimeout(this.errorTimer);
       this.finish(
         event.code === 1000 || event.code === 1005
           ? undefined
@@ -89,10 +94,15 @@ export class WebSocketTransport implements BidiTransport {
             ),
       );
     });
-    // The spec follows an error with a close event, but Node's WebSocket (undici) does not
-    // always send that close, so an error ends the transport too (once: `finish` is idempotent).
+    // The spec follows an error with a close event, which carries the close code (Node 24
+    // sends both; Node 22 sends only the close). Node's WebSocket (undici) does not always send
+    // that close, so an error ends the transport on its own if no close follows within
+    // ERROR_CLOSE_WAIT_MS.
     socket.addEventListener('error', (event) => {
-      this.finish(new Error(`WebSocket error${errorText(event)}`));
+      if (this.closed || this.errorTimer !== undefined) return;
+      const reason = new Error(`WebSocket error${errorText(event)}`);
+      this.errorTimer = setTimeout(() => this.finish(reason), ERROR_CLOSE_WAIT_MS);
+      this.errorTimer.unref();
     });
   }
 
@@ -180,6 +190,7 @@ export class WebSocketTransport implements BidiTransport {
   }
 
   private finish(reason?: Error): void {
+    clearTimeout(this.errorTimer);
     if (this.closed) return;
     this.closed = true;
     this.onClose?.(reason);
