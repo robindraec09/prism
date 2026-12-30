@@ -254,7 +254,107 @@ export interface DeviceCheckReport {
   measurements: Record<string, unknown>;
   /** Speed targets, reported apart from the steps (see {@link checkTarget}). */
   targets?: TargetResult[];
+  /**
+   * System "isn't responding" dialogs that appeared during the run and were dismissed with "Wait"
+   * (see {@link findAnrDialog}). Only dialogs for other packages are dismissed (see
+   * {@link mayDismissAnr}); they come from the emulator, not the agent, but are reported.
+   */
+  systemDialogs?: string[];
   ok: boolean;
+}
+
+/** How many system ANR dialogs one run may dismiss before it fails. */
+export const MAX_ANR_DISMISSALS = 3;
+
+/** A system "isn't responding" dialog found in a snapshot. */
+export interface AnrDialog {
+  /** The dialog title, for example "Pixel Launcher isn't responding". */
+  title: string;
+  /** The "Wait" button, which keeps the app running. */
+  wait: UiNode | undefined;
+}
+
+const ANR_TITLE = /(isn['’]t|is not) responding/i;
+
+/**
+ * Finds a system ANR dialog: a window of the `android` package (system_server) whose title or text
+ * says that an app "isn't responding". The agent never dismisses one on its own; the device
+ * procedure taps its "Wait" button and reports it.
+ *
+ * @example
+ * ```ts
+ * const anr = findAnrDialog(snapshot);
+ * if (anr?.wait) await client.tap(centerOf(anr.wait).x, centerOf(anr.wait).y);
+ * ```
+ */
+export function findAnrDialog(snapshot: Snapshot): AnrDialog | undefined {
+  for (const w of snapshot.root.children) {
+    if (w.raw?.['package'] !== 'android') continue;
+    let title = w.name !== null && ANR_TITLE.test(w.name) ? w.name : undefined;
+    let wait: UiNode | undefined;
+    for (const node of walk(w)) {
+      if (title === undefined && node.text !== null && ANR_TITLE.test(node.text)) title = node.text;
+      if (wait === undefined && node.visible && /^wait$/i.test(node.text ?? node.name ?? ''))
+        wait = node;
+    }
+    if (title !== undefined) return { title, wait };
+  }
+  return undefined;
+}
+
+/**
+ * The window that has input focus, from `dumpsys window` output (`mCurrentFocus=Window{...}`), or
+ * `undefined` when none has it. ANR dialogs show up as `Application Not Responding: <pkg>`.
+ *
+ * @example
+ * ```ts
+ * currentFocus('  mCurrentFocus=Window{1a2b u0 com.android.settings/.Settings}');
+ * // 'com.android.settings/.Settings'
+ * ```
+ */
+export function currentFocus(dumpsysWindow: string): string | undefined {
+  const m = /mCurrentFocus=Window\{\S+ u\d+ ([^}]+)\}/.exec(dumpsysWindow);
+  return m?.[1]?.trim();
+}
+
+/**
+ * The package an ANR dialog is about. Reads the focused window first (`Application Not
+ * Responding: <pkg>` while the dialog has focus), then the last `ANR in <pkg>` line of
+ * ActivityManager's logcat. `undefined` when neither names one.
+ *
+ * @example
+ * ```ts
+ * anrPackage('  mCurrentFocus=Window{9f0 u0 Application Not Responding: com.android.settings}', '');
+ * // 'com.android.settings'
+ * ```
+ */
+export function anrPackage(dumpsysWindow: string, logcat: string): string | undefined {
+  const focus = currentFocus(dumpsysWindow);
+  const m = focus !== undefined ? /^Application Not Responding: (\S+)/.exec(focus) : null;
+  if (m?.[1]) return m[1];
+  let last: string | undefined;
+  for (const l of logcat.split(/\r?\n/)) {
+    const a = /ANR in (\S+)/.exec(l);
+    if (a?.[1]) last = a[1];
+  }
+  return last;
+}
+
+/**
+ * Whether an ANR in `pkg` may be dismissed with "Wait" and the run go on. Only ANRs of other
+ * packages (the launcher, system UI) may: an ANR in the app under test or in the agent is exactly
+ * what the procedure must catch, and so is one whose package cannot be identified.
+ *
+ * @example
+ * ```ts
+ * mayDismissAnr('com.google.android.apps.nexuslauncher'); // true
+ * mayDismissAnr('com.android.settings'); // false
+ * ```
+ */
+export function mayDismissAnr(pkg: string | undefined): boolean {
+  if (pkg === undefined) return false;
+  const base = pkg.split(':')[0];
+  return base !== SETTINGS_PACKAGE && base !== AGENT_PACKAGE;
 }
 
 /** PRD "UI speed": median native find + tap below 300 ms on an emulator. */
@@ -348,6 +448,14 @@ export function formatSummary(report: DeviceCheckReport): string {
       ...rows,
     );
   }
+  if (report.systemDialogs && report.systemDialogs.length > 0) {
+    lines.push(
+      '',
+      `System ANR dialogs dismissed (from the emulator, not the agent): ${report.systemDialogs.length}`,
+      '',
+      ...report.systemDialogs.map((d) => `- ${d.replace(/\n/g, ' ')}`),
+    );
+  }
   if (report.targets && report.targets.length > 0) {
     lines.push(
       '',
@@ -389,15 +497,23 @@ function rawStatus(hostPort: number, headers: Record<string, string>): Promise<n
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Called with every snapshot a wait helper takes; resolves true when it handled something on
+ * screen (a system dialog) so the snapshot must not be judged.
+ */
+type SnapshotGuard = (s: Snapshot) => Promise<boolean>;
+
 /** Takes snapshots until `predicate` holds or `timeoutMs` passes; returns the last snapshot. */
 async function waitForTree(
   agent: RunningAgent,
   predicate: (s: Snapshot) => boolean,
   timeoutMs: number,
+  guard?: SnapshotGuard,
 ): Promise<{ ok: boolean; snapshot: Snapshot }> {
   const end = Date.now() + timeoutMs;
   for (;;) {
     const snapshot = await agent.client.treeGet({ settle: { maxWaitMs: 200, quietMs: 50 } });
+    if (guard && (await guard(snapshot))) continue;
     if (predicate(snapshot)) return { ok: true, snapshot };
     if (Date.now() > end) return { ok: false, snapshot };
     await sleep(100);
@@ -432,12 +548,18 @@ async function waitForStableLayout(
   predicate: (s: Snapshot) => boolean,
   quietMs: number,
   timeoutMs: number,
+  guard?: SnapshotGuard,
 ): Promise<{ ok: boolean; snapshot: Snapshot }> {
   const end = Date.now() + timeoutMs;
   let since = Date.now();
   let last = '';
   for (;;) {
     const snapshot = await agent.client.treeGet();
+    if (guard && (await guard(snapshot))) {
+      last = '';
+      since = Date.now();
+      continue;
+    }
     const sig = predicate(snapshot) ? layoutSignature(snapshot) : '';
     if (sig === '' || sig !== last) {
       last = sig;
@@ -537,13 +659,50 @@ async function main(): Promise<void> {
       async () => {
         const sdk = (await adb.shell(['getprop', 'ro.build.version.sdk'])).trim();
         const release = (await adb.shell(['getprop', 'ro.build.version.release'])).trim();
+        // The emulator runner returns once sys.boot_completed is 1, but the launcher and system
+        // apps are still starting then (an API 34 run saw "Pixel Launcher isn't responding" a
+        // minute later). Wait for boot, then for the home screen to hold input focus steadily.
+        const bootEnd = Date.now() + 120_000;
+        while (
+          (await adb.shell(['getprop', 'sys.boot_completed'])).trim() !== '1' ||
+          (await adb.shell(['getprop', 'init.svc.bootanim'])).trim() === 'running'
+        ) {
+          if (Date.now() > bootEnd) throw new Error('boot did not complete within 120 s');
+          await sleep(1000);
+        }
+        await adb.shell([
+          'am',
+          'start',
+          '-W',
+          '-a',
+          'android.intent.action.MAIN',
+          '-c',
+          'android.intent.category.HOME',
+        ]);
+        const focusEnd = Date.now() + 60_000;
+        let focus: string | undefined;
+        let same = 0;
+        for (;;) {
+          const now = currentFocus(await adb.shell(['dumpsys', 'window']));
+          same = now !== undefined && now === focus ? same + 1 : 0;
+          focus = now;
+          if (same >= 3) break;
+          if (Date.now() > focusEnd) break;
+          await sleep(1000);
+        }
+        const focusNote =
+          same >= 3
+            ? `focus steady on ${focus ?? '?'}`
+            : `focus not steady within 60 s (last: ${focus ?? 'none'})`;
+        if (focus?.includes('Application Not Responding'))
+          log(`system ANR dialog before the agent started: ${focus}; handled once the agent runs`);
         // A larger log buffer, so the token check at the end still sees the launch lines. Best
         // effort: some images refuse to resize.
         const resized = await adb.run(['logcat', '-G', '16M']).then(
           () => 'logcat buffer 16M',
           () => 'logcat buffer not resized',
         );
-        return `API ${sdk}, Android ${release}, ${resized}`;
+        return `API ${sdk}, Android ${release}, boot complete, ${focusNote}, ${resized}`;
       },
       { fatal: true },
     );
@@ -601,6 +760,44 @@ async function main(): Promise<void> {
     );
     const running = ctx.agent;
     if (!running) throw new StepFailed('no agent');
+    // System ANR dialogs for other packages ("Pixel Launcher isn't responding") come from the
+    // emulator, not from the app under test or the agent. Tap "Wait", log why the system raised it,
+    // and go on; at most MAX_ANR_DISMISSALS per run, then the run fails. An ANR in Settings or the
+    // agent (or one whose package can't be identified) fails the run at once (see mayDismissAnr).
+    const systemDialogs: string[] = [];
+    report.systemDialogs = systemDialogs;
+    const anrGuard: SnapshotGuard = async (snap) => {
+      const anr = findAnrDialog(snap);
+      if (!anr) return false;
+      if (systemDialogs.length >= MAX_ANR_DISMISSALS)
+        throw new Error(
+          `system ANR dialog "${anr.title}" appeared again after ${systemDialogs.length} dismissals`,
+        );
+      const out = await shell('logcat -d -s ActivityManager:E; true');
+      const pkg = anrPackage(await shell('dumpsys window windows; true'), out);
+      if (!mayDismissAnr(pkg))
+        throw new Error(
+          `ANR dialog "${anr.title}" is for ${pkg ?? 'an unidentified package'}; ` +
+            `an ANR in ${SETTINGS_PACKAGE} or ${AGENT_PACKAGE} is never dismissed`,
+        );
+      if (!anr.wait) throw new Error(`system ANR dialog "${anr.title}" has no "Wait" button`);
+      const lines = out.split(/\r?\n/);
+      const at = lines.map((l) => /ANR in /.test(l)).lastIndexOf(true);
+      const reason =
+        at >= 0
+          ? lines
+              .slice(at, at + 4)
+              .map((l) => l.replace(/^.*ActivityManager: /, '').trim())
+              .join(' | ')
+          : 'no "ANR in" line in logcat';
+      const c = centerOf(anr.wait);
+      await running.client.tap(c.x, c.y);
+      const note = `"${anr.title}" dismissed with Wait; ${reason}`;
+      systemDialogs.push(note);
+      log(`system ANR dialog: ${note}`);
+      await sleep(500);
+      return true;
+    };
     // Checked right after the start too: the launch lines (ActivityManager's line for
     // `am instrument`, the agent's own start-up log) are where a leak is most likely, and the end
     // of the run may have pushed them out of the ring buffer.
@@ -627,12 +824,25 @@ async function main(): Promise<void> {
       fatal: true,
     });
     await step('tree.get', async () => {
-      const snap = await running.client.treeGet({ settle: { maxWaitMs: 1000, quietMs: 100 } });
+      let snap = await running.client.treeGet({ settle: { maxWaitMs: 1000, quietMs: 100 } });
+      let note = '';
+      if (await anrGuard(snap)) {
+        // The dialog may have pushed Settings back; bring it to the front, then check as usual.
+        await adb.shell(['am', 'start', '-W', '-a', 'android.settings.SETTINGS']);
+        await waitForTree(
+          running,
+          (s) => findByText(s.root, HOME_ENTRY) !== undefined,
+          10_000,
+          anrGuard,
+        );
+        snap = await running.client.treeGet({ settle: { maxWaitMs: 1000, quietMs: 100 } });
+        note = ` (after dismissing a system ANR dialog: ${systemDialogs[systemDialogs.length - 1] ?? ''})`;
+      }
       const { problems, summary } = checkTreeShape(snap, SETTINGS_PACKAGE);
       if (!findByText(snap.root, HOME_ENTRY))
         problems.push(`no node with text ${String(HOME_ENTRY)}`);
-      if (problems.length > 0) throw new Error(`${problems.join('; ')} (${summary})`);
-      return summary;
+      if (problems.length > 0) throw new Error(`${problems.join('; ')} (${summary})${note}`);
+      return summary + note;
     });
     await step(
       'security: 401 without token, 403 for Origin and foreign Host, loopback only',
@@ -671,7 +881,7 @@ async function main(): Promise<void> {
         '-f',
         String(0x10008000),
       ]);
-      const home = await waitForTree(running, onHome, 10_000);
+      const home = await waitForTree(running, onHome, 10_000, anrGuard);
       if (!home.ok)
         throw new Error(
           `Settings home did not come up; on screen: ${describeScreen(home.snapshot)}`,
@@ -680,7 +890,7 @@ async function main(): Promise<void> {
       // list down after a settled snapshot (seen in CI: a tap computed from the earlier layout
       // opened Gmail's "Set up email" or Display). The measurement is find + tap on a static
       // element, so wait (not timed) until the layout has stopped changing.
-      const stable = await waitForStableLayout(running, onHome, 1000, 10_000);
+      const stable = await waitForStableLayout(running, onHome, 1000, 10_000, anrGuard);
       if (!stable.ok)
         throw new Error(
           `Settings home layout did not stop changing within 10 s; on screen: ${describeScreen(stable.snapshot)}`,
@@ -719,6 +929,7 @@ async function main(): Promise<void> {
         running,
         (s) => findByText(s.root, DETAIL_ENTRY) !== undefined,
         5000,
+        anrGuard,
       );
       if (page.ok)
         return {

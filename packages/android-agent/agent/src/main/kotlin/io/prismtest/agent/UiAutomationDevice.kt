@@ -90,7 +90,7 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
 
     override fun screen(): ScreenInfo {
         val dm = DisplayMetrics()
-        @Suppress("DEPRECATION") // getRealMetrics is the simplest API that covers 29..35.
+        @Suppress("DEPRECATION") // getRealMetrics is the simplest API that covers 29..36.
         display.getRealMetrics(dm)
         val rotation = when (display.rotation) {
             Surface.ROTATION_90 -> 90
@@ -191,6 +191,8 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
         override val tooltipText: String? get() = n.tooltipText?.toString()
         override val showingHintText: Boolean get() = n.isShowingHintText
         override val viewId: String? get() = n.viewIdResourceName
+        // labeledBy is deprecated from API 36 (getLabeledByList), which 29..35 do not have.
+        @Suppress("DEPRECATION")
         override val labeledByText: String? get() = n.labeledBy?.text?.toString()
         override val boundsPx: IntRect
             get() = Rect().let {
@@ -202,6 +204,9 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
         override val focused: Boolean get() = n.isFocused
         override val selected: Boolean get() = n.isSelected
         override val checkable: Boolean get() = n.isCheckable
+        // isChecked is deprecated from API 36 (getChecked, with a partial state), which 29..35 do
+        // not have; the protocol's `checked` is a boolean.
+        @Suppress("DEPRECATION")
         override val checked: Boolean get() = n.isChecked
         override val scrollable: Boolean get() = n.isScrollable
         override val password: Boolean get() = n.isPassword

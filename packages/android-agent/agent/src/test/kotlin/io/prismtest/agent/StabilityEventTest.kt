@@ -26,6 +26,8 @@ class StabilityEventTest {
     fun ignoresOtherTypes() {
         assertFalse(isStabilityEvent(AccessibilityEvent.TYPE_VIEW_CLICKED))
         assertFalse(isStabilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED))
+        // TYPE_ANNOUNCEMENT is deprecated from API 36 but still sent by apps and by API 29..35.
+        @Suppress("DEPRECATION")
         assertFalse(isStabilityEvent(AccessibilityEvent.TYPE_ANNOUNCEMENT))
         assertFalse(isStabilityEvent(0))
     }
