@@ -10,10 +10,10 @@ import { findInSnapshot, type ContextId, type Locator, type UiSnapshot } from '.
  * implementation. The Android agent and the iOS runner run the same files.
  * The format is described in docs/design/protocol-fixtures/README.md.
  *
- * No JSON Schema validator is a dependency of the repo (only ajv 6, draft-07,
- * transitively through ESLint), so the fixtures get a structural check
- * instead: every snapshot and node has the fields protocol.schema.json
- * requires, read from the schema itself, and `nodeCount` is right.
+ * protocol-schema.test.ts validates the fixtures against protocol.schema.json;
+ * this file adds the checks a schema cannot express: every snapshot and node
+ * has the fields the schema requires, node IDs are unique and `nodeCount` is
+ * right.
  */
 
 interface FixtureCase {

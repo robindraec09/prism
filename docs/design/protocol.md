@@ -2,12 +2,12 @@
 
 | | |
 | --- | --- |
-| Task | P0-02, P0-02a, P0-02b, P0-20, P0-27a |
-| Requirements | CORE-2, CORE-3, CORE-4, CORE-5, CORE-9, WEB-1, AND-2, IOS-1, IOS-4, HYB-1, HYB-2, HEAL-1, VIS-1..3, PERF-9 |
-| Protocol version | **1.0.0** (draft: changes before human approval do not bump the version). Changes are logged in §15 |
-| Status | Proposed, revision 7 (P0-27a: what settle covers for point targets in web backends, §7.1, §15), pending human merge. Revisions 4 (P0-02a), 5 (P0-02b) and 6 (P0-20) were merged; revision 3 was accepted: reviewer approved; open questions answered by the maintainer on 2026-11-27 (§14) |
+| Task | P0-02, P0-02a, P0-02b, P0-20, P0-27a, P1-02 |
+| Requirements | CORE-2, CORE-3, CORE-4, CORE-5, CORE-9, WEB-1, AND-2, IOS-1, IOS-4, HYB-1, HYB-2, API-8, HEAL-1, VIS-1..3, PERF-9 |
+| Protocol version | **1.1.0** (proposed in P1-02, an additive minor version; hosts and agents that implement 1.0 keep working, §5.1). Protocol 1.x stays a draft until the Alpha gate (roadmap phase 1 decision D8, approved 2026-12-30, §15). Changes are logged in §15 |
+| Status | Proposed, revision 8 (P1-02: protocol 1.1.0, §15), pending human sign-off (roadmap H-7) and merge. Revisions 4 (P0-02a), 5 (P0-02b), 6 (P0-20) and 7 (P0-27a) were merged; revision 3 was accepted: reviewer approved; open questions answered by the maintainer on 2026-11-27 (§14) |
 | Machine-readable schema | [`protocol.schema.json`](./protocol.schema.json) (JSON Schema 2020-12) |
-| Conformance fixtures | [`protocol-fixtures/`](./protocol-fixtures/README.md) (locator matching, §3.3) |
+| Conformance fixtures | [`protocol-fixtures/`](./protocol-fixtures/README.md) (locator matching, §3.3, and wire normalisation, §2.2) |
 | Consumers | `@prismtest/core`, `web`, `android`, `android-agent`, `ios`, `ios-runner`, `heal`, `visual`, `perf` |
 
 The key words MUST, SHOULD and MAY are used as in RFC 2119. "Host" means the Node.js driver; "agent" means the on-device Android APK or the iOS XCTest runner.
@@ -47,6 +47,7 @@ A `tree.get` call returns one **snapshot**: a capture of the UI at one moment.
 | `root` | Node | yes | Synthetic `screen` node on native (§2.7); `document` on web. |
 | `nodeCount` | integer | yes | Nodes in `root` after filters. |
 | `truncated` | boolean | yes | `true` if `maxDepth` or `maxNodes` cut the tree. |
+| `captureAttempts` | integer | no | Since 1.1. How many traversals the capture took: `1`, or `2` when the UI changed during the first one and the agent took the snapshot again (§9.1 guarantee 1). For diagnostics and the snapshot retry rate only; hosts MUST NOT change behaviour on it. Agents that do not retry omit it. |
 
 **Screen:** `width`, `height` in DIP; `scale` (device pixels per DIP); `rotation` (`0`, `90`, `180`, `270`: degrees the UI content is rotated clockwise from the device's natural orientation); `orientation` (`portrait` or `landscape`, derived from width vs height, for readability only); optional `insets { top, right, bottom, left }` in DIP (status bar, cut-out, navigation bar, home indicator).
 
@@ -58,8 +59,8 @@ Rotation in degrees avoids the iOS naming trap where `UIDeviceOrientation.landsc
 | --- | --- | --- | --- |
 | `id` | string | yes | Unique within the snapshot. Not stable across snapshots unless the agent advertises `tree.persistentIds`. |
 | `role` | string | yes | From the role vocabulary of the negotiated version (§2.3). |
-| `name` | string \| null | yes | Accessible name (what a screen reader announces as the label). |
-| `text` | string \| null | yes | Text the node renders (rules per platform in §2.5). Normalised as in §3.4. |
+| `name` | string \| null | yes | Accessible name (what a screen reader announces as the label). As the platform reports it, not normalised (see below). |
+| `text` | string \| null | yes | Text the node renders (rules per platform in §2.5). Normalised as in §3.4; the only field that is (see below). |
 | `value` | string \| null | yes | Current value: editable text, slider position, picker value. Always `null` when `password` is true. |
 | `hint` | string \| null | no | Placeholder, hint or tooltip. |
 | `testId` | string \| null | yes | `resource-id` (Android), `accessibilityIdentifier` (iOS), configured attribute (web, default `data-testid`). Empty strings are sent as `null`. |
@@ -82,6 +83,8 @@ Rotation in degrees avoids the iOS naming trap where `UIDeviceOrientation.landsc
 | `raw` | object | no | Platform attributes (§2.9). Omitted when `include.raw` is false. |
 
 Booleans are always present (no "absent means false"), so any language can deserialise without defaults.
+
+**Which strings are normalised on the wire** (clarified in 1.1, `android-agent.md` §3 F2). Producers MUST normalise `text` as in §3.4, and send `null` when the result is empty. `name`, `value` and `hint` are sent as the platform reports them: producers do not normalise them, and consumers MUST NOT assume they are normalised. Matching normalises both sides of every comparison (§3.4), so a `name` of `"  Pay   now "` matches `by.label('Pay now')`; the fixture [`wire-normalisation.json`](./protocol-fixtures/wire-normalisation.json) checks this. Producers SHOULD send an empty or whitespace-only `name` or `hint` as `null`. `value` keeps an empty string for an empty editable field (`""`), so an empty text field can be told apart from a node without a value (`null`). Reports and error messages show these strings as sent, which keeps them faithful to what the app exposes.
 
 ### 2.3 Role vocabulary (v1.0)
 
@@ -229,6 +232,19 @@ The native root is a synthetic node `{ role: "screen", nativeType: "prism.Screen
 
 Agents only ever emit `native`. The host reaches web content through a web backend (§4.5): CDP over ADB-forwarded sockets for Android WebViews, or the WebKit Inspector Protocol for iOS WKWebViews.
 
+**From a `webview` node to a web context.** The agent lists the `webview` nodes of the current screen with `context.list` (§7.1), one **WebView descriptor** each:
+
+| Field | Type | Req | Meaning |
+| --- | --- | --- | --- |
+| `nodeId` | string | yes | The `webview` node in the snapshot `snapshotId` |
+| `snapshotId` | string | yes | The snapshot `context.list` took (the same for every descriptor of one answer). The host uses `{ snapshotId, nodeId }` as the `checks.within` ref of hybrid actions (§4.5, §7.1) |
+| `bounds` | Rect | yes | The node's bounds in DIP (§2.6) |
+| `appId` | string | yes | Package (Android, `AccessibilityNodeInfo.getPackageName()`) or bundle ID (iOS) of the app that owns the WebView's window |
+| `pid` | integer | no | Process that hosts the WebView, when the agent knows it. The Android agent cannot read other apps' processes, so it omits `pid` and the host finds it (§4.5.1) |
+| `onScreen` | boolean | no | Since 1.1. The node's `onScreen` (§2.6.1). The host uses it to pair a WebView with its page when two WebViews have the same bounds, for example pages of a pager |
+
+The host pairs each descriptor with one page of its web backend and assigns that page the context ID `web:<target>`: Android in §4.5.1, iOS in phase 2 (risk R3). A WebView that has no page the host can attach to (debugging is off, §4.5) is still listed by `context.list`, so the host can say why it cannot reach it and fall back to its `webContent` nodes (rule 3 below).
+
 **Web content inside native trees.** Android and iOS already expose WebView content as native accessibility nodes under the `webview` node. Policy:
 
 1. Agents emit these nodes (they are the only way in when the WebView is not inspectable) with `webContent: true` and `context: "native"`.
@@ -245,7 +261,7 @@ Keys are camelCase. Consumers MUST NOT require any `raw` key; `raw` is for debug
 
 | Platform | Keys (when available) |
 | --- | --- |
-| Android | `className`, `resourceId`, `package`, `clickable`, `longClickable`, `focusable`, `checkable`, `editable`, `windowId`, `windowType`, `displayId`, `drawingOrder`, `actions` (string array), `boundsPx` `[l,t,r,b]`, `roleDescription`, `collectionInfo`, `collectionItemInfo` |
+| Android | `className`, `resourceId`, `package`, `clickable`, `longClickable`, `focusable`, `checkable`, `editable`, `windowId`, `windowType`, `displayId`, `layer` (window nodes: `AccessibilityWindowInfo.getLayer()`, higher is in front), `drawingOrder`, `actions` (string array), `boundsPx` `[l,t,r,b]`, `roleDescription`, `collectionInfo`, `collectionItemInfo`, `webContentPruned` (`true` on a `webview` node whose children `webContent: "prune"` removed, §2.8; absent otherwise, so a `webview` without it and without children really has no content) |
 | iOS | `elementType` (integer), `identifier`, `label`, `value`, `placeholderValue`, `frame` (points), `source` (`app`/`springboard`) |
 | Web | `tag`, `domId`, `classList`, `name`, `type`, `href`, `backendNodeId`, `frameId`, `axRole`, `shadowHost` (boolean) |
 
@@ -396,7 +412,7 @@ All endpoints require the token (§11).
 ### 4.3 Android
 
 1. The host installs **one APK**, the agent `io.prismtest.agent` (once per agent version, `adb install -r -t`). There is no separate test APK. The host then starts: `am instrument -w -e prismPort <devicePort> -e prismToken <token> io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`. `-e prismIdleTimeoutMs <ms>` is optional (§11 rule 6). The component is a plain `android.app.Instrumentation` subclass declared in the agent APK's own manifest with `android:targetPackage="io.prismtest.agent"` (the agent targets itself, never the app under test, so starting or stopping the agent never restarts that app). It is not a JUnit runner, and the agent ships no test framework. `-w` is required: the instrumentation keeps running until the agent stops (idle timeout, §11 rule 6) or is force-stopped, and the `am` process exits with it.
-2. The agent binds **127.0.0.1:`<devicePort>`** on the device (default 7100) and prints `PRISM_AGENT_READY port=<n> instance=<id> protocol=1.0.0` to the instrumentation output.
+2. The agent binds **127.0.0.1:`<devicePort>`** on the device (default 7100) and prints `PRISM_AGENT_READY port=<n> instance=<id> protocol=<version>` to the instrumentation output, where `<version>` is the highest protocol version it implements as `MAJOR.MINOR.PATCH` (`protocol=1.0.0` for a 1.0 agent). The host does not negotiate from this line; `hello` does (§5.1).
 3. The host runs `adb forward tcp:0 tcp:<devicePort>` (adb picks a free host port) and talks to `http://127.0.0.1:<hostPort>`. The same works for USB and Wi-Fi ADB (AND-4).
 4. The host removes the forward when the session ends. If the instrumentation process exits, the host reports `agent-crashed`.
 5. To stop the agent, the host runs `am force-stop io.prismtest.agent`. An agent that cannot start (for example a missing or short `prismToken`) prints `PRISM_AGENT_FAILED <reason>` instead of the ready line and ends the instrumentation with result code `Activity.RESULT_CANCELED` (0; a normal stop ends with `RESULT_OK`, -1). `<reason>` never contains the token. The line appears only before the ready line, never after it: once the agent is ready, every ending (idle timeout, error) is a normal stop with `RESULT_OK`. The host treats the failure line like an exit before the ready line and fails at once, without waiting for the ready timeout.
@@ -424,11 +440,36 @@ The web driver talks to browsers directly and **does not use this transport, env
 
 **Actions in web contexts of hybrid apps are injected natively by the agent** (Decision D7). The web backend resolves the element and checks it inside the page. It scrolls the element into view in the page only if it is not already fully inside the viewport, with `element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' })` (the explicit `behavior: 'instant'` overrides page CSS `scroll-behavior: smooth`; the settle step absorbs any remaining layout movement). It then **waits for the page to settle before reading anything**: it reads the element's rect once per animation frame (`requestAnimationFrame`) until two consecutive frames give the same rect. If no animation frame fires within 50 ms (hidden or throttled WebViews may not run rAF), it samples with a 16 ms timer instead. This in-page settle has **its own budget**, 100 ms by default (host configuration), separate from the agent's `settle.maxWaitMs` on the native action, so the two waits do not add up to twice the action's settle time. If the rect never repeats within the budget, the attempt fails as `not-interactable` with reason `unstable` and auto-wait retries (§9.3). Only then does it take the settled rect, check `enabled` and hit-test in the page (`elementFromPoint` through shadow roots) at the action point. Reading earlier would measure a rect that the scroll, a CSS transition or a layout shift is still moving, and the touch would land beside the element. The host then converts the action point to screen DIP using the `webview` node's bounds and the page zoom; the bounds and the `within` reference come from the latest `context.list`, refreshed as described under **Checks** in §7.1. The agent injects a real touch with `action.<verb> { target: { point }, checks: { within: <webview NodeRef>, unobscured: true } }`. With a point target, the agent checks that the point lies inside the `within` node and that no native window, system alert, keyboard or other native view covers it (§9.2). Text goes in through `action.type` without a target, after the tap has focused the field. Why: WIP has no usable input domain, so CDP-only injection would split the platforms; native touches are also what users produce, and they keep native alert and keyboard checks in the path. A standalone browser (no app) keeps using its backend's input APIs, and waits for input readiness of the frame at the action point before pressing (§7.1, **Settle for point targets and frames**).
 
+#### 4.5.1 Attaching to Android WebViews (HYB-1)
+
+How the Android host driver turns the descriptors of `context.list` (§2.8) into CDP sessions. Everything below runs on the host with adb, as the `shell` user; the agent only lists the `webview` nodes.
+
+1. **List the WebViews.** `context.list` gives the descriptors and a `snapshotId`. The host keeps those whose `appId` is the app under test.
+2. **Find the DevTools sockets.** A process with WebView debugging enabled (§4.5) listens on the abstract Unix socket `webview_devtools_remote_<pid>`, where `<pid>` is the process that hosts the WebViews; the renderer runs in a separate sandboxed process, but the socket belongs to the app's process. The host reads them from `adb shell cat /proc/net/unix` (lines whose path is `@webview_devtools_remote_<pid>`). A process without a WebView instance yet has no socket. Other sockets (`chrome_devtools_remote`, `<package>_devtools_remote`) belong to browsers and are ignored.
+3. **Join by pid.** For each socket's `<pid>`, the host reads the process name (`adb shell cat /proc/<pid>/cmdline`, up to the first NUL). The socket belongs to the app when the name is `appId` or starts with `appId:` (a secondary process such as `com.example.shop:web`). When a descriptor carries `pid`, the socket's pid must equal it. A socket that matches no descriptor's `appId` is ignored.
+4. **Forward and list pages.** `adb forward tcp:0 localabstract:webview_devtools_remote_<pid>`, then `GET http://127.0.0.1:<hostPort>/json/list`. One socket serves every WebView of its process. Each WebView is a target of `type: "page"` whose `description` is a JSON string with `attached`, `empty`, `visible`, `screenX`, `screenY`, `width` and `height`. P1-38 MUST confirm on API 29 and 34 that the rectangle is in device pixels relative to the screen, and record the result here.
+5. **Pair pages with descriptors.** A page is a candidate for a descriptor when it is `attached` and its rectangle, divided by `screen.scale`, equals the descriptor's `bounds` within 1 DIP on each edge. If several descriptors have the same bounds, the page's `visible` must equal the descriptor's `onScreen`. A pair is made only when the page has exactly one candidate descriptor and the descriptor exactly one candidate page; the host never guesses. Each paired page becomes context `web:<target id>` (its frames `web:<target id>/<frameId>`, §2.8).
+6. **Unpaired pages and WebViews.** A page without a pair is still a web context, so `find` works in it, but it has no `webview` node for `checks.within`, so an action in it fails with `context-not-found` (retryable: pairing often succeeds once the layout settles) whose message names the page and the WebViews it could not be told apart from. A descriptor whose app has no DevTools socket is a WebView the host cannot attach to; the driver reports it with the fix from §4.5 (call `WebView.setWebContentsDebuggingEnabled(true)`).
+7. **Refresh and detach.** The host repeats steps 1, 4 and 5 when `webview.created` or `webview.destroyed` arrives (§8), when the refresh rule of §7.1 applies, and before it reports `context-not-found`. It closes the CDP session and removes the forward when the page goes away or the session ends.
+
+The pairing uses only geometry, so it works whatever the page shows. It fails when two WebViews of one app have the same bounds and the same visibility (stacked WebViews of equal size); step 6 then reports that instead of acting in the wrong one.
+
+#### 4.5.2 Cookies in web contexts (API-8, HYB-2)
+
+`cookies.get`, `cookies.set` and `cookies.clear` (§7.5) move auth sessions between API and UI tests (`app.signInWith`, `api-testing.md` §6) in any `web:*` context, including the web contexts of hybrid apps. **They are executed by the host's web backend, not by the agent.** An agent runs in its own process (§4.3, §4.4) and cannot reach the cookie store of the app under test: on Android that store is the app process's `CookieManager`, on iOS the app's `WKHTTPCookieStore`. The web backend reaches it through the page it is attached to.
+
+- **Store.** A command acts on the cookie store of the context's page, not on the page alone: on Android the store of the WebView's process (every WebView of that process shares it, and later WebViews of that process see the cookies too); in a standalone browser the browser context that holds the page (the Chromium driver uses its default context). The frame part of a context ID does not narrow the store.
+- **Before any WebView exists** there is no web context, so a cookie command in a hybrid app fails with `context-not-found` (retryable), and auto-wait waits for the WebView as for any web locator. A page that loaded before the cookies were set does not see them until it reloads or navigates; `app.signInWith` therefore navigates or reloads after setting them.
+- **Backends.** Android WebViews: CDP on the page target, for example `Network.getCookies`, `Network.setCookies` and `Network.deleteCookies` (none needs `Network.enable`); P1-40 chooses the methods and records them in `driver-interface.md`. Chromium: CDP `Storage.*` (P0-25b). iOS WKWebViews: WebKit Inspector Protocol `Page.getCookies`, `Page.setCookie` and `Page.deleteCookie` (phase 2, roadmap B-09).
+- **Rules.** The cookie shape, the filter and the all-or-nothing rule of `cookies.set` are those of the driver interface's cookie members (`driver-interface.md` §4, Cookies): `Cookie` is core's `SessionCookie` and the filter is core's `CookieFilter`, checked and matched by core, so every backend behaves the same. Values are masked (§11 rule 10).
+
+Because the agent never sees these commands, they do not depend on the version selected in `hello`: a 1.1 host offers them with a 1.0 agent.
+
 ## 5. Versioning and identity
 
 ### 5.1 Version numbers and negotiation
 
-- The **protocol version** is semantic, `MAJOR.MINOR.PATCH`, independent of npm package versions. The current version is `1.0.0`.
+- The **protocol version** is semantic, `MAJOR.MINOR.PATCH`, independent of npm package versions. The current version is `1.1.0`. What each minor version adds is listed in §5.5.
 - **Major** is in the URL (`/v1/`). A host learns an unknown agent's range from `GET /version` before using a versioned path.
 - **Minor** is negotiated in `hello`. Both sides declare `{ min, max }` as `MAJOR.MINOR`; the selected version is the highest that both support. If there is no overlap, the answer is `version-mismatch` with both ranges.
 - **Patch** changes are clarifications only and are ignored in negotiation.
@@ -462,7 +503,7 @@ At start-up each agent process generates an `instanceId`: 8 random characters, l
 
 ### 5.4 Capabilities
 
-This list is normative for 1.0; the schema lists the same names in `KnownCapability`. Rules:
+This list is normative for 1.0 and 1.1 (1.1 adds no capability); the schema lists the same names in `KnownCapability`. Rules:
 
 1. An agent (or the web driver) MUST advertise a capability only if it implements the whole feature, and only if the capability exists in the selected version.
 2. A host MUST NOT use a gated feature that was not advertised. For capabilities that gate a command, a parameter or a locator kind (`find.agent`, `find.regex`, `scroll.until`, `action.pinch`, `locator.native.*`, `tree.diff`), the agent answers such a request with `unsupported` naming the feature. The other capabilities (`alerts.system`, `idle.signal`, `idle.noImplicit`, `state.focused`, `tree.persistentIds`) describe behaviour, not requests, so there is nothing to refuse; the host reads them as the "Without it" column says.
@@ -484,6 +525,15 @@ This list is normative for 1.0; the schema lists the same names in `KnownCapabil
 | `tree.persistentIds` | Node IDs are stable across snapshots (§2.2) | IDs are meaningful only with their `snapshotId` |
 | `tree.diff` | `tree.get { since }` returns diffs (§7.2). Requires `tree.persistentIds` | Full snapshots only |
 
+### 5.5 Minor versions
+
+| Version | Adds | A host that selected the previous version |
+| --- | --- | --- |
+| 1.0 | Everything not listed below | — |
+| 1.1 (P1-02) | `captureAttempts` on snapshots (§2.1); the WebView descriptor's `onScreen` (§2.8); the `{ snapshotId, webviews }` result of `context.list` (§7.1); host-executed cookie commands `cookies.get`, `cookies.set`, `cookies.clear` in web contexts (§4.5.2, §7.5). Clarified, valid for 1.0 as well: which strings are normalised on the wire (§2.2), the Android `raw` keys `layer` and `webContentPruned` (§2.9), Android WebView attach (§4.5.1) | Ignores `captureAttempts` if a 1.0 agent sends it (§5.2 rule 1). No 1.0 agent implements `context.list` (the P0-09 and P0-10 agents answer `unsupported`), so the host finds no WebViews through it and says so; a 1.0 descriptor without `onScreen` is paired by bounds alone (§4.5.1 step 5). The cookie commands do not involve the agent, so they work with a 1.0 agent (§4.5.2) |
+
+A 1.1 host sends `protocol: { min: "1.0", max: "1.1" }` in `hello`, so 1.0 agents (the P0-09 Android agent and the P0-10 iOS runner) keep working: they select `1.0`, and the host sends `v: "1.0"` from then on (§12.8).
+
 ## 6. Message envelope
 
 ### 6.1 Request
@@ -493,7 +543,7 @@ This list is normative for 1.0; the schema lists the same names in `KnownCapabil
 | `v` | string | yes | Selected `MAJOR.MINOR` (`hello` uses the host's max) |
 | `id` | string | yes | Request ID chosen by the host, unique per connection; echoed in the response and in logs |
 | `cmd` | string | yes | Command name (§7) |
-| `session` | string | yes, except `hello`, `session.start`, `device.info` | Session ID |
+| `session` | string | yes, except `hello`, `session.start`, `device.info` and the host-executed `cookies.*` (§7.5) | Session ID |
 | `params` | object | yes | Command parameters (`{}` if none) |
 | `timeoutMs` | integer | no | Budget for this command. The agent MUST answer before it expires (with `timeout` if needed). Defaults in §9.5 |
 
@@ -579,7 +629,7 @@ Commands are namespaced `area.verb`. **Phase** is when the command must work: **
 | `app.launch` | `id`, `activity?`, `args?`, `env?`, `deepLink?`, `coldStart?` → `{ pid?, launchMs? }` | Agent | 1 |
 | `app.terminate` | `id` | Agent | 1 |
 | `app.state` | `id` → `notInstalled` \| `notRunning` \| `background` \| `foreground` | Agent | 1 |
-| `context.list` | → WebView descriptors `{ nodeId, snapshotId, bounds, pid?, appId }`; the host joins them with CDP/WIP targets into contexts | Agent + host | 1 |
+| `context.list` | → `{ snapshotId, webviews: WebViewDescriptor[] }` (§2.8; one descriptor per `webview` node of the default display, in document order, also when its content is pruned); a snapshot-producing command (§7.1, **Checks**). The host pairs the descriptors with CDP/WIP pages into contexts (Android: §4.5.1) | Agent + host | 1 |
 | `alert.get` | → `{ present, alert? { title, message, buttons[], source: app\|springboard\|system } }` | Agent (iOS via springboard, IOS-4) | 1 |
 | `alert.accept` / `alert.dismiss` | `button?` (label) | Agent | 1 |
 | `metrics.start` | `appId`, `metrics[]` (`cpu`, `memory`, `fps`, `jank`), `intervalMs?` (default 1000) → `{ metricsId }`; samples arrive as events | Agent | 3 |
@@ -670,6 +720,18 @@ Without a target, the agent types into the focused element. If that element is n
 Focus focus often arrives asynchronously, after a tap or an animation, so auto-wait retries until its timeout (pending maintainer confirmation, §15). `element-not-found` is reused because the implicit target, "the focused element", resolved to nothing, which is what the code means and what auto-wait already retries; a new reason would be wrong under `not-interactable`, which means "found but failed a check".
 
 `setText` does not fire per-key listeners, so input validation driven by the IME may behave differently; `method` makes this visible in reports. On iOS, `typeText` fails while the simulator's hardware keyboard is connected. The host disables it before boot (simulator preference `ConnectHardwareKeyboard = false`). If typing still cannot proceed, the agent answers `not-interactable` with reason `keyboard-unavailable`.
+
+### 7.5 Web-context commands (host, since 1.1)
+
+These commands act in a `web:*` context and are **executed by the host's web backend** (§4.5.2), never sent to an agent. They are specified here, with the same error codes, masking and wire shapes as agent commands, so that every web backend behaves the same and traces and other language bindings can record them in the §6 envelope. `params.context` names the context. In the TypeScript driver interface they are the optional members `getCookies`, `setCookies` and `clearCookies` (`driver-interface.md` §4).
+
+| Command | Key params → result | Errors |
+| --- | --- | --- |
+| `cookies.get` | `context`, `urls?` (absolute `http`, `https`, `ws` or `wss` URLs), `domain?`, `name?` → `{ cookies: Cookie[] }`, the cookies of the store that match every given filter (RFC 6265 domain, path and `Secure` rules for `urls`; `domain` also selects subdomains; `SameSite` is not applied) | `context-not-found`; `invalid-request` for a malformed filter, naming the parameter |
+| `cookies.set` | `context`, `cookies: Cookie[]` (at least one) → `{}`. All or nothing: when any cookie would not be stored, nothing changes and the answer is `invalid-request` naming the cookie (by `name` and `domain`) and the field, never the value. A cookie whose `expires` is in the past removes the stored cookie with the same name, domain and path, as an expired `Set-Cookie` does | `context-not-found`; `invalid-request` |
+| `cookies.clear` | `context`, `urls?`, `domain?`, `name?` (same filter as `cookies.get`; none clears the whole store) → `{}` | `context-not-found`; `invalid-request` |
+
+**Cookie** (core's `SessionCookie`): `name`, `value`, `domain` (host name without a port; a leading dot means a domain cookie unless `hostOnly` says otherwise), `hostOnly?`, `path?` (default `/`), `expires?` (epoch milliseconds, `>= 0`; absent for a session cookie), `secure?`, `httpOnly?`, `sameSite?` (`Strict`, `Lax` or `None`). Results never carry a leading dot on `domain` and always carry `hostOnly` and `path`. Examples in §12.7.
 
 ## 8. Events
 
@@ -843,6 +905,7 @@ Full-screen captures include system bars; `screen.insets` lets `visual` mask the
 7. No telemetry. Agents make no outbound connections.
 8. Cloud farms that cannot use tunnelling would need explicit opt-in remote binding; that design is deferred to `cloud-farms.md` (P0-11).
 9. **URL masking.** Before a URL goes into an error message, `details.url` or any other `details` field, a log, a trace or a report, the host and the web backends mask it: the userinfo (`user:password@`) becomes `***@`, and the value of every query parameter whose name contains, ignoring case, `token`, `key`, `secret`, `pass`, `pwd`, `auth`, `sig`, `sess`, `code`, `credential` or `jwt` becomes `***` (`pass` covers `password` and `passwd`, `sig` covers `signature`, `sess` covers `session` and `PHPSESSID`). `sid` is masked only as a whole word of the name (split at every character that is not a letter or digit), because as a substring it would hit `side`, `inside` and `consider`. Pairs are separated by `&` or `;`. `name=value` pairs in the fragment are masked the same way, because OAuth's implicit flow puts `access_token` there. Matching by substring masks some harmless parameters too (`author`, `passenger`); that is deliberate. **Secrets in the path are not masked** (`/reset/<token>`): a path segment carries no name that marks it as secret, so tests that put secrets in paths must keep those URLs out of messages themselves. Everything else stays byte for byte as given. `@prismtest/core` exports `maskUrl`, which implements this rule, and every TypeScript driver uses it.
+10. **Cookie values.** Hosts and web backends never write a cookie value into a log, trace, report, error message or `details`, whatever its length; they mask cookie data with core's cookie masking (`driver-interface.md` §4, Cookies, P0-25e). This covers the params and results of `cookies.*` (§7.5) wherever they are recorded. Error messages name a cookie by `name` and `domain` only.
 
 ## 12. Worked examples
 
@@ -1108,6 +1171,111 @@ A recycled row (§7.2):
 
 The host retries the first until the auto-wait timeout, then raises a test failure with this message, the screenshot and the tree. The second sends it straight back to step 1 of §9.3.
 
+### 12.6 `context.list` on a hybrid screen (since 1.1)
+
+The agent lists the one `webview` node of the checkout screen (Android, 411 × 914 DIP at scale 2.625). Its content was pruned, which `context.list` does not care about.
+
+```json
+{ "v": "1.1", "id": "r-40", "session": "k7q2xm4p.sess-1", "cmd": "context.list", "params": {} }
+```
+
+```json
+{
+  "v": "1.1", "id": "r-40", "ok": true,
+  "result": {
+    "snapshotId": "k7q2xm4p.s-31",
+    "webviews": [
+      { "nodeId": "n14", "snapshotId": "k7q2xm4p.s-31", "bounds": { "x": 0, "y": 80, "width": 411, "height": 786 }, "appId": "com.example.shop", "onScreen": true }
+    ]
+  },
+  "timing": { "startedAt": "2026-12-30T10:00:01.200Z", "durationMs": 21 }
+}
+```
+
+The host finds `@webview_devtools_remote_4211` in `/proc/net/unix`; `/proc/4211/cmdline` is `com.example.shop`, so the socket belongs to the app (§4.5.1 step 3). `/json/list` on the forwarded socket has one page, `9A3F`, whose `description` is `{"attached":true,"empty":false,"screenX":0,"screenY":210,"width":1079,"height":2063,"visible":true}`. Divided by 2.625 that is `{ x: 0, y: 80, width: 411, height: 785.9 }`, within 1 DIP of the descriptor, so the page becomes context `web:9A3F` with `n14` as its `webview` node (step 5).
+
+### 12.7 Cookie commands (since 1.1, host)
+
+`app.signInWith(api.session)` in the hybrid app of §12.6 stores the API login's cookie in the WebView's store (§4.5.2). The value is shown here; every log, trace and report masks it (§11 rule 10).
+
+```json
+{ "v": "1.1", "id": "h-7", "cmd": "cookies.set",
+  "params": { "context": "web:9A3F", "cookies": [ { "name": "sid", "value": "s-81f0c2d9a7", "domain": "shop.example.com", "path": "/", "secure": true, "httpOnly": true, "sameSite": "Lax" } ] } }
+```
+
+```json
+{ "v": "1.1", "id": "h-7", "ok": true, "result": {}, "timing": { "startedAt": "2026-12-30T10:00:01.410Z", "durationMs": 6 } }
+```
+
+Reading it back with a URL filter:
+
+```json
+{ "v": "1.1", "id": "h-8", "cmd": "cookies.get", "params": { "context": "web:9A3F", "urls": ["https://shop.example.com/account"] } }
+```
+
+```json
+{
+  "v": "1.1", "id": "h-8", "ok": true,
+  "result": {
+    "cookies": [
+      { "name": "sid", "value": "s-81f0c2d9a7", "domain": "shop.example.com", "hostOnly": true, "path": "/", "secure": true, "httpOnly": true, "sameSite": "Lax" }
+    ]
+  },
+  "timing": { "startedAt": "2026-12-30T10:00:01.430Z", "durationMs": 4 }
+}
+```
+
+Signing out again removes every cookie of the domain and its subdomains:
+
+```json
+{ "v": "1.1", "id": "h-9", "cmd": "cookies.clear", "params": { "context": "web:9A3F", "domain": "example.com" } }
+```
+
+```json
+{ "v": "1.1", "id": "h-9", "ok": true, "result": {}, "timing": { "startedAt": "2026-12-30T10:00:05.020Z", "durationMs": 5 } }
+```
+
+A cookie the store refuses fails the whole call and names the cookie and the field, never the value:
+
+```json
+{
+  "v": "1.1", "id": "h-10", "ok": false,
+  "error": {
+    "code": "invalid-request",
+    "message": "cookies.set stored nothing: cookie \"sid\" for domain \"localhost:3000\" has a port in its domain. Give the host name only (\"localhost\").",
+    "retryable": false,
+    "details": { "param": "cookies[0].domain", "cookie": { "name": "sid", "domain": "localhost:3000" } }
+  },
+  "timing": { "startedAt": "2026-12-30T10:00:06.000Z", "durationMs": 1 }
+}
+```
+
+The same call before the app has shown any WebView fails with `context-not-found` (retryable), and `signInWith` waits for the WebView within its timeout.
+
+### 12.8 A 1.1 host and a 1.0 agent (§5.5)
+
+```json
+{
+  "v": "1.1", "id": "r-1", "cmd": "hello",
+  "params": { "client": { "name": "@prismtest/android", "version": "0.2.0" }, "protocol": { "min": "1.0", "max": "1.1" }, "want": ["find.agent"] }
+}
+```
+
+```json
+{
+  "v": "1.0", "id": "r-1", "ok": true,
+  "result": {
+    "protocol": { "selected": "1.0", "min": "1.0", "max": "1.0" },
+    "agent": { "name": "prism-android-agent", "version": "0.1.0", "platform": "android", "instanceId": "k7q2xm4p" },
+    "capabilities": ["idle.signal", "idle.noImplicit", "state.focused"],
+    "device": { "platform": "android", "osVersion": "14", "apiLevel": 34, "model": "sdk_gphone64_x86_64", "emulator": true, "screen": { "width": 411, "height": 914, "scale": 2.625, "rotation": 0, "orientation": "portrait" } }
+  },
+  "timing": { "startedAt": "2026-12-30T10:00:00.114Z", "durationMs": 3 }
+}
+```
+
+The agent answers with `v: "1.0"`, its own selected version. From here on the host sends `v: "1.0"`, ignores `captureAttempts` if the agent sends it, and cannot list WebViews, because a 1.0 agent answers `context.list` with `unsupported` (§5.5). Cookie commands still work, because the host executes them (§4.5.2).
+
 ## 13. Decisions and risks
 
 **Decisions recorded in this note** (humans may overturn them in review):
@@ -1122,6 +1290,8 @@ The host retries the first until the auto-wait timeout, then raises a test failu
 | D6 | One session per agent; `session.start` while active needs `replace: true` | XCTest and UiAutomation are single-user per process anyway |
 | D7 | Actions in web contexts of hybrid apps are resolved and checked through the web backend, then **injected natively** by the agent at converted screen coordinates, with `checks.within` the `webview` node (§4.5) | WIP has no usable input domain, so this is the only approach that works on both platforms; it produces real touches and keeps native alert, keyboard and overlay checks in the path |
 | D8 | Retargeting to the nearest actionable ancestor before checks, on all platforms (§9.2) | On iOS the touch on an inner `StaticText` goes to its button (`isHittable` fails on the text); one rule keeps Android, iOS and web consistent |
+| D9 | WebView cookies are read and written by the host's web backend through the attached page (`cookies.*`, §4.5.2, §7.5), not by agent commands (proposed in P1-02, needs maintainer sign-off) | Roadmap backlog B-09 assumed agent commands, but an agent runs in its own process and cannot reach the app's `CookieManager` (Android) or `WKHTTPCookieStore` (iOS). CDP and WIP both have cookie methods on the page, so the web backend can |
+| D10 | Android WebViews are paired with their DevTools pages by pid and geometry only (§4.5.1), and an ambiguous pair is reported, never guessed (proposed in P1-02, needs maintainer sign-off) | The agent cannot see pids or page URLs, and CDP cannot see accessibility node IDs; bounds are the one fact both sides have. A wrong pair would inject touches into the wrong WebView |
 
 **Risks**
 
@@ -1163,6 +1333,7 @@ Answered by the maintainer on 2026-11-27.
 | 2026-12-03 | 5, editorial note (P0-05), pending maintainer confirmation | 1.0.0, not bumped (no wire change) | §6.3: added the **host-only codes** note. Core raises `assertion-failed` (retrying `expect`, `PrismAssertionError`) on the host only; it is not in the §6.3 table, `KnownErrorCode` or the schema, and agents MUST NOT send it. `HOST_ERROR_CODES` in `@prismtest/core` lists such codes, and a sync test keeps them off the wire list. No agent or host-driver change. |
 | 2026-12-03 | 6 (P0-20), proposed | 1.0.0, not bumped (see below) | Requirement: AND-1. Licence decision of 2026-11-29 (`android-agent.md` §3 F3, option b). 1. **Android start command (§4.3 step 1):** one APK, `io.prismtest.agent`, and no test APK. The host starts `am instrument -w -e prismPort <devicePort> -e prismToken <token> io.prismtest.agent/io.prismtest.agent.PrismInstrumentation` instead of `io.prismtest.agent.test/androidx.test.runner.AndroidJUnitRunner`. The instrumentation is a plain `android.app.Instrumentation` subclass that targets the agent's own package; the agent ships no JUnit or androidx.test code. Arguments (`prismPort`, `prismToken`, optional `prismIdleTimeoutMs`), the ready line, the port forward, the token rules (§11) and package ID (§14 Q3) are unchanged. 2. **Start failure line (§4.3 step 5):** an agent that cannot start prints `PRISM_AGENT_FAILED <reason>` (never containing the token, and only before the ready line) and ends with `RESULT_CANCELED`; the host fails at once. Stopping is `am force-stop io.prismtest.agent`, as before. 3. **UiAutomator `Configurator` (§9.1):** required only for an agent that uses the UiAutomator library; the agent uses the platform `UiAutomation` directly and no longer depends on UiAutomator |
 | 2026-12-08 | 7 (P0-27a), proposed | 1.0.0, not bumped (see below) | Requirements: WEB-1, HYB-2. Clarification, owned by `core-engineer`, made by `web-driver-engineer` with the P0-27a fix. §7.1 **Settle for point targets and frames:** a web backend that injects input itself MUST NOT inject a press (button-down or touch-start) at a point until the browser routes input there to the frame drawn at it (input readiness), with or without `settle`, and MAY move the pointer to the point to test the route; an out-of-process frame that is not taking input yet would get the press in the document holding it. The wait shares `settle.maxWaitMs` with the idle wait, or uses the backend's own budget without `settle`; when it runs out, the action fails with `not-interactable`/`unstable` (retryable, `details.frame: "not-taking-input"`) and no press is injected. Applies to the action point of node and locator targets too. Hybrid contexts (native injection, D7) and agents are unaffected. |
+| 2026-12-30 | 8 (P1-02), proposed | **1.1.0** (minor, see below) | Requirements: AND-2, HYB-1, HYB-2, API-8. 1. **`captureAttempts`** (optional Snapshot field, 1 or 2; diagnostics only) and the Android `raw` keys **`layer`** (window nodes) and **`webContentPruned`** (`webview` nodes) are written in (`android-agent.md` §3 F1; §2.1, §2.9). 2. **Only `text` is normalised on the wire**; `name`, `value` and `hint` are sent as the platform reports them, blank `name` and `hint` become `null`, an empty editable `value` stays `""`, and matching normalises both sides (`android-agent.md` §3 F2; §2.2); new conformance fixture `wire-normalisation.json`. 3. **WebView descriptor** defined, with the new optional field `onScreen`, and the **`context.list` result** `{ snapshotId, webviews }` (§2.8, §7.1). 4. **Android WebView attach** (§4.5.1): DevTools sockets from `/proc/net/unix`, pid join through the process name (`appId` or `appId:<suffix>`), pages from `/json/list`, pairing by bounds (and `onScreen` against `visible`) without guessing, `context-not-found` for an unpaired page. 5. **Cookie commands** `cookies.get`, `cookies.set`, `cookies.clear` in `web:*` contexts, executed by the host's web backend (§4.5.2, §7.5, decision D9), with the `Cookie` shape of core's `SessionCookie`; cookie values masked (§11 rule 10). 6. §5.5 lists what each minor version adds; worked examples §12.6–§12.8; the ready line carries the agent's own version (§4.3). 7. The schema gets `Snapshot.captureAttempts`, `WebViewDescriptor`, `ContextListResult`, `Cookie`, `CookieFilterParams` and the `cookies.*` and `context.list` request rules; its `$id` becomes `urn:prismtest:protocol:1.1.0`. Core validates every worked example and fixture against it. |
 
 **Why revision 4 keeps 1.0.0.** The header still marks 1.0.0 as a draft whose changes before human approval do not bump the version, and no released host or agent implements anything changed here: the P0-09 Android agent answers `checks.within` with `unsupported`, implements none of swipe, scroll, long press, clear or set value, and advertises only `idle.signal`, `idle.noImplicit` and `state.focused`; the iOS runner does not exist yet. Judged by §5.1 alone, items 1 and 2 change the meaning of a check and items 3 and 6 add check outcomes and capability names, so a frozen 1.0.0 would need a bump.
 
@@ -1174,4 +1345,6 @@ Answered by the maintainer on 2026-11-27.
 
 **Open item: `action.clear` on a node that is not a text field.** Revision 5 does not say what `action.clear` answers for a checkbox or a button. `not-editable` would fit, but it was approved for typing only, so this stays unspecified until the maintainer decides.
 
-**Open item: end of the draft period (needs maintainer sign-off).** The note does not yet say when 1.0.0 stops being a draft. **Proposal**, not decided: end it at the first published release of a host driver or agent (npm package, APK or runner). From then on §5.1 applies to every change, and revision 5 would be the last change made without a version bump.
+**Why revision 8 is 1.1.0.** It adds a command family, a result field, a descriptor field and a result shape (§5.1: minor), so it is versioned even though 1.x is still a draft: agents implementing 1.0 exist (P0-09, P0-10) and keep working (§5.5, §12.8). Nothing is removed or renamed, and no type, unit or default changes. The F2 rule (item 2) and the Android attach steps (item 4) describe what 1.0 agents already do or what only the host does, so they hold for 1.0 too. The `context.list` result shape (item 3) is new: 1.0 listed the descriptor fields but not how the result object holds them, and no agent implements `context.list` yet (the P0-09 agent answers `unsupported`).
+
+**End of the draft period (decided).** The maintainer approved roadmap phase 1 decision D8 on 2026-12-30 (PR #112): protocol 1.x stays a draft during 0.x and is frozen at the Alpha gate. Until then a change that §5.1 would call breaking may still be made without a major bump if no released agent or host depends on it, with the reason recorded here as for revisions 4 to 7; additive changes such as revision 8 bump the minor version. From the Alpha gate on, §5.1 applies to every change. The 1.1.0 additions still need the maintainer's sign-off (roadmap H-7).

@@ -1,5 +1,5 @@
 import type { Capability } from './capabilities.js';
-import type { WireError } from './errors.js';
+import { PrismError, type WireError } from './errors.js';
 import type { Rect, Rotation } from './geometry.js';
 import type { OpenString } from './open-string.js';
 import type { ImageFormat } from './screenshot.js';
@@ -14,10 +14,10 @@ import type { Platform } from './tree.js';
  * ```ts
  * import { PROTOCOL_VERSION } from '@prismtest/core';
  *
- * PROTOCOL_VERSION; // '1.0.0'
+ * PROTOCOL_VERSION; // '1.1.0'
  * ```
  */
-export const PROTOCOL_VERSION = '1.0.0';
+export const PROTOCOL_VERSION = '1.1.0';
 
 /**
  * A `MAJOR.MINOR` protocol version, as negotiated in `hello` and sent as `v`.
@@ -50,7 +50,7 @@ const versionPattern = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$
  * ```ts
  * import { PROTOCOL_VERSION, toWireVersion } from '@prismtest/core';
  *
- * toWireVersion(PROTOCOL_VERSION); // '1.0'
+ * toWireVersion(PROTOCOL_VERSION); // '1.1'
  * toWireVersion('1.3'); // '1.3'
  * ```
  */
@@ -78,6 +78,93 @@ export function toWireVersion(version: string): ProtocolVersion {
 export interface ProtocolRange {
   readonly min: ProtocolVersion;
   readonly max: ProtocolVersion;
+}
+
+/**
+ * The protocol versions a host built on this core speaks: every minor
+ * version of major 1 up to {@link PROTOCOL_VERSION}. Hosts send it in
+ * `hello`, so agents that implement only 1.0 keep working (protocol.md §5.5).
+ *
+ * @example
+ * ```ts
+ * import { PROTOCOL_RANGE } from '@prismtest/core';
+ *
+ * PROTOCOL_RANGE; // { min: '1.0', max: '1.1' }
+ * ```
+ */
+export const PROTOCOL_RANGE: ProtocolRange = Object.freeze({
+  min: '1.0',
+  max: toWireVersion(PROTOCOL_VERSION),
+});
+
+function parseWireVersion(version: string, what: string): [number, number] {
+  const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(version);
+  if (match === null) {
+    throw new RangeError(
+      `negotiateProtocol() expected ${what} to be a MAJOR.MINOR version like "1.0", but got ${JSON.stringify(version)}.`,
+    );
+  }
+  return [Number(match[1]), Number(match[2])];
+}
+
+function compareVersions(a: [number, number], b: [number, number]): number {
+  return a[0] === b[0] ? a[1] - b[1] : a[0] - b[0];
+}
+
+function checkedRange(range: ProtocolRange, who: string): [[number, number], [number, number]] {
+  const min = parseWireVersion(range.min, `${who}.min`);
+  const max = parseWireVersion(range.max, `${who}.max`);
+  if (compareVersions(min, max) > 0) {
+    throw new RangeError(
+      `negotiateProtocol() got an empty ${who} range: min ${range.min} is above max ${range.max}.`,
+    );
+  }
+  return [min, max];
+}
+
+/**
+ * Picks the protocol version a host and an agent use: the highest
+ * `MAJOR.MINOR` both ranges contain (protocol.md §5.1). Agents do this when
+ * they answer `hello`; hosts use it to check the `selected` version an agent
+ * returned, and test fakes use it to answer like a real agent.
+ *
+ * @param host - The host's range, normally {@link PROTOCOL_RANGE}.
+ * @param agent - The agent's range, from `GET /version` or the `hello` result.
+ * @returns The selected version.
+ * @throws {@link PrismError}
+ * `version-mismatch` when the ranges do not overlap; the message names both
+ * ranges and the fix, and `details` holds them as `expected` (host) and
+ * `actual` (agent).
+ * @throws {@link RangeError}
+ * Thrown if a range is malformed or has `min` above `max`.
+ *
+ * @example
+ * ```ts
+ * import { PROTOCOL_RANGE, negotiateProtocol } from '@prismtest/core';
+ *
+ * // A 1.1 host and an agent that implements only 1.0:
+ * negotiateProtocol(PROTOCOL_RANGE, { min: '1.0', max: '1.0' }); // '1.0'
+ * ```
+ */
+export function negotiateProtocol(host: ProtocolRange, agent: ProtocolRange): ProtocolVersion {
+  const [hostMin, hostMax] = checkedRange(host, 'host');
+  const [agentMin, agentMax] = checkedRange(agent, 'agent');
+  const low = compareVersions(hostMin, agentMin) >= 0 ? host.min : agent.min;
+  const high = compareVersions(hostMax, agentMax) <= 0 ? hostMax : agentMax;
+  if (compareVersions(parseWireVersion(low, 'low'), high) > 0) {
+    throw new PrismError({
+      code: 'version-mismatch',
+      message:
+        `No common protocol version: this host speaks ${host.min} to ${host.max}, the agent ${agent.min} to ${agent.max}. ` +
+        'Install the agent bundled with this host version (the driver reinstalls it once by itself, protocol.md §5.2 rule 5), ' +
+        'or use a host release that supports the agent.',
+      details: {
+        expected: { min: host.min, max: host.max },
+        actual: { min: agent.min, max: agent.max },
+      },
+    });
+  }
+  return `${high[0]}.${high[1]}` as ProtocolVersion;
 }
 
 /**

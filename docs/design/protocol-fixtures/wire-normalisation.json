@@ -1,0 +1,321 @@
+{
+  "description": "Which strings are normalised on the wire (protocol.md 2.2, android-agent.md 3 F1 and F2). Android checkout screen: only text is normalised; a button's name (from contentDescription) and an ImageButton's name keep the whitespace the app gave them, and an EditText's value is sent as typed. Matching normalises both sides. The window carries raw.layer, the webview raw.webContentPruned, and the snapshot captureAttempts.",
+  "rules": ["2.2", "2.9", "3.4", "3.3.2"],
+  "snapshot": {
+    "snapshotId": "fixturee.s-1",
+    "capturedAt": "2026-12-30T12:00:00.000Z",
+    "platform": "android",
+    "screen": {
+      "width": 360,
+      "height": 800,
+      "scale": 3,
+      "rotation": 0,
+      "orientation": "portrait"
+    },
+    "nodeCount": 8,
+    "truncated": false,
+    "captureAttempts": 1,
+    "root": {
+      "id": "n0",
+      "role": "screen",
+      "name": null,
+      "text": null,
+      "value": null,
+      "testId": null,
+      "nativeType": "prism.Screen",
+      "bounds": {
+        "x": 0,
+        "y": 0,
+        "width": 360,
+        "height": 800
+      },
+      "visible": true,
+      "onScreen": true,
+      "enabled": true,
+      "focused": false,
+      "selected": false,
+      "checked": null,
+      "scrollable": false,
+      "password": false,
+      "webContent": false,
+      "context": "native",
+      "children": [
+        {
+          "id": "n1",
+          "role": "window",
+          "name": "Checkout",
+          "text": null,
+          "value": null,
+          "testId": null,
+          "nativeType": "prism.Window",
+          "bounds": {
+            "x": 0,
+            "y": 0,
+            "width": 360,
+            "height": 800
+          },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "native",
+          "raw": {
+            "package": "com.example.shop",
+            "windowId": 7,
+            "windowType": "application",
+            "displayId": 0,
+            "layer": 1
+          },
+          "children": [
+            {
+              "id": "n2",
+              "role": "generic",
+              "name": null,
+              "text": null,
+              "value": null,
+              "testId": null,
+              "nativeType": "android.widget.FrameLayout",
+              "bounds": {
+                "x": 0,
+                "y": 0,
+                "width": 360,
+                "height": 800
+              },
+              "visible": true,
+              "onScreen": true,
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "checked": null,
+              "scrollable": false,
+              "password": false,
+              "webContent": false,
+              "context": "native",
+              "raw": {
+                "className": "android.widget.FrameLayout"
+              },
+              "children": [
+                {
+                  "id": "n3",
+                  "role": "text",
+                  "name": "Total: 12 EUR",
+                  "text": "Total: 12 EUR",
+                  "value": null,
+                  "testId": null,
+                  "nativeType": "android.widget.TextView",
+                  "bounds": {
+                    "x": 16,
+                    "y": 96,
+                    "width": 328,
+                    "height": 24
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "raw": {
+                    "className": "android.widget.TextView"
+                  },
+                  "children": []
+                },
+                {
+                  "id": "n4",
+                  "role": "button",
+                  "name": "  Pay   now ",
+                  "text": "Pay now",
+                  "value": null,
+                  "testId": "com.example.shop:id/pay",
+                  "nativeType": "android.widget.Button",
+                  "bounds": {
+                    "x": 16,
+                    "y": 136,
+                    "width": 328,
+                    "height": 48
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "raw": {
+                    "className": "android.widget.Button",
+                    "resourceId": "com.example.shop:id/pay",
+                    "clickable": true
+                  },
+                  "children": []
+                },
+                {
+                  "id": "n5",
+                  "role": "button",
+                  "name": "\tHelp\n",
+                  "text": null,
+                  "value": null,
+                  "testId": null,
+                  "nativeType": "android.widget.ImageButton",
+                  "bounds": {
+                    "x": 304,
+                    "y": 24,
+                    "width": 40,
+                    "height": 40
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "raw": {
+                    "className": "android.widget.ImageButton",
+                    "clickable": true
+                  },
+                  "children": []
+                },
+                {
+                  "id": "n6",
+                  "role": "textbox",
+                  "name": "Email",
+                  "text": null,
+                  "value": "  ada@example.com ",
+                  "hint": "Email",
+                  "testId": "com.example.shop:id/email",
+                  "nativeType": "android.widget.EditText",
+                  "bounds": {
+                    "x": 16,
+                    "y": 200,
+                    "width": 328,
+                    "height": 56
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "raw": {
+                    "className": "android.widget.EditText",
+                    "resourceId": "com.example.shop:id/email",
+                    "editable": true
+                  },
+                  "children": []
+                },
+                {
+                  "id": "n7",
+                  "role": "webview",
+                  "name": null,
+                  "text": null,
+                  "value": null,
+                  "testId": null,
+                  "nativeType": "android.webkit.WebView",
+                  "bounds": {
+                    "x": 0,
+                    "y": 272,
+                    "width": 360,
+                    "height": 528
+                  },
+                  "visible": true,
+                  "onScreen": true,
+                  "enabled": true,
+                  "focused": false,
+                  "selected": false,
+                  "checked": null,
+                  "scrollable": false,
+                  "password": false,
+                  "webContent": false,
+                  "context": "native",
+                  "raw": {
+                    "className": "android.webkit.WebView",
+                    "webContentPruned": true
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "cases": [
+    {
+      "name": "a name with extra whitespace matches by.label after normalisation",
+      "locator": {
+        "kind": "label",
+        "text": "Pay now"
+      },
+      "expect": {
+        "matches": ["n4"],
+        "paths": [[0, 0, 1]]
+      }
+    },
+    {
+      "name": "exact compares the normalised name",
+      "locator": {
+        "kind": "role",
+        "role": "button",
+        "name": {
+          "text": "Pay now",
+          "exact": true
+        }
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "the locator string is normalised too",
+      "locator": {
+        "kind": "label",
+        "text": "  Pay   now ",
+        "exact": true
+      },
+      "expect": {
+        "matches": ["n4"]
+      }
+    },
+    {
+      "name": "the text fallback compares the normalised name (tab and newline)",
+      "locator": {
+        "kind": "text",
+        "text": "Help"
+      },
+      "expect": {
+        "matches": ["n5"]
+      }
+    },
+    {
+      "name": "a pruned webview is still a node",
+      "locator": {
+        "kind": "role",
+        "role": "webview"
+      },
+      "expect": {
+        "matches": ["n7"],
+        "searched": 8
+      }
+    }
+  ]
+}
