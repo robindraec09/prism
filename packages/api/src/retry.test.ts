@@ -279,6 +279,38 @@ describe('retry()', () => {
     expect(seen).toHaveLength(2);
   });
 
+  it("masks the client's own maskHeaders in onRetry, shouldRetry and the abort error", async () => {
+    scripts.set('/busy', [{ status: 503, headers: { 'retry-after': '30' } }, 200]);
+    const controller = new AbortController();
+    const seenRequests: string[] = [];
+    const api = createHttpClient({
+      baseURL: server.url,
+      maskHeaders: ['x-customer'],
+      middleware: [
+        retry({
+          shouldRetry: (ctx) => {
+            seenRequests.push(JSON.stringify(ctx.request));
+            return undefined;
+          },
+          onRetry: (e) => {
+            seenRequests.push(JSON.stringify(e.request));
+            controller.abort(new Error('test over'));
+          },
+        }),
+      ],
+    });
+    clients.push(api);
+    const error = (await api
+      .get('/busy', { signal: controller.signal, headers: { 'x-customer': 'TOPSECRET' } })
+      .catch((e: unknown) => e)) as HttpRequestError;
+    expect(error.code).toBe('ABORTED');
+    expect(seenRequests).toHaveLength(2);
+    for (const request of [...seenRequests, JSON.stringify(error), JSON.stringify(error.request)]) {
+      expect(request).not.toContain('TOPSECRET');
+      expect(request).toContain('"x-customer":"***"');
+    }
+  });
+
   it('does not re-send a body that can be read only once', async () => {
     scripts.set('/upload', [503, 200]);
     const api = client({ methods: ['PUT'] });

@@ -30,6 +30,11 @@ timeout, honours `Retry-After`, and otherwise backs off exponentially with full 
 `PATCH` are retried only with an `Idempotency-Key` header or when listed in `methods`. Each attempt
 is in the metrics (`attempt`) and in `res.attempt`.
 
+`api.graphql()` sends `POST`, so GraphQL operations are not retried by default, queries included.
+Retry queries with a client of their own (`api.extend({ middleware: [retry({ methods: ['POST'] })] })`),
+or send a query with `method: 'GET'` or an `Idempotency-Key` header; keep mutations on a client
+without `methods: ['POST']` unless the server deduplicates them.
+
 ## API tests
 
 ```ts

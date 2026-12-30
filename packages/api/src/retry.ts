@@ -1,6 +1,6 @@
 import { HttpRequestError, type HttpErrorCode } from './errors.js';
 import { maskUrl, serializeRequest } from './mask.js';
-import { withChanges } from './request.js';
+import { PreparedRequestImpl, withChanges } from './request.js';
 import type { HttpResponse } from './response.js';
 import type { Middleware, PreparedRequest, SerializedRequest } from './types.js';
 
@@ -309,7 +309,12 @@ export function retry(options: RetryOptions = {}): Middleware {
       if (attempt > maxRetries) return finish();
       if (req.signal?.aborted === true || error?.code === 'ABORTED') return finish();
 
-      const serialized = serializeRequest(current);
+      // The client's own mask settings (createHttpClient({ maskHeaders })) live on the
+      // prepared request; serializeRequest() alone knows only the built-in names.
+      const serialized =
+        current instanceof PreparedRequestImpl
+          ? (current.toJSON() as SerializedRequest)
+          : serializeRequest(current);
       const context: RetryContext = {
         request: serialized,
         attempt,
