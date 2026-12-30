@@ -188,8 +188,10 @@ export type {
   Direction,
   DragOptions,
   ElementActionOptions,
+  HideKeyboardResult,
   HitTestResult,
   Key,
+  KeyboardState,
   KnownTypeMethod,
   LocatorTarget,
   LongPressOptions,
@@ -201,6 +203,9 @@ export type {
   ScrollIntoViewResult,
   ScrollOptions,
   ScrollResult,
+  SelectedOption,
+  SelectOption,
+  SelectResult,
   SwipeOptions,
   Target,
   TypeMethod,
@@ -269,6 +274,44 @@ export type {
   TreeOptions,
   WaitForIdleOptions,
 } from './driver/driver.js';
+
+export {
+  OPTIONAL_SESSION_MEMBERS,
+  requireSessionMember,
+  unsupportedMember,
+} from './driver/members.js';
+export type { OptionalSessionMember } from './driver/members.js';
+
+export { KNOWN_APP_STATES } from './driver/lifecycle.js';
+export type {
+  AppLaunch,
+  AppState,
+  InstalledApp,
+  KnownAppState,
+  LaunchAppResult,
+  ResetAppOptions,
+} from './driver/lifecycle.js';
+
+export { KNOWN_VIDEO_FORMATS } from './driver/recording.js';
+export type { KnownVideoFormat, Recording, RecordingOptions } from './driver/recording.js';
+
+export type {
+  ContextInfo,
+  ContextList,
+  NativeContextInfo,
+  UninspectableWebView,
+  WebContextInfo,
+  WebViewDescriptor,
+} from './driver/contexts.js';
+
+export { KNOWN_CRASH_KINDS, KNOWN_DRIVER_EVENTS } from './driver/events.js';
+export type {
+  DriverEvent,
+  DriverEventListener,
+  DriverEventMap,
+  DriverEventName,
+  KnownCrashKind,
+} from './driver/events.js';
 
 export {
   KNOWN_EVENT_SOURCES,
