@@ -1,6 +1,7 @@
 import { PrismError, isPrismError } from '@prismtest/core';
 import { describe, expect, it } from 'vitest';
 
+import { BidiError } from './bidi/connection.js';
 import { CallGate, toPrismError } from './call-gate.js';
 import { CdpError } from './cdp/connection.js';
 
@@ -152,5 +153,25 @@ describe('toPrismError', () => {
     expect(err.code).toBe('internal');
     expect(err.message).toContain('DOM.describeNode: boom');
     expect(err.cause).toBe(cause);
+  });
+
+  it('maps a closed WebDriver BiDi connection to app-crashed, and other BiDi errors to internal', () => {
+    const closed = toPrismError(
+      new BidiError(
+        'script.evaluate',
+        'connection closed',
+        'WebSocket closed with code 1006',
+        true,
+      ),
+      'screen.screenshot',
+    );
+    expect(closed.code).toBe('app-crashed');
+    expect(closed.message).toContain('WebDriver BiDi connection (WebSocket closed with code 1006)');
+    const other = toPrismError(
+      new BidiError('script.evaluate', 'unknown error', 'boom'),
+      'screen.screenshot',
+    );
+    expect(other.code).toBe('internal');
+    expect(other.message).toContain('script.evaluate: unknown error: boom');
   });
 });

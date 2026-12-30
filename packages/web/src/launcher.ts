@@ -321,26 +321,29 @@ export function mergeFeatureFlags(
 }
 
 /**
- * A running browser process with its CDP pipe.
+ * A running browser process without its protocol channel: what {@link startBrowserProcess}
+ * returns for any browser family. {@link BrowserProcess} adds Chromium's CDP pipe.
  *
  * @example
  * ```ts
- * import { launchBrowserProcess } from './launcher.js'; // internal module
+ * import type { SpawnedBrowser } from './launcher.js'; // internal module
  *
- * const browser = await launchBrowserProcess({ executablePath: '/usr/bin/google-chrome', headless: true });
- * // … speak CDP over browser.transport …
- * await browser.kill();
+ * const describe = (b: SpawnedBrowser) => `pid ${String(b.pid)}, profile ${b.userDataDir}`;
  * ```
  */
-export interface BrowserProcess {
+export interface SpawnedBrowser {
   readonly pid: number | undefined;
   readonly executablePath: string;
   readonly userDataDir: string;
-  readonly transport: PipeTransport;
   /** Resolves when the process has exited. */
   readonly exited: Promise<void>;
   /** The last lines the browser wrote to stderr, for error messages. */
   stderrTail(): string;
+  /**
+   * Calls `listener` with each chunk the browser writes to stderr from now on (Firefox prints
+   * its WebDriver BiDi address there). Returns a function that removes the listener.
+   */
+  onStderr(listener: (chunk: string) => void): () => void;
   /**
    * Resolves once the browser's stderr pipe has ended, so {@link BrowserProcess.stderrTail}
    * holds everything it wrote. Node can report the exit before the last output is read.
@@ -374,6 +377,22 @@ export interface BrowserProcess {
    * @internal
    */
   teardownReport(): string | undefined;
+}
+
+/**
+ * A running Chromium-family browser process with its CDP pipe.
+ *
+ * @example
+ * ```ts
+ * import { launchBrowserProcess } from './launcher.js'; // internal module
+ *
+ * const browser = await launchBrowserProcess({ executablePath: '/usr/bin/google-chrome', headless: true });
+ * // … speak CDP over browser.transport …
+ * await browser.kill();
+ * ```
+ */
+export interface BrowserProcess extends SpawnedBrowser {
+  readonly transport: PipeTransport;
 }
 
 /**
@@ -3177,21 +3196,102 @@ function installExitHook(): void {
 export async function launchBrowserProcess(
   options: BrowserProcessOptions,
 ): Promise<BrowserProcess> {
-  const userDataDir = await mkdtemp(join(tmpdir(), 'prism-chromium-'));
-  const args = chromiumArgs({
-    userDataDir,
-    headless: options.headless,
-    noSandbox: options.noSandbox ?? false,
-    ...(options.windowSize === undefined ? {} : { windowSize: options.windowSize }),
-    ...(options.args === undefined ? {} : { extraArgs: options.args }),
+  const started = await startBrowserProcess({
+    executablePath: options.executablePath,
+    profilePrefix: 'prism-chromium-',
+    args: (userDataDir) =>
+      chromiumArgs({
+        userDataDir,
+        headless: options.headless,
+        noSandbox: options.noSandbox ?? false,
+        ...(options.windowSize === undefined ? {} : { windowSize: options.windowSize }),
+        ...(options.args === undefined ? {} : { extraArgs: options.args }),
+      }),
+    pipe: true,
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.killWaitMs === undefined ? {} : { killWaitMs: options.killWaitMs }),
   });
+  const { transport } = started;
+  // `pipe: true` always opens it; this only narrows the type.
+  if (transport === undefined) throw new Error('The browser was started without its CDP pipe.');
+  return { ...started, transport };
+}
+
+/**
+ * What {@link startBrowserProcess} starts: any browser family, with its own flags and
+ * profile set-up.
+ *
+ * @example
+ * ```ts
+ * import type { BrowserSpawnSpec } from './launcher.js'; // internal module
+ *
+ * const spec: BrowserSpawnSpec = {
+ *   executablePath: '/usr/bin/firefox',
+ *   profilePrefix: 'prism-firefox-',
+ *   args: (dir) => ['--headless', '--profile', dir, '--remote-debugging-port=0'],
+ *   pipe: false,
+ * };
+ * ```
+ */
+export interface BrowserSpawnSpec {
+  readonly executablePath: string;
+  /** Prefix of the temporary profile folder's name, for example `prism-firefox-`. */
+  readonly profilePrefix: string;
+  /** The command-line flags, given the temporary profile folder. */
+  readonly args: (userDataDir: string) => readonly string[];
+  /** Writes files into the fresh profile before the browser starts (Firefox's `user.js`). */
+  readonly prepareProfile?: (userDataDir: string) => Promise<void>;
+  /** Opens Chromium's CDP pipe on file descriptors 3 and 4 (`transport`). */
+  readonly pipe: boolean;
+  readonly env?: Readonly<Record<string, string>>;
+  /** How long `kill()` waits for the process tree to clear. Default {@link DEFAULT_KILL_WAIT_MS}. */
+  readonly killWaitMs?: number;
+}
+
+/**
+ * Starts a browser with a fresh temporary profile, owning its whole lifecycle: process group
+ * (POSIX) or creation-time-checked tree walk (Windows) teardown, the process-exit hook and the
+ * profile's removal (see {@link SpawnedBrowser.kill}). Chromium also gets its CDP pipe
+ * (`spec.pipe`); other browsers connect their own way (Firefox: WebDriver BiDi over a
+ * WebSocket whose address it prints on stderr).
+ *
+ * @param spec - Executable, flags and profile set-up.
+ * @returns The running process; with `spec.pipe`, a {@link BrowserProcess}.
+ * @throws Error when the executable cannot be started or the profile cannot be prepared.
+ *
+ * @example
+ * ```ts
+ * import { startBrowserProcess } from './launcher.js'; // internal module
+ *
+ * const firefox = await startBrowserProcess({
+ *   executablePath: '/usr/bin/firefox',
+ *   profilePrefix: 'prism-firefox-',
+ *   args: (dir) => ['--headless', '--profile', dir, '--remote-debugging-port=0'],
+ *   pipe: false,
+ * });
+ * await firefox.kill();
+ * ```
+ */
+export async function startBrowserProcess(
+  spec: BrowserSpawnSpec,
+): Promise<SpawnedBrowser & { readonly transport?: PipeTransport }> {
+  const userDataDir = await mkdtemp(join(tmpdir(), spec.profilePrefix));
+  if (spec.prepareProfile !== undefined) {
+    try {
+      await spec.prepareProfile(userDataDir);
+    } catch (err) {
+      await rm(userDataDir, { recursive: true, force: true }).catch(() => undefined);
+      throw err;
+    }
+  }
+  const args = spec.args(userDataDir);
   // Bounds the creation times of the browser's processes from below (Windows tree walk).
   const launchedAtMs = Date.now();
   const launchedAtMonotonicMs = monotonicNow();
-  const child = spawn(options.executablePath, args, {
-    stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+  const child = spawn(spec.executablePath, args, {
+    stdio: spec.pipe ? ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'ignore', 'pipe'],
     detached: process.platform !== 'win32',
-    env: { ...process.env, ...options.env },
+    env: { ...process.env, ...spec.env },
     windowsHide: true,
   });
   live.set(child, launchedAtMs);
@@ -3210,8 +3310,11 @@ export async function launchBrowserProcess(
   installExitHook();
 
   let stderr = '';
+  const stderrListeners = new Set<(chunk: string) => void>();
   child.stderr?.on('data', (chunk: Buffer) => {
-    stderr = (stderr + chunk.toString('utf8')).slice(-4000);
+    const text = chunk.toString('utf8');
+    stderr = (stderr + text).slice(-4000);
+    for (const listener of [...stderrListeners]) listener(text);
   });
   const stderrDone = new Promise<void>((resolve) => {
     if (child.stderr === null) resolve();
@@ -3242,8 +3345,10 @@ export async function launchBrowserProcess(
     throw spawned;
   }
 
-  const transport = new PipeTransport(child.stdio[3] as Writable, child.stdio[4] as Readable);
-  const killWaitMs = options.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
+  const transport = spec.pipe
+    ? new PipeTransport(child.stdio[3] as Writable, child.stdio[4] as Readable)
+    : undefined;
+  const killWaitMs = spec.killWaitMs ?? DEFAULT_KILL_WAIT_MS;
   const pid = child.pid;
   const hasExited = (): boolean => child.exitCode !== null || child.signalCode !== null;
   // What "the tree is still alive" means on POSIX: any live member of the browser's process
@@ -3264,11 +3369,15 @@ export async function launchBrowserProcess(
   let teardown: string | undefined;
   return {
     pid: child.pid,
-    executablePath: options.executablePath,
+    executablePath: spec.executablePath,
     userDataDir,
-    transport,
+    ...(transport === undefined ? {} : { transport }),
     exited,
     stderrTail: () => stderr.trim().split('\n').slice(-15).join('\n'),
+    onStderr: (listener) => {
+      stderrListeners.add(listener);
+      return () => stderrListeners.delete(listener);
+    },
     stderrDone,
     exitStatus: () => exitStatus,
     teardownReport: () => teardown,
@@ -3285,7 +3394,7 @@ export async function launchBrowserProcess(
           // blocked past both): let a queued exit event run before deciding the browser
           // hangs, since on Windows that decision blocks the event loop for a tree walk.
           if (!hasExited()) await yieldToIo();
-          transport.close();
+          transport?.close();
           const started = monotonicNow();
           const diagnose = process.env[DEBUG_WINDOWS_CLOSE_ENV] === '1';
           const result = await killWindowsBrowserTree({
@@ -3315,7 +3424,7 @@ export async function launchBrowserProcess(
           }
           return outcome;
         }
-        transport.close();
+        transport?.close();
         const partial: string | undefined = killTree(child);
         // SIGKILL only starts the teardown: renderers, the GPU process and the zygote may
         // still be running when the call returns, so wait for the group to empty.

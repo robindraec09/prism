@@ -1,5 +1,5 @@
 import { registerDriver, resolveDriver, type Driver } from '@prismtest/core';
-import { chromium } from '@prismtest/web';
+import { chromium, firefox, web } from '@prismtest/web';
 import { describe, expect, it } from 'vitest';
 
 describe('bundled drivers', () => {
@@ -14,9 +14,11 @@ describe('bundled drivers', () => {
     await import('./index.js');
 
     expect(await resolveDriver('web')).toBe(plugin);
-    // `chromium` still held core's built-in entry, so prismtest pointed it at its own import.
-    const { chromium } = await import('@prismtest/web');
-    expect(await resolveDriver('chromium')).toBe(chromium);
+    // `chromium` and `firefox` still held core's built-in entries, so prismtest pointed them at
+    // its own import.
+    const webModule = await import('@prismtest/web');
+    expect(await resolveDriver('chromium')).toBe(webModule.chromium);
+    expect(await resolveDriver('firefox')).toBe(webModule.firefox);
   });
 
   it('declare no option names within near-miss distance of each other (launch.md §9.3)', async () => {
@@ -33,7 +35,7 @@ describe('bundled drivers', () => {
       });
     // The exports registerBundledDrivers points at; @prismtest/android has no driver export yet.
     const androidModule: Record<string, unknown> = await import('@prismtest/android');
-    const bundled = [chromium, androidModule['android']].filter(
+    const bundled = [chromium, firefox, web, androidModule['android']].filter(
       (d): d is Driver<never> => d !== undefined,
     );
     const close: string[] = [];
@@ -51,8 +53,9 @@ describe('bundled drivers', () => {
       }
     }
     expect(close).toEqual([]);
-    // Only Chromium declares options today; the pairs are compared once another bundled driver does.
     expect(names(chromium)).toContain('viewport');
+    expect(names(firefox)).toContain('prefs');
+    expect(names(web)).toContain('browser');
     expect(editDistance('viewport', 'viewprot')).toBe(2);
   });
 });

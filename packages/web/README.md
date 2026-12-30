@@ -1,8 +1,10 @@
 # @prismtest/web
 
 Prism's web driver. Phase 0 (P0-06, WEB-1): Chromium, Chrome and Edge over the Chrome DevTools
-Protocol, spoken directly over `--remote-debugging-pipe`. No Playwright, Puppeteer, Selenium or
-chromedriver, no WebSocket library, no runtime dependencies besides `@prismtest/core`.
+Protocol, spoken directly over `--remote-debugging-pipe`. Phase 1 (P1-21 onwards, WEB-2):
+Firefox over WebDriver BiDi, on Node's built-in `WebSocket` (see "Firefox" below). No
+Playwright, Puppeteer, Selenium, chromedriver or geckodriver, no WebSocket library, no runtime
+dependencies besides `@prismtest/core`.
 
 ```ts
 import { chromium } from '@prismtest/web';
@@ -28,6 +30,67 @@ Tests normally reach this through core (`launch()`, locators, auto-wait), not di
 
 Nothing is downloaded. Every session gets a fresh temporary profile, removed on `close()`. On
 Linux as root (containers) `--no-sandbox` is added automatically.
+
+## Firefox (WebDriver BiDi, P1-21)
+
+```ts
+import { firefox, web } from '@prismtest/web';
+
+const session = await firefox.launch({ headless: true });
+// or: await web.launch({ browser: 'firefox', headless: true });
+await session.navigate?.('https://example.com');
+const png = await session.screenshot();
+await session.close();
+```
+
+In a config: `use: { platform: 'web', browser: 'firefox' }`, or `platform: 'firefox'`. The `web`
+driver launches Chromium by default and refuses, before starting anything, an option the
+chosen browser does not have (Chromium's `noSandbox`, `testIdAttribute` and `snapshotRetain`
+until P1-22, Firefox's `prefs`).
+
+**Which Firefox runs.** The `executablePath` option, then `PRISM_FIREFOX_PATH`, then the first
+of Firefox, ESR, Developer Edition and Nightly in their standard locations (macOS
+`/Applications` and `~/Applications`, Windows program folders, Linux `PATH`,
+`/usr/lib/firefox`, `/opt/firefox`). Ubuntu's snap package is skipped (it cannot open a profile
+in `/tmp`); install Firefox from Mozilla's tarball or APT repository there, or point
+`PRISM_FIREFOX_PATH` at one. Nothing is downloaded.
+
+**Launch.** Firefox starts with `--remote-debugging-port=0 --profile <tmp> --no-remote
+--new-instance` (plus `--headless`; `--wait-for-browser` on Windows, so the process the driver
+started stays the root of Firefox's tree), and prints `WebDriver BiDi listening on ws://…` on
+stderr. The driver opens `<that address>/session` with Node's `WebSocket`, sends `session.new`,
+takes the first tab (`browsingContext.getTree`), subscribes to
+`browsingContext.contextDestroyed` only, and sets the viewport (`browsingContext.setViewport`,
+1280×720 by default, `deviceScaleFactor` as `devicePixelRatio`). The temporary profile
+(`prism-firefox-*`) gets a `user.js` with `FIREFOX_PREFS` and the `prefs` option on top. They
+turn off first-run pages, updates (Firefox, add-ons, media plugins), telemetry and health
+reports, remote settings, Safe Browsing, captive-portal and connectivity checks, speculative
+connections and the translations pop-up, allow popups, and save downloads without asking into
+the profile's `downloads/` folder, removed at `close()`. The environment gets
+`MOZ_CRASHREPORTER_DISABLE=1` and `MOZ_REMOTE_SETTINGS_DEVTOOLS=1` (without the latter, release
+builds ignore the remote settings preference and fetch from Mozilla at start-up). A test
+launches Firefox with every request routed to a recording proxy and checks that it makes none
+of its own.
+
+| `DriverSession` member | How (Firefox) |
+| --- | --- |
+| `navigate` | Refuses schemes a page does not load, then `browsingContext.navigate` with `wait: 'complete'`. Firefox's `NS_BINDING_ABORTED` (a 204/205 response) counts as "the page stays"; `invalid argument`, a blocked port, a malformed URL or an unknown scheme are `invalid-request`; other `NS_ERROR_*` texts are `navigation-failed` with `details.errorText`. A call that times out mid-load sends `window.stop()` |
+| `screenshot` | `browsingContext.captureScreenshot` (PNG, or JPEG with `quality / 100`; a region as a `box` clip in viewport CSS pixels). `scale` is `devicePixelRatio`, read in the driver's own sandbox (`prism`) |
+| `getCookies`, `setCookies`, `clearCookies` | `storage.getCookies`, `storage.setCookie` (one per cookie), `storage.deleteCookies` (by name, domain and path). `setCookies` is all or nothing: a refused cookie or one missing on read-back undoes the batch. Firefox refuses a domain cookie on `localhost`, so a domain cookie for a single-label host is stored host-only, as Chrome stores it |
+| `close` | `browser.close`, then the same process-tree teardown as Chromium (process group on POSIX, creation-time-checked tree walk on Windows) and the profile's removal |
+| `tree`, `tap` | `unsupported` until P1-22 (tree, `find`) and P1-23 (actions) |
+
+Differences from the Chromium driver, for now: no response status without network events, so
+a load Firefox aborts for another reason than a 204/205 also counts as "the page stays";
+downloads are saved into the profile instead of being refused; capabilities are
+`idle.noImplicit` only.
+
+**CI.** GitHub's hosted runner images have Firefox installed (ubuntu: Mozilla's package at
+`/usr/bin/firefox`, not the snap; macOS: `/Applications/Firefox.app`; Windows:
+`C:\Program Files\Mozilla Firefox`), so the `test` jobs of `ci.yml` run
+`firefox.integration.test.ts` on all three OSes with no setup step. Like the Chromium tests, they
+are skipped without a browser locally and fail in CI (`CI` set) or with
+`PRISM_REQUIRE_BROWSER=1`.
 
 ## What the driver does
 

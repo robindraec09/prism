@@ -73,7 +73,7 @@ afterEach(() => {
 
 describe('driver registry', () => {
   it('knows web, chromium and android out of the box, without importing their packages', () => {
-    vexpect(registeredDrivers()).toEqual(['android', 'chromium', 'web']);
+    vexpect(registeredDrivers()).toEqual(['android', 'chromium', 'firefox', 'web']);
   });
 
   it('registers a driver object, and the returned function restores the previous one', async () => {
@@ -212,7 +212,7 @@ describe('driver registry', () => {
     const error = await rejection(resolveDriver('chrome'));
     vexpect(error.code).toBe('invalid-request');
     vexpect(error.message).toBe(
-      'No driver is registered for platform "chrome". Did you mean "chromium"? Known platforms: android, chromium, web. A plugin adds one with registerDriver("chrome", driver).',
+      'No driver is registered for platform "chrome". Did you mean "chromium"? Known platforms: android, chromium, firefox, web. A plugin adds one with registerDriver("chrome", driver).',
     );
   });
 });
@@ -416,7 +416,7 @@ describe('launch()', () => {
     const error = await rejection(launch());
     vexpect(error.code).toBe('invalid-request');
     vexpect(error.message).toBe(
-      "launch() needs a platform, and none is set. Pass one, for example launch({ platform: 'web' }), or set it in prism.config.ts: use: { platform: 'web' }. Known platforms: android, chromium, web.",
+      "launch() needs a platform, and none is set. Pass one, for example launch({ platform: 'web' }), or set it in prism.config.ts: use: { platform: 'web' }. Known platforms: android, chromium, firefox, web.",
     );
   });
 

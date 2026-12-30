@@ -108,7 +108,8 @@ const CHROMIUM_OPTIONS: {
 const DEFAULT_VIEWPORT = { width: 1280, height: 720 } as const;
 const LAUNCH_TIMEOUT_MS = 30_000;
 
-function instanceId(): string {
+/** A new agent-style instance ID (internal; shared with the Firefox driver). */
+export function instanceId(): string {
   // 8 lower-case base32 characters, like agent instance IDs (protocol.md §5.3).
   const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
   return [...randomBytes(8)].map((byte) => alphabet[byte % 32]).join('');
@@ -135,7 +136,7 @@ export const SHUTDOWN_WARNING_CODE = 'PRISM_BROWSER_SHUTDOWN';
  * bound (`DriverSession.close()` has no result to carry it), so say so as a Node process
  * warning: printed to stderr by default, and observable with `process.on('warning')`.
  */
-function reportKill(outcome: KillOutcome): void {
+export function reportKill(outcome: KillOutcome): void {
   if (outcome.cleared) return;
   process.emitWarning(outcome.warning ?? 'The browser did not shut down cleanly.', {
     code: SHUTDOWN_WARNING_CODE,
@@ -196,7 +197,8 @@ async function startupFailure(
   }
 }
 
-function hostOs(): string {
+/** The host OS and version, for `DeviceInfo.osVersion` (internal; shared with Firefox). */
+export function hostOs(): string {
   const names: Record<string, string> = { Darwin: 'macOS', Windows_NT: 'Windows', Linux: 'Linux' };
   return `${names[type()] ?? type()} ${release()}`;
 }

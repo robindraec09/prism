@@ -64,13 +64,19 @@ const NAME = /^[a-z][a-z0-9-]*$/;
 /** Core's own entries, which {@link replaceBuiltinDriver} may replace. */
 const builtinEntries = new WeakSet<Entry>();
 
-/** Built-in names. `web` is Chromium until Firefox (WEB-2) adds a choice of browser. */
+/**
+ * Built-in names. `web` is `@prismtest/web`'s `web` driver: Chromium, or Firefox with
+ * `browser: 'firefox'` (WEB-2); `chromium` and `firefox` name one browser each.
+ */
 function builtins(): Map<string, Entry> {
-  const web: DriverPackage = { packageName: '@prismtest/web', exportName: 'chromium' };
+  const web: DriverPackage = { packageName: '@prismtest/web', exportName: 'web' };
+  const chromium: DriverPackage = { packageName: '@prismtest/web', exportName: 'chromium' };
+  const firefox: DriverPackage = { packageName: '@prismtest/web', exportName: 'firefox' };
   const android: DriverPackage = { packageName: '@prismtest/android', exportName: 'android' };
   const entries: [string, Entry][] = [
     ['web', { source: web }],
-    ['chromium', { source: web }],
+    ['chromium', { source: chromium }],
+    ['firefox', { source: firefox }],
     ['android', { source: android }],
   ];
   for (const [, entry] of entries) builtinEntries.add(entry);
@@ -105,7 +111,7 @@ function isDriverPackage(value: unknown): value is DriverPackage {
 
 /**
  * Registers a driver under a platform name, replacing any earlier one with
- * that name (the built-in `web`, `chromium` and `android` included). Names are
+ * that name (the built-in `web`, `chromium`, `firefox` and `android` included). Names are
  * lower case: letters, digits and `-`. This is the driver part of the plugin
  * API (RUN-6).
  *
@@ -167,7 +173,7 @@ function register(name: string, source: DriverSource): () => void {
  * ```ts
  * import { registeredDrivers } from '@prismtest/core';
  *
- * registeredDrivers(); // ['android', 'chromium', 'web']
+ * registeredDrivers(); // ['android', 'chromium', 'firefox', 'web']
  * ```
  */
 export function registeredDrivers(): string[] {

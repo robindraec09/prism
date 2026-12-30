@@ -7,19 +7,23 @@
  */
 import { replaceBuiltinDriver } from '@prismtest/core';
 
-const web = {
-  packageName: '@prismtest/web',
-  exportName: 'chromium',
-  importModule: () => import('@prismtest/web'),
-} as const;
+/** `@prismtest/web`'s export `exportName`, imported from `prismtest`'s own dependencies. */
+function webExport(exportName: 'web' | 'chromium' | 'firefox') {
+  return {
+    packageName: '@prismtest/web',
+    exportName,
+    importModule: () => import('@prismtest/web'),
+  };
+}
 
 /**
- * Registers `web`, `chromium` and `android` where they still hold core's
- * built-in entries. Runs once, when `prismtest` is imported.
+ * Registers `web`, `chromium`, `firefox` and `android` where they still hold
+ * core's built-in entries. Runs once, when `prismtest` is imported.
  */
 export function registerBundledDrivers(): void {
-  replaceBuiltinDriver('web', web);
-  replaceBuiltinDriver('chromium', web);
+  replaceBuiltinDriver('web', webExport('web'));
+  replaceBuiltinDriver('chromium', webExport('chromium'));
+  replaceBuiltinDriver('firefox', webExport('firefox'));
   replaceBuiltinDriver('android', {
     packageName: '@prismtest/android',
     exportName: 'android',
