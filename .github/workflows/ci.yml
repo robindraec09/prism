@@ -244,11 +244,12 @@ jobs:
             exit 1
           fi
           echo "Runtime dependencies:"; echo "$found"
-          # androidx.*: AndroidX, Apache 2.0. org.jetbrains.kotlin(x): Kotlin stdlib and coroutines,
-          # Apache 2.0. org.jetbrains:annotations, com.google.guava:listenablefuture and
+          # androidx.*: AndroidX, Apache 2.0. org.jetbrains.kotlin(x): Kotlin stdlib, coroutines and
+          # kotlinx-serialization (core and its BOM, which lifecycle 2.11's saved-state support
+          # pulls in), Apache 2.0. org.jetbrains:annotations, com.google.guava:listenablefuture and
           # org.jspecify:jspecify: Apache 2.0.
           bad=$(printf '%s\n' "$found" | grep -v -x -E \
-            'androidx\.[a-z0-9.]+:[A-Za-z0-9._-]+|org\.jetbrains\.kotlin:kotlin-stdlib[a-z0-9-]*|org\.jetbrains\.kotlinx:kotlinx-coroutines-[a-z0-9-]+|org\.jetbrains:annotations|com\.google\.guava:listenablefuture|org\.jspecify:jspecify' \
+            'androidx\.[a-z0-9.]+:[A-Za-z0-9._-]+|org\.jetbrains\.kotlin:kotlin-stdlib[a-z0-9-]*|org\.jetbrains\.kotlinx:kotlinx-coroutines-[a-z0-9-]+|org\.jetbrains\.kotlinx:kotlinx-serialization-(bom|core|core-jvm)|org\.jetbrains:annotations|com\.google\.guava:listenablefuture|org\.jspecify:jspecify' \
             || true)
           if [ -n "$bad" ]; then
             echo "::error::Not on the reference app's Apache-2.0 allowlist (P1-49): ${bad//$'\n'/ }"
