@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import { FakeBidiError, FakeBidiTransport } from '../test-utils/fake-bidi.js';
-import { BidiConnection, BidiError, CONNECTION_CLOSED } from './connection.js';
+import {
+  BIDI_HANDLER_WARNING_CODE,
+  BidiConnection,
+  BidiError,
+  CONNECTION_CLOSED,
+} from './connection.js';
 
 /** Messages recorded from Firefox 162 (see the file's `about`). */
 const recorded = JSON.parse(
@@ -84,6 +89,35 @@ describe('BidiConnection', () => {
     off();
     transport.raw(recorded['responseStartedNoContent']);
     expect(seen).toEqual(['4a0e6a59-07fb-4c95-b9be-0fa7ffcfdbc3']);
+  });
+
+  it('keeps dispatching when an event handler throws, and reports it as a warning', async () => {
+    const transport = new FakeBidiTransport({ 'session.status': () => ({ ready: true }) });
+    const bidi = new BidiConnection(transport);
+    const warnings: Error[] = [];
+    const onWarning = (warning: Error): void => {
+      if ((warning as NodeJS.ErrnoException).code === BIDI_HANDLER_WARNING_CODE) {
+        warnings.push(warning);
+      }
+    };
+    process.on('warning', onWarning);
+    try {
+      const seen: unknown[] = [];
+      bidi.on('browsingContext.load', () => {
+        throw new Error('handler bug');
+      });
+      bidi.on('browsingContext.load', (params) => seen.push(params['context']));
+      expect(() => transport.emit('browsingContext.load', { context: 'a' })).not.toThrow();
+      expect(seen).toEqual(['a']);
+      // Commands still work after the throw.
+      await expect(bidi.send('session.status')).resolves.toEqual({ ready: true });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(warnings.map((w) => w.message)).toEqual([
+        'A WebDriver BiDi browsingContext.load event handler threw: handler bug',
+      ]);
+    } finally {
+      process.off('warning', onWarning);
+    }
   });
 
   it('ignores messages it cannot parse or correlate', async () => {

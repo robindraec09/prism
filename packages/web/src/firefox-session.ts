@@ -29,6 +29,8 @@ import { urlScheme } from './session.js';
 
 /** Default bounds of one call (protocol.md §11), as for Chromium. */
 const TIMEOUTS = { call: 10_000, navigate: 30_000 } as const;
+/** How long the next `navigate` waits for the `window.stop()` of a timed-out one. */
+const STOP_WAIT_MS = 2_000;
 
 /** URL schemes Firefox loads in a page itself; others it would hand to the system or refuse. */
 const LOADED_SCHEMES: ReadonlySet<string> = new Set([
@@ -313,6 +315,12 @@ export class FirefoxSession implements DriverSession {
   private readonly gate = new CallGate();
   private readonly shutdown: () => Promise<void>;
   private closing: Promise<void> | undefined;
+  /**
+   * The `window.stop()` sent after a `navigate` that timed out or was cancelled mid-load. The
+   * next `navigate` waits for it (at most {@link STOP_WAIT_MS}), so the stop cannot land on
+   * the new navigation instead of the old one.
+   */
+  private stopping: Promise<unknown> | undefined;
 
   /** @param init - Connection, browsing context and session details from the launcher. */
   constructor(init: FirefoxSessionInit) {
@@ -351,7 +359,9 @@ export class FirefoxSession implements DriverSession {
    * `wait: 'complete'`). HTTP error statuses load a page and succeed; a download or a 204/205
    * response leaves the page in place and succeeds. While an `http`/`https` navigation runs the
    * session listens to `network.responseStarted` for this tab only, to tell a 204/205 from a
-   * real abort, and stops listening before it returns.
+   * real abort, and stops listening before it returns. When the call times out or is
+   * cancelled while the load runs, the load is stopped (`window.stop()`), so a late response
+   * cannot replace the page under the next call.
    *
    * @param url - An absolute `http`, `https`, `file`, `data`, `about` or `blob` URL.
    * @param options - The call's `timeoutMs` (default 30 s) and `signal`.
@@ -389,7 +399,12 @@ export class FirefoxSession implements DriverSession {
         : () => undefined;
       /** `undefined`: not subscribed; `null`: subscribed (or maybe, if aborted) without an ID. */
       let subscription: string | null | undefined;
+      let navigating = false;
       try {
+        if (this.stopping !== undefined) {
+          await this.stopping;
+          this.stopping = undefined;
+        }
         if (watch) {
           try {
             subscription = null;
@@ -406,12 +421,17 @@ export class FirefoxSession implements DriverSession {
           }
         }
         try {
+          navigating = true;
           await this.bidi.send(
             'browsingContext.navigate',
             { context: this.context, url, wait: 'complete' },
             { signal },
           );
+          navigating = false;
         } catch (err) {
+          // Still `navigating` when the call timed out or was cancelled: the load goes on.
+          if (signal.aborted) throw err;
+          navigating = false;
           if (!(err instanceof BidiError) || err.disconnected) throw err;
           const outcome = firefoxNavigationOutcome(err.error, err.detail, documentStatus);
           if (outcome === 'stays') return;
@@ -436,6 +456,23 @@ export class FirefoxSession implements DriverSession {
         }
       } finally {
         offResponse();
+        if (navigating && !this.bidi.closed) {
+          // browsingContext.navigate has not answered: the call timed out or was cancelled
+          // while the page loaded. Stop the load, as Chromium's Page.stopLoading does, without
+          // waiting for the answer.
+          this.stopping = this.bidi
+            .send(
+              'script.evaluate',
+              {
+                expression: 'window.stop()',
+                target: { context: this.context },
+                awaitPromise: false,
+                resultOwnership: 'none',
+              },
+              { signal: AbortSignal.timeout(STOP_WAIT_MS) },
+            )
+            .catch(() => undefined);
+        }
         if (subscription !== undefined && !this.bidi.closed) {
           // Awaited when the call ends normally, so no network event of this tab is streamed
           // after navigate returns; sent without waiting when it timed out or was cancelled (a

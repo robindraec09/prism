@@ -135,12 +135,19 @@ export class WebSocketTransport implements BidiTransport {
       }
       signal?.addEventListener('abort', onAbort, { once: true });
       socket.addEventListener('open', () => settle(() => resolve(new WebSocketTransport(socket))));
+      // Node's WebSocket (undici) reports a refused or failed handshake with an error event
+      // only: no close follows and the socket can stay CONNECTING, so it is closed here.
       socket.addEventListener('error', (event) =>
-        settle(() =>
+        settle(() => {
+          try {
+            socket.close();
+          } catch {
+            // Already closed.
+          }
           reject(
             new Error(`Could not connect to ${url}${event.message ? `: ${event.message}` : ''}`),
-          ),
-        ),
+          );
+        }),
       );
       socket.addEventListener('close', (event) =>
         settle(() =>

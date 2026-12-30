@@ -86,7 +86,13 @@ export const FIREFOX_OPTIONS: {
 };
 
 const DEFAULT_VIEWPORT = { width: 1280, height: 720 } as const;
-const LAUNCH_TIMEOUT_MS = 30_000;
+/**
+ * Firefox's launch budget. A cold first start on a busy CI runner took 16 to 29 s (Windows and
+ * Ubuntu), close to Chromium's 30 s, so Firefox gets 60 s. A timeout names the step it was in.
+ */
+const LAUNCH_TIMEOUT_MS = 60_000;
+/** How long a failed launch waits for the exit of a Firefox that already stopped talking. */
+const EXIT_REPORT_WAIT_MS = 1_000;
 /** How long `close()` gives Firefox to quit after `browser.close` before it is killed. */
 const CLOSE_GRACE_MS = 5_000;
 
@@ -228,12 +234,16 @@ async function launchFirefox(
   else options.signal?.addEventListener('abort', onCallerAbort, { once: true });
   const { signal } = controller;
   let bidi: BidiConnection | undefined;
+  const launchedAt = performance.now();
+  let step = 'waiting for Firefox to open its WebDriver BiDi port';
 
   try {
     const endpoint = await browser.transport.endpoint(signal);
+    step = 'connecting to WebDriver BiDi';
     const transport = await WebSocketTransport.connect(`${endpoint}/session`, signal);
     bidi = new BidiConnection(transport);
     const connection = bidi;
+    step = 'starting the WebDriver BiDi session';
     const { capabilities } = await connection.send<{
       capabilities: { browserVersion?: string };
     }>('session.new', { capabilities: {} }, { signal });
@@ -242,6 +252,7 @@ async function launchFirefox(
       { maxDepth: 0 },
       { signal },
     );
+    step = 'setting up the tab';
     let context = contexts[0]?.context;
     if (context === undefined) {
       ({ context } = await connection.send<{ context: string }>(
@@ -332,6 +343,19 @@ async function launchFirefox(
       },
     });
   } catch (err) {
+    if (!signal.aborted && browser.exitStatus() === undefined) {
+      // Firefox may have closed its output just before Node reports its exit: give the exit a
+      // moment (only on this failure path, and not after a timeout) so the error can say how it
+      // ended.
+      let wait: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        browser.exited,
+        new Promise<void>((resolve) => {
+          wait = setTimeout(resolve, EXIT_REPORT_WAIT_MS);
+        }),
+      ]);
+      clearTimeout(wait);
+    }
     // Read before the kill, which would otherwise be what it reports.
     const exit = browser.exitStatus();
     bidi?.close();
@@ -343,9 +367,14 @@ async function launchFirefox(
     const output = maskUrlsIn(browser.stderrTail());
     throw new PrismError({
       code: cancelled ? 'cancelled' : signal.aborted ? 'timeout' : 'app-not-running',
-      message: `Firefox at ${executablePath} started but its WebDriver BiDi connection failed (${reason}).${output === '' ? '' : ` Browser output:\n${output}`}`,
+      message: `Firefox at ${executablePath} started but its WebDriver BiDi connection failed (${reason}, while ${step}, ${String(Math.round(performance.now() - launchedAt))} ms after the start).${
+        exit === undefined
+          ? ''
+          : ` It exited ${exit.signal === null ? `with code ${String(exit.code)}` : `on ${exit.signal}`}.`
+      }${output === '' ? '' : ` Browser output:\n${output}`}`,
       details: {
         executablePath,
+        step,
         ...(exit === undefined ? {} : { exit }),
       },
       cause: err,

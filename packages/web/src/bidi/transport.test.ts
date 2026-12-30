@@ -69,6 +69,8 @@ describe('WebSocketTransport', () => {
     const failed = WebSocketTransport.connect('ws://x/session', undefined, make);
     socket?.fire('error', { message: 'ECONNREFUSED' });
     await expect(failed).rejects.toThrow('Could not connect to ws://x/session: ECONNREFUSED');
+    // undici can leave a failed socket CONNECTING: it is closed, not left open.
+    expect(socket?.closes).toHaveLength(1);
 
     const closed = WebSocketTransport.connect('ws://x/session', undefined, make);
     socket?.fire('close', { code: 1006, reason: '' });

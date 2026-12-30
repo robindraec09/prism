@@ -173,7 +173,9 @@ describe('firefoxPrefs and userJs', () => {
     expect(prefs['browser.download.folderList']).toBe(2);
     expect(prefs['app.update.disabledForTesting']).toBe(true);
     expect(prefs['datareporting.policy.dataSubmissionEnabled']).toBe(false);
-    expect(prefs['services.settings.server']).toMatch(/^http:\/\/dummy\.test\//);
+    expect(prefs['services.settings.server']).toMatch(/^data:/);
+    expect(prefs['toolkit.telemetry.server']).toBe('');
+    expect(prefs['media.gmp-gmpopenh264.enabled']).toBe(false);
   });
 
   it('writes one user_pref line per preference, values as JSON', () => {

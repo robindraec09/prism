@@ -1,13 +1,13 @@
 /**
  * Integration tests against a real Firefox (WEB-2, P1-21). They use the Firefox that
  * `findFirefox()` finds ($PRISM_FIREFOX_PATH, else a standard install location). Without one
- * they are skipped with a message, except in CI (`CI` set) or with `PRISM_REQUIRE_FIREFOX=1`,
- * where a missing Firefox fails the run.
+ * they are skipped with a message, except in CI (`CI` set) or with `PRISM_REQUIRE_BROWSER=1` (the
+ * switch the Chromium suites use too), where a missing Firefox fails the run.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import { createServer, type Server, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 
 import { isPrismError, launch, registerDriver, type DriverSession } from '@prismtest/core';
@@ -24,7 +24,7 @@ import { listWindowsProcesses, windowsBrowserTreeRows } from './launcher.js';
 import { web } from './web.js';
 
 const firefoxPath = findFirefox().path;
-const firefoxRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_FIREFOX'] === '1';
+const firefoxRequired = Boolean(process.env['CI']) || process.env['PRISM_REQUIRE_BROWSER'] === '1';
 if (firefoxPath === undefined && !firefoxRequired) {
   console.warn(
     '[@prismtest/web] Skipping Firefox integration tests: no Firefox found. ' +
@@ -33,9 +33,9 @@ if (firefoxPath === undefined && !firefoxRequired) {
 }
 
 describe.skipIf(firefoxPath !== undefined || !firefoxRequired)('Firefox availability', () => {
-  it('finds Firefox, which CI and PRISM_REQUIRE_FIREFOX=1 require', () => {
+  it('finds Firefox, which CI and PRISM_REQUIRE_BROWSER=1 require', () => {
     throw new Error(
-      `No Firefox found, and CI or PRISM_REQUIRE_FIREFOX=1 requires one. Looked in: ${findFirefox().searched.join(', ')}. Set PRISM_FIREFOX_PATH.`,
+      `No Firefox found, and CI or PRISM_REQUIRE_BROWSER=1 requires one. Looked in: ${findFirefox().searched.join(', ')}. Set PRISM_FIREFOX_PATH.`,
     );
   });
 });
@@ -215,12 +215,38 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     await session.navigate(url);
   });
 
-  it('times out a navigation to a hung server, then navigates again at once', async () => {
+  it('times out a navigation to a hung server and stops its load, then navigates again at once', async () => {
+    await session.navigate(url);
+    const bidi = (session as unknown as { bidi: BidiConnection }).bidi;
+    const context = (session as unknown as { context: string }).context;
+    const title = async (): Promise<unknown> =>
+      (
+        await bidi.send<{ result?: { value?: unknown } }>('script.evaluate', {
+          expression: 'document.title',
+          target: { context },
+          awaitPromise: false,
+        })
+      ).result?.value;
+    const waiting = hanging.length;
     const err = await session.navigate(`${url}hang`, { timeoutMs: 1_000 }).catch((e: unknown) => e);
     expect(isPrismError(err) && err.code).toBe('timeout');
+    expect(hanging.length).toBeGreaterThan(waiting);
+    // The hung server answers late. The load was stopped, so the answer cannot replace the
+    // page the next call works on.
+    for (const res of hanging.slice(waiting)) {
+      if (res.destroyed) continue;
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><title>Late page</title><p>late</p>');
+    }
+    // A negative result: give a late load the time it would take to commit (a local server
+    // answers in milliseconds).
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(await title()).toBe('Prism Firefox page');
+    expect((await session.screenshot()).width).toBe(1280);
     const started = performance.now();
     await session.navigate(url);
     expect(performance.now() - started).toBeLessThan(5_000);
+    expect(await title()).toBe('Prism Firefox page');
   });
 
   it('stops listening to network events when navigate returns', async () => {
@@ -335,6 +361,12 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     await short.navigate(url);
     if (process.platform !== 'win32') {
       expect(liveProcessesInGroup(pid).length).toBeGreaterThan(1);
+    } else {
+      // The Windows listing finds Firefox's children (content processes) too, so the empty
+      // listing after close() means something.
+      expect(
+        (await windowsLeftovers('before close', proc?.userDataDir ?? '')).length,
+      ).toBeGreaterThan(1);
     }
     const warnings: Error[] = [];
     const onWarning = (warning: Error): void => {
@@ -350,7 +382,7 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
       if (process.platform !== 'win32') expect(() => process.kill(pid, 0)).toThrow();
       expect(existsSync(proc?.userDataDir ?? '')).toBe(false);
       if (process.platform === 'win32') {
-        await windowsLeftovers('after a clean close', proc?.userDataDir ?? '');
+        expect(await windowsLeftovers('after a clean close', proc?.userDataDir ?? '')).toEqual([]);
       }
       await short.close();
     } finally {
@@ -396,6 +428,64 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     if (process.platform !== 'win32') expect(() => process.kill(pid, 0)).toThrow();
     expect(existsSync(browser.userDataDir)).toBe(false);
     expect(await browser.kill(0)).toEqual({ cleared: true });
+  }, 60_000);
+
+  it('makes no connections of its own (telemetry, updates, remote settings), and applies prefs', async () => {
+    // Every request Firefox makes goes to this proxy (set through the prefs option), which
+    // records what it was asked for and answers nothing.
+    const asked: string[] = [];
+    const proxy = createNetServer((socket) => {
+      socket.once('data', (data: Buffer) => {
+        asked.push(data.toString('latin1').split('\r\n')[0] ?? '');
+        socket.destroy();
+      });
+      socket.on('error', () => undefined);
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const port = (proxy.address() as AddressInfo).port;
+    const quiet = await firefox.launch({
+      headless: true,
+      prefs: {
+        'network.proxy.type': 1,
+        'network.proxy.http': '127.0.0.1',
+        'network.proxy.http_port': port,
+        'network.proxy.ssl': '127.0.0.1',
+        'network.proxy.ssl_port': port,
+        'network.proxy.no_proxies_on': '',
+        'network.proxy.allow_hijacking_localhost': true,
+      },
+    });
+    try {
+      await quiet.navigate?.('data:text/html,<p>quiet</p>');
+      // A negative result: start-up fetches (remote settings, updates, plugins) begin within a
+      // second or two of the start.
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+      // The page's own request does go through the proxy, so the prefs were applied.
+      await quiet.navigate?.('http://prism-proxy.test/').catch(() => undefined);
+      expect(asked.filter((line) => !line.includes('prism-proxy.test'))).toEqual([]);
+      expect(asked.some((line) => line.includes('prism-proxy.test'))).toBe(true);
+    } finally {
+      await quiet.close();
+      await new Promise((resolve) => proxy.close(resolve));
+    }
+  }, 60_000);
+
+  it('reports the browser going away as app-crashed', async () => {
+    const doomed = (await firefox.launch({ headless: true })) as FirefoxSession;
+    try {
+      const pid = doomed.browserProcess?.pid ?? -1;
+      expect(pid).toBeGreaterThan(0);
+      if (process.platform === 'win32') {
+        execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)]);
+      } else {
+        process.kill(-pid, 'SIGKILL');
+      }
+      const err = await doomed.screenshot({ timeoutMs: 10_000 }).catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: 'app-crashed' });
+      await expect(doomed.navigate(url)).rejects.toMatchObject({ code: 'app-crashed' });
+    } finally {
+      await doomed.close();
+    }
   }, 60_000);
 
   it.skipIf(!canRunHeaded)(

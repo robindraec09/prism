@@ -247,9 +247,6 @@ export function firefoxArgs(options: FirefoxArgsOptions): string[] {
 /** A Firefox preference value. */
 export type FirefoxPref = string | number | boolean;
 
-/** Where Firefox's background services are pointed: a reserved name that never resolves. */
-const DUMMY_SERVER = 'http://dummy.test';
-
 /**
  * Preferences of every Prism profile, written to its `user.js` (the user's `prefs` override
  * them). They keep runs repeatable and quiet: no first-run, default-browser or session-restore
@@ -290,6 +287,8 @@ export function firefoxPrefs(profileDir: string): Record<string, FirefoxPref> {
     'browser.newtabpage.enabled': false,
     // Background network traffic.
     'app.update.disabledForTesting': true,
+    'app.update.auto': false,
+    'app.update.url': '',
     'app.update.checkInstallTime': false,
     'app.normandy.enabled': false,
     'app.normandy.api_url': '',
@@ -299,8 +298,9 @@ export function firefoxPrefs(profileDir: string): Record<string, FirefoxPref> {
     'datareporting.policy.dataSubmissionPolicyBypassNotification': true,
     'datareporting.healthreport.uploadEnabled': false,
     'toolkit.telemetry.enabled': false,
-    'toolkit.telemetry.server': `${DUMMY_SERVER}/telemetry/`,
-    'services.settings.server': `${DUMMY_SERVER}/remote-settings/`,
+    // No server at all: a host name, even a reserved one, would still cost a DNS query.
+    'toolkit.telemetry.server': '',
+    'services.settings.server': 'data:,#remote-settings-dummy/v1',
     'browser.safebrowsing.malware.enabled': false,
     'browser.safebrowsing.phishing.enabled': false,
     'browser.safebrowsing.downloads.enabled': false,
@@ -311,6 +311,14 @@ export function firefoxPrefs(profileDir: string): Record<string, FirefoxPref> {
     'extensions.getAddons.cache.enabled': false,
     'extensions.blocklist.enabled': false,
     'media.gmp-manager.updateEnabled': false,
+    'media.gmp-manager.url': '',
+    'media.gmp-gmpopenh264.autoupdate': false,
+    'media.gmp-gmpopenh264.enabled': false,
+    'media.gmp-widevinecdm.autoupdate': false,
+    'media.gmp-widevinecdm.enabled': false,
+    'browser.translations.enable': false,
+    'network.dns.disablePrefetch': true,
+    'network.prefetch-next': false,
     'network.captive-portal-service.enabled': false,
     'network.connectivity-service.enabled': false,
     'network.http.speculative-parallel-limit': 0,

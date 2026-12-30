@@ -6,6 +6,9 @@ import type { BidiTransport } from './transport.js';
  */
 export const CONNECTION_CLOSED = 'connection closed';
 
+/** The `code` of the process warning emitted when a BiDi event handler throws. */
+export const BIDI_HANDLER_WARNING_CODE = 'PRISM_BIDI_HANDLER';
+
 /**
  * A WebDriver BiDi error response (`{ type: 'error', error, message }`), or the connection
  * closing while a command was pending (`error` is {@link CONNECTION_CLOSED} then).
@@ -225,7 +228,18 @@ export class BidiConnection {
       const set = this.listeners.get(message.method);
       if (set === undefined) return;
       const params = isRecord(message.params) ? message.params : {};
-      for (const handler of [...set]) handler(params);
+      for (const handler of [...set]) {
+        // A handler that throws must not end the WebSocket's message listener (an uncaught
+        // exception there ends the process) nor keep the other handlers from running.
+        try {
+          handler(params);
+        } catch (err) {
+          process.emitWarning(
+            `A WebDriver BiDi ${message.method} event handler threw: ${(err as Error)?.message ?? String(err)}`,
+            { code: BIDI_HANDLER_WARNING_CODE },
+          );
+        }
+      }
       return;
     }
     if (typeof message.id !== 'number') return;
