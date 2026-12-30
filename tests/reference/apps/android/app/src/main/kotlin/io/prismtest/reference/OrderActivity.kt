@@ -43,7 +43,7 @@ class OrderActivity : ComponentActivity() {
                 outcome
                     .onSuccess { json ->
                         body.text = json.keys().asSequence()
-                            .joinToString("\n") { getString(R.string.order_field, it, json.opt(it).toString()) }
+                            .joinToString("\n") { getString(R.string.order_field, it, json.opt(it)?.toString()) }
                         status.setText(R.string.order_loaded)
                     }
                     .onFailure { status.text = getString(R.string.order_error, it.message ?: it.javaClass.simpleName) }

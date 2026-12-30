@@ -1,20 +1,20 @@
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-
+// No org.jetbrains.kotlin.android plugin: AGP 9 compiles Kotlin itself (built-in Kotlin).
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
     namespace = "io.prismtest.reference"
-    compileSdk = 35
+    compileSdk = 37
 
     defaultConfig {
         // The package the reference specs launch (README.md, "Contract").
         applicationId = "io.prismtest.reference"
         minSdk = 29 // AND-3: Android 10 and later
-        targetSdk = 35
+        // Android 17, as the agent (P0-19c), so Lint's OldTargetApi check passes without a
+        // suppression. Target-37 behaviour changes apply only on Android 17+ devices.
+        targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
     }
@@ -23,15 +23,18 @@ android {
         compose = true
     }
 
+    // Java and Kotlin bytecode target 17: with built-in Kotlin, the Kotlin jvmTarget follows
+    // targetCompatibility, so no separate kotlin { compilerOptions } block is needed.
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
     lint {
-        textReport = true
-        // As in the agent (P0-19b): any new Lint warning fails the build. Fix it, or suppress that
-        // one issue at the narrowest scope with a comment saying why.
+        // AGP 9 always writes the plain-text report (build/reports/lint-results-<variant>.txt),
+        // which CI prints; `textReport = true` is deprecated. As in the agent (P0-19b): any new
+        // Lint warning fails the build. Fix it, or suppress that one issue at the narrowest scope
+        // with a comment saying why.
         warningsAsErrors = true
         abortOnError = true
         // Version-freshness checks only. They compare our pinned versions with whatever Google
@@ -42,14 +45,7 @@ android {
             "GradleDependency",
             "NewerVersionAvailable",
             "AndroidGradlePluginVersion",
-            "OldTargetApi",
         )
-    }
-}
-
-kotlin {
-    compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 

@@ -63,4 +63,4 @@ Changing an ID or a text in this contract is a breaking change for the reference
 
 ## Licences
 
-The APK ships AndroidX (Compose, Activity) and what it pulls in: Kotlin standard library, kotlinx-coroutines, `org.jetbrains:annotations`, `com.google.guava:listenablefuture`, `org.jspecify:jspecify`, all Apache 2.0. CI fails when any other group reaches the runtime classpath, or when test framework classes reach the APK. The Gradle wrapper is the same official Gradle 8.14.3 wrapper as the agent's (Apache 2.0), checked by `validate-wrappers`.
+The APK ships AndroidX (Compose, Activity) and what it pulls in: Kotlin standard library, kotlinx-coroutines, `org.jetbrains:annotations`, `com.google.guava:listenablefuture`, `org.jspecify:jspecify`, all Apache 2.0. CI fails when any other group reaches the runtime classpath, or when test framework classes reach the APK. The Gradle wrapper is the same as the agent's (Apache 2.0): the official wrapper jar, checked by `validate-wrappers`, running Gradle 9.9.4, whose download the wrapper checks against the pinned official checksum. The app builds with the agent's AGP 9.5.3 (built-in Kotlin) and compileSdk and targetSdk 37.

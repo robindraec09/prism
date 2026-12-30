@@ -16,7 +16,8 @@ fail() {
 }
 
 # Starts an intent with `am start -W`, which waits for the launch, then checks the result and that
-# the process is alive a moment later (a crash on start would kill it).
+# the process stays alive for about 3 s (a crash on start would kill it): pidof is polled every
+# 0.5 s and the first miss fails, and the crash log must not name the app.
 start_and_check() {
   local what="$1"
   shift
@@ -26,9 +27,17 @@ start_and_check() {
   if ! grep -q 'Status: ok' <<<"$out"; then
     fail "$what did not start: $out"
   fi
-  sleep 2
-  if [ -z "$("$adb" shell pidof "$pkg" | tr -d '\r')" ]; then
-    fail "$what started, but the process is gone (crash on start?)"
+  local i
+  for i in 1 2 3 4 5 6; do
+    if [ -z "$("$adb" shell pidof "$pkg" | tr -d '\r')" ]; then
+      fail "$what started, but the process was gone at check $i of 6 (crash on start?)"
+    fi
+    sleep 0.5
+  done
+  local crashes
+  crashes=$("$adb" logcat -d -b crash 2>/dev/null || true)
+  if grep -q "Process: $pkg" <<<"$crashes"; then
+    fail "$what: the crash log names $pkg: $(grep -A3 "Process: $pkg" <<<"$crashes" | head -n 8)"
   fi
   echo "ok: $what"
 }
@@ -36,6 +45,8 @@ start_and_check() {
 "$adb" wait-for-device
 echo "Device API level: $("$adb" shell getprop ro.build.version.sdk | tr -d '\r')"
 "$adb" install -r "$apk"
+# Start from an empty crash log, so only crashes of this run count (best effort).
+"$adb" logcat -b crash -c 2>/dev/null || true
 grep -q -x "package:$pkg" <<<"$("$adb" shell pm list packages "$pkg" | tr -d '\r')" || fail "not installed"
 
 start_and_check "home screen" -n "$pkg/.MainActivity"
