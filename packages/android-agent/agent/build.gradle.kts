@@ -30,9 +30,8 @@ android {
     }
 
     lint {
-        // Plain-text report (build/reports/lint-results-<variant>.txt) so CI can print every
-        // warning to its log; the HTML/XML reports are only in the uploaded artifact.
-        textReport = true
+        // AGP 9 always writes the plain-text report (build/reports/lint-results-<variant>.txt),
+        // which CI prints to its log; `textReport = true` is deprecated and no longer needed.
         // Any new Lint warning fails the build (P0-19b). Fix it, or suppress that one issue at the
         // narrowest scope (tools:ignore / @SuppressLint) with a comment saying why.
         warningsAsErrors = true

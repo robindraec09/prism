@@ -14,7 +14,7 @@
 
 A Gradle (Kotlin DSL) Android project with one module, `agent`:
 
-- **One APK** `io.prismtest.agent` (minSdk 29, targetSdk 36, compileSdk 36; built with AGP 8.13.2 on Gradle 8.14.3 since P0-19c): no activities, only the `INTERNET` permission (needed to open the loopback socket). It holds all agent code and has no third-party runtime dependencies (Kotlin stdlib only). Since P0-20 there is no separate test APK and no JUnit runner (§9).
+- **One APK** `io.prismtest.agent` (minSdk 29, targetSdk 37, compileSdk 37; built with AGP 9.5.3 and its built-in Kotlin on Gradle 9.9.4 since P0-19c): no activities, only the `INTERNET` permission (needed to open the loopback socket). It holds all agent code and has no third-party runtime dependencies (Kotlin stdlib only). Since P0-20 there is no separate test APK and no JUnit runner (§9).
 - **Entry point** `io.prismtest.agent.PrismInstrumentation`, a plain `android.app.Instrumentation` declared in the APK's own manifest and started exactly as protocol §4.3 specifies (`am instrument -w ... io.prismtest.agent/io.prismtest.agent.PrismInstrumentation`). Its instrumentation thread:
   1. reads `prismToken` (required, ≥ 32 characters), `prismPort` (default 7100, 1..65535) and `prismIdleTimeoutMs` (default 30 min, positive) from the instrumentation arguments (Decision D4; `AgentConfig.kt`, unit-tested). A bad argument ends the run with `PRISM_AGENT_FAILED <reason>` (protocol §4.3 step 5);
   2. (P0-09 also set the UiAutomator `Configurator` timeouts to 0. The agent never used `UiDevice`, so P0-20 dropped the UiAutomator library; protocol §9.1 now requires the `Configurator` calls only from an agent that uses it);
@@ -247,7 +247,7 @@ Steps (details and commands in `packages/android/README.md`):
 10. **Robustness:** start a long `tree.get` (a big screen, with `webContent: "include"`) with curl and press Ctrl-C before it answers; repeat 5 times. The agent must keep running (`/v1/health` answers, `PRISM_AGENT_READY` is not printed again, no crash in `adb logcat -d | grep -i -A5 FATAL`).
 11. **Token never on the device log:** `adb logcat -d | grep -F "$TOKEN"` prints nothing (the host's own output is masked too).
 12. **API 29:** repeat steps 3–7 on an API 29 emulator (AND-3).
-13. **Wrapper integrity:** compare `sha256sum packages/android-agent/gradle/wrapper/gradle-wrapper.jar` (`7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172` when generated) with https://services.gradle.org/distributions/gradle-8.14.3-wrapper.jar.sha256 (CI's `validate-wrappers` checks the jar on every run). Done in P0-19a: `gradle-wrapper.properties` now pins `distributionSha256Sum` to the official binary-only checksum of `gradle-8.14.3-bin.zip` from https://gradle.org/release-checksums/, so the wrapper refuses a distribution that does not match.
+13. **Wrapper integrity:** compare `sha256sum packages/android-agent/gradle/wrapper/gradle-wrapper.jar` (`7d3a4ac4de1c32b59bc6a4eb8ecb8e612ccd0cf1ae1e99f66902da64df296172` when generated) with https://services.gradle.org/distributions/gradle-8.14.3-wrapper.jar.sha256 (CI's `validate-wrappers` checks the jar on every run). Done in P0-19a: `gradle-wrapper.properties` now pins `distributionSha256Sum` to the official binary-only checksum of `gradle-8.14.3-bin.zip` from https://gradle.org/release-checksums/, so the wrapper refuses a distribution that does not match. P0-19c moved the pin to `gradle-9.9.4-bin.zip` with its official checksum `b2e9488498a2495d12f499d55c9a16fc48b1961ef051d384e13276e333de9f9b` (the `checksum` of 9.9.4 in https://services.gradle.org/versions/current); CI downloaded the distribution and the wrapper verified it. The wrapper jar is still the 8.14.3 one above: any official wrapper jar runs any distribution, and `validate-wrappers` accepts it.
 14. **Snapshot retry rate:** record the `captureAttempts: 2` share on a quiet screen and on a spinner screen (§5).
 15. ~~Decide F3 (EPL 1.0 in the instrumentation APK).~~ Decided 2026-11-29, done in P0-20 (§9).
 
@@ -277,7 +277,7 @@ The agent module declares no `implementation` dependencies. Its runtime classpat
 
 | Artifact | Licence | Why it is there |
 | --- | --- | --- |
-| `org.jetbrains.kotlin:kotlin-stdlib:2.0.21` | Apache 2.0 | Added by the Kotlin Android plugin |
+| `org.jetbrains.kotlin:kotlin-stdlib:2.2.10` | Apache 2.0 | Added by AGP's built-in Kotlin (since P0-19c; 2.0.21 from the Kotlin Android plugin before) |
 | `org.jetbrains:annotations:13.0` | Apache 2.0 | Dependency of `kotlin-stdlib` |
 
 Removed in P0-20: `androidx.test:runner` and `androidx.test.ext:junit` (both Apache 2.0; through them came `junit:junit`, EPL 1.0, and `org.hamcrest:hamcrest-core`, BSD-3), `androidx.test.uiautomator:uiautomator` (Apache 2.0; used only for `Configurator`, which had no effect because the agent does not use `UiDevice`), the `androidTest` source set with `PrismAgentEntry`, `testInstrumentationRunner` and `testApplicationId`.
