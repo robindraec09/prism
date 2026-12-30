@@ -209,6 +209,12 @@ describe('main (in process)', () => {
         androidSdk: () => undefined,
         adbPath: () => 'adb',
         parseDevices: () => [],
+        arch: 'x64',
+        emulatorPath: () => undefined,
+        systemImages: () => [],
+        hostAbis: () => ['x86_64', 'x86'],
+        parseAccelCheck: () => ({ usable: false, message: '' }),
+        canReadWrite: () => false,
       });
     const fine = io(dir, { doctorEnv: () => machine('22.12.0') });
     expect(await main(['doctor'], fine.io)).toBe(0);

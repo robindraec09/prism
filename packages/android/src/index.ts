@@ -55,3 +55,27 @@ export {
 } from './protocol.js';
 export { percentile, summarize, type Summary } from './stats.js';
 export { centerOf, findByTestId, walk } from './tree.js';
+export {
+  avdHome,
+  avdInfoFromConfig,
+  cmdArgs,
+  EmulatorError,
+  Emulators,
+  hostAbis,
+  listSystemImages,
+  parseAccelCheck,
+  parseIni,
+  resolveSdkTools,
+  runTool,
+  type AccelCheck,
+  type AvdInfo,
+  type AvdStatus,
+  type BootOptions,
+  type CreateAvdOptions,
+  type EmulatorErrorCode,
+  type EmulatorsOptions,
+  type RunningEmulator,
+  type SdkTools,
+  type SystemImage,
+  type ToolResult,
+} from './emulator.js';

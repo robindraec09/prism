@@ -111,7 +111,7 @@ Limits: an `exports` pattern or subpath offered only under `import` is not found
 
 ## 6. `prism doctor` (EMU-5)
 
-Checks run locally: they read files and environment variables and run local tools with a 10 s limit each (`java -version`, `adb version`, `adb devices -l`, `xcodebuild -version`). No network calls and no telemetry. `adb devices` starts the local adb server if it is not running, as every adb command does.
+Checks run locally: they read files and environment variables and run local tools with a 10 s limit each (`java -version`, `adb version`, `adb devices -l`, `emulator -version`, `emulator -accel-check`, `xcodebuild -version`). No network calls and no telemetry. `adb devices` starts the local adb server if it is not running, as every adb command does.
 
 | Group | Check | ok | warn | fail |
 | --- | --- | --- | --- | --- |
@@ -121,6 +121,9 @@ Checks run locally: they read files and environment variables and run local tool
 | android | Android SDK | `ANDROID_HOME`, else `ANDROID_SDK_ROOT` (empty counts as unset; `androidSdkRoot`, the same helper `resolveAdbPath` uses) is a directory | not set | set to a missing directory |
 | android | adb | `adb version` runs | | adb cannot run |
 | android | Devices | at least one in state `device` | none; or `unauthorized`/`offline` ones (with the fix) | |
+| android | Emulator (P1-36) | `$ANDROID_HOME/emulator/emulator -version` runs (version and path) | SDK not set, or no emulator binary (real devices work without it) | the binary is there but cannot run |
+| android | Acceleration (P1-36) | `emulator -accel-check` reports status 0 (KVM, Hypervisor.framework, WHPX or AEHD); without the emulator, on Linux: `/dev/kvm` is readable and writable | without the emulator: `/dev/kvm` not usable (Linux), not checked (macOS, Windows) | `emulator -accel-check` reports a non-zero status; the fix is specific to the OS |
+| android | System images (P1-36) | at least one in `$ANDROID_HOME/system-images/` for this CPU (`x86_64`/`x86` on x64, `arm64-v8a` on arm64) | none installed, or none for this CPU (with the `sdkmanager` command for one) | |
 | ios (macOS only) | Xcode | `xcodebuild -version` runs | | Xcode missing, or only the Command Line Tools are selected |
 
 Each line shows the status, the check, what was found and, unless ok, a `fix:` hint. Elsewhere than macOS the iOS group is not run and a note says so.

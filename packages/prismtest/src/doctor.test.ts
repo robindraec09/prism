@@ -1,9 +1,12 @@
-import { androidSdkRoot } from '@prismtest/android';
+import { androidSdkRoot, parseAccelCheck } from '@prismtest/android';
 import { describe, expect, it } from 'vitest';
 
 import {
+  checkAcceleration,
   checkAdb,
   checkAndroidSdk,
+  checkEmulator,
+  checkSystemImages,
   checkChromium,
   checkDevices,
   checkJava,
@@ -29,6 +32,10 @@ function fakeEnv(over: {
   executables?: string[];
   chromium?: { path?: string; source?: string };
   adbPath?: string;
+  arch?: string;
+  emulatorPath?: string;
+  systemImages?: { package: string; abi: string }[];
+  readWrite?: string[];
 }): DoctorEnv & { calls: string[] } {
   const calls: string[] = [];
   return {
@@ -60,6 +67,12 @@ function fakeEnv(over: {
             props: Object.fromEntries(rest.map((kv) => kv.split(':') as [string, string])),
           };
         }),
+    arch: over.arch ?? 'x64',
+    emulatorPath: () => over.emulatorPath,
+    systemImages: () => over.systemImages ?? [],
+    hostAbis: () => ((over.arch ?? 'x64') === 'arm64' ? ['arm64-v8a'] : ['x86_64', 'x86']),
+    parseAccelCheck,
+    canReadWrite: (path) => (over.readWrite ?? []).includes(path),
   };
 }
 
@@ -313,10 +326,16 @@ describe('runChecks and formatDoctorReport', () => {
       nodeVersion: '22.20.0',
       env: { ANDROID_HOME: '/sdk', JAVA_HOME: '/jdk', API_TOKEN: 'tok3n-value', HOME: '/home/ada' },
       dirs: ['/sdk'],
-      executables: ['/jdk/bin/java'],
+      executables: ['/jdk/bin/java', '/sdk/emulator/emulator'],
       chromium: { path: '/usr/bin/chromium', source: 'system' },
       adbPath: '/sdk/platform-tools/adb',
+      emulatorPath: '/sdk/emulator/emulator',
+      systemImages: [{ package: 'system-images;android-34;google_apis;x86_64', abi: 'x86_64' }],
       commands: {
+        '/sdk/emulator/emulator -version': ok('Android emulator version 35.2.10.0 (build_id 1)\n'),
+        '/sdk/emulator/emulator -accel-check': ok(
+          'accel:\n0\nKVM (version 12) is installed and usable.\naccel\n',
+        ),
         '/jdk/bin/java -version': ok('', 'openjdk version "17.0.2"'),
         '/sdk/platform-tools/adb version': ok('Android Debug Bridge version 1.0.41\n'),
         '/sdk/platform-tools/adb devices -l': ok(
@@ -334,6 +353,9 @@ describe('runChecks and formatDoctorReport', () => {
       'android/Android SDK/ok',
       'android/adb/ok',
       'android/Devices/ok',
+      'android/Emulator/ok',
+      'android/Acceleration/ok',
+      'android/System images/ok',
     ]);
     const mac = await runChecks(fakeEnv({ platform: 'darwin' }));
     expect(mac.map((r) => r.name)).toContain('Xcode');
@@ -348,7 +370,12 @@ describe('runChecks and formatDoctorReport', () => {
     );
     expect(text).toContain('  ok    Android SDK      ANDROID_HOME=/sdk\n');
     expect(text).toContain('iOS\n  iOS testing needs macOS; not checked on linux.\n');
-    expect(text).toContain('6 ok, 0 warnings, 0 failures.');
+    expect(text).toContain(
+      '  ok    Emulator         Android emulator 35.2.10.0 (/sdk/emulator/emulator)\n' +
+        '  ok    Acceleration     KVM (version 12) is installed and usable.\n' +
+        '  ok    System images    1 for this machine: android-34;google_apis;x86_64\n',
+    );
+    expect(text).toContain('9 ok, 0 warnings, 0 failures.');
     expect(text).not.toContain('tok3n-value');
     expect(text).not.toContain('/home/ada');
   });
@@ -362,7 +389,7 @@ describe('runChecks and formatDoctorReport', () => {
       '                         fix: Install Google Chrome or Chromium',
     );
     expect(optional.text).toContain(
-      '1 ok, 3 warnings, 2 failures. Failures in web, android only matter if you test there; pass --require web --require android to make them fail this command.',
+      '1 ok, 6 warnings, 2 failures. Failures in web, android only matter if you test there; pass --require web --require android to make them fail this command.',
     );
 
     const required = formatDoctorReport(bare, { require: ['android'], platform: 'linux' });
@@ -375,5 +402,172 @@ describe('runChecks and formatDoctorReport', () => {
 
     const oldNode = await runChecks(fakeEnv({ nodeVersion: '20.0.0' }));
     expect(formatDoctorReport(oldNode, { require: [], platform: 'linux' }).exitCode).toBe(1);
+  });
+});
+
+describe('emulator checks (EMU-5)', () => {
+  const sdkEnv = { ANDROID_HOME: '/sdk' };
+  const emulator = '/sdk/emulator/emulator';
+  const accel = (status: number, message: string) => ok(`accel:\n${status}\n${message}\naccel\n`);
+
+  it('checkEmulator: not checked without an SDK, warns when missing, fails when broken', async () => {
+    expect(await checkEmulator(fakeEnv({ emulatorPath: emulator }))).toMatchObject({
+      status: 'warn',
+      detail: 'not checked, because ANDROID_HOME is not set',
+    });
+    expect(await checkEmulator(fakeEnv({ env: sdkEnv, emulatorPath: emulator }))).toMatchObject({
+      status: 'warn',
+      detail: `no emulator at ${emulator}`,
+      fix: expect.stringContaining('sdkmanager "emulator"'),
+    });
+    const broken = fakeEnv({
+      env: sdkEnv,
+      emulatorPath: emulator,
+      executables: [emulator],
+      commands: { [`${emulator} -version`]: { code: 1, stdout: '', stderr: 'boom' } },
+    });
+    expect(await checkEmulator(broken)).toMatchObject({
+      status: 'fail',
+      detail: `${emulator} could not run (exit code 1)`,
+    });
+    const good = fakeEnv({
+      env: sdkEnv,
+      emulatorPath: emulator,
+      executables: [emulator],
+      commands: {
+        [`${emulator} -version`]: ok(
+          'INFO    | Android emulator version 35.2.10.0 (build_id 12414864) (CL:N/A)\n',
+        ),
+      },
+    });
+    expect(await checkEmulator(good)).toEqual({
+      group: 'android',
+      name: 'Emulator',
+      status: 'ok',
+      detail: `Android emulator 35.2.10.0 (${emulator})`,
+    });
+  });
+
+  it('checkAcceleration reads emulator -accel-check on Linux, macOS and Windows', async () => {
+    const cases = [
+      ['linux', accel(0, 'KVM (version 12) is installed and usable.'), 'ok'],
+      ['darwin', accel(0, 'Hypervisor.Framework OS X Version 14.2'), 'ok'],
+      ['win32', accel(0, 'WHPX(10.0.22631) is installed and usable.'), 'ok'],
+      [
+        'linux',
+        accel(8, '/dev/kvm is not found: VT disabled in BIOS or KVM kernel module not loaded'),
+        'fail',
+      ],
+      ['darwin', accel(1, 'Hypervisor.Framework is not supported'), 'fail'],
+      ['win32', accel(4, 'Please install Android Emulator hypervisor driver'), 'fail'],
+    ] as const;
+    for (const [platform, result, status] of cases) {
+      const env = fakeEnv({
+        platform,
+        env: sdkEnv,
+        emulatorPath: emulator,
+        commands: { [`${emulator} -accel-check`]: { ...result, code: status === 'ok' ? 0 : 1 } },
+      });
+      const check = await checkAcceleration(env, true);
+      expect(check.status).toBe(status);
+      expect(check.detail).toBe(parseAccelCheck(result.stdout).message);
+      if (status === 'fail') {
+        expect(check.fix).toContain(
+          {
+            linux: '/dev/kvm',
+            darwin: 'Hypervisor.framework',
+            win32: 'Windows Hypervisor Platform',
+          }[platform],
+        );
+      }
+    }
+  });
+
+  it('checkAcceleration without the emulator: /dev/kvm on Linux, not checked elsewhere', async () => {
+    expect(await checkAcceleration(fakeEnv({ readWrite: ['/dev/kvm'] }), false)).toMatchObject({
+      status: 'ok',
+      detail: '/dev/kvm is usable (the emulator itself is not installed)',
+    });
+    expect(await checkAcceleration(fakeEnv({}), false)).toMatchObject({
+      status: 'warn',
+      detail: '/dev/kvm is missing, or this user cannot open it',
+    });
+    for (const platform of ['darwin', 'win32'] as const) {
+      expect(await checkAcceleration(fakeEnv({ platform }), false)).toMatchObject({
+        status: 'warn',
+        detail: 'not checked, because the emulator is not installed',
+      });
+    }
+    const unrunnable = fakeEnv({ env: sdkEnv, emulatorPath: emulator });
+    expect(await checkAcceleration(unrunnable, true)).toMatchObject({
+      status: 'warn',
+      detail: 'emulator -accel-check could not run (not found)',
+    });
+  });
+
+  it('checkSystemImages lists images for this CPU and suggests one when none fits', () => {
+    expect(checkSystemImages(fakeEnv({}))).toMatchObject({ status: 'warn' });
+    expect(checkSystemImages(fakeEnv({ env: sdkEnv }))).toMatchObject({
+      status: 'warn',
+      detail: 'none installed, so no emulator can be created',
+      fix: 'Install one: sdkmanager "system-images;android-34;google_apis;x86_64". Only needed for emulators.',
+    });
+    const images = [
+      { package: 'system-images;android-34;google_apis;x86_64', abi: 'x86_64' },
+      { package: 'system-images;android-29;default;x86', abi: 'x86' },
+      { package: 'system-images;android-35;google_apis;arm64-v8a', abi: 'arm64-v8a' },
+    ];
+    expect(checkSystemImages(fakeEnv({ env: sdkEnv, systemImages: images }))).toEqual({
+      group: 'android',
+      name: 'System images',
+      status: 'ok',
+      detail: '2 for this machine: android-34;google_apis;x86_64, android-29;default;x86',
+    });
+    expect(
+      checkSystemImages(fakeEnv({ env: sdkEnv, arch: 'arm64', systemImages: images.slice(0, 2) })),
+    ).toEqual({
+      group: 'android',
+      name: 'System images',
+      status: 'warn',
+      detail:
+        '2 installed, none for this arm64 machine (needs arm64-v8a): android-34;google_apis;x86_64, android-29;default;x86',
+      fix: 'Install one for this CPU: sdkmanager "system-images;android-34;google_apis;arm64-v8a"',
+    });
+    const many = Array.from({ length: 6 }, (_, i) => ({
+      package: `system-images;android-${30 + i};default;x86_64`,
+      abi: 'x86_64',
+    }));
+    expect(checkSystemImages(fakeEnv({ env: sdkEnv, systemImages: many })).detail).toBe(
+      '6 for this machine: android-30;default;x86_64, android-31;default;x86_64, android-32;default;x86_64, android-33;default;x86_64 and 2 more',
+    );
+  });
+
+  it('prints the emulator lines in the report, with fixes', async () => {
+    const env = fakeEnv({
+      env: sdkEnv,
+      dirs: ['/sdk'],
+      emulatorPath: emulator,
+      executables: [emulator],
+      commands: {
+        [`${emulator} -version`]: ok('Android emulator version 35.2.10.0\n'),
+        [`${emulator} -accel-check`]: {
+          ...accel(8, '/dev/kvm is not found: VT disabled in BIOS or KVM kernel module not loaded'),
+          code: 8,
+        },
+      },
+    });
+    const results = await runChecks(env);
+    const { text, exitCode } = formatDoctorReport(results, { require: [], platform: 'linux' });
+    expect(exitCode).toBe(0);
+    expect(text).toContain(
+      '  fail  Acceleration     /dev/kvm is not found: VT disabled in BIOS or KVM kernel module not loaded\n' +
+        '                         fix: Turn on virtualization (VT-x or AMD-V)',
+    );
+    expect(text).toContain(
+      '  warn  System images    none installed, so no emulator can be created\n',
+    );
+    const required = formatDoctorReport(results, { require: ['android'], platform: 'linux' });
+    expect(required.exitCode).toBe(1);
+    expect(required.text).toContain('Required checks failed: adb, Acceleration.');
   });
 });

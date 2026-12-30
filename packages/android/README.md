@@ -7,9 +7,25 @@ Host side of the Prism Android driver (Node.js). Status: **P0-09 spike**. It con
 - `src/client.ts`: protocol client (`/version`, `/v1/health`, `hello`, `session.*`, `tree.get`, `action.tap`) on `node:http` with keep-alive and gzip.
 - `src/spike.ts`: the P0-09 measurement harness.
 - `src/device-check.ts`: the P0-09 device procedure as a script with pass/fail per step (P0-21). CI runs it on API 34 and API 29 emulators (`.github/workflows/android-emulator.yml`).
+- `src/emulator.ts`: emulator management (P1-36, EMU-1): list, create, boot (headless, waits for `sys.boot_completed`), shut down, wipe and delete AVDs with the SDK's `emulator`, `avdmanager` and `adb`. `src/emulator-check.ts` runs the whole lifecycle on a real SDK (CI job `emulator lifecycle`). Design: `docs/design/emulators.md`.
 - `src/e1.ts` and `scripts/e1/`: cloud experiment E1 (P0-23). They run the P0-09 start-up stage by stage on one AWS Device Farm or Google DDP device. The runbook is in `docs/design/cloud-farms.md` §4. They need accounts and secrets that only a maintainer can create.
 
 The driver interface (P0-03) is not implemented yet.
+
+## Manage emulators
+
+```ts
+import { Emulators } from '@prismtest/android';
+
+const emulators = new Emulators(); // uses ANDROID_HOME
+await emulators.create({ name: 'prism-34', systemImage: 'system-images;android-34;google_apis;x86_64', device: 'pixel_6' });
+const emu = await emulators.boot('prism-34'); // headless; resolves when sys.boot_completed is 1
+console.log(emu.serial); // emulator-5554
+await emulators.shutdown(emu.serial);
+await emulators.wipe('prism-34'); // factory reset; next boot starts clean
+```
+
+The system image must be installed first (`sdkmanager "system-images;android-34;google_apis;x86_64"`); Prism never downloads SDK packages or accepts licences. `prism doctor` checks the emulator binary, hardware acceleration and installed system images.
 
 ## Run the spike on an emulator
 
