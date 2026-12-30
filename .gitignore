@@ -18,6 +18,7 @@ docs/site/.vitepress/cache/
 .gradle/
 local.properties
 packages/android-agent/**/build/
+tests/reference/apps/android/**/build/
 packages/android/.spike-out/
 .idea/
 *.iml

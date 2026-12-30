@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Framework Material theme, no AppCompat. No action bar: every screen draws its own title, so
+      layouts look the same on API 29 and on API 35, where targetSdk 35 makes apps edge to edge.
+    -->
+    <style name="Theme.Reference" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

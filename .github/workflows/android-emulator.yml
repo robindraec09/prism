@@ -17,12 +17,14 @@ on:
   pull_request:
     paths:
       - 'packages/android/**'
+      - 'tests/reference/apps/android/**'
       - 'packages/android-agent/**'
       - '.github/workflows/android-emulator.yml'
   push:
     branches: [main]
     paths:
       - 'packages/android/**'
+      - 'tests/reference/apps/android/**'
       - 'packages/android-agent/**'
       - '.github/workflows/android-emulator.yml'
 
@@ -56,6 +58,11 @@ jobs:
       - name: Build the agent APK
         working-directory: packages/android-agent
         run: ./gradlew :agent:assembleDebug
+      # P1-49: the reference app, installed and launched on the same emulator before the device
+      # procedure (tests/reference/apps/android/scripts/install-check.sh).
+      - name: Build the reference app APK
+        working-directory: tests/reference/apps/android
+        run: ./gradlew :app:assembleDebug
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -83,7 +90,9 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
-          script: node packages/android/dist/device-check.js --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk --iterations "$ITERATIONS" --out "$RUNNER_TEMP/device-check-api${{ matrix.api-level }}.json" --summary "$GITHUB_STEP_SUMMARY"
+          script: |
+            bash tests/reference/apps/android/scripts/install-check.sh tests/reference/apps/android/app/build/outputs/apk/debug/app-debug.apk
+            node packages/android/dist/device-check.js --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk --iterations "$ITERATIONS" --out "$RUNNER_TEMP/device-check-api${{ matrix.api-level }}.json" --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload the results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
