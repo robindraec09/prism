@@ -54,6 +54,20 @@ describe('Firefox launch checks (no browser started)', () => {
     });
   });
 
+  it('says which step failed when the browser exits before opening WebDriver BiDi', async () => {
+    // Node refuses Firefox's flags and exits at once: a stand-in for a Firefox that dies early.
+    const err = await firefox
+      .launch({ executablePath: process.execPath, timeoutMs: 20_000 })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'app-not-running',
+      details: { step: 'waiting for Firefox to open its WebDriver BiDi port' },
+    });
+    expect((err as Error).message).toMatch(
+      /Firefox exited before it opened its WebDriver BiDi port, while waiting for Firefox to open its WebDriver BiDi port, \d+ ms after the start\)\. It exited with code \d+/,
+    );
+  }, 30_000);
+
   it('names a missing executable it was given', async () => {
     const err = await firefox
       .launch({ executablePath: '/nonexistent/firefox' })

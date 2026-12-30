@@ -72,6 +72,11 @@ builds ignore the remote settings preference and fetch from Mozilla at start-up)
 launches Firefox with every request routed to a recording proxy and checks that it makes none
 of its own.
 
+The default launch budget (`timeoutMs`) is 60 s, twice Chromium's: Firefox's first start on a
+machine took 20 to 29 s on GitHub's ubuntu runners while other test files ran (later starts:
+1 to 5 s). A launch that fails says which step it was in (`details.step`: waiting for the BiDi
+port, connecting, starting the session, setting up the tab) and how long after the start.
+
 | `DriverSession` member | How (Firefox) |
 | --- | --- |
 | `navigate` | Refuses schemes a page does not load, then `browsingContext.navigate` with `wait: 'complete'`. Firefox's `NS_BINDING_ABORTED` (a 204/205 response) counts as "the page stays"; `invalid argument`, a blocked port, a malformed URL or an unknown scheme are `invalid-request`; other `NS_ERROR_*` texts are `navigation-failed` with `details.errorText`. A call that times out mid-load sends `window.stop()` |

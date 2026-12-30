@@ -170,7 +170,7 @@ describe.skipIf(browserPath === undefined)('Firefox over WebDriver BiDi (real br
     console.info(
       `[firefox.integration] ${String(browserPath)} ${String(session.info.device.browser?.version)}: launch took ${String(Math.round(launched - started))} ms, first navigate ${String(Math.round(performance.now() - launched))} ms`,
     );
-  }, 60_000);
+  }, 90_000);
 
   let testCalls = new AbortController();
   let testDeadline = Date.now() + TEST_DEADLINE_MS;

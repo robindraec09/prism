@@ -87,7 +87,12 @@ export const FIREFOX_OPTIONS: {
 };
 
 const DEFAULT_VIEWPORT = { width: 1280, height: 720 } as const;
-const LAUNCH_TIMEOUT_MS = 30_000;
+/**
+ * Default launch budget. Twice Chromium's: Firefox's first start on a machine (font cache,
+ * startup cache, a new profile) took 20 to 29 s on GitHub's ubuntu runners while other test
+ * files were running, against 1 to 5 s for later starts. A timeout says which step it was in.
+ */
+const LAUNCH_TIMEOUT_MS = 60_000;
 
 /**
  * Creates the Firefox driver (WEB-2): launches a local Firefox with a fresh temporary profile
@@ -198,10 +203,15 @@ async function launchFirefox(
   else options.signal?.addEventListener('abort', onCallerAbort, { once: true });
   const { signal } = controller;
   let bidi: BidiConnection | undefined;
+  const launchedAt = performance.now();
+  let step = 'starting Firefox';
 
   try {
+    step = 'waiting for Firefox to open its WebDriver BiDi port';
     const address = await waitForBidiAddress(browser, signal);
+    step = 'connecting to WebDriver BiDi';
     bidi = new BidiConnection(await WebSocketTransport.connect(`${address}/session`, signal));
+    step = 'starting the WebDriver BiDi session';
     const connection = bidi;
     const started = await connection.send<{
       capabilities?: { browserVersion?: string };
@@ -211,6 +221,7 @@ async function launchFirefox(
       { maxDepth: 0 },
       { signal },
     );
+    step = 'setting up the tab';
     let context = contexts[0]?.context;
     if (context === undefined) {
       ({ context } = await connection.send<{ context: string }>(
@@ -309,13 +320,14 @@ async function launchFirefox(
     const exit = browser.exitStatus();
     throw new PrismError({
       code: cancelled ? 'cancelled' : signal.aborted ? 'timeout' : 'app-not-running',
-      message: `Firefox at ${executablePath} started but its WebDriver BiDi connection failed (${reason}).${
+      message: `Firefox at ${executablePath} started but its WebDriver BiDi connection failed (${reason}, while ${step}, ${String(Math.round(performance.now() - launchedAt))} ms after the start).${
         exit === undefined
           ? ''
           : ` It exited ${exit.signal === null ? `with code ${String(exit.code)}` : `on ${exit.signal}`} after ${String(Math.round(exit.afterMs))} ms.`
       }${output === '' ? '' : ` Browser output:\n${output}`}`,
       details: {
         executablePath,
+        step,
         ...(exit === undefined ? {} : { exit }),
       },
       cause: err,
