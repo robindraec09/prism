@@ -1,0 +1,38 @@
+{
+  "description": "The button is no longer visible to the user.",
+  "screen": "login",
+  "change": "sign-in-hidden",
+  "request": {
+    "v": "1.0",
+    "id": "r-16",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-16",
+    "ok": false,
+    "error": {
+      "code": "not-interactable",
+      "message": "Node n5 (button \"Sign in\") from snapshot k7q2xm4p.s-1 is not visible to the user.",
+      "retryable": true,
+      "details": {
+        "reason": "not-visible",
+        "snapshotId": "k7q2xm4p.s-1",
+        "nodeId": "n5",
+        "bounds": { "x": 16, "y": 500, "width": 328, "height": 48 }
+      }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

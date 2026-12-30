@@ -1,0 +1,38 @@
+{
+  "description": "A row scrolled out of its RecyclerView (not visible to the user inside a scrollable ancestor).",
+  "screen": "checks",
+  "change": "none",
+  "request": {
+    "v": "1.0",
+    "id": "r-15",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n6" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-15",
+    "ok": false,
+    "error": {
+      "code": "not-interactable",
+      "message": "Node n6 (listitem) from snapshot k7q2xm4p.s-1 is not on screen (it is scrolled out of its container or outside the screen). Scroll it into view first.",
+      "retryable": true,
+      "details": {
+        "reason": "off-screen",
+        "snapshotId": "k7q2xm4p.s-1",
+        "nodeId": "n6",
+        "bounds": { "x": 0, "y": 400, "width": 360, "height": 0 }
+      }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

@@ -11,11 +11,13 @@
  * install the agent APK, check the instrumentation is listed, check a start without a token fails
  * cleanly, start the agent (`am instrument`, ready line, `adb forward`, `hello`), check the app under
  * test kept running, `tree.get`, the §11 transport checks, a tap that must open a Settings page,
+ * a node-target tap with every check followed by `stale-node` once the screen changed (P1-27),
  * latency series (`tree.get`, find + tap), the token never in logcat, and stop. Exits non-zero when
  * any step fails. The PRD speed target (find + tap median < 300 ms) is reported separately as met or
  * MISSED; a miss is a warning unless `--fail-on-target` is given. See
  * docs/design/android-agent.md §5 for the results.
  */
+import { spawn } from 'node:child_process';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -30,7 +32,13 @@ import {
 } from './adb.js';
 import type { CallStats } from './client.js';
 import { launchAgent, type LauncherAdb, type RunningAgent } from './launcher.js';
-import type { ActionResult, Snapshot, UiNode } from './protocol.js';
+import {
+  AgentError,
+  type ActionResult,
+  type Checks,
+  type Snapshot,
+  type UiNode,
+} from './protocol.js';
 import { summarize, type Summary } from './stats.js';
 import { centerOf, walk } from './tree.js';
 
@@ -40,6 +48,103 @@ export const SETTINGS_PACKAGE = 'com.android.settings';
 export const HOME_ENTRY = /^Network (&|and) internet$/i;
 /** Text on the page that {@link HOME_ENTRY} opens, on API 29 and 34. */
 export const DETAIL_ENTRY = /^Airplane mode$/i;
+/** The checks of the host's one-round-trip path (protocol.md §9.3), sent with node-target taps. */
+export const NODE_TAP_CHECKS: Checks = {
+  visible: true,
+  enabled: true,
+  onScreen: true,
+  unobscured: true,
+  stableMs: 50,
+};
+
+/**
+ * Searches a stream for `needle` without keeping it in memory: feed it chunks in order, and it
+ * remembers whether the needle appeared (also across chunk boundaries) and counts lines.
+ *
+ * @example
+ * ```ts
+ * const s = needleScanner('secret');
+ * s.push('…sec');
+ * s.push('ret…\n');
+ * s.found; // true
+ * ```
+ */
+export function needleScanner(needle: string): {
+  push(chunk: string): void;
+  readonly found: boolean;
+  readonly lines: number;
+} {
+  let tail = '';
+  let found = false;
+  let newlines = 0;
+  let any = false;
+  return {
+    push(chunk: string) {
+      if (chunk === '') return;
+      any = true;
+      for (let i = chunk.indexOf('\n'); i !== -1; i = chunk.indexOf('\n', i + 1)) newlines++;
+      if (!found && needle !== '') {
+        const text = tail + chunk;
+        if (text.includes(needle)) found = true;
+        tail = text.slice(Math.max(0, text.length - (needle.length - 1)));
+      }
+    },
+    get found() {
+      return found;
+    },
+    get lines() {
+      return any ? newlines + 1 : 0;
+    },
+  };
+}
+
+/** Runs a command and scans its stdout with {@link needleScanner}; rejects if it fails. */
+function scanCommand(
+  file: string,
+  args: readonly string[],
+  needle: string,
+  timeoutMs: number,
+): Promise<{ found: boolean; lines: number }> {
+  return new Promise((resolve, reject) => {
+    const scanner = needleScanner(needle);
+    const child = spawn(file, [...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stderr = '';
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.stdout.setEncoding('utf8').on('data', (c: string) => scanner.push(c));
+    child.stderr.setEncoding('utf8').on('data', (c: string) => {
+      if (stderr.length < 4096) stderr += c;
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      // Never echo the needle: it is a secret.
+      if (code !== 0)
+        reject(
+          new Error(
+            `adb ${args.filter((a) => a !== needle).join(' ')} exited with ${signal ?? String(code)}: ${stderr.split(needle).join('***').trim()}`,
+          ),
+        );
+      else resolve({ found: scanner.found, lines: scanner.lines });
+    });
+  });
+}
+
+/**
+ * The checks for a node-target tap on `snap`: {@link NODE_TAP_CHECKS}, with `stableMs: 0` when
+ * the snapshot's settle reached idle (protocol.md §9.3: a settled find already shows the layout
+ * is stable).
+ *
+ * @example
+ * ```ts
+ * await client.tapNode({ snapshotId: snap.snapshotId, nodeId }, { checks: nodeTapChecks(snap) });
+ * ```
+ */
+export function nodeTapChecks(snap: Pick<Snapshot, 'idle'>): Checks {
+  return snap.idle?.settled === true ? { ...NODE_TAP_CHECKS, stableMs: 0 } : NODE_TAP_CHECKS;
+}
 
 /**
  * Whether the snapshot shows the Settings home: {@link HOME_ENTRY} is there and
@@ -438,6 +543,11 @@ export function formatSummary(report: DeviceCheckReport): string {
   add('action.tap: round trip ms', tap?.roundTripMs);
   const findTap = m['findTap'] as unknown as { totalMs?: Summary } | undefined;
   add('find + tap: total ms (target median < 300)', findTap?.totalMs);
+  const nodeTap = m['nodeTap'] as unknown as CallSeries | undefined;
+  add('action.tap node target + checks: agent ms', nodeTap?.agentMs);
+  add('action.tap node target + checks: round trip ms', nodeTap?.roundTripMs);
+  const findNodeTap = m['findNodeTap'] as unknown as { totalMs?: Summary } | undefined;
+  add('find + node-target tap: total ms (target median < 300)', findNodeTap?.totalMs);
   if (typeof report.measurements['startupMs'] === 'number')
     rows.push(`| agent start-up ms | 1 | ${fmt(report.measurements['startupMs'])} | - | - | - |`);
   if (rows.length > 0) {
@@ -647,9 +757,10 @@ async function main(): Promise<void> {
   const tokenNotInLogcat = async (): Promise<string> => {
     const token = secrets[0];
     if (!token) throw new Error('the launcher registered no token');
-    const logcat = await adb.run(['logcat', '-d'], 60_000);
-    if (logcat.includes(token)) throw new Error('the agent token appears in logcat');
-    return `${logcat.split('\n').length} logcat lines checked`;
+    // Streamed: with a 16 MB buffer per log, `logcat -d` can print more than adb.run buffers.
+    const scan = await scanCommand(adb.adbPath, adb.argsFor(['logcat', '-d']), token, 60_000);
+    if (scan.found) throw new Error('the agent token appears in logcat');
+    return `${scan.lines} logcat lines checked`;
   };
 
   const ctx: { agent?: RunningAgent } = {};
@@ -908,8 +1019,11 @@ async function main(): Promise<void> {
     };
     // Taps HOME_ENTRY on `snap` and waits for the page it opens. Resolves with the tap result and
     // whether the page opened; on failure also with what is on screen and the last activity starts.
+    // With `node`, taps by node target with every check (NODE_TAP_CHECKS; stableMs 0 after a
+    // settled snapshot, protocol.md §9.3) instead of at the node's centre.
     const tapHomeEntry = async (
       snap: Snapshot,
+      node = false,
     ): Promise<{
       res: ActionResult;
       tappedAt: number;
@@ -918,11 +1032,16 @@ async function main(): Promise<void> {
       why: string;
       foreign: boolean;
     }> => {
-      const node = findByText(snap.root, HOME_ENTRY);
-      if (!node || !onHome(snap))
+      const entry = findByText(snap.root, HOME_ENTRY);
+      if (!entry || !onHome(snap))
         throw new Error(`not on the Settings home; on screen: ${describeScreen(snap)}`);
-      const c = centerOf(node);
-      const res = await running.client.tap(c.x, c.y);
+      const c = centerOf(entry);
+      const res = node
+        ? await running.client.tapNode(
+            { snapshotId: snap.snapshotId, nodeId: entry.id },
+            { checks: nodeTapChecks(snap) },
+          )
+        : await running.client.tap(c.x, c.y);
       const tappedAt = performance.now();
       const stats = running.client.lastStats;
       const page = await waitForTree(
@@ -956,6 +1075,62 @@ async function main(): Promise<void> {
       if (!t.opened) throw new Error(t.why);
       return `tapped "Network & internet" at ${fmt(t.res.at.x)},${fmt(t.res.at.y)} (agent ${fmt(t.res.durationMs)} ms); the page opened`;
     });
+
+    // P1-27: a node target with every check taps the row, and the same reference gets
+    // `stale-node` once the screen has changed (protocol.md §7.2, §9.2).
+    await step(
+      'node target: tap with checks, then stale-node after the screen changes',
+      async () => {
+        // Enough retained snapshots that the reference survives the polling below; restored after.
+        await running.client.sessionStart(true, { snapshotRetain: 64 });
+        try {
+          const snap = await resetHome();
+          const node = findByText(snap.root, HOME_ENTRY);
+          if (!node) throw new Error(`no node with text ${String(HOME_ENTRY)}`);
+          const ref = { snapshotId: snap.snapshotId, nodeId: node.id };
+          const res = await running.client.tapNode(ref, { checks: NODE_TAP_CHECKS });
+          const agentMs = running.client.lastStats?.timing?.durationMs ?? NaN;
+          const page = await waitForTree(
+            running,
+            (s) => findByText(s.root, DETAIL_ENTRY) !== undefined,
+            5000,
+          );
+          if (!page.ok)
+            throw new Error(
+              `node tap at ${fmt(res.at.x)},${fmt(res.at.y)} did not open the page; on screen: ${describeScreen(page.snapshot)}`,
+            );
+          const acted = res.actedOn
+            ? `checks ran on ${res.actedOn.role} ${res.actedOn.nodeId}`
+            : 'no retargeting';
+          // The page that opened replaced the home: the old reference must now be stale.
+          const stale = await running.client
+            .tapNode(ref, { checks: NODE_TAP_CHECKS })
+            .then(() => undefined)
+            .catch((e: unknown) => e);
+          if (!(stale instanceof AgentError) || stale.code !== 'stale-node')
+            throw new Error(
+              `tapping ${node.id} of ${snap.snapshotId} after the screen changed: expected stale-node, got ${stale instanceof Error ? stale.message : 'a tap'}`,
+            );
+          // A new session drops the cache: the same reference is now a stale snapshot.
+          await running.client.sessionStart(true);
+          const evicted = await running.client
+            .tapNode(ref)
+            .then(() => undefined)
+            .catch((e: unknown) => e);
+          if (!(evicted instanceof AgentError) || evicted.code !== 'stale-snapshot')
+            throw new Error(
+              `after a new session: expected stale-snapshot, got ${evicted instanceof Error ? evicted.message : 'a tap'}`,
+            );
+          report.measurements['nodeTapAgentMs'] = agentMs;
+          return (
+            `tapped ${node.id} with all checks (${acted}, agent ${fmt(agentMs)} ms), the page opened; ` +
+            `then stale-node: ${stale.message}; then stale-snapshot after a new session`
+          );
+        } finally {
+          await running.client.sessionStart(true).catch(() => undefined);
+        }
+      },
+    );
 
     await step(`latency: tree.get variants (${n} iterations each)`, async () => {
       // Measured on the Settings home (the tap step above left the "Network & internet" page open).
@@ -992,22 +1167,31 @@ async function main(): Promise<void> {
       const d = treeGet['default'] as CallSeries;
       return `default: agent median ${fmt(d.agentMs.median)} ms, round trip median ${fmt(d.roundTripMs.median)} ms`;
     });
-    await step(`latency: find + tap (${n} iterations)`, async () => {
+    // Shared by both find + tap series: iterations interrupted by another app's window (see
+    // tapHomeEntry) are reported and run again, at most MAX_INTERRUPTIONS times per series. A tap
+    // that opens nothing, or the wrong Settings page, fails the step.
+    const findTapSeries = async (
+      node: boolean,
+    ): Promise<{
+      totals: number[];
+      taps: CallStats[];
+      interruptions: string[];
+      settled: number;
+    }> => {
       const totals: number[] = [];
       const taps: CallStats[] = [];
-      // Iterations interrupted by another app's window (see tapHomeEntry) are reported and run
-      // again, at most MAX_INTERRUPTIONS times. A tap that opens nothing, or the wrong Settings
-      // page, fails the step.
       const interruptions: string[] = [];
+      let settled = 0;
       for (let i = 0; totals.length < n; i++) {
         await resetHome();
-        // Timed like the spike's --find-tap: tree.get with settle, host-side match, tap the centre.
+        // Timed like the spike's --find-tap: tree.get with settle, host-side match, tap.
         const t0 = performance.now();
         const snap = await running.client.treeGet({ settle: { maxWaitMs: 200, quietMs: 50 } });
-        const t = await tapHomeEntry(snap);
+        const t = await tapHomeEntry(snap, node);
         if (t.opened) {
           totals.push(t.tappedAt - t0);
           if (t.stats) taps.push(t.stats);
+          if (snap.idle?.settled === true) settled++;
           continue;
         }
         if (!t.foreign || interruptions.length >= MAX_INTERRUPTIONS)
@@ -1015,6 +1199,32 @@ async function main(): Promise<void> {
         interruptions.push(`iteration ${i}: ${t.why}`);
         log(`interrupted, running again: ${t.why}`);
       }
+      return { totals, taps, interruptions, settled };
+    };
+    // P1-27: the node-target tap with every check, as a series (auto-wait runs on this path, and
+    // protocol §9.4 budgets about 120 ms for the action), reported against the PRD target too.
+    await step(`latency: find + node-target tap with all checks (${n} iterations)`, async () => {
+      const { totals, taps, interruptions, settled } = await findTapSeries(true);
+      const totalMs = summarize(totals);
+      const tap = callSeries(taps);
+      report.measurements['findNodeTap'] = {
+        totalMs,
+        targetMedianMs: FIND_TAP_TARGET_MEDIAN_MS,
+        settledSnapshots: settled,
+        interruptions,
+      };
+      report.measurements['nodeTap'] = tap;
+      return (
+        `find + node tap median ${fmt(totalMs.median)} ms, p95 ${fmt(totalMs.p95)} ms; ` +
+        `action.tap with checks: agent median ${fmt(tap.agentMs.median)} ms, p95 ${fmt(tap.agentMs.p95)} ms; ` +
+        `${settled}/${totals.length} snapshots settled (stableMs 0)` +
+        (interruptions.length > 0
+          ? `; ${interruptions.length} interrupted iteration(s) run again: ${interruptions.join(' | ')}`
+          : '')
+      );
+    });
+    await step(`latency: find + tap (${n} iterations)`, async () => {
+      const { totals, taps, interruptions } = await findTapSeries(false);
       const totalMs = summarize(totals);
       report.measurements['findTap'] = {
         totalMs,
@@ -1039,7 +1249,20 @@ async function main(): Promise<void> {
       FIND_TAP_TARGET_MEDIAN_MS,
       failOnTarget,
     );
-    report.targets = [target];
+    const findNodeTap = report.measurements['findNodeTap'] as { totalMs?: Summary } | undefined;
+    const nodeTarget = checkTarget(
+      'find + node-target tap with all checks, median (PRD: < 300 ms on an emulator)',
+      findNodeTap?.totalMs?.median ?? NaN,
+      FIND_TAP_TARGET_MEDIAN_MS,
+      failOnTarget,
+    );
+    report.targets = [target, nodeTarget];
+    if (!nodeTarget.met) {
+      const msg = `PRD target MISSED: find + node-target tap median ${fmt(nodeTarget.value)} ms, target < ${nodeTarget.limit} ms`;
+      log(msg);
+      if (process.env['GITHUB_ACTIONS'] === 'true') console.log(`::warning::${msg}`);
+      if (failOnTarget) report.ok = false;
+    }
     if (!target.met) {
       const msg = `PRD target MISSED: find + tap median ${fmt(target.value)} ms, target < ${target.limit} ms`;
       log(msg);

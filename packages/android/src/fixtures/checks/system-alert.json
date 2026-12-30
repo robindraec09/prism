@@ -1,0 +1,44 @@
+{
+  "description": "A runtime permission dialog covers the button.",
+  "screen": "login",
+  "change": "permission-dialog",
+  "request": {
+    "v": "1.0",
+    "id": "r-20",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-20",
+    "ok": false,
+    "error": {
+      "code": "not-interactable",
+      "message": "Node n5 (button \"Sign in\") from snapshot k7q2xm4p.s-1 is behind a system dialog (\"Permission\", com.google.android.permissioncontroller, window 40) at (180, 524). Accept or dismiss it first.",
+      "retryable": true,
+      "details": {
+        "reason": "system-alert",
+        "snapshotId": "k7q2xm4p.s-1",
+        "nodeId": "n5",
+        "bounds": { "x": 16, "y": 500, "width": 328, "height": 48 },
+        "point": { "x": 180, "y": 524 },
+        "window": {
+          "windowId": 40,
+          "title": "Permission",
+          "package": "com.google.android.permissioncontroller"
+        }
+      }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

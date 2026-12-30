@@ -24,7 +24,9 @@ function fixtureFor(body: Record<string, unknown> | undefined): string {
     case 'tree.get':
       return 'tree-get';
     case 'action.tap': {
-      const params = body['params'] as { target: { point: { x: number } } };
+      const params = body['params'] as { target: { point?: { x: number } } };
+      // Node targets: the recorded checks exchange (fixtures/checks, P1-27).
+      if (!params.target.point) return 'checks/tap-node';
       return params.target.point.x > 360 ? 'action-tap-offscreen' : 'action-tap';
     }
     default:
@@ -60,7 +62,9 @@ class FakeAgent {
         if (req.url === '/version') payload = fixture('version');
         else {
           const name = fixtureFor(body);
-          payload = { ...fixture(name), id: body?.['id'] };
+          const f = fixture(name);
+          const recorded = name.startsWith('checks/') ? (f['response'] as object) : f;
+          payload = { ...recorded, id: body?.['id'] };
         }
         const json = Buffer.from(JSON.stringify(payload));
         if (String(req.headers['accept-encoding']).includes('gzip') && json.length > 1024) {
@@ -132,6 +136,24 @@ describe('AgentClient', () => {
       expect(r.headers['accept-encoding']).toContain('gzip');
       expect(r.headers.host).toBe(`127.0.0.1:${agent.port}`);
     }
+  });
+
+  it('taps node targets with checks and passes session settings', async () => {
+    await client.sessionStart(false, { snapshotRetain: 16 });
+    const checks = { visible: true, enabled: true, onScreen: true, unobscured: true, stableMs: 0 };
+    const tap = await client.tapNode({ snapshotId: 'k7q2xm4p.s-1', nodeId: 'n5' }, { checks });
+    expect(tap.at).toEqual({ x: 180, y: 524 });
+    const [s, t] = agent.requests;
+    expect(s?.body).toMatchObject({
+      cmd: 'session.start',
+      params: { settings: { snapshotRetain: 16 } },
+    });
+    expect(s?.body?.['params']).not.toHaveProperty('replace');
+    expect(t?.body).toMatchObject({
+      cmd: 'action.tap',
+      session: 'k7q2xm4p.sess-1',
+      params: { target: { node: { snapshotId: 'k7q2xm4p.s-1', nodeId: 'n5' } }, checks },
+    });
   });
 
   it('throws AgentError for ok:false answers', async () => {

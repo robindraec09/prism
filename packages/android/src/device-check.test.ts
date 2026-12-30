@@ -13,6 +13,9 @@ import {
   formatSummary,
   layoutSignature,
   listeningAddresses,
+  needleScanner,
+  nodeTapChecks,
+  NODE_TAP_CHECKS,
   onHome,
   type DeviceCheckReport,
 } from './device-check.js';
@@ -214,6 +217,8 @@ describe('formatSummary', () => {
         treeGet: { default: { ...series, nodeCount: summarize([100, 100, 100]) } },
         tap: series,
         findTap: { totalMs: summarize([100, 120, 140]), targetMedianMs: 300 },
+        nodeTap: series,
+        findNodeTap: { totalMs: summarize([150, 160, 170]), targetMedianMs: 300 },
       },
     };
     const md = formatSummary(report);
@@ -226,6 +231,10 @@ describe('formatSummary', () => {
     expect(md).toContain('| action.tap: round trip ms | 3 | 12 | 14 | 10 | 14 |');
     expect(md).toContain(
       '| find + tap: total ms (target median < 300) | 3 | 120 | 140 | 100 | 140 |',
+    );
+    expect(md).toContain('| action.tap node target + checks: agent ms | 3 | 9 | 10 | 8 | 10 |');
+    expect(md).toContain(
+      '| find + node-target tap: total ms (target median < 300) | 3 | 160 | 170 | 150 | 170 |',
     );
     expect(md).toContain('| agent start-up ms | 1 | 812 | - | - | - |');
     expect(md).not.toContain('| Target |');
@@ -257,6 +266,42 @@ describe('formatSummary', () => {
       'System ANR dialogs dismissed (from the emulator, not the agent): 1',
     );
     expect(withDialogs).toContain('- "X isn\'t responding" dismissed with Wait; ANR in x');
+  });
+});
+
+describe('needleScanner', () => {
+  it('finds the needle inside a chunk and across chunk boundaries, and counts lines', () => {
+    const inside = needleScanner('tok123');
+    inside.push('a\nb tok123 c\n');
+    expect(inside.found).toBe(true);
+    const split = needleScanner('tok123');
+    for (const c of ['line one\nxx to', 'k1', '23 yy\n', 'last']) split.push(c);
+    expect(split.found).toBe(true);
+    expect(split.lines).toBe(3);
+  });
+
+  it('does not report a needle that never appears whole', () => {
+    const s = needleScanner('tok123');
+    for (const c of ['tok12', '\n', 'ok123', 'tok', '12', '4']) s.push(c);
+    expect(s.found).toBe(false);
+    expect(needleScanner('x').lines).toBe(0);
+  });
+});
+
+describe('nodeTapChecks', () => {
+  it('sends every check, with stableMs 0 only after a settled snapshot (protocol.md §9.3)', () => {
+    expect(nodeTapChecks({ idle: { settled: true, waitedMs: 50 } })).toEqual({
+      ...NODE_TAP_CHECKS,
+      stableMs: 0,
+    });
+    expect(nodeTapChecks({ idle: { settled: false, waitedMs: 200 } })).toBe(NODE_TAP_CHECKS);
+    expect(nodeTapChecks({})).toBe(NODE_TAP_CHECKS);
+    expect(NODE_TAP_CHECKS).toMatchObject({
+      visible: true,
+      enabled: true,
+      onScreen: true,
+      unobscured: true,
+    });
   });
 });
 

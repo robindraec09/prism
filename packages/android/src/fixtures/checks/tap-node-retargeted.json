@@ -1,0 +1,105 @@
+{
+  "description": "Tap a text inside a clickable list row: the checks run on the row (actedOn), the tap lands on the text's centre.",
+  "screen": "checks",
+  "change": "none",
+  "request": {
+    "v": "1.0",
+    "id": "r-11",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-11",
+    "ok": true,
+    "result": {
+      "at": { "x": 108, "y": 120 },
+      "durationMs": 51,
+      "match": {
+        "node": {
+          "id": "n5",
+          "role": "text",
+          "name": "Order #1041",
+          "text": "Order #1041",
+          "value": null,
+          "testId": null,
+          "nativeType": "android.widget.TextView",
+          "bounds": { "x": 16, "y": 110, "width": 184, "height": 20 },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "native",
+          "raw": {
+            "className": "android.widget.TextView",
+            "package": "com.example.shop",
+            "drawingOrder": 0,
+            "boundsPx": [48, 330, 600, 390]
+          },
+          "childCount": 0
+        },
+        "path": [0, 0, 0, 0, 0],
+        "siblingCount": 1,
+        "ancestors": [
+          {
+            "role": "screen",
+            "nativeType": "prism.Screen",
+            "testId": null,
+            "name": null,
+            "index": 0
+          },
+          {
+            "role": "window",
+            "nativeType": "prism.Window",
+            "testId": null,
+            "name": "Shop",
+            "index": 0
+          },
+          {
+            "role": "generic",
+            "nativeType": "android.widget.FrameLayout",
+            "testId": null,
+            "name": null,
+            "index": 0
+          },
+          {
+            "role": "list",
+            "nativeType": "androidx.recyclerview.widget.RecyclerView",
+            "testId": null,
+            "name": null,
+            "index": 0
+          },
+          {
+            "role": "listitem",
+            "nativeType": "android.widget.LinearLayout",
+            "testId": "com.example.shop:id/order_row",
+            "name": null,
+            "index": 0
+          }
+        ]
+      },
+      "actedOn": {
+        "nodeId": "n4",
+        "role": "listitem",
+        "nativeType": "android.widget.LinearLayout",
+        "path": [0, 0, 0, 0]
+      }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

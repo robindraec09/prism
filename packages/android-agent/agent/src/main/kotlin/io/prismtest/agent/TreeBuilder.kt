@@ -19,7 +19,8 @@ data class TreeOptions(
  * Maps windows and accessibility nodes to the normalised tree (protocol.md 2.1-2.9).
  *
  * Node IDs are `n<k>` in pre-order and only meaningful with the snapshot ID the caller assigns.
- * One builder is used for one snapshot.
+ * One builder is used for one snapshot. Alongside the JSON tree it records every emitted node in
+ * [cached] (pre-order, same IDs), for the snapshot cache (protocol.md 7.2).
  */
 class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo) {
     private var nextId = 0
@@ -28,11 +29,15 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
     var truncated = false
         private set
 
+    /** Every emitted node in pre-order, with its native reference (protocol.md 7.2). */
+    val cached = ArrayList<CachedNode>()
+
     private val density = screen.density.toDouble()
     private val screenRect = IntRect(0, 0, screen.widthPx, screen.heightPx)
 
     fun build(windows: List<A11yWindow>): Map<String, Any?> {
         val root = synthetic("screen", "prism.Screen", null, screenRect, focused = false)
+        record(root, -1, emptyList(), CachedKind.SCREEN, null, null, false, screenRect, null, null)
         nodeCount = 1
         val children = ArrayList<Any?>()
         if (opts.maxDepth != null && opts.maxDepth < 1) {
@@ -44,7 +49,7 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
                     truncated = true
                     break
                 }
-                children.add(windowNode(w, lowerAppWindow))
+                children.add(windowNode(w, lowerAppWindow, children.size))
                 if (w.kind == WindowKind.APPLICATION) lowerAppWindow = true
             }
         }
@@ -52,11 +57,13 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
         return root
     }
 
-    private fun windowNode(w: A11yWindow, lowerAppWindow: Boolean): Map<String, Any?> {
+    private fun windowNode(w: A11yWindow, lowerAppWindow: Boolean, pos: Int): Map<String, Any?> {
         val rootView = w.root
         val pkg = rootView?.packageName
         val (role, type) = classifyWindow(w, pkg, lowerAppWindow)
-        val node = synthetic(role, "prism.Window", w.title?.takeIf { it.isNotEmpty() }, w.boundsPx, w.focused)
+        val title = w.title?.takeIf { it.isNotEmpty() }
+        val node = synthetic(role, "prism.Window", title, w.boundsPx, w.focused)
+        val self = record(node, 0, listOf(pos), CachedKind.WINDOW, "screen", null, false, w.boundsPx, w.id, null)
         nodeCount++
         if (opts.includeRaw) {
             node["raw"] = linkedMapOf<String, Any?>(
@@ -72,7 +79,7 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
             if (opts.maxDepth != null && opts.maxDepth < 2) {
                 truncated = true
             } else {
-                mapNode(rootView, 2, null, false)?.let { children.add(it) }
+                mapNode(rootView, 2, null, false, self, 0)?.let { children.add(it) }
             }
         }
         node["children"] = children
@@ -115,7 +122,11 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
         )
     }
 
-    private fun mapNode(n: A11yNode, depth: Int, parentRole: String?, parentInWeb: Boolean): Map<String, Any?>? {
+    /**
+     * Maps [n] (and its subtree). [parent] is the parent's index in [cached] and [pos] the
+     * position the node will take among the parent's emitted children (its last path element).
+     */
+    private fun mapNode(n: A11yNode, depth: Int, parentRole: String?, parentInWeb: Boolean, parent: CachedNode, pos: Int): Map<String, Any?>? {
         if (opts.visibleOnly && !n.visibleToUser) return null
         if (nodeCount >= opts.maxNodes) {
             truncated = true
@@ -131,12 +142,7 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
         val labeled = clean(n.labeledByText)
         val hintText = clean(n.hintText)
         val rawText = n.text
-        val text = if (editable || password || rawText == null) null else TextNormalizer.normalize(rawText).ifEmpty { null }
-        val name = if (editable) {
-            hintText ?: labeled ?: desc
-        } else {
-            desc ?: labeled ?: (if (password) null else text)
-        }
+        val (name, text) = nameAndText(n, editable, password, rawText, desc, labeled, hintText)
         val value: String? = when {
             password -> null // protocol.md 2.2, 11.5: never send password values
             editable -> if (n.showingHintText) "" else (rawText ?: "")
@@ -147,16 +153,21 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
         val testId = n.viewId?.takeIf { it.isNotEmpty() }
         val px = n.boundsPx
         val visible = n.visibleToUser
+        val nativeType = n.className ?: DEFAULT_CLASS
 
         val m = LinkedHashMap<String, Any?>(32)
         m["id"] = "n${nextId++}"
+        val self = record(
+            m, parent.index, parent.path + pos, CachedKind.VIEW, parentRole,
+            Fingerprint(role, testId, nativeType, text, name), n.clickable, px, parent.windowId, n,
+        )
         m["role"] = role
         m["name"] = name
         m["text"] = text
         m["value"] = value
         if (hint != null) m["hint"] = hint
         m["testId"] = testId
-        m["nativeType"] = n.className ?: "android.view.View"
+        m["nativeType"] = nativeType
         m["bounds"] = dipRect(px)
         m["visible"] = visible
         m["onScreen"] = visible && px.intersects(screenRect)
@@ -193,13 +204,32 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
                             truncated = true
                             break
                         }
-                        mapNode(k, depth + 1, role, inWeb)?.let { children.add(it) }
+                        mapNode(k, depth + 1, role, inWeb, self, children.size)?.let { children.add(it) }
                     }
                 }
             }
         }
         m["children"] = children
         return m
+    }
+
+    /** Adds a node to [cached]; synthetic nodes pass a null [fp] and get theirs from [m]. */
+    private fun record(
+        m: Map<String, Any?>,
+        parent: Int,
+        path: List<Int>,
+        kind: CachedKind,
+        parentRole: String?,
+        fp: Fingerprint?,
+        clickable: Boolean,
+        px: IntRect,
+        windowId: Int?,
+        node: A11yNode?,
+    ): CachedNode {
+        val fingerprint = fp ?: Fingerprint(m["role"] as String, null, m["nativeType"] as String, null, m["name"] as String?)
+        val c = CachedNode(m["id"] as String, cached.size, parent, path, kind, fingerprint, parentRole, clickable, px, windowId, node, m)
+        cached.add(c)
+        return c
     }
 
     private fun rawOf(n: A11yNode, testId: String?, actions: List<String>, px: IntRect): LinkedHashMap<String, Any?> {
@@ -234,12 +264,44 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
         "height" to round2(px.height.coerceAtLeast(0) / density),
     )
 
-    private fun clean(s: String?): String? = s?.takeIf { it.isNotBlank() }
 
     private fun formatNumber(f: Float): String =
         if (f == Math.rint(f.toDouble()).toFloat() && Math.abs(f) < 1e9f) f.toLong().toString() else f.toString()
 
     companion object {
+        /** `nativeType` of a node whose class name is not reported. */
+        const val DEFAULT_CLASS = "android.view.View"
+
+        fun clean(s: String?): String? = s?.takeIf { it.isNotBlank() }
+
+        /** `name` and `text` of a view node (protocol.md 2.5; only `text` is normalised, F2). */
+        fun nameAndText(
+            n: A11yNode,
+            editable: Boolean = n.editable,
+            password: Boolean = n.password,
+            rawText: String? = n.text,
+            desc: String? = clean(n.contentDescription),
+            labeled: String? = clean(n.labeledByText),
+            hintText: String? = clean(n.hintText),
+        ): Pair<String?, String?> {
+            val text = if (editable || password || rawText == null) null else TextNormalizer.normalize(rawText).ifEmpty { null }
+            val name = if (editable) {
+                hintText ?: labeled ?: desc
+            } else {
+                desc ?: labeled ?: (if (password) null else text)
+            }
+            return name to text
+        }
+
+        /**
+         * The fingerprint of a live view node (protocol.md 7.2), computed exactly as [build]
+         * computes it. [parentRole] is the parent's role at capture (for the 2.3 context rules).
+         */
+        fun fingerprintOf(n: A11yNode, parentRole: String?): Fingerprint {
+            val (name, text) = nameAndText(n)
+            return Fingerprint(RoleMapper.roleOf(n, parentRole), n.viewId?.takeIf { it.isNotEmpty() }, n.className ?: DEFAULT_CLASS, text, name)
+        }
+
         /** Application-type windows that belong to the system (permission prompts, system UI). */
         val SYSTEM_UI_PACKAGES = setOf(
             "com.android.systemui",

@@ -1,0 +1,36 @@
+{
+  "description": "Four newer snapshots were taken (snapshotRetain 4), so s-1 is no longer cached.",
+  "screen": "login",
+  "change": "four-more-snapshots",
+  "request": {
+    "v": "1.0",
+    "id": "r-14",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-14",
+    "ok": false,
+    "error": {
+      "code": "stale-snapshot",
+      "message": "Snapshot k7q2xm4p.s-1 is no longer cached (the agent keeps the last 4: k7q2xm4p.s-2, k7q2xm4p.s-3, k7q2xm4p.s-4, k7q2xm4p.s-5). Take a new snapshot or find the element again.",
+      "retryable": true,
+      "details": {
+        "snapshotId": "k7q2xm4p.s-1",
+        "retained": ["k7q2xm4p.s-2", "k7q2xm4p.s-3", "k7q2xm4p.s-4", "k7q2xm4p.s-5"]
+      }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

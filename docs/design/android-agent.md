@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Task | P0-09 Spike: Android agent; P0-20 single-APK instrumentation (licence) |
+| Task | P0-09 Spike: Android agent; P0-20 single-APK instrumentation (licence); P1-27 snapshot cache, node targets and checks (§10) |
 | Requirements | AND-1, AND-2 (also touches AND-3, HYB-1 groundwork, PERF-9 groundwork, PRD "UI speed") |
 | Protocol | Implements a subset of protocol 1.0 (`docs/design/protocol.md`). P0-09 made no protocol changes; P0-20 changed the Android start command (§4.3, protocol revision 6) |
 | Status | Spike scope built (CI, since P0-19) and **run on Android emulators, API 34 and API 29, in CI (P0-21, §5.1)**. Not yet run on a physical device. §6 lists what was verified offline during the spike; §7 the full procedure, of which §5.1 covers steps 2, 3, 7, 8 (latency part), 11 and 12 |
@@ -31,7 +31,9 @@ Code structure. Everything above the `DeviceBackend` interface is plain Kotlin w
 | `Json.kt` | Minimal JSON reader/writer. Always writes `null` explicitly; depth limit 64 |
 | `Protocol.kt` | Version parsing and negotiation (§5.1), `ProtocolError`, instance IDs (8 lower-case base32 characters), timestamps, typed parameter access that answers `invalid-request` naming the parameter (§5.2) |
 | `Dispatcher.kt` | Envelope validation, the single-command executor with `busy` and `timeout` handling (§4.2, §6.3), sessions, and the commands |
-| `TreeBuilder.kt`, `RoleMapper.kt` | Windows and nodes to the normalised tree (§2): synthetic `screen` and per-window nodes, role mapping (§2.3, §2.4), field sources (§2.5), DIP bounds (§2.6), `visible` and `onScreen` (§2.6.1), `webContent` pruning (§2.8), `raw` (§2.9), password masking, §3.4 text normalisation |
+| `TreeBuilder.kt`, `RoleMapper.kt` | Windows and nodes to the normalised tree (§2): synthetic `screen` and per-window nodes, role mapping (§2.3, §2.4), field sources (§2.5), DIP bounds (§2.6), `visible` and `onScreen` (§2.6.1), `webContent` pruning (§2.8), `raw` (§2.9), password masking, §3.4 text normalisation. Also records every emitted node for the snapshot cache (P1-27) |
+| `SnapshotCache.kt` | P1-27: retained snapshots (protocol §7.2): per node its native reference, fingerprint, capture bounds, parent and path |
+| `NodeTargets.kt` | P1-27: node targets: lookup (`stale-snapshot`), retargeting (§9.2), re-resolution (`stale-node`) and the one-shot checks of §9.2 in their precedence order (§10 below) |
 | `AgentConfig.kt` | Instrumentation arguments (`AgentConfig.parse`) and the ready and failure lines (`AgentLines`); plain Kotlin, unit-tested |
 | `PrismInstrumentation.kt` | The entry point (§9.2): lifecycle, `UiAutomation` connection, wiring, ready line |
 | `UiAutomationDevice.kt` | The Android boundary: `getWindows()` (default display, sorted by layer), lazy `AccessibilityNodeInfo` adapters, display metrics and rotation, `waitForIdle`, and taps through `injectInputEvent` with its own `MotionEvent`s (§9.1) |
@@ -45,9 +47,9 @@ Code structure. Everything above the `DeviceBackend` interface is plain Kotlin w
 | §11 security | Token on every request (401 with an empty body on mismatch); 403 for any `Origin` header and for non-loopback `Host` hostnames; binds 127.0.0.1 only; password values never sent; idle shutdown; no outbound connections |
 | `hello` | Implemented: negotiation, `version-mismatch` with both ranges, capabilities `idle.signal`, `idle.noImplicit`, `state.focused`, `device` |
 | `device.info` | Implemented (the host fills `serial`) |
-| `session.start` / `session.stop` | Implemented without `app` (`app` answers `unsupported`; the host starts the app with adb in the spike). `session.stop` (and `session.start { replace: true }`) answers at once on the server thread. A command still running cannot be interrupted, but its waiter gets `cancelled` instead of the result (§4.2) |
+| `session.start` / `session.stop` | Implemented without `app` (`app` answers `unsupported`; the host starts the app with adb in the spike). `settings.snapshotRetain` (P1-27, 1..64, default 4). Starting or stopping a session clears the snapshot cache. `session.stop` (and `session.start { replace: true }`) answers at once on the server thread. A command still running cannot be interrupted, but its waiter gets `cancelled` instead of the result (§4.2) |
 | `tree.get` | Implemented: `maxDepth`, `maxNodes`, `filter.visibleOnly`, `include.raw` (default true), `webContent` (`prune` default / `include`), `settle`, consistent-snapshot retry (§9.1 guarantee 1, reported in the debug field `captureAttempts`). `filter.visibleOnly` drops an invisible node **with its subtree**. `root`, `since` and `delivery: "artifact"` answer `unsupported` |
-| `action.tap` | **Point targets only**, with optional `settle`. `node` and `locator` targets and `checks.within` answer `unsupported`. Element checks do not apply to point targets (§7.1), so the other `checks` are accepted and ignored. Points outside the screen answer `invalid-request` |
+| `action.tap` | **Point and node targets** (node targets since P1-27, §10), with optional `settle`, `offset` (node targets) and `checks` (`visible`, `enabled`, `onScreen`, `unobscured`, `stableMs`; node targets). `locator` targets answer `unsupported` until the agent advertises `find.agent` (P1-28). `checks.within` answers `invalid-request` with a node target and `unsupported` with a point target. Element checks do not apply to point targets (§7.1), so the other `checks` are accepted and ignored there. Points outside the screen answer `invalid-request` |
 | Other 1.0 commands | Answer `unsupported` (known in 1.0 but not implemented); names outside 1.0 answer `unknown-command` |
 | `/v1/events`, `/v1/artifacts` | Not implemented (404) |
 
@@ -87,8 +89,8 @@ These do not break 1.0 (consumers ignore unknown `raw` keys, §2.9), but they sh
 
 ## 4. Known gaps (spike scope)
 
-- No snapshot cache, so no `node` targets, `stale-node` or `stale-snapshot` yet (§7.2). This is the next step for P0-05 (auto-wait needs `action.tap { target: { node }, checks }`).
-- No `checks` evaluation (needs node targets and the cache), no `screen.screenshot`, no `element.find`, no events.
+- ~~No snapshot cache, so no `node` targets, `stale-node` or `stale-snapshot` yet (§7.2).~~ Done in P1-27 (§10).
+- ~~No `checks` evaluation.~~ Done in P1-27 for `action.tap` (§10); `checks.within` is still open. No `screen.screenshot`, no `element.find`, no events.
 - `screen.insets` is not reported (it is optional).
 - `AccessibilityNodeInfo` objects are not recycled. `recycle()` is a no-op from API 33, and on 29–32 the GC reclaims them. Measure memory over a long run (§7, step 9).
 - One display only (§14 Q6).
@@ -283,3 +285,64 @@ The agent module declares no `implementation` dependencies. Its runtime classpat
 Removed in P0-20: `androidx.test:runner` and `androidx.test.ext:junit` (both Apache 2.0; through them came `junit:junit`, EPL 1.0, and `org.hamcrest:hamcrest-core`, BSD-3), `androidx.test.uiautomator:uiautomator` (Apache 2.0; used only for `Configurator`, which had no effect because the agent does not use `UiDevice`), the `androidTest` source set with `PrismAgentEntry`, `testInstrumentationRunner` and `testApplicationId`.
 
 **JVM unit tests keep JUnit 4** (`testImplementation("junit:junit:4.13.2")`, EPL 1.0, with `hamcrest-core`, BSD-3). `testImplementation` is only on the unit-test classpath that `testDebugUnitTest` uses on the build machine. It is never packaged into the APK, so no EPL code ships. The CI job checks this with an **allowlist**: it reduces every `debugRuntimeClasspath` line to `group:artifact` and fails on anything other than `org.jetbrains.kotlin:kotlin-stdlib` and `org.jetbrains:annotations` (a `project` dependency fails too), and fails if Gradle fails. It then scans the built APK's dex for `Lorg/junit/`, `Lorg/hamcrest/` and `Landroidx/test/`, which also catches classes from file jars that have no coordinate, after checking that the dex holds `PrismInstrumentation`, so an unreadable dex cannot pass silently.
+
+## 10. Snapshot cache, node targets and checks (P1-27)
+
+Requirements AND-2 and CORE-5; protocol §7.1, §7.2 and §9.2. No protocol change: everything here is in 1.0, and node targets are not gated by a capability.
+
+### 10.1 What the agent keeps
+
+Every `tree.get` stores its snapshot in the cache (`SnapshotCache.kt`), keeping the last `snapshotRetain` (default 4, set by `session.start { settings: { snapshotRetain } }`). For each emitted node it keeps the `AccessibilityNodeInfo` adapter, the fingerprint of §7.2 (`role`, `testId`, `nativeType`, `text`, `name`), the bounds at capture, the parent's role (the role mapper's context rules need it), whether the node was clickable, its parent and its child-index path. Synthetic nodes keep the window ID (window nodes) or nothing (the screen). From P1-28, `element.find` results will be cached the same way.
+
+### 10.2 Re-resolution
+
+An action with `target: { node: { snapshotId, nodeId } }`:
+
+1. **Lookup.** A malformed `snapshotId` or a `nodeId` that the snapshot does not have is `invalid-request` (a host bug). A snapshot of another `instanceId`, or one no longer in the cache (evicted, or from an ended session), is `stale-snapshot` (`details.retained` lists the cached IDs). `session.stop` and `session.start { replace: true }` clear the cache on the server thread and bump its generation; a `tree.get` that was still running when that happened reads the generation before it captures, and its snapshot is not cached, so it can't take one of the new session's `snapshotRetain` slots.
+2. **Retargeting** (§9.2) on the cached tree: a node whose role is `text`, `image`, `generic` or `heading` and that was not clickable itself is replaced, for the checks, by its nearest ancestor whose role is a control or that was clickable. The tap point stays on the original node. `actedOn` reports the ancestor.
+3. **Re-resolution** (§7.2) of the original node and, if different, the retargeted one: `refresh()` false, or the node's window no longer among `getWindows()`, is `stale-node` with `details.actual: null`; a recomputed fingerprint that differs is `stale-node` with `details.expected` and `actual`, and the message names the first field that changed. The window rule (a node whose window has gone is `stale-node`, even when `refresh()` succeeds) is written into protocol.md §7.2 as a clarification by P1-02 (#116); this note does not restate it as Android-only. A view of an activity that went to the back stack can still refresh, but a tap at its old place would hit whatever is drawn there now.
+4. **Result.** A passing tap returns `at`, `durationMs`, `match` and, when retargeting chose an ancestor, `actedOn` (§7.1). `match` is the node the target named as the snapshot holds it, in the `Match` shape of protocol §10.1: the node without `children` and with `childCount`, its `path`, `siblingCount`, and `ancestors` from the root. The cache keeps the maps `tree.get` emitted, so nothing is copied for it.
+
+### 10.3 Checks
+
+Evaluated once, in the precedence order of §9.2, only for the checks the request sets:
+
+| Check | Reason(s) | Android test |
+| --- | --- | --- |
+| `onScreen` | `off-screen` | The nearest scrollable ancestor (live `getParent()` chain) does not contain the node's bounds, or the node is not visible to the user inside such an ancestor (scrolled out of a `ScrollView`); or the node's bounds do not intersect the screen |
+| `visible` | `not-visible`, `zero-size` | `isVisibleToUser()`; empty bounds |
+| `enabled` | `disabled` | The node and every live ancestor are enabled; the message names a disabled ancestor |
+| `unobscured` | `keyboard-covering` | The action point P lies in an input-method window drawn above the node's window |
+| `unobscured` | `system-alert`, `obscured` | The topmost window at P (by layer; magnification overlays skipped) is not the node's window. `system-alert` when it is an application window of SystemUI, the permission controller or the package installer; `obscured` otherwise (another app, the status or navigation bar), naming the window |
+| `unobscured` | `obscured` | In the node's window, the last-drawn visible clickable or focusable node containing P (children walked by `getDrawingOrder()`, only into nodes that contain P) is not the node, its descendant or its ancestor; the message names it |
+| `stableMs` | `unstable` | Bounds of the original and the retargeted node sampled `stableMs` apart (at most 5,000 ms, else `invalid-request`). Sampled before the other checks, so they judge the latest state, but reported last. Skipped when the action's `settle` reached `settled: true` (§7.1). A node that disappears during the wait is `stale-node` |
+
+Every `not-interactable` error is retryable and carries `details.reason`, `snapshotId`, `nodeId` (the node the checks ran on) and its current `bounds`; the window and node reasons also carry `details.point` and the `window` or the covering node (`by`).
+
+**The action point** is `offset` from the original node's top-left, or the centre of its on-screen part. If there is no such point on the screen, the agent answers `not-interactable` / `off-screen` even when no check was asked for, because there is nowhere to tap.
+
+### 10.4 Choices to confirm
+
+1. **A clickable node is never retargeted**, even when its role is `generic`: §9.2 defines "actionable" for ancestors as a control role or `raw.clickable`, and the agent applies the same definition to the node itself. This rule is written into protocol.md §9.2 by P1-02 (#116), so it holds for every agent, not only this one. The web driver retargets by role only (it has no `clickable`).
+2. **`system-alert` vs `obscured`** for system windows (above): status and navigation bars are `obscured`, dialogs of system packages are `system-alert`.
+3. **Limits**: `snapshotRetain` at most 64 and `stableMs` at most 5,000 ms; larger values are `invalid-request` naming the parameter.
+
+### 10.5 Tests
+
+- JVM: `SnapshotCacheTest` (retention, eviction, paths and fingerprints recorded by `TreeBuilder`), `NodeTargetsTest` (taps, retargeting, every staleness case, each check and the precedence order), and `ChecksFixturesTest`, which replays the recorded exchanges in `packages/android/src/fixtures/checks/` against the real `Dispatcher`. The host runs the same files in `checks-fixtures.test.ts`.
+- Emulator (`device-check.ts`, step "node target: tap with checks, then stale-node after the screen changes"): taps the Settings "Network & internet" entry by node target with every check, waits for the page, taps the same reference again and expects `stale-node`, then expects `stale-snapshot` after a new session.
+- Emulator latency (`device-check.ts`, step "latency: find + node-target tap with all checks"): the same series as the point find + tap of §5.1 (`tree.get` with settle 200/50, host-side match), but the tap is a node target with every check, `stableMs: 0` after a settled snapshot and 50 ms otherwise (`nodeTapChecks`, protocol §9.3). It reports the find + tap median and p95 against the PRD target, and the agent time of `action.tap` with the checks (protocol §9.4 budgets about 120 ms for the action). Results are in §10.6.
+
+### 10.6 Node-target tap latency on emulators
+
+CI run 52776541822 (commit `3482f6e`), 30 iterations per series on the Settings home, Google APIs x86_64 emulators on GitHub's Linux runners. All values in ms. "Agent" is the agent's own time for `action.tap` (protocol `timing.durationMs`), which includes the tap gesture itself; "find + tap" is the host-side total from `tree.get` with settle to the tap result.
+
+| Series | API 34 median | API 34 p95 | API 29 median | API 29 p95 |
+| --- | --- | --- | --- | --- |
+| Point tap: agent | 104.9 | 140.1 | 91.1 | 131.2 |
+| Node-target tap with all checks: agent | 123.9 | 270.3 | 106.6 | 217.1 |
+| Node-target tap with all checks: round trip | 130.1 | 343.8 | 116.6 | 224.6 |
+| Find + point tap (PRD target: median < 300) | 131.8 | 166.5 | 110.3 | 153.2 |
+| Find + node-target tap with all checks (PRD target: median < 300) | 175 | 710.5 | 172 | 465.2 |
+
+Every snapshot settled, so every node-target tap ran with `stableMs: 0` (no stability sleep). The checks (re-resolution, the live ancestor walks and `topmostInteractiveAt`) add about 15–20 ms to the agent's median over a point tap, and the node-target median is close to protocol §9.4's budget of about 120 ms for the action. Both medians meet the PRD target on both API levels. The p95s are much wider than for point taps (worst single samples 900 ms on API 34 and 810 ms on API 29). The cause is not yet known: the shared CI emulators are noisy, and the point series ran on the same emulators right after. P1-28 (`element.find` on the agent) and the auto-wait work should measure it again and look at the tail before auto-wait depends on it.

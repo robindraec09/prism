@@ -181,7 +181,10 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
         override val root: A11yNode? get() = w.root?.let { AndroidNode(it) }
     }
 
-    /** Reads an `AccessibilityNodeInfo` lazily; each getter is a local field read (no IPC) except child(). */
+    /**
+     * Reads an `AccessibilityNodeInfo` lazily; each getter is a local field read (no IPC) except
+     * child(), parent and refresh().
+     */
     private class AndroidNode(private val n: AccessibilityNodeInfo) : A11yNode {
         override val className: String? get() = n.className?.toString()
         override val packageName: String? get() = n.packageName?.toString()
@@ -231,6 +234,17 @@ class UiAutomationDevice(private val ua: UiAutomation, context: Context) : Devic
         override val childCount: Int get() = n.childCount
 
         override fun child(index: Int): A11yNode? = n.getChild(index)?.let { AndroidNode(it) }
+
+        override val parent: A11yNode? get() = n.parent?.let { AndroidNode(it) }
+
+        override val windowId: Int get() = n.windowId
+
+        // Reloads this AccessibilityNodeInfo in place from the app; false when the node is gone
+        // (protocol.md 7.2). The adapter's getters read the refreshed fields.
+        override fun refresh(): Boolean = n.refresh()
+
+        // AccessibilityNodeInfo.equals compares the source node ID and the window ID.
+        override fun isSameNode(other: A11yNode): Boolean = other is AndroidNode && n == other.n
     }
 
     companion object {

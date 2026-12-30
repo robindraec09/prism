@@ -6,7 +6,9 @@ import {
   HOST_PROTOCOL,
   parseResponse,
   type ActionResult,
+  type Checks,
   type HelloResult,
+  type NodeRef,
   type Snapshot,
   type Timing,
 } from './protocol.js';
@@ -208,11 +210,20 @@ export class AgentClient {
     return result;
   }
 
-  async sessionStart(replace = false): Promise<string> {
-    const { session } = await this.command<{ session: string }>(
-      'session.start',
-      replace ? { replace } : {},
-    );
+  /**
+   * `session.start`. `settings.snapshotRetain` sets how many snapshots the agent keeps for node
+   * targets (protocol.md §7.2, default 4).
+   *
+   * @example
+   * ```ts
+   * await client.sessionStart(true, { snapshotRetain: 16 });
+   * ```
+   */
+  async sessionStart(replace = false, settings?: { snapshotRetain?: number }): Promise<string> {
+    const { session } = await this.command<{ session: string }>('session.start', {
+      ...(replace ? { replace } : {}),
+      ...(settings ? { settings } : {}),
+    });
     this.session = session;
     return session;
   }
@@ -230,6 +241,29 @@ export class AgentClient {
   /** Taps a point in DIP. */
   tap(x: number, y: number, params: Record<string, unknown> = {}): Promise<ActionResult> {
     return this.command<ActionResult>('action.tap', { ...params, target: { point: { x, y } } });
+  }
+
+  /**
+   * Taps a node from a snapshot (protocol.md §7.2). The agent re-resolves it (`stale-node`,
+   * `stale-snapshot`) and runs the requested one-shot `checks` before injecting (§9.2).
+   *
+   * @example
+   * ```ts
+   * const snap = await client.treeGet();
+   * await client.tapNode({ snapshotId: snap.snapshotId, nodeId: 'n5' }, {
+   *   checks: { visible: true, enabled: true, onScreen: true, unobscured: true, stableMs: 0 },
+   * });
+   * ```
+   */
+  tapNode(
+    node: NodeRef,
+    params: {
+      checks?: Checks;
+      offset?: { x: number; y: number };
+      settle?: Record<string, unknown>;
+    } = {},
+  ): Promise<ActionResult> {
+    return this.command<ActionResult>('action.tap', { ...params, target: { node } });
   }
 }
 

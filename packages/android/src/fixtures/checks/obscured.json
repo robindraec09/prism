@@ -1,0 +1,45 @@
+{
+  "description": "A clickable cookie banner is drawn over the button in the same window.",
+  "screen": "login",
+  "change": "cookie-banner",
+  "request": {
+    "v": "1.0",
+    "id": "r-21",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-21",
+    "ok": false,
+    "error": {
+      "code": "not-interactable",
+      "message": "Node n5 (button \"Sign in\") from snapshot k7q2xm4p.s-1 is covered at (180, 524) by android.widget.Button \"Accept cookies\" (com.example.shop:id/cookies), which would receive the tap.",
+      "retryable": true,
+      "details": {
+        "reason": "obscured",
+        "snapshotId": "k7q2xm4p.s-1",
+        "nodeId": "n5",
+        "bounds": { "x": 16, "y": 500, "width": 328, "height": 48 },
+        "point": { "x": 180, "y": 524 },
+        "by": {
+          "nativeType": "android.widget.Button",
+          "name": "Accept cookies",
+          "testId": "com.example.shop:id/cookies",
+          "bounds": { "x": 0, "y": 466.67, "width": 360, "height": 133.33 }
+        }
+      }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

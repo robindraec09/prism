@@ -13,19 +13,24 @@ fun waitUntil(what: String, timeoutMs: Long = 5000, condition: () -> Boolean) {
     }
 }
 
-data class FakeNode(
+/**
+ * A view node. Fields that tests change to simulate a UI update are `var`. [alive] = false makes
+ * [refresh] fail, as for a removed view. Parent links and [windowId] are set by the parent and by
+ * [FakeWindow].
+ */
+class FakeNode(
     override val className: String? = "android.view.View",
     override val packageName: String? = "com.example.shop",
-    override val text: String? = null,
-    override val contentDescription: String? = null,
+    override var text: String? = null,
+    override var contentDescription: String? = null,
     override val hintText: String? = null,
     override val tooltipText: String? = null,
     override val showingHintText: Boolean = false,
-    override val viewId: String? = null,
+    override var viewId: String? = null,
     override val labeledByText: String? = null,
-    override val boundsPx: IntRect = IntRect(0, 0, 1080, 2400),
-    override val visibleToUser: Boolean = true,
-    override val enabled: Boolean = true,
+    override var boundsPx: IntRect = IntRect(0, 0, 1080, 2400),
+    override var visibleToUser: Boolean = true,
+    override var enabled: Boolean = true,
     override val focused: Boolean = false,
     override val selected: Boolean = false,
     override val checkable: Boolean = false,
@@ -37,20 +42,49 @@ data class FakeNode(
     override val longClickable: Boolean = false,
     override val focusable: Boolean = false,
     override val heading: Boolean = false,
-    override val drawingOrder: Int = 0,
+    override var drawingOrder: Int = 0,
     override val actions: List<String> = emptyList(),
     override val roleDescription: String? = null,
     override val collectionInfo: CollectionInfo? = null,
     override val collectionItemInfo: CollectionItemInfo? = null,
     override val rangeInfo: RangeInfo? = null,
-    val children: List<FakeNode> = emptyList(),
+    children: List<FakeNode> = emptyList(),
 ) : A11yNode {
+    var alive = true
+    var refreshCount = 0
+    override var parent: FakeNode? = null
+    override var windowId: Int = -1
+        set(value) {
+            field = value
+            children.forEach { it.windowId = value }
+        }
+
+    var children: List<FakeNode> = emptyList()
+        set(value) {
+            field = value
+            value.forEach {
+                it.parent = this
+                it.windowId = windowId
+            }
+        }
+
+    init {
+        this.children = children
+    }
+
     override val childCount: Int get() = children.size
 
     override fun child(index: Int): A11yNode? = children.getOrNull(index)
+
+    override fun refresh(): Boolean {
+        refreshCount++
+        return alive
+    }
+
+    override fun isSameNode(other: A11yNode): Boolean = other === this
 }
 
-data class FakeWindow(
+class FakeWindow(
     override val id: Int = 1,
     override val layer: Int = 0,
     override val kind: WindowKind = WindowKind.APPLICATION,
@@ -59,7 +93,11 @@ data class FakeWindow(
     override val displayId: Int = 0,
     override val focused: Boolean = true,
     override val root: A11yNode? = null,
-) : A11yWindow
+) : A11yWindow {
+    init {
+        (root as? FakeNode)?.windowId = id
+    }
+}
 
 class FakeDevice(
     var windowList: List<A11yWindow> = emptyList(),
@@ -73,6 +111,12 @@ class FakeDevice(
     /** When set, a tap blocks until this latch opens (at most 10 s): a deterministic slow device. */
     @Volatile var tapGate: CountDownLatch? = null
     var changeDuringCapture = false
+
+    /** Sleeps requested through [sleepMs] (the stableMs interval); none really sleep. */
+    val sleeps = mutableListOf<Long>()
+
+    /** Runs during [sleepMs]: lets a test move or change nodes between two bounds samples. */
+    var onSleep: (() -> Unit)? = null
     private var uptime = 1000L
     private var lastChange = 0L
 
@@ -96,6 +140,12 @@ class FakeDevice(
         tapStarted.countDown()
         tapGate?.await(10, TimeUnit.SECONDS)
         taps.add(Triple(xPx, yPx, downMs))
+    }
+
+    override fun sleepMs(ms: Long) {
+        sleeps.add(ms)
+        uptime += ms
+        onSleep?.invoke()
     }
 }
 
@@ -135,3 +185,40 @@ fun Map<String, Any?>.kids(): List<Map<String, Any?>> = this["children"].list().
 
 /** All nodes of a normalised tree in pre-order. */
 fun flatten(root: Map<String, Any?>): List<Map<String, Any?>> = listOf(root) + root.kids().flatMap { flatten(it) }
+
+/** The view at [path] (child indices) under the root view of window [window] (default: the first). */
+fun FakeDevice.view(vararg path: Int, window: Int = 0): FakeNode {
+    var n = windowList[window].root as FakeNode
+    for (i in path) n = n.children[i]
+    return n
+}
+
+/**
+ * A screen for the checks: a scrollable list with one visible row (a clickable row holding a
+ * text) and one row scrolled out of view, and a "Pay" button inside a card. 1080 x 2400 px,
+ * density 3. View paths: list = (0), row 1 = (0, 0), its text = (0, 0, 0), row 2 = (0, 1),
+ * card = (1), pay = (1, 0).
+ */
+fun checksScreen(): FakeDevice {
+    val text1 = FakeNode(className = "android.widget.TextView", text = "Order #1041", boundsPx = IntRect(48, 330, 600, 390))
+    val row1 = FakeNode(
+        className = "android.widget.LinearLayout", viewId = "com.example.shop:id/order_row", clickable = true,
+        boundsPx = IntRect(0, 300, 1080, 450), children = listOf(text1),
+    )
+    val text2 = FakeNode(className = "android.widget.TextView", text = "Order #1057", boundsPx = IntRect(48, 1200, 600, 1200), visibleToUser = false)
+    val row2 = FakeNode(
+        className = "android.widget.LinearLayout", viewId = "com.example.shop:id/order_row", clickable = true,
+        boundsPx = IntRect(0, 1200, 1080, 1200), visibleToUser = false, children = listOf(text2),
+    )
+    val list = FakeNode(
+        className = "androidx.recyclerview.widget.RecyclerView", scrollable = true, collectionInfo = CollectionInfo(2, 1),
+        boundsPx = IntRect(0, 300, 1080, 1200), children = listOf(row1, row2),
+    )
+    val pay = FakeNode(
+        className = "android.widget.Button", text = "Pay", viewId = "com.example.shop:id/pay", clickable = true,
+        boundsPx = IntRect(48, 1500, 1032, 1644),
+    )
+    val card = FakeNode(className = "android.widget.FrameLayout", boundsPx = IntRect(0, 1400, 1080, 1800), children = listOf(pay))
+    val root = FakeNode(className = "android.widget.FrameLayout", children = listOf(list, card))
+    return FakeDevice(listOf(FakeWindow(id = 12, layer = 1, root = root)))
+}

@@ -82,9 +82,65 @@ export interface HelloResult {
   };
 }
 
+/** A node of a snapshot or `find` result, used as an action target (protocol.md §7.1, §7.2). */
+export interface NodeRef {
+  snapshotId: string;
+  nodeId: string;
+}
+
+/**
+ * One-shot actionability checks the agent runs before an action (protocol.md §7.1, §9.2).
+ *
+ * @example
+ * ```ts
+ * const checks: Checks = { visible: true, enabled: true, onScreen: true, unobscured: true, stableMs: 0 };
+ * ```
+ */
+export interface Checks {
+  visible?: boolean;
+  enabled?: boolean;
+  onScreen?: boolean;
+  unobscured?: boolean;
+  stableMs?: number;
+  /** Point targets only (hybrid web actions, §4.5). */
+  within?: NodeRef;
+}
+
+/** The actionable ancestor an action was retargeted to (protocol.md §9.2). */
+export interface ActedOn {
+  nodeId: string;
+  role: string;
+  nativeType: string;
+  path: number[];
+}
+
+/** One ancestor of a {@link Match}, root first (protocol.md §10.1). */
+export interface MatchAncestor {
+  role: string;
+  nativeType: string;
+  testId?: string | null;
+  name?: string | null;
+  index: number;
+}
+
+/**
+ * A matched node with its position (protocol.md §10.1): the node without `children` (with
+ * `childCount`), its path from the root, its parent's child count and, in action results, its
+ * ancestors.
+ */
+export interface Match {
+  node: Omit<UiNode, 'children'> & { childCount: number };
+  path: number[];
+  siblingCount: number;
+  ancestors?: MatchAncestor[];
+}
+
 export interface ActionResult {
   at: { x: number; y: number };
   durationMs: number;
+  /** The node the target named, as its snapshot holds it (§7.1, §9.2); kept for HEAL-1. */
+  match?: Match;
+  actedOn?: ActedOn;
   idle?: Idle;
 }
 
