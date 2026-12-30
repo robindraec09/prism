@@ -1,0 +1,157 @@
+{
+  "about": "WebDriver BiDi messages recorded from Firefox 162.0.2 (headless, Linux) on 2026-12-30, as received over the /session WebSocket. Stack traces shortened. Used by the BiDi connection and Firefox session unit tests.",
+  "sessionNew": {
+    "type": "success",
+    "id": 1,
+    "result": {
+      "sessionId": "e732b04f-9090-49c7-88a0-db50308ba068",
+      "capabilities": {
+        "acceptInsecureCerts": false,
+        "browserName": "firefox",
+        "browserVersion": "162.0.2",
+        "platformName": "linux",
+        "setWindowRect": true,
+        "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0",
+        "moz:buildID": "20261218144139",
+        "moz:headless": true,
+        "moz:processID": 31058,
+        "moz:shutdownTimeout": 73000
+      }
+    }
+  },
+  "getTree": {
+    "type": "success",
+    "id": 2,
+    "result": {
+      "contexts": [
+        {
+          "children": null,
+          "context": "4a0e6a59-07fb-4c95-b9be-0fa7ffcfdbc3",
+          "originalOpener": null,
+          "url": "about:blank",
+          "userContext": "default",
+          "clientWindow": "8eef4fe6-233f-4974-b636-68df90ddbc06",
+          "parent": null
+        }
+      ]
+    }
+  },
+  "navigateOk": {
+    "type": "success",
+    "id": 3,
+    "result": {
+      "navigation": "a8d1a545-597d-4ffb-a0fb-10ea20e07b38",
+      "url": "http://127.0.0.1:42145/"
+    }
+  },
+  "navigateNoContent": {
+    "type": "error",
+    "id": 6,
+    "error": "unknown error",
+    "message": "Error: NS_BINDING_ABORTED",
+    "stacktrace": "NavigationError@chrome://remote/content/shared/RemoteError.sys.mjs:34:5\n"
+  },
+  "navigateDeniedPort": {
+    "type": "error",
+    "id": 8,
+    "error": "unknown error",
+    "message": "Error: deniedPortAccess",
+    "stacktrace": "#onNavigationCommitted@chrome://remote/content/shared/Navigate.sys.mjs:411:28\n"
+  },
+  "navigateMalformed": {
+    "type": "error",
+    "id": 9,
+    "error": "invalid argument",
+    "message": "Expected \"url\" to be a valid URL (Component returned failure code: 0x804b000a (NS_ERROR_MALFORMED_URI) [nsIIOService.newURI])",
+    "stacktrace": "RemoteError@chrome://remote/content/shared/RemoteError.sys.mjs:14:8\n"
+  },
+  "navigateUnknownHost": {
+    "type": "error",
+    "id": 10,
+    "error": "unknown error",
+    "message": "Error: NS_ERROR_UNKNOWN_HOST",
+    "stacktrace": "#onNavigationCommitted@chrome://remote/content/shared/Navigate.sys.mjs:411:28\n"
+  },
+  "navigateRefused": {
+    "type": "error",
+    "id": 8,
+    "error": "unknown error",
+    "message": "Error: NS_ERROR_CONNECTION_REFUSED",
+    "stacktrace": "#onNavigationCommitted@chrome://remote/content/shared/Navigate.sys.mjs:411:28\n"
+  },
+  "subscribe": {
+    "type": "success",
+    "id": 4,
+    "result": { "subscription": "674ae8c3-682b-45d6-ad13-992f5c2d93a3" }
+  },
+  "responseStartedNoContent": {
+    "type": "event",
+    "method": "network.responseStarted",
+    "params": {
+      "context": "4a0e6a59-07fb-4c95-b9be-0fa7ffcfdbc3",
+      "isBlocked": false,
+      "navigation": "f5486fbe-b6f1-4482-832c-5cf1e3a58c8f",
+      "redirectCount": 0,
+      "request": {
+        "request": "20-85d0f42e-d9dc-4a29-b01f-6ad21ec700b8",
+        "url": "http://127.0.0.1:38557/204",
+        "method": "GET"
+      },
+      "timestamp": 1798620103000,
+      "response": {
+        "url": "http://127.0.0.1:38557/204",
+        "protocol": "http/1.1",
+        "status": 204,
+        "statusText": "No Content",
+        "fromCache": false,
+        "headers": []
+      }
+    }
+  },
+  "getCookies": {
+    "type": "success",
+    "id": 25,
+    "result": {
+      "cookies": [
+        {
+          "domain": ".example.com",
+          "expiry": 1798623533,
+          "httpOnly": true,
+          "name": "d",
+          "path": "/",
+          "sameSite": "strict",
+          "secure": true,
+          "size": 3,
+          "value": { "type": "string", "value": "v2" }
+        },
+        {
+          "domain": "127.0.0.1",
+          "httpOnly": false,
+          "name": "srv",
+          "path": "/",
+          "sameSite": "default",
+          "secure": false,
+          "size": 4,
+          "value": { "type": "string", "value": "1" }
+        }
+      ],
+      "partitionKey": {}
+    }
+  },
+  "setCookieRefused": {
+    "type": "error",
+    "id": 23,
+    "error": "unable to set cookie",
+    "message": "Invalid cookie: Cookie “b;x” has been rejected for invalid characters in the name.",
+    "stacktrace": "UnableToSetCookieError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:862:5\n"
+  },
+  "evaluateDpr": {
+    "type": "success",
+    "id": 16,
+    "result": {
+      "realm": "51004442-989b-4af2-b7d8-a7097a97869a",
+      "type": "success",
+      "result": { "type": "number", "value": 2 }
+    }
+  }
+}
