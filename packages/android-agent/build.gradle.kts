@@ -1,6 +1,6 @@
-// AGP 8.13 is the newest line that runs on the pinned Gradle 8.14.3 (AGP 9 needs Gradle 9.1+, and
-// a Gradle upgrade needs the new distribution's official checksum in gradle-wrapper.properties).
+// AGP 9.5 (P0-19c): supports compileSdk up to 37 and needs Gradle 9.6.0+ (the wrapper pins 9.9.4
+// with its official checksum). AGP 9 compiles Kotlin itself ("built-in Kotlin"), so the
+// org.jetbrains.kotlin.android plugin is no longer applied; AGP brings its own Kotlin Gradle plugin.
 plugins {
-    id("com.android.application") version "8.13.2" apply false
-    id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+    id("com.android.application") version "9.5.3" apply false
 }
