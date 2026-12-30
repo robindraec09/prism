@@ -228,6 +228,7 @@ export function serializeRequest(
     readonly url: URL;
     readonly headers: Readonly<Record<string, string>>;
     readonly name?: string | undefined;
+    readonly attempt?: number | undefined;
   },
   extra?: ReadonlySet<string>,
 ): SerializedRequest {
@@ -238,6 +239,9 @@ export function serializeRequest(
   };
   if (request.name !== undefined) {
     out.name = request.name;
+  }
+  if (request.attempt !== undefined && request.attempt > 1) {
+    out.attempt = request.attempt;
   }
   return out;
 }

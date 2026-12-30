@@ -435,6 +435,13 @@ export interface PreparedRequest {
   maxBodySize: number;
   responseBody: ResponseBodyMode;
   decompress: boolean;
+  /**
+   * Which attempt of the logical request this is, from 1. Set by the
+   * {@link retry} middleware on each try (`undefined` means 1); reported as
+   * {@link RequestMetrics.attempt}, `res.attempt` and, when above 1, in the
+   * serialised request of responses and errors.
+   */
+  attempt?: number | undefined;
 }
 
 /**
@@ -555,6 +562,14 @@ export interface RequestMetrics {
    * own; their time is part of `timings.queued` and `timings.total`.
    */
   retries: number;
+  /**
+   * Which attempt of the logical request this exchange belongs to, from 1.
+   * Above 1 when the {@link retry} middleware sent the request again (after
+   * a retryable status or error); every attempt produces its own records, so
+   * `attempt > 1` counts retries. Stale-connection re-sends inside one
+   * attempt are counted by `retries` instead.
+   */
+  attempt: number;
   tags: Readonly<Record<string, string>>;
 }
 
@@ -585,4 +600,6 @@ export interface SerializedRequest {
   url: string;
   headers: Record<string, string>;
   name?: string;
+  /** Which attempt this was, when above 1 (see {@link PreparedRequest.attempt}). */
+  attempt?: number;
 }

@@ -36,6 +36,13 @@ export {
 } from './errors.js';
 export { MASK, maskHeaders, maskUrl, registerSecretQueryParam, serializeRequest } from './mask.js';
 export { HttpResponse } from './response.js';
+export {
+  parseRetryAfter,
+  retry,
+  type RetryContext,
+  type RetryEvent,
+  type RetryOptions,
+} from './retry.js';
 export type {
   FormFields,
   HeaderInput,

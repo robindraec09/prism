@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Task | P0-13; P0-24 (bodies, cookies, decompression, body limits, discard mode, query fix, `PreparedRequest` change: §4.1 to §4.6) |
+| Task | P0-13; P0-24 (bodies, cookies, decompression, body limits, discard mode, query fix, `PreparedRequest` change: §4.1 to §4.6); P1-44 (retry middleware, §4.7) |
 | Requirements | API-1 (partly, see §8), groundwork for API-2, API-3, API-8, PERF-1, PERF-3, PERF-5 |
 | Package | `@prismtest/api` (`packages/api`, private, MIT). The engine itself uses only Node built-ins; since P0-25 the package depends on `@prismtest/core` and `@cfworker/json-schema` for the testing layer ([api-testing.md](./api-testing.md)) |
 | Status | Draft for review. The metrics hook interface (§5) needs sign-off from `perf-engineer` (P0-12) |
@@ -112,6 +112,24 @@ client.post(url, options)
 
 v0 appended `query` with `url.searchParams.append`, which re-serialises the whole query: `%20` became `+`, `~` became `%7E`, `?flag` became `?flag=`, and so on, which breaks signed URLs and APIs that distinguish the forms. `appendQuery` now encodes only the new parameters and joins raw strings (`url.search = existing + '&' + added`); the URL setter leaves existing percent-escapes alone. A regression test sends `?sig=a%2Fb%2B%3D&q=x+y&s=a%20b&u=%E2%9C%93&flag` plus a `query` option and checks the server receives the original bytes followed by the new parameters.
 
+### 4.7 Retry middleware (P1-44)
+
+```ts
+const api = createHttpClient({ baseURL, middleware: [retry({ maxRetries: 3 }), bearerAuth(getToken)] });
+const res = await api.get('/orders'); // 503, then 200
+res.attempt; // 2
+```
+
+`retry(options?)` is ordinary middleware (§3), so API tests and load tests opt in the same way, and a client without it behaves as before. It is separate from the stale-connection re-send (§4), which stays inside the transport and is counted by `RequestMetrics.retries`.
+
+- **What is retried.** A response with a status in `statusCodes` (default 408, 429, 500, 502, 503, 504) or an `HttpRequestError` whose code is in `errorCodes` (default `NETWORK`, `TIMEOUT`; `ABORTED` never), up to `maxRetries` times (default 2, so 3 attempts). Only for methods in `methods` (default the idempotent `GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`). `POST` and `PATCH` are retried when listed in `methods`, or per request when the request carries an `Idempotency-Key` header, the same rule as the stale-connection re-send. A body that can be read only once (a one-shot stream, `StreamBody.replayable === false`) is never re-sent: such a request gets one attempt. `shouldRetry(ctx)` can override the status and error rules (and, by returning `true`, the method rule) after every attempt but the last. Errors that are not `HttpRequestError` (a bug in other middleware) are thrown at once.
+- **Delay.** `Retry-After` on a retried status (delay-seconds or an HTTP date; a past date is 0) sets the wait, unless `respectRetryAfter: false`. A `Retry-After` longer than `maxRetryAfterMs` (default 60 s) returns the response as it is: the server asked for a pause the test should not sit through, and the caller sees the 503 or 429 with its header. Otherwise exponential back-off with full jitter: before retry *n*, a random delay in `[0, min(maxDelayMs, baseDelayMs × 2^(n−1)))`, defaults 100 ms and 5 s; `jitter: 'none'` waits the computed delay exactly. Full jitter keeps virtual users that failed together from retrying in step.
+- **Time and cancellation.** Each attempt gets the request's whole `timeout` (§4), so a request can take up to `(maxRetries + 1) × timeout` plus the delays; an `expect()` with the function form still stops it at its own deadline through the signal. The request `signal` also ends a wait, with `ABORTED` ("…was aborted by its signal while waiting 30000 ms to retry."). `onRetry(event)` is called before each wait with the masked request, the attempt, the status or error, the delay and its `reason` (`retry-after` or `backoff`).
+- **Result.** When retries run out, the last response is returned (an HTTP error status is never thrown) or the last error thrown.
+- **Attempts in metrics and reports.** `PreparedRequest` gains an optional `attempt` (from 1) that the middleware sets on a copy of the request per attempt, with a fresh copy of the headers, so middleware after it (auth) sets its headers again on each attempt. The transport copies it into `RequestMetrics.attempt` on every record (§5). `res.attempt` reads it, and `serializeRequest` adds `attempt` when it is above 1, so `res.request`, `JSON.stringify(res)`, `HttpRequestError.request` and the reports that show them say which attempt answered or failed. Every attempt is a separate exchange with its own records, a failed one included; a wait emits no record. A load test counts retries as records with `attempt > 1`.
+- **Order.** Put `retry()` before auth middleware so every attempt goes through auth again; the OAuth helpers' own one-time retry after a 401 on a cached token (api-testing.md §2) happens inside each attempt.
+- **Cost.** Without the middleware, the hot path gains one `req.attempt ?? 1` per metrics record. With it, one request copy per attempt and no timer unless a retry happens.
+
 ## 5. Metrics hooks (interface for `perf-engineer`)
 
 ```ts
@@ -131,6 +149,7 @@ interface RequestMetrics {
   encodedBodySize: number;           // body bytes as received (before decompression); counted in discard mode
   socketReused: boolean;
   retries: number;                   // stale-socket re-sends (see §4)
+  attempt: number;                   // attempt of the logical request, from 1 (retry middleware, §4.7)
   tags: Readonly<Record<string, string>>; // client tags merged with request tags
 }
 ```
@@ -216,7 +235,7 @@ API-1 reads "REST client: all methods, headers, query, JSON/form/multipart, cook
 | ~~Cookie jar, per client / per session~~ (done in P0-24, §4.2); handing the jar to UI tests stays with the `api` fixture | API-1, API-8 |
 | ~~`accept-encoding` and gzip/br/deflate/zstd decompression~~ (done in P0-24, §4.3) | API-1 |
 | ~~Auth helpers as middleware: basic, bearer, API key, OAuth 2.0 client credentials~~ (P0-25, api-testing.md §2); auth code with PKCE (P0-25b) | API-2 |
-| Retry middleware (idempotent methods, `Retry-After`, backoff) | PRD architecture |
+| ~~Retry middleware (idempotent methods, `Retry-After`, backoff)~~ (done in P1-44, §4.7) | PRD architecture |
 | ~~`expect(res).toHaveStatus()`, header, JSON-path and response-time matchers with retry~~ (P0-25, api-testing.md §3) | API-3 |
 | ~~`toMatchSchema()` (JSON Schema)~~ (P0-25, api-testing.md §4); OpenAPI 3.x (P0-25b) | API-4 |
 | ~~`api` fixture and `api.session` export~~ (P0-25, api-testing.md §5, §6); driver cookie support for UI tests (follow-up) | API-8 |

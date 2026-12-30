@@ -210,6 +210,14 @@ export class HttpResponse {
     }
   }
 
+  /**
+   * Which attempt of the request produced this response, from 1: above 1
+   * when the {@link retry} middleware sent it again.
+   */
+  get attempt(): number {
+    return this.#request.attempt ?? 1;
+  }
+
   /** The request that produced this response, masked and without body. */
   get request(): SerializedRequest {
     return serializeRequest(this.#request, this.#maskNames);
