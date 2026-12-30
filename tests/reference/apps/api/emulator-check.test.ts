@@ -2,7 +2,12 @@ import { execFileSync } from 'node:child_process';
 
 import { describe, expect, it } from 'vitest';
 
-import { deviceCommand, parseRawHttp } from './emulator-check.ts';
+import {
+  deviceCommand,
+  isNetworkNotReady,
+  parseRawHttp,
+  untilNetworkReady,
+} from './emulator-check.ts';
 
 describe('emulator check helpers', () => {
   it('parses a raw HTTP/1.1 response', () => {
@@ -36,4 +41,58 @@ describe('emulator check helpers', () => {
       expect(deviceCommand(4000, '/health')).toContain('; sleep 3) | nc');
     },
   );
+
+  it('waits for the emulator network, and only for that', async () => {
+    const unreachable = Object.assign(new Error('Command failed: adb shell …'), {
+      stderr: 'nc: connect: Network is unreachable\n',
+    });
+    const refused = Object.assign(new Error('Command failed: adb shell …'), {
+      stderr: 'nc: connect: Connection refused\n',
+    });
+    expect(isNetworkNotReady(unreachable)).toBe(true);
+    expect(isNetworkNotReady(refused)).toBe(false);
+
+    let clock = 0;
+    const waits: number[] = [];
+    const clockOptions = {
+      timeoutMs: 10_000,
+      intervalMs: 2_000,
+      now: () => clock,
+      sleep: (ms: number) => {
+        clock += ms;
+        return Promise.resolve();
+      },
+      onWait: (n: number) => waits.push(n),
+    };
+
+    let calls = 0;
+    const ok = await untilNetworkReady(() => {
+      calls++;
+      return calls < 3 ? Promise.reject(unreachable) : Promise.resolve('up');
+    }, clockOptions);
+    expect(ok).toBe('up');
+    expect(waits).toEqual([1, 2]);
+
+    // A refused connection is a real failure: no retry.
+    calls = 0;
+    await expect(
+      untilNetworkReady(() => {
+        calls++;
+        return Promise.reject(refused);
+      }, clockOptions),
+    ).rejects.toBe(refused);
+    expect(calls).toBe(1);
+
+    // The network never comes up: the last error is thrown at the deadline.
+    clock = 0;
+    calls = 0;
+    await expect(
+      untilNetworkReady(() => {
+        calls++;
+        return Promise.reject(unreachable);
+      }, clockOptions),
+    ).rejects.toBe(unreachable);
+    expect(calls).toBe(6);
+    expect(clock).toBe(10_000);
+  });
 });

@@ -61,6 +61,51 @@ async function fromDevice(port: number, path: string): Promise<RawResponse> {
   return parseRawHttp(stdout);
 }
 
+/** Whether a failed device command failed because the emulator's network is not up yet. */
+export function isNetworkNotReady(error: unknown): boolean {
+  const text = `${(error as { stderr?: unknown }).stderr ?? ''} ${(error as Error).message ?? ''}`;
+  return /Network is unreachable|No route to host/i.test(text);
+}
+
+/** Options of {@link untilNetworkReady}; the clock and sleep are injectable for tests. */
+export interface NetworkWaitOptions {
+  /** How long to wait for the network in ms. Default 120 000. */
+  readonly timeoutMs?: number;
+  /** Pause between attempts in ms. Default 2 000. */
+  readonly intervalMs?: number;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  /** Called before each pause, with the attempt number that failed. */
+  readonly onWait?: (attempt: number) => void;
+}
+
+/**
+ * Runs `attempt` until it stops failing with "Network is unreachable". `sys.boot_completed`
+ * comes before the emulator's network is up (seen on API 34 images, where the first `nc`
+ * failed 3 s after boot), so the first request is retried until the network is there. Any
+ * other failure, a refused connection included, is thrown at once: it is a real failure.
+ */
+export async function untilNetworkReady<T>(
+  attempt: () => Promise<T>,
+  options: NetworkWaitOptions = {},
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const intervalMs = options.intervalMs ?? 2_000;
+  const now = options.now ?? Date.now;
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = now() + timeoutMs;
+  for (let n = 1; ; n++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!isNetworkNotReady(error) || now() + intervalMs > deadline) throw error;
+      options.onWait?.(n);
+      await sleep(intervalMs);
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const server = await startReferenceApi();
   const failures: string[] = [];
@@ -69,7 +114,9 @@ async function main(): Promise<void> {
     if (!ok) failures.push(message);
   };
   try {
-    const health = await fromDevice(server.port, '/health');
+    const health = await untilNetworkReady(() => fromDevice(server.port, '/health'), {
+      onWait: (n) => process.stdout.write(`wait the emulator's network is not up yet (try ${n})\n`),
+    });
     check(
       health.status === 200,
       `GET ${server.emulatorUrl}/health answers 200 (got ${health.status})`,
