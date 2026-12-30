@@ -82,6 +82,18 @@ export interface DoctorEnv {
     readonly state: string;
     readonly props: Readonly<Record<string, string>>;
   }[];
+  /** `process.arch`, for example `x64` or `arm64`. */
+  readonly arch: string;
+  /** Path of the SDK's emulator binary (`resolveSdkTools` of `@prismtest/android`); undefined without an SDK. */
+  emulatorPath(): string | undefined;
+  /** `listSystemImages` of `@prismtest/android`: images installed in the SDK. */
+  systemImages(sdkRoot: string): readonly { readonly package: string; readonly abi: string }[];
+  /** `hostAbis` of `@prismtest/android`: system-image ABIs this machine runs with acceleration. */
+  hostAbis(): readonly string[];
+  /** `parseAccelCheck` of `@prismtest/android`. */
+  parseAccelCheck(output: string): { readonly usable: boolean; readonly message: string };
+  /** Whether this user can open the path for reading and writing (used for `/dev/kvm`). */
+  canReadWrite(path: string): boolean;
 }
 
 /** Time limit of each local command. */
@@ -160,6 +172,19 @@ export async function systemDoctorEnv(): Promise<DoctorEnv> {
     androidSdk: () => android.androidSdkRoot(process.env),
     adbPath: () => android.resolveAdbPath(process.env),
     parseDevices: (output) => android.parseDevices(output),
+    arch: process.arch,
+    emulatorPath: () => android.resolveSdkTools(process.env)?.emulator,
+    systemImages: (sdkRoot) => android.listSystemImages(sdkRoot),
+    hostAbis: () => android.hostAbis(process.arch),
+    parseAccelCheck: (output) => android.parseAccelCheck(output),
+    canReadWrite: (path) => {
+      try {
+        accessSync(path, constants.R_OK | constants.W_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    },
   };
 }
 
@@ -416,6 +441,195 @@ export async function checkDevices(env: DoctorEnv, adbWorks: boolean): Promise<C
 }
 
 /**
+ * The Android emulator binary of the SDK (`$ANDROID_HOME/emulator/emulator`): runs
+ * `emulator -version`. Missing or not runnable is a warning: real and cloud devices work without
+ * it (EMU-5).
+ *
+ * @example
+ * ```ts
+ * await checkEmulator(env); // { status: 'ok', detail: 'Android emulator 35.2.10.0 (/sdk/emulator/emulator)', … }
+ * ```
+ */
+export async function checkEmulator(env: DoctorEnv): Promise<CheckResult> {
+  const base = { group: 'android', name: 'Emulator' } as const;
+  const path = env.androidSdk() === undefined ? undefined : env.emulatorPath();
+  if (path === undefined) {
+    return {
+      ...base,
+      status: 'warn',
+      detail: 'not checked, because ANDROID_HOME is not set',
+      fix: "Set ANDROID_HOME (see Android SDK above). Prism runs emulators with the SDK's own emulator.",
+    };
+  }
+  if (!env.isExecutable(path)) {
+    return {
+      ...base,
+      status: 'warn',
+      detail: `no emulator at ${path}`,
+      fix: 'Install it: sdkmanager "emulator" (or in Android Studio: SDK Manager > SDK Tools > Android Emulator). Only needed for emulators; real devices work without it.',
+    };
+  }
+  const result = await env.run(path, ['-version']);
+  const version = /Android emulator version (\S+)/.exec(`${result.stdout}\n${result.stderr}`)?.[1];
+  if (result.error !== undefined || result.code !== 0 || version === undefined) {
+    const said = lastLine(result.stderr) ?? lastLine(result.stdout);
+    // Linux: the emulator links system libraries the SDK does not ship (libpulse, libnss3, …).
+    const library = /error while loading shared libraries: ([^:\s]+)/.exec(
+      `${result.stderr}\n${result.stdout}`,
+    )?.[1];
+    // A warning, like a missing emulator: real and cloud devices work without one, so
+    // `prism doctor --require android` must not fail for teams that use only those.
+    return {
+      ...base,
+      status: 'warn',
+      detail: `${path} could not run (${result.error ?? `exit code ${String(result.code)}`})${said === undefined ? '' : `: ${said}`}`,
+      fix:
+        library === undefined
+          ? 'Reinstall it: sdkmanager "emulator".'
+          : `Install the system package that provides ${library} (on Debian and Ubuntu, libpulse.so.0 is in libpulse0: sudo apt-get install libpulse0).`,
+    };
+  }
+  return { ...base, status: 'ok', detail: `Android emulator ${version} (${path})` };
+}
+
+/** The last non-empty line of a tool's output, at most 200 characters. */
+function lastLine(text: string): string | undefined {
+  const line = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l !== '')
+    .pop();
+  return line === undefined ? undefined : line.slice(0, 200);
+}
+
+const ACCELERATION_FIX: Readonly<Partial<Record<NodeJS.Platform, string>>> = {
+  linux:
+    'Turn on virtualization (VT-x or AMD-V) in the firmware settings, load the kvm module (kvm_intel or kvm_amd), and give your user access to /dev/kvm: sudo usermod -aG kvm $USER, then log in again. On GitHub Actions, add a udev rule for /dev/kvm (see .github/workflows/android-emulator.yml).',
+  darwin:
+    'The emulator uses the Hypervisor.framework built into macOS; it needs a Mac with hardware virtualization, not a virtual machine without nested virtualization. On Apple silicon, use arm64-v8a system images.',
+  win32:
+    'Turn on "Windows Hypervisor Platform" in Windows Features (or install the Android Emulator hypervisor driver: sdkmanager "extras;google;Android_Emulator_hypervisor_driver"), and turn on virtualization in the firmware settings.',
+};
+
+/**
+ * Hardware acceleration for the emulator (KVM on Linux, Hypervisor.framework on macOS, WHPX or
+ * AEHD on Windows), from `emulator -accel-check`. Without the emulator binary, Linux still gets a
+ * `/dev/kvm` access check; other systems are not checked. No usable acceleration is a warning,
+ * like a missing emulator: real and cloud devices work without it.
+ *
+ * @example
+ * ```ts
+ * await checkAcceleration(env, true); // { status: 'ok', detail: 'KVM (version 12) is installed and usable.', … }
+ * ```
+ */
+export async function checkAcceleration(
+  env: DoctorEnv,
+  emulatorWorks: boolean,
+): Promise<CheckResult> {
+  const base = { group: 'android', name: 'Acceleration' } as const;
+  const fix =
+    ACCELERATION_FIX[env.platform] ?? 'Turn on hardware virtualization for the Android emulator.';
+  const path = emulatorWorks ? env.emulatorPath() : undefined;
+  if (path !== undefined) {
+    const result = await env.run(path, ['-accel-check']);
+    if (result.error !== undefined) {
+      return {
+        ...base,
+        status: 'warn',
+        detail: `emulator -accel-check could not run (${result.error})`,
+        fix: 'Run prism doctor again; if it keeps failing, reinstall the emulator: sdkmanager "emulator".',
+      };
+    }
+    const accel = env.parseAccelCheck(`${result.stdout}\n${result.stderr}`);
+    if (accel.usable) return { ...base, status: 'ok', detail: accel.message };
+    // A warning: without acceleration the emulator can't run, but real and cloud devices can.
+    return {
+      ...base,
+      status: 'warn',
+      detail:
+        accel.message === ''
+          ? `emulator -accel-check reported no usable acceleration (exit code ${String(result.code)})`
+          : accel.message,
+      fix,
+    };
+  }
+  if (env.platform === 'linux') {
+    return env.canReadWrite('/dev/kvm')
+      ? {
+          ...base,
+          status: 'ok',
+          detail: '/dev/kvm is usable (checked without the emulator)',
+        }
+      : {
+          ...base,
+          status: 'warn',
+          detail: '/dev/kvm is missing, or this user cannot open it',
+          fix,
+        };
+  }
+  return {
+    ...base,
+    status: 'warn',
+    detail: 'not checked without a working emulator',
+    fix: 'Install or repair the emulator (see Emulator above), then run prism doctor again.',
+  };
+}
+
+function listImages(images: readonly { readonly package: string }[]): string {
+  const names = images.map((i) => i.package.replace(/^system-images;/, ''));
+  const shown = names.slice(0, 4).join(', ');
+  return names.length > 4 ? `${shown} and ${names.length - 4} more` : shown;
+}
+
+/**
+ * System images installed in the SDK, and whether any of them matches this machine's CPU (only
+ * those run with acceleration: `x86_64`/`x86` on Intel and AMD, `arm64-v8a` on Apple silicon and
+ * other arm64 machines).
+ *
+ * @example
+ * ```ts
+ * checkSystemImages(env); // { status: 'ok', detail: '2 for this machine: android-34;google_apis;x86_64, android-29;default;x86_64', … }
+ * ```
+ */
+export function checkSystemImages(env: DoctorEnv): CheckResult {
+  const base = { group: 'android', name: 'System images' } as const;
+  const sdk = env.androidSdk();
+  if (sdk === undefined) {
+    return {
+      ...base,
+      status: 'warn',
+      detail: 'not checked, because ANDROID_HOME is not set',
+      fix: 'Set ANDROID_HOME (see Android SDK above).',
+    };
+  }
+  const images = env.systemImages(sdk.path);
+  const abis = env.hostAbis();
+  const suggested = `system-images;android-34;google_apis;${abis[0] ?? 'x86_64'}`;
+  if (images.length === 0) {
+    return {
+      ...base,
+      status: 'warn',
+      detail: 'none installed, so no emulator can be created',
+      fix: `Install one: sdkmanager "${suggested}". Only needed for emulators.`,
+    };
+  }
+  const runnable = abis.length === 0 ? images : images.filter((i) => abis.includes(i.abi));
+  if (runnable.length === 0) {
+    return {
+      ...base,
+      status: 'warn',
+      detail: `${images.length} installed, none for this ${env.arch} machine (needs ${abis.join(' or ')}): ${listImages(images)}`,
+      fix: `Install one for this CPU: sdkmanager "${suggested}"`,
+    };
+  }
+  return {
+    ...base,
+    status: 'ok',
+    detail: `${runnable.length} for this machine: ${listImages(runnable)}`,
+  };
+}
+
+/**
  * Xcode for iOS testing (macOS only): `xcodebuild -version`, and which
  * developer directory `xcode-select` points to.
  *
@@ -468,8 +682,20 @@ export async function runChecks(
   const required = new Set(options.require ?? []);
   const android = (async () => {
     const [java, adb] = await Promise.all([checkJava(env, required.has('android')), checkAdb(env)]);
-    const devices = await checkDevices(env, adb.status === 'ok');
-    return [java, checkAndroidSdk(env), adb, devices];
+    const [devices, emulator] = await Promise.all([
+      checkDevices(env, adb.status === 'ok'),
+      checkEmulator(env),
+    ]);
+    const acceleration = await checkAcceleration(env, emulator.status === 'ok');
+    return [
+      java,
+      checkAndroidSdk(env),
+      adb,
+      devices,
+      emulator,
+      acceleration,
+      checkSystemImages(env),
+    ];
   })();
   const ios: Promise<CheckResult[]> =
     env.platform === 'darwin'
