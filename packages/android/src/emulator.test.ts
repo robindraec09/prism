@@ -526,4 +526,27 @@ describe('Emulators with fake SDK tools', () => {
       .poll(async () => (await emulators.running()).length, { timeout: 10_000, interval: 100 })
       .toBe(0);
   });
+
+  it('on a boot timeout, stops what the emulator started too (its qemu) before rejecting', async () => {
+    const emulators = fake.make({ FAKE_NEVER_BOOTS: '1', FAKE_EMULATOR_CHILD: '1' });
+    await emulators.create({ name: 'slow', systemImage: IMAGE });
+    await expect(emulators.boot('slow', { timeoutMs: 800 })).rejects.toMatchObject({
+      code: 'BOOT_TIMEOUT',
+    });
+    const pidFile = join(fake.state, 'child.pid');
+    expect(existsSync(pidFile)).toBe(true);
+    const child = Number(readFileSync(pidFile, 'utf8'));
+    const alive = () => {
+      try {
+        process.kill(child, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    // Gone by the time boot() rejected: no wait here.
+    const leftOver = alive();
+    if (leftOver) process.kill(child, 'SIGKILL');
+    expect(leftOver).toBe(false);
+  });
 });

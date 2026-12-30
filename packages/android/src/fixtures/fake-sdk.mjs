@@ -9,7 +9,9 @@
 //   calls.jsonl             every call: { tool, args, stdin }
 // Behaviour switches (environment): FAKE_BOOT_MS (default 300), FAKE_EMULATOR_FAIL=1 (exits at
 // once with an error), FAKE_NEVER_BOOTS=1 (sys.boot_completed stays empty),
-// FAKE_AVDMANAGER_NOOP=1 (`create avd` exits 0 without creating anything).
+// FAKE_AVDMANAGER_NOOP=1 (`create avd` exits 0 without creating anything), FAKE_EMULATOR_CHILD=1
+// (the emulator starts a child process, as the real launcher starts qemu, and writes its pid to
+// $FAKE_SDK_STATE/child.pid; the child ignores the parent and lives for at most 60 s).
 import {
   appendFileSync,
   existsSync,
@@ -19,6 +21,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
 const [tool, ...args] = process.argv.slice(2);
@@ -101,6 +104,13 @@ function emulator() {
     }),
   );
   console.log(`INFO | fake emulator ${avd} on ${serial}`);
+  if (process.env.FAKE_EMULATOR_CHILD === '1') {
+    // Same process group as this launcher (not detached), like qemu under the real emulator.
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      stdio: 'ignore',
+    });
+    writeFileSync(join(state, 'child.pid'), String(child.pid));
+  }
   const kill = join(runningDir, `${serial}.kill`);
   const parent = process.ppid;
   const timer = setInterval(() => {

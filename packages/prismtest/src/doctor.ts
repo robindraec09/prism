@@ -442,7 +442,8 @@ export async function checkDevices(env: DoctorEnv, adbWorks: boolean): Promise<C
 
 /**
  * The Android emulator binary of the SDK (`$ANDROID_HOME/emulator/emulator`): runs
- * `emulator -version`. Missing is a warning: real devices work without it (EMU-5).
+ * `emulator -version`. Missing or not runnable is a warning: real and cloud devices work without
+ * it (EMU-5).
  *
  * @example
  * ```ts
@@ -476,9 +477,11 @@ export async function checkEmulator(env: DoctorEnv): Promise<CheckResult> {
     const library = /error while loading shared libraries: ([^:\s]+)/.exec(
       `${result.stderr}\n${result.stdout}`,
     )?.[1];
+    // A warning, like a missing emulator: real and cloud devices work without one, so
+    // `prism doctor --require android` must not fail for teams that use only those.
     return {
       ...base,
-      status: 'fail',
+      status: 'warn',
       detail: `${path} could not run (${result.error ?? `exit code ${String(result.code)}`})${said === undefined ? '' : `: ${said}`}`,
       fix:
         library === undefined
@@ -511,7 +514,8 @@ const ACCELERATION_FIX: Readonly<Partial<Record<NodeJS.Platform, string>>> = {
 /**
  * Hardware acceleration for the emulator (KVM on Linux, Hypervisor.framework on macOS, WHPX or
  * AEHD on Windows), from `emulator -accel-check`. Without the emulator binary, Linux still gets a
- * `/dev/kvm` access check; other systems are not checked.
+ * `/dev/kvm` access check; other systems are not checked. No usable acceleration is a warning,
+ * like a missing emulator: real and cloud devices work without it.
  *
  * @example
  * ```ts
@@ -538,9 +542,10 @@ export async function checkAcceleration(
     }
     const accel = env.parseAccelCheck(`${result.stdout}\n${result.stderr}`);
     if (accel.usable) return { ...base, status: 'ok', detail: accel.message };
+    // A warning: without acceleration the emulator can't run, but real and cloud devices can.
     return {
       ...base,
-      status: 'fail',
+      status: 'warn',
       detail:
         accel.message === ''
           ? `emulator -accel-check reported no usable acceleration (exit code ${String(result.code)})`

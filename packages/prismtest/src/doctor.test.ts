@@ -410,7 +410,7 @@ describe('emulator checks (EMU-5)', () => {
   const emulator = '/sdk/emulator/emulator';
   const accel = (status: number, message: string) => ok(`accel:\n${status}\n${message}\naccel\n`);
 
-  it('checkEmulator: not checked without an SDK, warns when missing, fails when broken', async () => {
+  it('checkEmulator: not checked without an SDK, warns when missing or broken', async () => {
     expect(await checkEmulator(fakeEnv({ emulatorPath: emulator }))).toMatchObject({
       status: 'warn',
       detail: 'not checked, because ANDROID_HOME is not set',
@@ -426,8 +426,9 @@ describe('emulator checks (EMU-5)', () => {
       executables: [emulator],
       commands: { [`${emulator} -version`]: { code: 1, stdout: '', stderr: 'boom' } },
     });
+    // Broken is a warning like missing: real and cloud devices don't need the emulator.
     expect(await checkEmulator(broken)).toMatchObject({
-      status: 'fail',
+      status: 'warn',
       detail: `${emulator} could not run (exit code 1): boom`,
     });
     const noLib = fakeEnv({
@@ -444,7 +445,7 @@ describe('emulator checks (EMU-5)', () => {
       },
     });
     expect(await checkEmulator(noLib)).toMatchObject({
-      status: 'fail',
+      status: 'warn',
       detail: expect.stringMatching(
         /could not run \(exit code 127\): .*libpulse\.so\.0: cannot open/,
       ),
@@ -476,10 +477,10 @@ describe('emulator checks (EMU-5)', () => {
       [
         'linux',
         accel(8, '/dev/kvm is not found: VT disabled in BIOS or KVM kernel module not loaded'),
-        'fail',
+        'warn',
       ],
-      ['darwin', accel(1, 'Hypervisor.Framework is not supported'), 'fail'],
-      ['win32', accel(4, 'Please install Android Emulator hypervisor driver'), 'fail'],
+      ['darwin', accel(1, 'Hypervisor.Framework is not supported'), 'warn'],
+      ['win32', accel(4, 'Please install Android Emulator hypervisor driver'), 'warn'],
     ] as const;
     for (const [platform, result, status] of cases) {
       const env = fakeEnv({
@@ -491,7 +492,7 @@ describe('emulator checks (EMU-5)', () => {
       const check = await checkAcceleration(env, true);
       expect(check.status).toBe(status);
       expect(check.detail).toBe(parseAccelCheck(result.stdout).message);
-      if (status === 'fail') {
+      if (status === 'warn') {
         expect(check.fix).toContain(
           {
             linux: '/dev/kvm',
@@ -580,14 +581,35 @@ describe('emulator checks (EMU-5)', () => {
     const { text, exitCode } = formatDoctorReport(results, { require: [], platform: 'linux' });
     expect(exitCode).toBe(0);
     expect(text).toContain(
-      '  fail  Acceleration     /dev/kvm is not found: VT disabled in BIOS or KVM kernel module not loaded\n' +
+      '  warn  Acceleration     /dev/kvm is not found: VT disabled in BIOS or KVM kernel module not loaded\n' +
         '                         fix: Turn on virtualization (VT-x or AMD-V)',
     );
     expect(text).toContain(
       '  warn  System images    none installed, so no emulator can be created\n',
     );
+    // --require android fails on adb (needed for every device), not on the emulator: a team that
+    // tests only on real or cloud devices passes with an unusable emulator.
     const required = formatDoctorReport(results, { require: ['android'], platform: 'linux' });
     expect(required.exitCode).toBe(1);
-    expect(required.text).toContain('Required checks failed: adb, Acceleration.');
+    expect(required.text).toContain('Required checks failed: adb.');
+  });
+
+  it('--require android passes with a broken emulator and no acceleration when adb works', async () => {
+    const env = fakeEnv({
+      env: sdkEnv,
+      dirs: ['/sdk'],
+      emulatorPath: emulator,
+      executables: [emulator],
+      commands: {
+        [`${emulator} -version`]: { code: 127, stdout: '', stderr: 'libpulse.so.0: cannot open' },
+      },
+    });
+    const results = await runChecks(env, { require: ['android'] });
+    const android = results.filter((r) => r.group === 'android');
+    expect(android.find((r) => r.name === 'Emulator')?.status).toBe('warn');
+    expect(android.find((r) => r.name === 'Acceleration')?.status).not.toBe('fail');
+    const failing = android.filter((r) => r.status === 'fail').map((r) => r.name);
+    expect(failing).not.toContain('Emulator');
+    expect(failing).not.toContain('Acceleration');
   });
 });

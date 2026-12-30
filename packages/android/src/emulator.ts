@@ -554,8 +554,13 @@ function portIsFree(port: number): Promise<boolean> {
   });
 }
 
+/** How long a stopped emulator gets to exit after SIGTERM, and again after SIGKILL. */
+const KILL_GRACE_MS = 5000;
+
 interface Started {
   readonly pid: number | undefined;
+  /** Whether it leads its own process group (spawned detached on Linux and macOS). */
+  readonly group: boolean;
   readonly logPath: string;
   exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   readonly exited: Promise<void>;
@@ -910,13 +915,7 @@ export class Emulators {
     try {
       await this.waitForBoot(serial, Date.now() + timeoutMs, started);
     } catch (e) {
-      if (started.exit === undefined && started.pid !== undefined) {
-        try {
-          process.kill(started.pid);
-        } catch {
-          // Already gone.
-        }
-      }
+      if (started.exit === undefined) await this.killStarted(started);
       this.started.delete(serial);
       throw e;
     }
@@ -961,6 +960,7 @@ export class Emulators {
     }
     const started: Started = {
       pid: child.pid,
+      group: !batch && process.platform !== 'win32',
       logPath,
       exit: undefined,
       exited: new Promise<void>((resolve) => {
@@ -976,6 +976,53 @@ export class Emulators {
     };
     child.unref();
     return started;
+  }
+
+  /**
+   * Stops an emulator this instance started that did not boot, with everything it started: the
+   * whole process group on Linux and macOS (the launcher leads it, and qemu runs in it), the
+   * process tree on Windows (`taskkill /T /F`). SIGTERM first, SIGKILL after a grace period. Waits,
+   * bounded, until the processes are gone, so the console port and the AVD's lock files are free
+   * when `boot()` rejects.
+   */
+  private async killStarted(started: Started): Promise<void> {
+    const pid = started.pid;
+    if (pid === undefined) return;
+    if (process.platform === 'win32') {
+      await runTool('taskkill', ['/PID', String(pid), '/T', '/F'], { timeoutMs: KILL_GRACE_MS });
+      await Promise.race([started.exited, sleep(KILL_GRACE_MS, undefined, { ref: false })]);
+      return;
+    }
+    const target = started.group ? -pid : pid;
+    const send = (signal: NodeJS.Signals): void => {
+      try {
+        process.kill(target, signal);
+      } catch {
+        // Already gone.
+      }
+    };
+    const alive = (): boolean => {
+      try {
+        process.kill(target, 0);
+        return true;
+      } catch (e) {
+        return (e as NodeJS.ErrnoException).code === 'EPERM';
+      }
+    };
+    const waitGone = async (ms: number): Promise<boolean> => {
+      const end = Date.now() + ms;
+      while (alive()) {
+        if (Date.now() >= end) return false;
+        await sleep(50);
+      }
+      return true;
+    };
+    send('SIGTERM');
+    if (!(await waitGone(KILL_GRACE_MS))) {
+      send('SIGKILL');
+      await waitGone(KILL_GRACE_MS);
+    }
+    await Promise.race([started.exited, sleep(1000, undefined, { ref: false })]);
   }
 
   private async waitForBoot(serial: string, deadline: number, started: Started | undefined) {
