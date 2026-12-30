@@ -65,6 +65,10 @@
     "KnownImageFormat": { "enum": ["png", "jpeg"] },
     "KnownEventSource": { "enum": ["agent", "host"] },
     "KnownNativeEngine": { "enum": ["uiautomator", "nspredicate", "classchain"] },
+    "KnownAppState": {
+      "description": "App states defined in 1.0 (protocol.md 7.1 app.state, 8 app.stateChanged). App states on the wire stay open.",
+      "enum": ["notInstalled", "notRunning", "background", "foreground"]
+    },
     "KnownCapability": {
       "description": "Capabilities defined in 1.0 (protocol.md 5.4). Capability strings on the wire stay open.",
       "enum": [

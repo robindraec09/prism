@@ -1,4 +1,5 @@
 import type { Capability } from './capabilities.js';
+import type { WebViewDescriptor } from './contexts.js';
 import { PrismError, type WireError } from './errors.js';
 import type { Rect, Rotation } from './geometry.js';
 import type { OpenString } from './open-string.js';
@@ -475,3 +476,26 @@ export type WireScreenshot = {
   | { readonly data: string; readonly artifactId?: never }
   | { readonly artifactId: string; readonly data?: never }
 );
+
+/**
+ * The result of the agent command `context.list` (protocol 1.1, §7.1): the
+ * `webview` nodes of one snapshot. Host drivers join them with the web
+ * backend's pages into `ContextList` entries (§4.5.1); a 1.0 agent
+ * answers `unsupported` instead.
+ *
+ * @example
+ * ```ts
+ * import type { WireContextListResult } from '@prismtest/core';
+ *
+ * const r: WireContextListResult = {
+ *   snapshotId: 'k7q2xm4p.s-31',
+ *   webviews: [{ nodeId: 'n14', snapshotId: 'k7q2xm4p.s-31', appId: 'com.example.shop',
+ *     bounds: { x: 0, y: 80, width: 411, height: 786 }, onScreen: true }],
+ * };
+ * ```
+ */
+export interface WireContextListResult {
+  /** The snapshot the agent took; every descriptor carries the same ID. */
+  readonly snapshotId: string;
+  readonly webviews: readonly WebViewDescriptor[];
+}

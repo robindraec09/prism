@@ -332,6 +332,7 @@ export type {
   ResumeFrame,
   Timing,
   VersionBody,
+  WireContextListResult,
   WireEvent,
   WireFailure,
   WireRequest,

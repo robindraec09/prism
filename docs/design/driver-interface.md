@@ -4,7 +4,7 @@
 | --- | --- |
 | Task | P0-03; phase 1 members P1-01 (§4, "Phase 1 members") |
 | Requirements | CORE-1 (types for CORE-2, CORE-3, CORE-4, CORE-5, CORE-9 used by later tasks); P1-01: CORE-4, CORE-8, CORE-9, HYB-1, HYB-3 |
-| Protocol version | 1.0.0, revision 5 ([`protocol.md`](./protocol.md), [`protocol.schema.json`](./protocol.schema.json)) |
+| Protocol version | 1.1.0, revision 8 ([`protocol.md`](./protocol.md), [`protocol.schema.json`](./protocol.schema.json)) |
 | Status | Draft, for review |
 | Code | `packages/core/src/driver/*.ts`, exported from `packages/core/src/index.ts` |
 
@@ -41,10 +41,10 @@ await session.close();
 | `driver.ts` | `Driver`, `DriverSession`, `DriverLaunchOptions`, `SessionInfo`, `DeviceInfo`, `AppSpec`, `TreeOptions`, `FindOptions`, `WaitForIdleOptions` |
 | `lifecycle.ts` | P1-01: `AppLaunch`, `LaunchAppResult`, `InstalledApp`, `ResetAppOptions`, `KNOWN_APP_STATES`, `AppState` |
 | `recording.ts` | P1-01: `RecordingOptions`, `Recording`, `KNOWN_VIDEO_FORMATS` |
-| `contexts.ts` | P1-01: `WebViewDescriptor`, `ContextInfo` (`NativeContextInfo` \| `WebContextInfo`), `UninspectableWebView`, `ContextList` |
+| `contexts.ts` | P1-01: `WebViewDescriptor` (`onScreen` since protocol 1.1), `ContextInfo` (`NativeContextInfo` \| `WebContextInfo`), `UninspectableWebView`, `ContextList` |
 | `events.ts` | P1-01: `DriverEventMap`, `DriverEvent`, `DriverEventName`, `DriverEventListener`, `KNOWN_DRIVER_EVENTS`, `KNOWN_CRASH_KINDS` |
 | `members.ts` | P1-01: `OptionalSessionMember`, `OPTIONAL_SESSION_MEMBERS`, `requireSessionMember`, `unsupportedMember` |
-| `wire.ts` | `PROTOCOL_VERSION`, `PROTOCOL_RANGE`, `negotiateProtocol` (P1-02), envelope types (`WireRequest`, `WireResponse`, `WireEvent`, frames), `hello`/`/version`/`/v1/health` bodies, `WireScreenshot` |
+| `wire.ts` | `PROTOCOL_VERSION`, `PROTOCOL_RANGE`, `negotiateProtocol` (P1-02), envelope types (`WireRequest`, `WireResponse`, `WireEvent`, frames), `hello`/`/version`/`/v1/health` bodies, `WireScreenshot`, `WireContextListResult` (P1-02) |
 
 ## 2. Rules the types follow
 
@@ -155,7 +155,7 @@ Rules the members follow:
 - **`select` falls back like `find`.** A web driver answers `unsupported` for an element it cannot set natively (a custom ARIA dropdown), and core then uses the composite it uses on native platforms; `value` exists only on web. `label` is matched after §3.4 normalisation, exact and case-sensitive.
 - **Contexts are scoped sessions.** `attachContext` returns a `DriverSession` for that context instead of adding a `context` option to every member, so `FindOptions` keeps no `context` option and each existing member stays as it was. Hybrid actions in a scoped session are still injected natively (§4.5, D7). Attaching an attached context returns the same scoped session; `attachContext('native')` returns the session itself; closing the parent closes every scoped session.
 - **Events are a closed union.** `DriverEvent` narrows `data` on `name`. Drivers drop unknown event names, as protocol §5.2 rule 3 says receivers do, so a new event reaches core only when core adds it to `DriverEventMap`. `alert.appeared` / `alert.dismissed` come with the alert members (not in P1-01), `metrics.sample` with phase 3. Listeners are called synchronously, must not throw (drivers ignore what they throw), and get no events after `close()`.
-- **Known values are runtime constants** (§2 rule 3): `KNOWN_APP_STATES` (§7.1 `app.state`), `KNOWN_CRASH_KINDS` (§8 `app.crashed`), `KNOWN_DRIVER_EVENTS`, `KNOWN_VIDEO_FORMATS`. Values core receives are open strings (`AppState`, crash `kind`, `Recording.format`). `members.test.ts` compares `KNOWN_APP_STATES` and `KNOWN_DRIVER_EVENTS` with protocol.md (§7.1 `app.state` row, §8 phase 1 events); the schema has no definitions for phase 1 results yet, so when P1-02 adds them the schema sync test compares these lists with them too.
+- **Known values are runtime constants** (§2 rule 3): `KNOWN_APP_STATES` (§7.1 `app.state`), `KNOWN_CRASH_KINDS` (§8 `app.crashed`), `KNOWN_DRIVER_EVENTS`, `KNOWN_VIDEO_FORMATS`. Values core receives are open strings (`AppState`, crash `kind`, `Recording.format`). `members.test.ts` compares `KNOWN_APP_STATES` and `KNOWN_DRIVER_EVENTS` with protocol.md (§7.1 `app.state` row, §8 phase 1 events); `protocol-sync.test.ts` compares `KNOWN_APP_STATES` with the schema's `KnownAppState`, and the fields of `WebViewDescriptor` (including the 1.1 `onScreen`) and of `WireContextListResult` (`wire.ts`, the agent's `context.list` result) with the schema's `WebViewDescriptor` and `ContextListResult`.
 
 ### Cookies (P0-25b, API-8)
 

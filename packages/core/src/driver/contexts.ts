@@ -24,6 +24,12 @@ export interface WebViewDescriptor {
   readonly pid?: number;
   /** App the WebView belongs to. */
   readonly appId: string;
+  /**
+   * Protocol 1.1 (§2.8): the `webview` node's `onScreen`. The host uses it
+   * to pair WebViews that have the same bounds (pages of a pager) with their
+   * pages. Absent from 1.0 agents.
+   */
+  readonly onScreen?: boolean;
 }
 
 /**
