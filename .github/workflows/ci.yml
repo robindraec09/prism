@@ -224,6 +224,15 @@ jobs:
         with:
           validate-wrappers: true
           cache-provider: basic
+      # TEMPORARY (P1-49 discovery, reverted in the next commit): newest AndroidX releases.
+      - name: TEMPORARY list AndroidX versions
+        run: |
+          for a in androidx/lifecycle/lifecycle-runtime androidx/activity/activity-compose androidx/compose/compose-bom; do
+            echo "== $a"
+            curl -fsSL "https://dl.google.com/android/maven2/$a/maven-metadata.xml" \
+              | grep -o '<version>[^<]*</version>' | sed 's/<[^>]*>//g' | tail -n 25 | tr '\n' ' '
+            echo
+          done
       - run: ./gradlew --continue --warning-mode all lintDebug assembleDebug
       # Licence guard (CLAUDE.md; P1-49: "Apache-2.0 runtime only"). Unlike the agent, the app uses
       # AndroidX and Compose, so the allowlist is by group: every entry below is published under
