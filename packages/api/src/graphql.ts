@@ -32,13 +32,21 @@ export interface GraphQLRequestOptions extends Omit<
   operationName?: string;
   /** Protocol extensions (for example persisted-query hashes), sent as JSON. */
   extensions?: Readonly<Record<string, unknown>>;
-  /** The endpoint, relative to the client's `baseURL` or absolute. Default `/graphql`. */
+  /**
+   * The endpoint, relative to the client's `baseURL` or absolute. Default
+   * `/graphql`. `query` names the GraphQL document here, so put other URL
+   * query parameters in `url` (`url: '/graphql?tenant=a'`); with `GET` the
+   * GraphQL parameters are appended to them.
+   */
   url?: string | URL;
   /**
    * `POST` (default) sends a JSON body. `GET` puts the request in the URL
    * query (`?query=…&variables=…`), as GraphQL over HTTP allows for queries
    * only: a mutation or subscription with `GET` is refused before sending.
-   * URLs are written to logs and reports, so send secret variables with POST.
+   * URLs are written to logs and reports: `maskUrl` masks the values of
+   * secret-named variables (`token`, `password`, `apiKey`, … at any depth),
+   * but a secret under another name stays readable, so send secret
+   * variables with POST.
    */
   method?: 'POST' | 'GET';
 }

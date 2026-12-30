@@ -41,6 +41,40 @@ function isSensitiveQueryKey(key: string): boolean {
 }
 
 /**
+ * GraphQL over HTTP GET sends the operation's variables as JSON in the
+ * `variables` query parameter (`api.graphql({ method: 'GET' })`). Returns
+ * that JSON with the values of secret-named variables, at any depth,
+ * replaced by `***`, or `undefined` when nothing needs masking (or the
+ * value is not a JSON object).
+ */
+function maskGraphQLVariables(value: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return undefined;
+  let changed = false;
+  const walk = (node: unknown): unknown => {
+    if (Array.isArray(node)) return node.map(walk);
+    if (typeof node !== 'object' || node === null) return node;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (isSensitiveQueryKey(k) && v !== null) {
+        changed = true;
+        out[k] = MASK;
+      } else {
+        out[k] = walk(v);
+      }
+    }
+    return out;
+  };
+  const masked = walk(parsed);
+  return changed ? JSON.stringify(masked) : undefined;
+}
+
+/**
  * Marks a query parameter name as secret for this process: from now on
  * {@link maskUrl} (and so request logs, `HttpRequestError` messages,
  * `res.request.url` and metrics URLs) replaces its value with `***`. Names
@@ -157,7 +191,10 @@ export function maskHeaders(
  * `https://ghp_xxx@github.com`), and the values of query parameters whose
  * names look secret (`token`, `api_key`, `access_token`, `password`,
  * `signature`, ...), are exactly `key`, `sig`, `code`, `auth` or `jwt`, or
- * were marked with {@link registerSecretQueryParam}.
+ * were marked with {@link registerSecretQueryParam}. In a GraphQL
+ * `variables` parameter holding JSON (GraphQL over HTTP GET), the values of
+ * variables with such names are masked at any depth, so
+ * `?variables={"input":{"password":"pw"}}` keeps its other variables.
  *
  * @param url - The URL to mask.
  * @returns The masked URL.
@@ -177,8 +214,11 @@ export function maskUrl(url: string | URL): string {
     return parsed.href;
   }
   let sensitiveQuery = false;
-  for (const key of parsed.searchParams.keys()) {
-    if (isSensitiveQueryKey(key)) {
+  for (const [key, value] of parsed.searchParams) {
+    if (
+      isSensitiveQueryKey(key) ||
+      (key === 'variables' && maskGraphQLVariables(value) !== undefined)
+    ) {
       sensitiveQuery = true;
       break;
     }
@@ -196,7 +236,14 @@ export function maskUrl(url: string | URL): string {
   if (sensitiveQuery) {
     const params = new URLSearchParams();
     for (const [key, value] of copy.searchParams) {
-      params.append(key, isSensitiveQueryKey(key) ? MASK : value);
+      params.append(
+        key,
+        isSensitiveQueryKey(key)
+          ? MASK
+          : key === 'variables'
+            ? (maskGraphQLVariables(value) ?? value)
+            : value,
+      );
     }
     copy.search = params.toString();
   }
