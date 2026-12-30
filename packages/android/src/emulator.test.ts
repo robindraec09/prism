@@ -387,6 +387,17 @@ describe('Emulators with fake SDK tools', () => {
     });
   });
 
+  it('reports avdmanager output when it exits 0 but the AVD is not in the AVD home', async () => {
+    const create = fake
+      .make({ FAKE_AVDMANAGER_NOOP: '1' })
+      .create({ name: 'ghost', systemImage: IMAGE });
+    await expect(create).rejects.toMatchObject({
+      code: 'TOOL_FAILED',
+      fix: expect.stringContaining('ANDROID_AVD_HOME'),
+    });
+    await expect(create).rejects.toThrow(/no AVD "ghost" is in .*Loading local repository/s);
+  });
+
   it('boots headless, waits for sys.boot_completed, reuses a running AVD, shuts down and wipes', async () => {
     const emulators = fake.make();
     await emulators.create({ name: 'prism-34', systemImage: IMAGE });

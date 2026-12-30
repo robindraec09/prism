@@ -772,7 +772,17 @@ export class Emulators {
         'avdmanager needs Java 17 or newer; run "prism doctor" to check.',
       );
     }
-    return this.findAvd(opts.name);
+    const created = this.listAvds().find((a) => a.name === opts.name);
+    if (created === undefined) {
+      // avdmanager said it worked, but wrote somewhere else (another AVD home) or not at all.
+      const said = `${result.stdout}\n${result.stderr}`.trim().split(/\r?\n/).slice(-10).join('\n');
+      throw new EmulatorError(
+        'TOOL_FAILED',
+        `avdmanager exited 0, but no AVD "${opts.name}" is in ${this.avdHome}${said === '' ? '' : `. avdmanager printed:\n${said}`}`,
+        'Set ANDROID_AVD_HOME so avdmanager and Prism use the same AVD directory.',
+      );
+    }
+    return created;
   }
 
   /**

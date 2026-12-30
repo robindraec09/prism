@@ -8,7 +8,8 @@
 //   running/<serial>.kill   written by `adb emu kill`; the emulator sees it and exits
 //   calls.jsonl             every call: { tool, args, stdin }
 // Behaviour switches (environment): FAKE_BOOT_MS (default 300), FAKE_EMULATOR_FAIL=1 (exits at
-// once with an error), FAKE_NEVER_BOOTS=1 (sys.boot_completed stays empty).
+// once with an error), FAKE_NEVER_BOOTS=1 (sys.boot_completed stays empty),
+// FAKE_AVDMANAGER_NOOP=1 (`create avd` exits 0 without creating anything).
 import {
   appendFileSync,
   existsSync,
@@ -171,6 +172,10 @@ function avdmanager() {
   record(stdin);
   const name = option('-n');
   if (args[0] === 'create' && args[1] === 'avd') {
+    if (process.env.FAKE_AVDMANAGER_NOOP === '1') {
+      console.log('Loading local repository...');
+      return;
+    }
     const pkg = option('-k');
     const parts = pkg.split(';');
     if (!existsSync(join(process.env.ANDROID_HOME, ...parts))) {
