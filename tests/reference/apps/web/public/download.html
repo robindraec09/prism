@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Download</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Download</h1>
+      <ul>
+        <li>
+          <a data-testid="download-report" href="/download/report.csv"
+            >report.csv (attachment from the server)</a
+          >
+        </li>
+        <li>
+          <a data-testid="download-notes" href="/files/notes.txt" download="notes.txt"
+            >notes.txt (download attribute)</a
+          >
+        </li>
+        <li>
+          <a data-testid="download-large" href="/download/large.bin?size=1048576"
+            >large.bin (1 MiB)</a
+          >
+        </li>
+        <li>
+          <a data-testid="download-slow" href="/download/slow.txt?ms=1500"
+            >slow.txt (starts after 1.5 s)</a
+          >
+        </li>
+        <li>
+          <a data-testid="download-unicode" href="/download/unicode.txt"
+            >résumé.txt (name outside ASCII)</a
+          >
+        </li>
+        <li>
+          <button data-testid="download-generated" type="button">
+            generated.json (made in the page)
+          </button>
+        </li>
+      </ul>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      document.querySelector('[data-testid="download-generated"]').addEventListener('click', () => {
+        const blob = new Blob([JSON.stringify({ generated: true, origin: prism.here })], {
+          type: 'application/json',
+        });
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'generated.json';
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+      });
+      prism.ready();
+    </script>
+  </body>
+</html>

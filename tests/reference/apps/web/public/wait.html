@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Waiting</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      .stage {
+        position: relative;
+        height: 60px;
+        margin: 8px 0;
+      }
+      .overlay {
+        position: absolute;
+        inset: 0;
+        background: rgb(0 0 0 / 0.4);
+        color: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .moving {
+        position: absolute;
+        left: 0;
+        top: 10px;
+        transition: left 800ms linear;
+      }
+      .moving.moved {
+        left: 260px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Waiting</h1>
+      <p>
+        Each start button changes the page after <span data-testid="delay-ms"></span> ms (set with
+        ?delay=).
+      </p>
+      <p>Last clicked: <span data-testid="wait-result" role="status">nothing</span></p>
+
+      <section class="row">
+        <button data-testid="show-later" type="button">Show a button later</button>
+        <span data-testid="appear-slot"></span>
+      </section>
+      <section class="row">
+        <button data-testid="start-enable" type="button">Enable later</button>
+        <button data-testid="enable-later" type="button" disabled>Enabled later</button>
+      </section>
+      <section>
+        <button data-testid="start-move" type="button">Start moving</button>
+        <div class="stage">
+          <button data-testid="moving-button" class="moving" type="button">Moving</button>
+        </div>
+      </section>
+      <section>
+        <button data-testid="start-uncover" type="button">Remove the overlay later</button>
+        <div class="stage">
+          <button data-testid="covered-button" type="button">Covered</button>
+          <div class="overlay" data-testid="cover-overlay">Overlay</div>
+        </div>
+      </section>
+      <section>
+        <div class="stage">
+          <button data-testid="blocked-button" type="button">Always covered</button>
+          <div class="overlay" data-testid="blocker">Blocker that never goes away</div>
+        </div>
+      </section>
+      <section class="row">
+        <button data-testid="start-text" type="button">Change text later</button>
+        <span data-testid="changing-text">Waiting</span>
+      </section>
+      <section class="row">
+        <button data-testid="start-hide" type="button">Hide later</button>
+        <span data-testid="hide-later">Goes away</span>
+      </section>
+      <section class="row">
+        <button data-testid="start-count" type="button">Add five items</button>
+        <ul data-testid="count-list"></ul>
+      </section>
+      <section class="row">
+        <button data-testid="start-replace" type="button">Replace later</button>
+        <span data-testid="replace-slot"
+          ><button data-testid="replaced-button" type="button">Generation 1</button></span
+        >
+      </section>
+      <section class="row">
+        <button data-testid="invisible-button" type="button" style="visibility: hidden">
+          Invisible
+        </button>
+        <button
+          data-testid="zero-size-button"
+          type="button"
+          style="width: 0; height: 0; padding: 0; border: 0; overflow: hidden"
+        >
+          Zero size
+        </button>
+      </section>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      const param = new URLSearchParams(location.search).get('delay');
+      const requested = param === null || param === '' ? NaN : Number(param);
+      const DELAY =
+        Number.isFinite(requested) && requested >= 0 ? Math.min(requested, 10000) : 1000;
+      prism.show('delay-ms', String(DELAY));
+      const later = (fn) => setTimeout(fn, DELAY);
+      const report = (el) =>
+        el.addEventListener('click', () => prism.show('wait-result', el.textContent.trim()));
+
+      q('show-later').addEventListener('click', () =>
+        later(() => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.dataset.testid = 'appears-later';
+          button.textContent = 'Late button';
+          report(button);
+          q('appear-slot').append(button);
+        }),
+      );
+      q('start-enable').addEventListener('click', () =>
+        later(() => (q('enable-later').disabled = false)),
+      );
+      q('start-move').addEventListener('click', () => q('moving-button').classList.add('moved'));
+      q('start-uncover').addEventListener('click', () => later(() => q('cover-overlay').remove()));
+      q('start-text').addEventListener('click', () =>
+        later(() => prism.show('changing-text', 'Done')),
+      );
+      q('start-hide').addEventListener('click', () => later(() => (q('hide-later').hidden = true)));
+      q('start-count').addEventListener('click', () => {
+        for (let i = 1; i <= 5; i += 1) {
+          setTimeout(() => prism.log('count-list', `Item ${i}`), (DELAY / 5) * i);
+        }
+      });
+      let generation = 1;
+      q('start-replace').addEventListener('click', () =>
+        later(() => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.dataset.testid = 'replaced-button';
+          button.textContent = `Generation ${++generation}`;
+          report(button);
+          q('replaced-button').replaceWith(button);
+        }),
+      );
+      for (const id of [
+        'enable-later',
+        'moving-button',
+        'covered-button',
+        'blocked-button',
+        'replaced-button',
+        'invisible-button',
+        'zero-size-button',
+      ]) {
+        report(q(id));
+      }
+      prism.ready();
+    </script>
+  </body>
+</html>

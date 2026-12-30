@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Upload</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      .file-button {
+        display: inline-block;
+        padding: 6px 12px;
+        background: #446;
+        color: #fff;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Upload</h1>
+      <form data-testid="upload-form" aria-label="Upload" enctype="multipart/form-data">
+        <label>One file <input data-testid="single-file" name="single" type="file" /></label>
+        <label
+          >Several files <input data-testid="multi-file" name="several" type="file" multiple
+        /></label>
+        <label
+          >PNG images only
+          <input data-testid="image-file" name="image" type="file" accept="image/png"
+        /></label>
+        <!-- The input is hidden; users (and tests) reach it through its label. -->
+        <label class="file-button" data-testid="hidden-file-label" for="hidden-file"
+          >Choose a document</label
+        >
+        <input id="hidden-file" data-testid="hidden-file" name="hidden" type="file" hidden />
+        <div class="row">
+          <button data-testid="upload-submit" type="submit">Upload</button>
+          <button data-testid="upload-clear" type="reset">Clear</button>
+        </div>
+      </form>
+      <h2>Selected</h2>
+      <ul data-testid="file-list" aria-label="Selected files"></ul>
+      <h2>Received by the server</h2>
+      <ul data-testid="upload-result" aria-label="Uploaded files"></ul>
+      <p data-testid="upload-status" role="status"></p>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const form = document.querySelector('[data-testid="upload-form"]');
+      const list = document.querySelector('[data-testid="file-list"]');
+      const received = document.querySelector('[data-testid="upload-result"]');
+      // One line per selected file: "<input test ID>: <name> (<size> bytes)".
+      function render() {
+        list.replaceChildren();
+        for (const input of form.querySelectorAll('input[type="file"]')) {
+          for (const file of input.files) {
+            const item = document.createElement('li');
+            item.dataset.testid = 'file-entry';
+            item.textContent = `${input.dataset.testid}: ${file.name} (${file.size} bytes)`;
+            list.append(item);
+          }
+        }
+      }
+      for (const input of form.querySelectorAll('input[type="file"]'))
+        input.addEventListener('change', render);
+      form.addEventListener('reset', () => setTimeout(render));
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        prism.show('upload-status', 'Uploading…');
+        const response = await fetch('/api/upload', { method: 'POST', body: new FormData(form) });
+        const body = await response.json();
+        received.replaceChildren();
+        if (!response.ok) {
+          prism.show('upload-status', `Upload failed: ${body.error}`);
+          return;
+        }
+        for (const file of body.files) {
+          const item = document.createElement('li');
+          item.dataset.testid = 'uploaded-entry';
+          item.textContent = `${file.field}: ${file.name} (${file.size} bytes)`;
+          received.append(item);
+        }
+        prism.show(
+          'upload-status',
+          `Uploaded ${body.files.length} ${body.files.length === 1 ? 'file' : 'files'}`,
+        );
+      });
+      prism.ready();
+    </script>
+  </body>
+</html>

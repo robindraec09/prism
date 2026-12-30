@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Form controls</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Form controls</h1>
+      <form data-testid="profile-form" aria-label="Profile">
+        <label>Full name <input data-testid="name" name="name" /></label>
+        <p>Hello, <span data-testid="name-echo"></span></p>
+        <label>Email <input data-testid="email" name="email" type="email" /></label>
+        <label>Age <input data-testid="age" name="age" type="number" min="0" max="150" /></label>
+        <label>About you <textarea data-testid="bio" name="bio" rows="3"></textarea></label>
+        <p><span data-testid="bio-count">0</span> characters</p>
+        <label
+          >Country
+          <select data-testid="country" name="country">
+            <option value="">Choose…</option>
+            <option value="de">Germany</option>
+            <option value="fr">France</option>
+            <option value="jp">Japan</option>
+            <option value="us">United States</option>
+            <option value="xx" disabled>Unavailable</option>
+          </select>
+        </label>
+        <label
+          >Toppings
+          <select data-testid="toppings" name="toppings" multiple size="4">
+            <option value="cheese">Cheese</option>
+            <option value="ham">Ham</option>
+            <option value="mushrooms">Mushrooms</option>
+            <option value="olives">Olives</option>
+          </select>
+        </label>
+        <fieldset>
+          <legend>Plan</legend>
+          <label
+            ><input data-testid="plan-free" name="plan" type="radio" value="free" checked />
+            Free</label
+          >
+          <label><input data-testid="plan-pro" name="plan" type="radio" value="pro" /> Pro</label>
+        </fieldset>
+        <label
+          ><input data-testid="newsletter" name="newsletter" type="checkbox" /> Send me the
+          newsletter</label
+        >
+        <label
+          >Volume <input data-testid="volume" name="volume" type="range" min="0" max="10" value="5"
+        /></label>
+        <label>Date <input data-testid="date" name="date" type="date" /></label>
+        <label
+          >Member ID <input data-testid="readonly-field" name="memberId" value="M-0042" readonly
+        /></label>
+        <label
+          >Locked <input data-testid="disabled-field" name="locked" value="cannot change" disabled
+        /></label>
+        <div
+          data-testid="notes-editable"
+          contenteditable="true"
+          role="textbox"
+          aria-label="Notes"
+          class="box"
+        ></div>
+        <label>Shortcut keys <input data-testid="keys-input" name="keys" /></label>
+        <p>Last key: <span data-testid="key-log"></span></p>
+        <label><input data-testid="terms" name="terms" type="checkbox" /> I accept the terms</label>
+        <div class="row">
+          <button data-testid="submit" type="submit" disabled>Save profile</button>
+          <button data-testid="reset" type="reset">Reset</button>
+        </div>
+      </form>
+      <pre data-testid="form-result" aria-label="Saved profile"></pre>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const form = document.querySelector('[data-testid="profile-form"]');
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      q('name').addEventListener('input', (e) => prism.show('name-echo', e.target.value));
+      q('bio').addEventListener('input', (e) =>
+        prism.show('bio-count', String(e.target.value.length)),
+      );
+      q('terms').addEventListener('change', (e) => {
+        q('submit').disabled = !e.target.checked;
+      });
+      q('keys-input').addEventListener('keydown', (e) => {
+        const mods = ['Control', 'Alt', 'Shift', 'Meta'].filter((m) => e.getModifierState(m));
+        prism.show('key-log', [...mods, e.key].join('+'));
+      });
+      form.addEventListener('reset', () => {
+        setTimeout(() => {
+          prism.show('name-echo', '');
+          prism.show('bio-count', '0');
+          q('submit').disabled = true;
+          q('notes-editable').textContent = '';
+        });
+      });
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        const data = new FormData(form);
+        const result = {};
+        for (const key of new Set(data.keys())) {
+          const values = data.getAll(key);
+          result[key] = key === 'toppings' ? values : values[0];
+        }
+        result.newsletter = data.has('newsletter');
+        result.notes = q('notes-editable').textContent;
+        prism.show('form-result', JSON.stringify(result, null, 2));
+      });
+      prism.ready();
+    </script>
+  </body>
+</html>

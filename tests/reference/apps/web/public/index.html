@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Prism reference app</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Prism reference app</h1>
+      <nav aria-label="Pages">
+        <ul>
+          <li><a data-testid="nav-sign-in" href="/sign-in.html">Sign in</a></li>
+          <li><a data-testid="nav-orders" href="/orders.html">Orders</a></li>
+          <li><a data-testid="nav-form" href="/form.html">Form controls</a></li>
+          <li><a data-testid="nav-hover" href="/hover.html">Hover menu</a></li>
+          <li><a data-testid="nav-gestures" href="/gestures.html">Clicks and gestures</a></li>
+          <li><a data-testid="nav-scroll" href="/scroll.html">Long scrolling page</a></li>
+          <li><a data-testid="nav-drag" href="/drag.html">Drag and drop</a></li>
+          <li><a data-testid="nav-wait" href="/wait.html">Waiting</a></li>
+          <li><a data-testid="nav-dialogs" href="/dialogs.html">Dialogs</a></li>
+          <li><a data-testid="nav-popup" href="/popup.html">Tabs and popups</a></li>
+          <li><a data-testid="nav-shadow" href="/shadow.html">Shadow DOM</a></li>
+          <li><a data-testid="nav-frames" href="/frames.html">Frames</a></li>
+          <li><a data-testid="nav-upload" href="/upload.html">Upload</a></li>
+          <li><a data-testid="nav-download" href="/download.html">Download</a></li>
+        </ul>
+      </nav>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      prism.ready();
+    </script>
+  </body>
+</html>

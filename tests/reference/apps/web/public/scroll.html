@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Long scrolling page</title>
+    <link rel="stylesheet" href="/app.css" />
+    <style>
+      .sticky {
+        position: sticky;
+        top: 0;
+        background: #222;
+        color: #fff;
+        padding: 6px 8px;
+        z-index: 2;
+      }
+      .section {
+        height: 120px;
+        border-bottom: 1px solid #ddd;
+      }
+      .inner {
+        height: 200px;
+        width: 320px;
+        overflow-y: auto;
+        border: 1px solid #888;
+      }
+      .inner div {
+        height: 32px;
+      }
+      .horizontal {
+        width: 320px;
+        overflow-x: auto;
+        white-space: nowrap;
+        border: 1px solid #888;
+      }
+      .horizontal span {
+        display: inline-block;
+        width: 120px;
+        height: 40px;
+      }
+      .lazy {
+        height: 240px;
+        width: 320px;
+        overflow-y: auto;
+        border: 1px solid #888;
+      }
+      .lazy li {
+        height: 30px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <div class="sticky" data-testid="sticky-header">
+      Sticky header (covers what scrolls under it) · scrollY
+      <span data-testid="scroll-position">0</span>
+    </div>
+    <main>
+      <h1>Long scrolling page</h1>
+      <section>
+        <h2>Inner scroller</h2>
+        <div class="inner" data-testid="inner-scroller"></div>
+        <p>Inner target clicked: <span data-testid="inner-result">no</span></p>
+      </section>
+      <section>
+        <h2>Horizontal scroller</h2>
+        <div class="horizontal" data-testid="h-scroller"></div>
+        <p>Horizontal target clicked: <span data-testid="h-result">no</span></p>
+      </section>
+      <section>
+        <h2>Loads more as you scroll</h2>
+        <ol class="lazy" data-testid="lazy-list"></ol>
+        <p>Loaded: <span data-testid="lazy-count">0</span></p>
+      </section>
+      <div data-testid="sections"></div>
+      <button data-testid="bottom-button" type="button">Bottom button</button>
+      <p>Bottom button clicked: <span data-testid="bottom-result">no</span></p>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      const SECTIONS = 200;
+      for (let n = 1; n <= SECTIONS; n += 1) {
+        const section = document.createElement('div');
+        section.className = 'section';
+        section.dataset.testid = `section-${n}`;
+        section.textContent = `Section ${n}`;
+        q('sections').append(section);
+      }
+      for (let n = 1; n <= 100; n += 1) {
+        const item = document.createElement(n === 100 ? 'button' : 'div');
+        item.dataset.testid = n === 100 ? 'inner-target' : `inner-item-${n}`;
+        item.textContent = n === 100 ? 'Inner target' : `Inner item ${n}`;
+        q('inner-scroller').append(item);
+      }
+      for (let n = 1; n <= 30; n += 1) {
+        const item = document.createElement(n === 30 ? 'button' : 'span');
+        item.dataset.testid = n === 30 ? 'h-target' : `h-item-${n}`;
+        item.textContent = n === 30 ? 'Far right' : `Column ${n}`;
+        q('h-scroller').append(item);
+      }
+      q('inner-target').addEventListener('click', () => prism.show('inner-result', 'yes'));
+      q('h-target').addEventListener('click', () => prism.show('h-result', 'yes'));
+      q('bottom-button').addEventListener('click', () => prism.show('bottom-result', 'yes'));
+      addEventListener('scroll', () => prism.show('scroll-position', String(Math.round(scrollY))), {
+        passive: true,
+      });
+
+      // 100 items, 20 at a time, each batch added when the end of the list scrolls into view.
+      const lazy = q('lazy-list');
+      const sentinel = document.createElement('li');
+      sentinel.dataset.testid = 'lazy-sentinel';
+      sentinel.textContent = 'Loading more…';
+      lazy.append(sentinel);
+      let loaded = 0;
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (!entries.some((e) => e.isIntersecting)) return;
+          for (let i = 0; i < 20 && loaded < 100; i += 1) {
+            const item = document.createElement('li');
+            loaded += 1;
+            item.dataset.testid = `lazy-item-${loaded}`;
+            item.textContent = `Lazy item ${loaded}`;
+            lazy.insertBefore(item, sentinel);
+          }
+          prism.show('lazy-count', String(loaded));
+          if (loaded >= 100) {
+            observer.disconnect();
+            sentinel.textContent = 'All loaded';
+            sentinel.dataset.testid = 'lazy-end';
+          }
+        },
+        { root: lazy },
+      );
+      observer.observe(sentinel);
+      prism.ready();
+    </script>
+  </body>
+</html>

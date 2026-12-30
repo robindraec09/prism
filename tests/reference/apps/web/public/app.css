@@ -1,0 +1,48 @@
+/* Shared styles of the reference web app. System fonts only: nothing is loaded from the internet. */
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  padding: 0 16px 16px;
+  font:
+    16px/1.4 system-ui,
+    sans-serif;
+  color: #1b1b1f;
+  background: #fff;
+}
+header {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid #ccc;
+  margin-bottom: 12px;
+}
+section {
+  margin: 12px 0;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+label {
+  display: block;
+  margin: 6px 0;
+}
+.row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.box {
+  border: 1px solid #888;
+  padding: 8px;
+  min-height: 40px;
+}
+[hidden] {
+  display: none !important;
+}

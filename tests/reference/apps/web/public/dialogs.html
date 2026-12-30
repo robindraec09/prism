@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dialogs</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Dialogs</h1>
+      <div class="row">
+        <button data-testid="alert-button" type="button">Show alert</button>
+        <button data-testid="confirm-button" type="button">Show confirm</button>
+        <button data-testid="prompt-button" type="button">Show prompt</button>
+        <button data-testid="delayed-alert-button" type="button">Alert in 500 ms</button>
+      </div>
+      <p>Result: <span data-testid="dialog-result" role="status">none</span></p>
+      <ol data-testid="dialog-log" aria-label="Dialog log"></ol>
+      <section>
+        <h2>Leaving the page</h2>
+        <label
+          ><input data-testid="beforeunload-toggle" type="checkbox" /> Ask before leaving</label
+        >
+        <a data-testid="leave-link" href="/index.html">Leave this page</a>
+      </section>
+      <section>
+        <h2>Dialog while loading</h2>
+        <!-- ?alertOnLoad=1 shows an alert before the load event: navigation waits on it. -->
+        <a data-testid="alert-on-load-link" href="/dialogs.html?alertOnLoad=1"
+          >Open with an alert on load</a
+        >
+      </section>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      const result = (text) => {
+        prism.show('dialog-result', text);
+        prism.log('dialog-log', text);
+      };
+      q('alert-button').addEventListener('click', () => {
+        alert('Hello from Prism');
+        result('alert closed');
+      });
+      q('confirm-button').addEventListener('click', () => {
+        result(`confirm: ${confirm('Delete the order?')}`);
+      });
+      q('prompt-button').addEventListener('click', () => {
+        const answer = prompt('Your name?', 'Prism');
+        result(`prompt: ${answer === null ? 'null' : answer}`);
+      });
+      q('delayed-alert-button').addEventListener('click', () => {
+        setTimeout(() => {
+          alert('Delayed hello');
+          result('delayed alert closed');
+        }, 500);
+      });
+      const onBeforeUnload = (event) => {
+        event.preventDefault();
+        event.returnValue = '';
+      };
+      q('beforeunload-toggle').addEventListener('change', (event) => {
+        if (event.target.checked) addEventListener('beforeunload', onBeforeUnload);
+        else removeEventListener('beforeunload', onBeforeUnload);
+      });
+      if (new URLSearchParams(location.search).get('alertOnLoad') === '1') {
+        alert('Alert while loading');
+        result('load alert closed');
+      }
+      prism.ready();
+    </script>
+  </body>
+</html>

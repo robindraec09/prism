@@ -30,6 +30,9 @@ export default defineConfig({
       'packages/*/src/**/*.test.ts',
       'benchmarks/**/*.test.ts',
       'scripts/**/*.test.ts',
+      // The reference apps' own tests (P1-48). The reference specs (tests/reference/web, …)
+      // are not part of `pnpm test`.
+      'tests/reference/apps/*/*.test.ts',
       // Docs site (P0-14): page and snippet checks, base URL handling.
       'docs/site/test/**/*.test.ts',
       // The reference apps' own unit tests (P1-47). The reference suite's specs (P1-50) are

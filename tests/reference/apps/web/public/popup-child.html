@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Popup child</title>
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <header>
+      <a href="/" data-testid="home">Home</a>
+      <span>Origin <b data-testid="origin">?</b></span>
+    </header>
+    <main>
+      <h1>Popup child</h1>
+      <p>
+        Opened via <span data-testid="child-via"></span>; opener:
+        <span data-testid="child-opener"></span>
+      </p>
+      <label>Message <input data-testid="child-message" value="hello from the popup" /></label>
+      <div class="row">
+        <button data-testid="send-to-opener" type="button">Send to opener</button>
+        <button data-testid="close-self" type="button">Close this window</button>
+      </div>
+      <p data-testid="child-status" role="status"></p>
+    </main>
+    <script src="/config.js"></script>
+    <script src="/app.js"></script>
+    <script>
+      const q = (id) => document.querySelector(`[data-testid="${id}"]`);
+      prism.show('child-via', new URLSearchParams(location.search).get('via') ?? 'direct');
+      prism.show('child-opener', window.opener ? 'yes' : 'no');
+      q('send-to-opener').addEventListener('click', () => {
+        if (!window.opener) {
+          prism.show('child-status', 'No opener');
+          return;
+        }
+        // The opener may be on the other origin; only the two reference origins are trusted.
+        for (const origin of [prism.ref.originA, prism.ref.originB]) {
+          window.opener.postMessage(`${prism.here}: ${q('child-message').value}`, origin);
+        }
+        prism.show('child-status', 'Sent');
+      });
+      q('close-self').addEventListener('click', () => window.close());
+      prism.ready();
+    </script>
+  </body>
+</html>
