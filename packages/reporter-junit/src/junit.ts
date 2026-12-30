@@ -42,8 +42,10 @@ export interface JUnitReporterOptions {
  * `Expected:`/`Received:` for assertions), `<skipped/>`. As in Surefire, a
  * test that failed every attempt has its first run in `<failure>`/`<error>`
  * and later runs in `<rerunFailure>`/`<rerunError>`; a test that passed after
- * failing has its failed runs in `<flakyFailure>`/`<flakyError>`. Text is
- * already masked by the runner.
+ * failing has its failed runs in `<flakyFailure>`/`<flakyError>`. With
+ * runner projects, each suite is one project's file and its name and the
+ * test case class names start with the project (`firefox › cart.test.ts`).
+ * Text is already masked by the runner.
  *
  * @param options - Output file and root suite name.
  * @returns A reporter for `runTests({ reporters })`.
@@ -119,7 +121,7 @@ export function toJUnitXml(
     return suite;
   };
   for (const test of result.tests) {
-    const suite = suiteFor(test.relativeFile);
+    const suite = suiteFor(inProject(test.project, test.relativeFile));
     suite.tests++;
     suite.durationMs += test.durationMs;
     const first = test.attempts[0]?.startTime;
@@ -135,7 +137,7 @@ export function toJUnitXml(
     suite.cases.push(testCase(test));
   }
   for (const runError of result.errors) {
-    const suite = suiteFor(runError.relativeFile ?? 'Prism run');
+    const suite = suiteFor(inProject(runError.project, runError.relativeFile ?? 'Prism run'));
     suite.tests++;
     suite.errors++;
     suite.cases.push(runErrorCase(runError));
@@ -189,7 +191,7 @@ function testCase(test: TestCaseResult): string {
   const out = [
     `    <testcase${attrs({
       name: test.titlePath.join(' › '),
-      classname: test.relativeFile,
+      classname: inProject(test.project, test.relativeFile),
       time: seconds(test.durationMs),
       file: test.relativeFile,
       ...(test.location === undefined ? {} : { line: test.location.line }),
@@ -241,13 +243,22 @@ function runErrorCase(runError: RunError): string {
   return [
     `    <testcase${attrs({
       name: '[run error]',
-      classname: runError.relativeFile ?? 'Prism run',
+      classname: inProject(runError.project, runError.relativeFile ?? 'Prism run'),
       time: '0.000',
       ...(runError.relativeFile === undefined ? {} : { file: runError.relativeFile }),
     })}>`,
     `      <error${attrs(problemAttrs(runError.error, 'error'))}>${text(formatTestError(runError.error))}</error>`,
     '    </testcase>',
   ].join('\n');
+}
+
+/**
+ * The suite name and class name of a test or run error: the file, prefixed
+ * with the project (`firefox › tests/cart.test.ts`) when the run has
+ * projects, so the same file in two projects gives two suites.
+ */
+function inProject(project: string | undefined, name: string): string {
+  return project === undefined ? name : `${project} › ${name}`;
 }
 
 function isFailure(error: SerializedError | undefined): boolean {

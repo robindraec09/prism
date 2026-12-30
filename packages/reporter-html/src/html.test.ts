@@ -417,6 +417,73 @@ describe('toHtml', () => {
   });
 });
 
+describe('toHtml with projects (runner.md §5.3)', () => {
+  const run = result({
+    stats: { total: 3, passed: 2, failed: 1, flaky: 0, skipped: 0 },
+    projects: ['chromium', '<b>pixel</b>'],
+    tests: [
+      testCase({ id: 'cart.test.ts#0@chromium', project: 'chromium' }),
+      testCase({
+        id: 'cart.test.ts#0@<b>pixel</b>',
+        project: '<b>pixel</b>',
+        outcome: 'failed',
+        attempts: [attempt({ status: 'failed', errors: [assertion] })],
+      }),
+      testCase({
+        id: 'login.test.ts#0@<b>pixel</b>',
+        relativeFile: 'login.test.ts',
+        project: '<b>pixel</b>',
+      }),
+    ],
+  });
+  const html = toHtml(run);
+
+  it('has a project filter with a count per project, names escaped and numbered', () => {
+    expect(html).toContain(
+      '<input type="radio" name="project" id="p-all" value="all" checked><label for="p-all">All projects <span>3</span></label>',
+    );
+    expect(html).toContain(
+      '<input type="radio" name="project" id="p-0" value="0"><label for="p-0">chromium <span>1</span></label>',
+    );
+    expect(html).toContain(
+      '<input type="radio" name="project" id="p-1" value="1"><label for="p-1">&lt;b&gt;pixel&lt;/b&gt; <span>2</span></label>',
+    );
+    expect(html).not.toContain('<b>');
+    expect(html).toContain('2 projects: chromium, &lt;b&gt;pixel&lt;/b&gt;');
+  });
+
+  it('shows one section per project and file, and the project on every test', () => {
+    expect(html).toContain(
+      '<section class="file" data-project="0">\n<h3><span class="project">chromium</span> cart.test.ts',
+    );
+    expect(html).toContain(
+      '<section class="file" data-project="1">\n<h3><span class="project">&lt;b&gt;pixel&lt;/b&gt;</span> cart.test.ts',
+    );
+    expect(html.match(/<section class="file"/g)).toHaveLength(3);
+    expect(html).toContain('<details class="test" data-outcome="failed" data-project="1" open>');
+  });
+
+  it('filters by project with CSS alone, combined with the outcome filter', () => {
+    expect(html).toContain(
+      'body:has(#p-1:checked) .test:not([data-project="1"]),body:has(#p-1:checked) .file:not([data-project="1"]){display:none}',
+    );
+    expect(html).toContain(
+      'body:has(#f-failed:checked):has(#p-0:checked):not(:has(.test[data-outcome="failed"][data-project="0"])) #no-match{display:block}',
+    );
+    // The script reads the project radios and keeps the choice in the hash.
+    const script = scriptOf(html);
+    expect(script).toContain('input[name="project"]');
+    expect(script).toContain("'&project=' + project");
+  });
+
+  it('adds no project filter to a run without projects', () => {
+    const plain = toHtml(result({ tests: [testCase({})] }));
+    expect(plain).not.toContain('<input type="radio" name="project"');
+    expect(plain).not.toContain('data-project');
+    expect(plain).not.toContain('#p-0');
+  });
+});
+
 describe('toHtml escaping', () => {
   const nasty = [
     '</script><script>alert(1)</script>',

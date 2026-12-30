@@ -30,6 +30,8 @@ export interface TestArgs {
   readonly reporters?: readonly string[];
   readonly forbidOnly?: boolean;
   readonly grep?: string;
+  /** `--project` names, in the order given (repeatable). */
+  readonly projects?: readonly string[];
 }
 
 /** What the command line asks for. */
@@ -54,6 +56,7 @@ const TEST_OPTIONS = {
   reporter: { type: 'string', multiple: true },
   'forbid-only': { type: 'boolean' },
   grep: { type: 'string', short: 'g' },
+  project: { type: 'string', short: 'p', multiple: true },
   help: { type: 'boolean', short: 'h' },
   debug: { type: 'boolean' },
 } as const satisfies ParseArgsConfig['options'];
@@ -158,6 +161,8 @@ function example(flag: string): string {
       return 'android';
     case '--timeout':
       return '60000';
+    case '--project':
+      return 'chromium';
     default:
       return '2';
   }
@@ -207,6 +212,9 @@ function parseTest(args: readonly string[], debug: boolean): CliCommand {
   const isDebug = debug || values.debug === true;
   if (values.help === true) return { command: 'help', topic: 'test', debug: isDebug };
   const reporters = splitList(values.reporter, '--reporter');
+  if (values.project?.some((p) => p.trim() === '') === true) {
+    throw new UsageError('--project got an empty name. For example: --project chromium.');
+  }
   if (values.grep === '')
     throw new UsageError('--grep needs a pattern, for example: --grep @smoke.');
   if (values.grep !== undefined) {
@@ -234,6 +242,7 @@ function parseTest(args: readonly string[], debug: boolean): CliCommand {
     ...(reporters === undefined ? {} : { reporters }),
     ...(values['forbid-only'] === true ? { forbidOnly: true } : {}),
     ...(values.grep === undefined ? {} : { grep: values.grep }),
+    ...(values.project === undefined ? {} : { projects: values.project }),
   };
   return { command: 'test', args: testArgs, debug: isDebug };
 }
@@ -292,6 +301,8 @@ Options:
                          (default: list). Options come from the config.
   --forbid-only          Fail if test.only or describe.only is used (default: on when CI is set)
   -g, --grep <regex>     Run only tests whose describe and test titles match
+  -p, --project <name>   Run only this project of the config's projects; repeatable
+                         (default: every project)
   --debug                Show stack traces of errors
   -h, --help             Show this help
 

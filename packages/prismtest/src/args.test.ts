@@ -45,6 +45,10 @@ describe('parseCli', () => {
         '--forbid-only',
         '--grep',
         '@smoke|@fast',
+        '--project',
+        'chromium',
+        '-p',
+        'pixel 7',
       ]),
     ).toEqual({
       command: 'test',
@@ -59,8 +63,18 @@ describe('parseCli', () => {
         reporters: ['list', 'junit', './my-reporter.mjs'],
         forbidOnly: true,
         grep: '@smoke|@fast',
+        projects: ['chromium', 'pixel 7'],
       },
     });
+  });
+
+  it('rejects an empty --project name', () => {
+    expect(() => parseCli(['test', '--project', ' '])).toThrow(
+      '--project got an empty name. For example: --project chromium.',
+    );
+    expect(() => parseCli(['test', '--project'])).toThrow(
+      '--project needs a value, for example: --project chromium.',
+    );
   });
 
   it('accepts short flags, --flag=value and --debug before or after the command', () => {

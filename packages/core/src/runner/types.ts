@@ -62,6 +62,11 @@ export interface SourceLocation {
 export interface WorkerInfo {
   /** 0-based index of the worker process, stable for its life. A replacement after a crash gets a new index. */
   readonly workerIndex: number;
+  /**
+   * The project this worker runs (`RunConfig.projects`); absent when the run
+   * has no projects. A worker runs the files of one project only.
+   */
+  readonly project?: string;
 }
 
 /**
@@ -225,8 +230,14 @@ export interface TestAttemptResult {
  * ```
  */
 export interface TestCaseInfo {
-  /** Unique in the run: the file relative to `testDir`, `#`, and the test's index in that file. */
+  /**
+   * Unique in the run: the file relative to `testDir`, `#`, and the test's
+   * index in that file; with projects, then `@` and the project name
+   * (`tests/cart.test.ts#0@firefox`).
+   */
   readonly id: string;
+  /** The project the test ran in; absent when the run has no projects. */
+  readonly project?: string;
   /** Absolute path of the test file. */
   readonly file: string;
   /** The file relative to `testDir`, with `/`. */
@@ -272,6 +283,8 @@ export interface TestCaseResult extends TestCaseInfo {
  */
 export interface RunError {
   readonly error: SerializedError;
+  /** The project whose file or worker it came from, if any. */
+  readonly project?: string;
   /** The file it belongs to, if any. */
   readonly file?: string;
   /** The file relative to `testDir`. */
@@ -319,10 +332,12 @@ export interface RunResult {
   readonly durationMs: number;
   /** Absolute test directory. */
   readonly testDir: string;
-  /** Test files this run (and shard) covered, absolute, sorted. */
+  /** Test files this run (and shard) covered, absolute, sorted; a file run by several projects is listed once. */
   readonly files: readonly string[];
   readonly workers: number;
   readonly shard?: Shard;
+  /** Names of the projects that ran, in config order; absent when the run has no projects. */
+  readonly projects?: readonly string[];
 }
 
 /**
@@ -343,6 +358,38 @@ export interface RunBeginInfo {
   readonly workers: number;
   readonly shard?: Shard;
   readonly startTime: number;
+  /** Names of the projects that run, in config order; absent when the run has no projects. */
+  readonly projects?: readonly string[];
+}
+
+/**
+ * One project of a run (`RunConfig.projects`): the same tests with other
+ * launch settings, for example one project per browser or device. Every
+ * project runs every test file its `testMatch` finds, in its own workers,
+ * with its `use` laid over the run's `use`.
+ *
+ * @example
+ * ```ts
+ * import type { Project } from '@prismtest/core';
+ *
+ * const projects: Project[] = [
+ *   { name: 'chromium', use: { platform: 'web', headless: true } },
+ *   { name: 'pixel', use: { platform: 'android', device: 'emulator-5554' } },
+ *   { name: 'api', testMatch: 'api/**\/*.test.ts' },
+ * ];
+ * ```
+ */
+export interface Project {
+  /** Unique, non-empty. Shown in reports and selected with `projectFilter` (`prism test --project`). */
+  readonly name: string;
+  /**
+   * Launch defaults of this project, laid over `RunConfig.use` key by key
+   * (a shallow merge: a key given here replaces the run's value as a whole).
+   * Checked like `RunConfig.use`, including the driver's option schema.
+   */
+  readonly use?: LaunchConfig;
+  /** Globs relative to `testDir` for this project. Default: `RunConfig.testMatch`. */
+  readonly testMatch?: string | readonly string[];
 }
 
 /**
@@ -456,8 +503,25 @@ export interface RunConfig {
    * tests grep kept.
    */
   readonly grep?: RegExp | string;
-  /** Run only this shard of the files. */
+  /**
+   * Run only this shard. Without projects it splits the files; with projects
+   * it splits the (project, file) pairs, so one shard can hold a file for one
+   * project and not for another.
+   */
   readonly shard?: Shard;
+  /**
+   * Run the test files once per project, each project with its own `use`
+   * and optional `testMatch` (runner.md §5.3). Names must be unique. Without
+   * projects the run is one implicit project with `use`.
+   */
+  readonly projects?: readonly Project[];
+  /**
+   * Run only the projects with these names (`prism test --project`). Each
+   * name must be a project of `projects`; an unknown name is an
+   * `invalid-request` error with the closest name. Projects run in config
+   * order whatever the order here. Default: every project.
+   */
+  readonly projectFilter?: readonly string[];
   readonly reporters?: readonly Reporter[];
   /**
    * Text to mask in everything reported, for example tokens from the

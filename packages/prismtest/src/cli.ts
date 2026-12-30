@@ -1,5 +1,5 @@
 import { existsSync, statSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { basename, resolve, sep } from 'node:path';
 
 import { isPrismError, runTests, type RunConfig, type RunResult } from '@prismtest/core';
 
@@ -14,7 +14,7 @@ import {
 import { loadConfig, toRunConfig } from './config.js';
 import { formatDoctorReport, runChecks, systemDoctorEnv, type DoctorEnv } from './doctor.js';
 import { registerBundledDrivers } from './drivers.js';
-import { UsageError } from './errors.js';
+import { UsageError, didYouMean } from './errors.js';
 import { packageInfo } from './package-info.js';
 import { chooseReporters, loadReporters } from './reporters.js';
 
@@ -135,10 +135,15 @@ async function test(args: TestArgs, io: CliIO): Promise<number> {
   // runTests checks use against its driver's options schema in this process (launch.md §9.4),
   // so the bundled drivers must resolve here too, also for a config that does not import prismtest.
   registerBundledDrivers();
-  const { config, rootDir } = await loadConfig({
+  const { config, rootDir, file } = await loadConfig({
     cwd: io.cwd,
     ...(args.config === undefined ? {} : { explicit: args.config }),
   });
+  checkProjectArgs(
+    args.projects,
+    config.projects?.map((p) => p.name),
+    file,
+  );
   const reporters = await loadReporters(chooseReporters(args.reporters, config.reporters, io.cwd), {
     rootDir,
     list: { write: io.stdout, writeError: io.stderr },
@@ -151,11 +156,38 @@ async function test(args: TestArgs, io: CliIO): Promise<number> {
     ...(args.shard === undefined ? {} : { shard: args.shard }),
     ...(args.forbidOnly === true ? { forbidOnly: true } : {}),
     ...(args.grep === undefined ? {} : { grep: args.grep }),
+    ...(args.projects === undefined ? {} : { projectFilter: args.projects }),
     ...(args.filters.length === 0 ? {} : { fileFilters: toFileFilters(args.filters, io.cwd) }),
     reporters,
   };
   const result = await (io.runTests ?? runTests)(runConfig);
   return result.status === 'passed' ? 0 : 1;
+}
+
+/**
+ * Checks `--project` names against the config's projects before anything
+ * runs, so a typo is a usage error (exit code 2) with the closest name.
+ */
+function checkProjectArgs(
+  wanted: readonly string[] | undefined,
+  names: readonly string[] | undefined,
+  file: string | undefined,
+): void {
+  if (wanted === undefined) return;
+  const where = file === undefined ? 'no config file was found' : basename(file);
+  if (names === undefined) {
+    throw new UsageError(
+      `--project ${wanted[0] ?? ''} needs projects in the config, but ${file === undefined ? where : `${where} defines none`}. ` +
+        "Add for example projects: [{ name: 'chromium', use: { platform: 'web' } }].",
+    );
+  }
+  for (const name of wanted) {
+    if (!names.includes(name)) {
+      throw new UsageError(
+        `--project "${name}" is not a project in ${where}.${didYouMean(name, names)} Projects: ${names.join(', ')}.`,
+      );
+    }
+  }
 }
 
 async function doctor(require: readonly DoctorGroup[], io: CliIO): Promise<number> {

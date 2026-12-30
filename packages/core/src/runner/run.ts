@@ -29,6 +29,7 @@ import type {
   WorkerMessage,
 } from './messages.js';
 import { MaskingBuffer, appendTail } from './output.js';
+import { planProjects, type ProjectPlan } from './projects.js';
 import { maskSerializedError, serializeError } from './serialize.js';
 import type {
   Reporter,
@@ -250,6 +251,8 @@ function reapGroup(child: ChildProcess): void {
 interface FileState {
   readonly file: string;
   readonly relativeFile: string;
+  /** The project that runs this file (the implicit one without projects). */
+  readonly plan: ProjectPlan;
   /** Tests by index, once a worker collected the file. */
   tests?: Map<number, TestEntry>;
 }
@@ -279,6 +282,8 @@ interface Sink {
 
 interface WorkerHandle {
   readonly index: number;
+  /** The project whose files this worker runs (runner.md §5.3). */
+  readonly plan: ProjectPlan;
   readonly child: ChildProcess;
   ready: boolean;
   stopping: boolean;
@@ -363,6 +368,12 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   const forbidOnly = config.forbidOnly ?? isCI();
   // Driver option schemas, when use names a platform this process can resolve (launch.md §9.4).
   if (config.use !== undefined) await checkLaunchConfig(config.use);
+  // Projects (runner.md §5.3): each with its use merged over config.use and checked the same way.
+  const plans = await planProjects(config);
+  const usesProjects = config.projects !== undefined;
+  const projectNames = usesProjects
+    ? plans.flatMap((p) => (p.name === undefined ? [] : [p.name]))
+    : undefined;
   // Secrets of this run only: config.secrets plus what workers register while running.
   const secrets = new SecretRegistry();
   for (const secret of config.secrets ?? []) secrets.add(secret);
@@ -385,34 +396,55 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   };
   secrets.onCookieCapReached(warnCookieCap);
   // Credentials in use.baseUrl and secret-named use.app.env values (launch.md §5).
-  for (const secret of config.use === undefined ? [] : launchSecrets(config.use)) {
-    secrets.add(secret);
+  for (const use of [config.use, ...plans.map((p) => p.use)]) {
+    for (const secret of use === undefined ? [] : launchSecrets(use)) secrets.add(secret);
   }
   const reporters = [...(config.reporters ?? [])];
   const testDir = resolve(config.testDir ?? process.cwd());
 
-  let files = await findTestFiles({
-    testDir,
-    ...(config.testMatch === undefined ? {} : { testMatch: config.testMatch }),
-    ...(config.testIgnore === undefined ? {} : { testIgnore: config.testIgnore }),
-  });
-  const found = files.length;
-  if (fileFilters.length > 0) {
-    files = files.filter((file) => {
+  // One (project, file) pair per file each project runs, project by project in config order.
+  const found = new Map<ProjectPlan, number>();
+  let pairs: { plan: ProjectPlan; file: string }[] = [];
+  const listed = new Map<string, Promise<string[]>>();
+  for (const plan of plans) {
+    // Projects that share testMatch share one walk of testDir.
+    const key = JSON.stringify(plan.testMatch ?? null);
+    let walk = listed.get(key);
+    if (walk === undefined) {
+      walk = findTestFiles({
+        testDir,
+        ...(plan.testMatch === undefined ? {} : { testMatch: plan.testMatch }),
+        ...(config.testIgnore === undefined ? {} : { testIgnore: config.testIgnore }),
+      });
+      listed.set(key, walk);
+    }
+    const planFiles = await walk;
+    found.set(plan, planFiles.length);
+    for (const file of planFiles) {
       const path = toPosix(file);
-      return fileFilters.some((filter) => path.includes(filter));
-    });
+      if (fileFilters.length === 0 || fileFilters.some((filter) => path.includes(filter))) {
+        pairs.push({ plan, file });
+      }
+    }
   }
-  const filtered = files.length;
+  const foundTotal = [...found.values()].reduce((a, b) => a + b, 0);
+  const filtered = pairs.length;
   // findTestFiles sorts by the `/` relative path, so shards are the same on every OS.
-  if (shard !== undefined) files = files.filter((_, i) => i % shard.total === shard.current - 1);
+  if (shard !== undefined) pairs = pairs.filter((_, i) => i % shard.total === shard.current - 1);
+  const files = [...new Set(pairs.map((p) => p.file))].sort((a, b) =>
+    relativeTo(testDir, a) < relativeTo(testDir, b) ? -1 : 1,
+  );
 
   const errors: RunError[] = [];
   let pendingSignal: NodeJS.Signals | undefined;
+  const stateKey = (plan: ProjectPlan, file: string): string => `${plan.index}\n${file}`;
   const fileStates = new Map<string, FileState>(
-    files.map((file) => [file, { file, relativeFile: relativeTo(testDir, file) }]),
+    pairs.map(({ plan, file }) => [
+      stateKey(plan, file),
+      { file, relativeFile: relativeTo(testDir, file), plan },
+    ]),
   );
-  const workerCount = Math.min(maxWorkers, files.length);
+  const workerCount = Math.min(maxWorkers, pairs.length);
   // Set by runPool; the signal handlers and config.signal call them.
   let cancelRun: ((why: string) => void) | undefined;
   let killAll: (() => void) | undefined;
@@ -431,9 +463,10 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       }
     });
   };
-  const addError = (error: SerializedError, file?: string): void => {
+  const addError = (error: SerializedError, file?: string, plan?: ProjectPlan): void => {
     const runError: RunError = {
       error: maskSerializedError(error, secrets),
+      ...(plan?.name === undefined ? {} : { project: plan.name }),
       ...(file === undefined ? {} : { file, relativeFile: relativeTo(testDir, file) }),
     };
     errors.push(runError);
@@ -447,23 +480,41 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       workers: workerCount,
       ...(shard === undefined ? {} : { shard }),
       startTime,
+      ...(projectNames === undefined ? {} : { projects: projectNames }),
     }),
   );
 
-  if (files.length === 0) {
-    const patterns = [config.testMatch ?? DEFAULT_TEST_MATCH].flat().join(', ');
-    const ignored = [config.testIgnore ?? DEFAULT_TEST_IGNORE].flat().join(', ');
+  const patternsOf = (plan: ProjectPlan): string =>
+    [plan.testMatch ?? DEFAULT_TEST_MATCH].flat().join(', ');
+  const ignored = [config.testIgnore ?? DEFAULT_TEST_IGNORE].flat().join(', ');
+  if (pairs.length === 0) {
+    const unit = usesProjects ? 'file(s) for the selected projects' : 'file(s)';
     addError({
       name: 'PrismError',
       code: 'invalid-request',
       message:
-        found > 0 && filtered === 0
-          ? `No test files match the filter${fileFilters.length === 1 ? '' : 's'} ${fileFilters.map((f) => `"${f}"`).join(', ')}: ${found} test file(s) were found in ${testDir}, but none has a path that contains a filter. Check the spelling, or run without filters to see every file.`
+        foundTotal > 0 && filtered === 0
+          ? `No test files match the filter${fileFilters.length === 1 ? '' : 's'} ${fileFilters.map((f) => `"${f}"`).join(', ')}: ${foundTotal} test ${unit} were found in ${testDir}, but none has a path that contains a filter. Check the spelling, or run without filters to see every file.`
           : filtered > 0 && shard !== undefined
-            ? `Shard ${shard.current}/${shard.total} has no test files: only ${filtered} file(s) were found for ${shard.total} shards. Use fewer shards.`
-            : `No test files found in ${testDir} matching ${patterns} (ignoring ${ignored}). Check testDir and testMatch.`,
+            ? `Shard ${shard.current}/${shard.total} has no test files: only ${filtered} ${usesProjects ? '(project, file) pair(s)' : 'file(s)'} were found for ${shard.total} shards. Use fewer shards.`
+            : usesProjects
+              ? `No test files found in ${testDir} for the selected projects: ${plans.map((p) => `"${p.name ?? ''}" matching ${patternsOf(p)}`).join('; ')} (ignoring ${ignored}). Check testDir and each project's testMatch.`
+              : `No test files found in ${testDir} matching ${patternsOf(plans[0] ?? { index: 0 })} (ignoring ${ignored}). Check testDir and testMatch.`,
     });
   } else {
+    // A project whose testMatch finds nothing is almost always a typo: say so, but run the others.
+    for (const plan of usesProjects ? plans : []) {
+      if (found.get(plan) !== 0) continue;
+      addError(
+        {
+          name: 'PrismError',
+          code: 'invalid-request',
+          message: `Project "${plan.name ?? ''}" has no test files: nothing in ${testDir} matches ${patternsOf(plan)} (ignoring ${ignored}). Check the project's testMatch, or select the other projects with --project.`,
+        },
+        undefined,
+        plan,
+      );
+    }
     // SIGINT/SIGTERM: the first one cancels the run (workers tear down, reports are
     // written), a second one kills the workers at once; the signal is then raised
     // again so the process ends as it would have without us (runner.md §5).
@@ -543,6 +594,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     files,
     workers: workerCount,
     ...(shard === undefined ? {} : { shard }),
+    ...(projectNames === undefined ? {} : { projects: projectNames }),
   };
   report((r) => r.onEnd?.(final));
   await reporting;
@@ -569,8 +621,8 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
   }
 
   async function runPool(): Promise<void> {
-    const queue: Job[] = files.flatMap((file) => {
-      const state = fileStates.get(file);
+    const queue: Job[] = pairs.flatMap(({ plan, file }) => {
+      const state = fileStates.get(stateKey(plan, file));
       return state === undefined ? [] : [{ state, run: 'all' as const }];
     });
     const here = import.meta.url;
@@ -618,8 +670,10 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       sendTo(w, { type: 'stop' });
     };
 
+    /** Gives an idle worker the next job of its project, or stops it (runner.md §5.3). */
     const dispatch = (w: WorkerHandle) => {
-      const job = cancelled === undefined ? queue.shift() : undefined;
+      const at = cancelled === undefined ? queue.findIndex((j) => j.state.plan === w.plan) : -1;
+      const job = at < 0 ? undefined : queue.splice(at, 1)[0];
       if (job === undefined) {
         stopWorker(w);
         return;
@@ -629,15 +683,30 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       sendTo(w, { type: 'runFile', file: job.state.file, run: job.run });
     };
 
+    /**
+     * Starts workers while there is room: each for the project of the first queued job
+     * that the project's starting workers will not pick up anyway.
+     */
     const maybeSpawn = () => {
       const active = () => [...live].filter((w) => !w.stopping).length;
-      while (
-        cancelled === undefined &&
-        !startupFailed &&
-        queue.length > 0 &&
-        active() < workerCount
-      ) {
-        spawnWorker();
+      while (cancelled === undefined && !startupFailed && active() < workerCount) {
+        const starting = new Map<ProjectPlan, number>();
+        for (const w of live) {
+          if (!w.ready && !w.stopping) starting.set(w.plan, (starting.get(w.plan) ?? 0) + 1);
+        }
+        const waiting = new Map<ProjectPlan, number>();
+        let next: ProjectPlan | undefined;
+        for (const job of queue) {
+          const plan = job.state.plan;
+          const n = (waiting.get(plan) ?? 0) + 1;
+          waiting.set(plan, n);
+          if (n > (starting.get(plan) ?? 0)) {
+            next = plan;
+            break;
+          }
+        }
+        if (next === undefined) return;
+        spawnWorker(next);
       }
     };
 
@@ -661,6 +730,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         addError(
           { name: 'PrismError', code: 'agent-crashed', message: `This file ${why}` },
           job.state.file,
+          job.state.plan,
         );
         return;
       }
@@ -699,7 +769,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       for (const w of live) killTree(w.child);
     };
 
-    const spawnWorker = () => {
+    const spawnWorker = (plan: ProjectPlan) => {
       const index = nextIndex++;
       const child = fork(entry, [], {
         execArgv,
@@ -713,6 +783,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
       });
       const w: WorkerHandle = {
         index,
+        plan,
         child,
         ready: false,
         stopping: false,
@@ -739,7 +810,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         w.lastSeen = Date.now();
         onMessage(w, message);
       });
-      child.on('error', (error) => addError(serializeError(error, secrets)));
+      child.on('error', (error) => addError(serializeError(error, secrets), undefined, plan));
       // Reap the worker's process group as soon as it exits, then give stdio a bounded
       // time to close: a grandchild that inherited the worker's stdout would otherwise
       // keep 'close' from ever firing (runner.md §5).
@@ -770,7 +841,8 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
         ...(config.expectTimeoutMs === undefined
           ? {}
           : { expectTimeoutMs: config.expectTimeoutMs }),
-        ...(config.use === undefined ? {} : { use: config.use }),
+        ...(plan.use === undefined ? {} : { use: plan.use }),
+        ...(plan.name === undefined ? {} : { project: plan.name }),
       };
       sendTo(w, { type: 'init', config: workerConfig });
     };
@@ -842,8 +914,11 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     };
 
     const onMessage = (w: WorkerHandle, message: WorkerMessage) => {
+      // A worker runs one project, so its messages name a file of that project.
       const state =
-        'file' in message && message.file !== undefined ? fileStates.get(message.file) : undefined;
+        'file' in message && message.file !== undefined
+          ? fileStates.get(stateKey(w.plan, message.file))
+          : undefined;
       switch (message.type) {
         case 'ready':
           w.ready = true;
@@ -872,6 +947,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
                 message: `${state.relativeFile} uses test.only or test.describe.only${at === '' ? '' : ` (${at})`}, but forbidOnly is set${config.forbidOnly === undefined ? ' (it defaults to true when the CI environment variable is set)' : ''}. Remove the .only before committing; it would silently skip the other tests.`,
               },
               state.file,
+              state.plan,
             );
           }
           return;
@@ -921,7 +997,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
           return;
         }
         case 'error':
-          addError(message.error, message.file);
+          addError(message.error, message.file, w.plan);
           return;
         case 'fileDone':
           flushIpc(w);
@@ -973,17 +1049,25 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
           if (w.job !== undefined) interrupted(w, w.job.state, cancelled);
         } else if (!w.ready) {
           startupFailed = true;
-          addError({
-            name: 'PrismError',
-            code: 'agent-crashed',
-            message: `Worker ${w.index} exited (${how}) before it was ready. Check the Node.js flags (execArgv) and that @prismtest/core is installed correctly.${stderr}`,
-          });
+          addError(
+            {
+              name: 'PrismError',
+              code: 'agent-crashed',
+              message: `Worker ${w.index} exited (${how}) before it was ready. Check the Node.js flags (execArgv) and that @prismtest/core is installed correctly.${stderr}`,
+            },
+            undefined,
+            w.plan,
+          );
         } else if (w.job === undefined) {
-          addError({
-            name: 'PrismError',
-            code: 'agent-crashed',
-            message: `Worker ${w.index} exited unexpectedly (${how}) between files or while tearing down worker fixtures.${stderr}`,
-          });
+          addError(
+            {
+              name: 'PrismError',
+              code: 'agent-crashed',
+              message: `Worker ${w.index} exited unexpectedly (${how}) between files or while tearing down worker fixtures.${stderr}`,
+            },
+            undefined,
+            w.plan,
+          );
         } else {
           crashed(w, w.job.state, how, stderr);
         }
@@ -1030,6 +1114,7 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
               : `The worker process exited unexpectedly (${how}) while loading this file. A top-level call to process.exit() or a crash in Node.js can cause this.${stderr}`,
           },
           state.file,
+          state.plan,
         );
         return;
       }
@@ -1067,7 +1152,11 @@ export async function runTests(config: RunConfig = {}): Promise<RunResult> {
     const newEntry = (state: FileState, t: CollectedTest): TestEntry => ({
       index: t.index,
       info: {
-        id: `${state.relativeFile}#${t.index}`,
+        id:
+          state.plan.name === undefined
+            ? `${state.relativeFile}#${t.index}`
+            : `${state.relativeFile}#${t.index}@${state.plan.name}`,
+        ...(state.plan.name === undefined ? {} : { project: state.plan.name }),
         file: state.file,
         relativeFile: state.relativeFile,
         title: t.title,

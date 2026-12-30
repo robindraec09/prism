@@ -14,8 +14,10 @@ export interface WorkerConfig {
   readonly retries: number;
   readonly actionTimeoutMs?: number;
   readonly expectTimeoutMs?: number;
-  /** `RunConfig.use`, checked by the host. */
+  /** `RunConfig.use`, merged with the project's `use` and checked by the host. */
   readonly use?: LaunchConfig;
+  /** The project this worker runs; absent when the run has no projects. */
+  readonly project?: string;
   readonly secrets: readonly string[];
   /** `RunConfig.maxCookiePairs`, checked by the host. */
   readonly maxCookiePairs: number;

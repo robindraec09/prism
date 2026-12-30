@@ -239,6 +239,48 @@ describe('toJUnitXml edge cases', () => {
   });
 });
 
+describe('toJUnitXml with projects (runner.md §5.3)', () => {
+  const xml = toJUnitXml(
+    result({
+      projects: ['chromium', 'firefox'],
+      tests: [
+        testCase({ id: 'cart.test.ts#0@chromium', project: 'chromium' }),
+        testCase({
+          id: 'cart.test.ts#0@firefox',
+          project: 'firefox',
+          outcome: 'failed',
+          attempts: [attempt({ status: 'failed', errors: [assertion] })],
+        }),
+      ],
+      errors: [
+        {
+          project: 'firefox',
+          relativeFile: 'broken.test.ts',
+          error: { name: 'SyntaxError', message: 'Unexpected token' },
+        },
+      ],
+    }),
+  );
+
+  it('writes one testsuite per project and file, named with the project', () => {
+    expect(xml).toContain(
+      '<testsuite name="chromium › cart.test.ts" tests="1" failures="0" errors="0" skipped="0"',
+    );
+    expect(xml).toContain(
+      '<testsuite name="firefox › cart.test.ts" tests="1" failures="1" errors="0" skipped="0"',
+    );
+    expect(xml).toContain('<testsuite name="firefox › broken.test.ts" tests="1"');
+  });
+
+  it('puts the project into the class name of each test case and run error', () => {
+    expect(xml).toContain('<testcase name="cart › adds" classname="chromium › cart.test.ts"');
+    expect(xml).toContain('<testcase name="cart › adds" classname="firefox › cart.test.ts"');
+    expect(xml).toContain('<testcase name="[run error]" classname="firefox › broken.test.ts"');
+    // The file attribute stays the plain path, for tools that link to the source.
+    expect(xml).not.toContain('file="chromium');
+  });
+});
+
 describe('escapeXml', () => {
   it('escapes markup, strips ANSI colours and drops characters XML forbids', () => {
     const esc = String.fromCharCode(27);

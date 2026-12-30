@@ -2,8 +2,8 @@
 
 | | |
 | --- | --- |
-| Task | P0-07 (first slice, proposed as P0-07a; see §9) |
-| Requirements | RUN-1, RUN-3 |
+| Task | P0-07 (first slice, proposed as P0-07a; see §9); P1-03 projects (§5.3) |
+| Requirements | RUN-1, RUN-3, CORE-1 (projects) |
 | Status | Draft, for review |
 | Code | `packages/core/src/runner/*.ts`, `packages/core/src/secrets.ts`, `packages/reporter-junit`, `packages/reporter-html` |
 
@@ -166,6 +166,46 @@ Child processes rather than `worker_threads`: a crashing test, `process.exit()` 
 - **`fileFilters`** keeps the collected files whose absolute path, with `/` separators, contains one of the strings (a `\` in a filter is read as `/`). It applies after `testMatch`/`testIgnore` and before sharding, so shards split the filtered files. No file left is a run error naming the filters.
 - **`grep`** (a `RegExp`, or a string compiled with `new RegExp`; `g` and `y` are dropped) is checked by the host and sent to the workers in their start-up settings. After collecting a file, a worker keeps only the tests whose describe titles and title, joined with spaces, match; the others are not run, not sent in `fileCollected` and not reported, and a describe without a kept test runs no hooks. With grep, `only` focuses among the kept tests: a `test.only` that grep left out does not skip the kept tests of its file (`forbidOnly` still sees every `only` in the file). No test kept in the whole run is a run error, so a mistyped pattern cannot pass CI with zero tests. With `shard` set the check is skipped: shards split files, not matches, so one shard of a filtered run can legitimately hold none (`--shard 3/4 --grep @smoke`); each shard then passes with zero tests.
 
+### 5.3 Projects (P1-03)
+
+One suite, several browsers or devices: `projects` runs the test files once per project, each with its own launch defaults.
+
+```ts
+// prism.config.ts
+export default defineConfig({
+  testDir: 'tests',
+  use: { baseUrl: 'http://localhost:3000', headless: true },
+  projects: [
+    { name: 'chromium', use: { platform: 'web' } },
+    { name: 'pixel', use: { platform: 'android', device: 'emulator-5554' } },
+    { name: 'api', testMatch: 'api/**/*.test.ts' },
+  ],
+});
+```
+
+```
+prism test                                  # every project
+prism test --project chromium -p pixel      # these two (RunConfig.projectFilter)
+```
+
+| `Project` field | Meaning |
+| --- | --- |
+| `name` | Required, non-empty, unique. Shown in every report and selected with `--project` |
+| `use` | Laid over `RunConfig.use` key by key (a shallow merge: a key given here replaces the top-level value as a whole, so a project's `api` or `app` replaces the top-level one). Optional: a project may differ only by `testMatch` |
+| `testMatch` | Globs relative to `testDir` for this project; default `RunConfig.testMatch`. `testDir` and `testIgnore` are the run's |
+
+The roadmap row names `{ name, use, testMatch? }`; `use` is optional here because a project that only selects files (`api` above) needs none.
+
+- **Checks before any worker starts.** `projects` must be a non-empty array; names non-empty and unique; unknown keys fail with the closest one (`testmatch` → `testMatch`). Each project's `use` is checked as plain data, then **merged with the top-level `use` and checked against its platform's driver options schema** (P0-28, launch.md §9.4), with the label `projects["<name>"].use`, so a typo in one project's options stops the run with a "did you mean" naming that project. Only selected projects are checked. The top-level `use` is still checked on its own as before.
+- **`projectFilter`** (`--project`, repeatable) names the projects to run; projects run in config order whatever the order given. An unknown name fails with `invalid-request`: `Unknown project "chromuim". Did you mean "chromium"? Projects: chromium, firefox.` (the CLI checks first and exits 2 with its own wording, cli.md §2). `projectFilter` without `projects` fails the same way.
+- **Jobs.** Each project collects its files (`testMatch`, then `fileFilters`); the jobs are the (project, file) pairs, project by project in config order, files sorted as in §5.1. Sharding splits these pairs (`i % total`), so a shard can hold a file for one project and not another. `RunResult.files` lists each file once.
+- **Workers run one project.** A worker gets its project's merged `use` and name in its start-up settings, applies the `use` with `setLaunchDefaults`, and only ever runs jobs of that project. So worker fixtures (a browser, a device) are never shared across projects, and `getLaunchDefaults()` in a test is always its project's. When a worker has no job of its project left, it stops and a worker for another project starts. `workers` bounds the processes across all projects; each spawned worker is for the project of the first queued job that the project's starting workers will not pick up.
+- **Identity.** `TestCaseInfo.project` and `RunError.project` name the project; `testInfo.project` and `workerInfo.project` give it to tests and fixtures. Test IDs get `@<project>` (`cart.test.ts#0@firefox`), so the same test in two projects is two tests. `RunBeginInfo.projects` and `RunResult.projects` list the projects that ran. Without `projects` none of these fields is set and IDs are unchanged.
+- **Empty projects.** A project whose `testMatch` finds no file is a run error naming it (`Project "typo" has no test files: …`), and the other projects still run. No file in any selected project is the usual "No test files found" error, listing each project's patterns.
+- **Reports.** The `list` reporter prefixes tests and run errors with `[<project>]` and names the projects in its first line. JUnit (§6.1) and HTML (§6.2) carry the project too.
+
+Not in this slice: per-project `retries`, `timeoutMs`, `testDir` or `testIgnore`; dependencies between projects (setup projects); a project-level `workers` limit.
+
 ## 6. Reporter API
 
 ```ts
@@ -185,7 +225,7 @@ Errors cross the process boundary as `SerializedError`: `name`, `message`, `stac
 
 ### 6.1 JUnit reporter (`@prismtest/reporter-junit`)
 
-`junitReporter({ outputFile = 'test-results/junit.xml', suiteName = 'Prism' })` writes one file in `onEnd`: one `<testsuite>` per file, one `<testcase>` per test (`name` is the title path joined with ` › `, `classname` the file, `file` and `line` from the call site, `time` in seconds). Assertion failures are `<failure>`, other errors `<error>` (Surefire's convention), skipped tests `<skipped/>`. Retries follow Surefire's rerun format, which Jenkins, GitLab and most CI parsers read: a test that failed every attempt has its **first** run in `<failure>`/`<error>` (and counted from that run) and later runs in `<rerunFailure>`/`<rerunError>`; the failed runs of a flaky test are `<flakyFailure>`/`<flakyError>`. A failed test without any recorded attempt still gets an `<error>`, so counts and elements always agree. The `hostname` attribute is opt-in (`hostname: true` or a name), so shared reports do not reveal machine names. Captured output goes into `<system-out>`/`<system-err>`. Run errors become a `<testcase>` named `[run error]` with an `<error>`. Text is XML-escaped, characters XML 1.0 forbids are dropped and ANSI CSI sequences (parameters 0x20-0x3F, final byte 0x40-0x7E) are stripped.
+`junitReporter({ outputFile = 'test-results/junit.xml', suiteName = 'Prism' })` writes one file in `onEnd`: one `<testsuite>` per file, one `<testcase>` per test (`name` is the title path joined with ` › `, `classname` the file, `file` and `line` from the call site, `time` in seconds). Assertion failures are `<failure>`, other errors `<error>` (Surefire's convention), skipped tests `<skipped/>`. Retries follow Surefire's rerun format, which Jenkins, GitLab and most CI parsers read: a test that failed every attempt has its **first** run in `<failure>`/`<error>` (and counted from that run) and later runs in `<rerunFailure>`/`<rerunError>`; the failed runs of a flaky test are `<flakyFailure>`/`<flakyError>`. A failed test without any recorded attempt still gets an `<error>`, so counts and elements always agree. The `hostname` attribute is opt-in (`hostname: true` or a name), so shared reports do not reveal machine names. Captured output goes into `<system-out>`/`<system-err>`. Run errors become a `<testcase>` named `[run error]` with an `<error>`. **With projects** (§5.3) each `<testsuite>` is one project's file, named `<project> › <file>` (`firefox › tests/cart.test.ts`), and the test cases' and run errors' `classname` is the same, so CI servers show the same test in two projects as two tests; `file` stays the plain path. Text is XML-escaped, characters XML 1.0 forbids are dropped and ANSI CSI sequences (parameters 0x20-0x3F, final byte 0x40-0x7E) are stripped.
 
 **Package placement.** Reporters live in `packages/reporter-*` as CLAUDE.md lays out. The reporter types and `formatTestError` stay in core, because every reporter (and plugins, RUN-6) needs them.
 
@@ -205,6 +245,8 @@ const html: string = toHtml(result, { title: 'Checkout e2e' }); // the same docu
 `htmlReporter({ outputFile = 'test-results/report.html', title = 'Prism test report', open = false })` writes one file in `onEnd`. `open: true` (open the report in a browser after the run) is a follow-up and is refused with `invalid-request` for now, so nobody relies on a no-op.
 
 **One static file.** Inline CSS and one small inline script; no fonts, images, links or requests, so the file works offline, from `file://`, as a CI artifact and as an e-mail attachment. Contents, top to bottom: title, run outcome, start time (UTC), duration, workers and shard; the counts (total, passed, flaky, failed, skipped); run errors; outcome filters; then one section per file, one collapsible `<details>` per test (failed tests open) with its outcome, title path, duration, attempt count, call site (`file:line:column` relative to `testDir`), retries and timeout, and per attempt its status, duration, worker, errors (`formatTestError`, so `Expected:`/`Received:` lines; the whole expected and received values are highlighted, however many lines they span) and captured stdout/stderr (never highlighted). No absolute paths besides those inside stacks, and no hostname.
+
+**Projects** (§5.3): one section per project and file, a project badge on each test and in each section heading, the projects in the meta line, and a second filter, by project, with a count per project. The project filter works with CSS alone like the outcome filter, and the two combine; the rules for it are generated per run but contain only project numbers (radio `p-<n>`, `data-project="<n>"`), never names, which appear only as escaped text. The script keeps the project in the hash (`#failed&project=1`). Without projects the report is unchanged.
 
 **Readable without JS.** All content is server-rendered HTML; `<details>` gives expand and collapse. The outcome filters are radio buttons that CSS alone applies (`:has()`), so they work with scripts off too, including the "No tests match the filter" message when an outcome has no tests. The script only adds a title search and keeps the chosen filter in the URL hash. Light and dark themes follow `prefers-color-scheme`.
 

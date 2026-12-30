@@ -75,7 +75,9 @@ export function listReporter(options: ListReporterOptions = {}): Reporter {
   const yellow = paint(33);
   const dim = (text: string) => (colors ? `\u001b[2m${text}\u001b[22m` : text);
 
-  const name = (test: TestCaseInfo) => [test.relativeFile, ...test.titlePath].join(' › ');
+  const tag = (project: string | undefined) => (project === undefined ? '' : `[${project}] `);
+  const name = (test: TestCaseInfo) =>
+    tag(test.project) + [test.relativeFile, ...test.titlePath].join(' › ');
   const symbol = (status: TestAttemptResult['status']) =>
     status === 'passed' ? green('✓') : status === 'skipped' ? dim('-') : red('✘');
 
@@ -85,7 +87,11 @@ export function listReporter(options: ListReporterOptions = {}): Reporter {
       const workers = `${info.workers} worker${info.workers === 1 ? '' : 's'}`;
       const shard =
         info.shard === undefined ? '' : `, shard ${info.shard.current}/${info.shard.total}`;
-      write(`\nRunning ${files} with ${workers}${shard}\n\n`);
+      const projects =
+        info.projects === undefined
+          ? ''
+          : ` in ${info.projects.length} project${info.projects.length === 1 ? '' : 's'} (${info.projects.join(', ')})`;
+      write(`\nRunning ${files}${projects} with ${workers}${shard}\n\n`);
     },
     onTestEnd(test, attempt) {
       const retry = attempt.attempt > 0 ? yellow(` (retry #${attempt.attempt})`) : '';
@@ -134,7 +140,7 @@ export function listReporter(options: ListReporterOptions = {}): Reporter {
     const where =
       test.location === undefined ? '' : `:${test.location.line}:${test.location.column}`;
     const label = test.outcome === 'flaky' ? yellow(' (flaky: passed on a retry)') : '';
-    const head = `  ${n}) ${test.relativeFile}${where} › ${test.titlePath.join(' › ')}${label}\n`;
+    const head = `  ${n}) ${tag(test.project)}${test.relativeFile}${where} › ${test.titlePath.join(' › ')}${label}\n`;
     const body = test.attempts
       .filter((a) => a.status === 'failed' || a.status === 'timedOut')
       .map((a) => {
@@ -155,7 +161,8 @@ export function listReporter(options: ListReporterOptions = {}): Reporter {
 }
 
 function errorTitle(error: RunError): string {
+  const project = error.project === undefined ? '' : ` [${error.project}]`;
   return error.relativeFile === undefined
-    ? 'Error outside any test'
-    : `Error in ${error.relativeFile}`;
+    ? `Error outside any test${project}`
+    : `Error in${project} ${error.relativeFile}`;
 }

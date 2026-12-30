@@ -87,6 +87,6 @@ export type {
 } from '@prismtest/core';
 
 export { defineConfig } from './config.js';
-export type { PrismConfig, ReporterSpec } from './config.js';
+export type { PrismConfig, ProjectConfig, ReporterSpec } from './config.js';
 export { listReporter } from './list-reporter.js';
 export type { ListReporterOptions } from './list-reporter.js';

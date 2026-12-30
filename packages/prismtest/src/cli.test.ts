@@ -53,6 +53,10 @@ describe('main (in process)', () => {
         'export default (options) => ({ label: options?.label ?? "none" });\n',
       'project/tests/unit/a.test.mjs': '',
       'broken/prism.config.mjs': 'export default { wrokers: 2 };\n',
+      'projects/prism.config.mjs': `export default {
+  projects: [{ name: 'chromium', use: { headless: true } }, { name: 'firefox' }],
+};
+`,
     });
   });
   afterAll(async () => {
@@ -135,6 +139,33 @@ describe('main (in process)', () => {
     const fromConfig = io(dir);
     await main(['test', '--config', 'project/prism.config.mjs'], fromConfig.io);
     expect(fromConfig.out.configs[0]?.reporters).toEqual([{ label: 'from config' }]);
+  });
+
+  it('passes repeated --project names to runTests as projectFilter, with the config projects', async () => {
+    const { io: cli, out } = io(join(dir, 'projects'));
+    expect(await main(['test', '--project', 'firefox', '-p', 'chromium'], cli)).toBe(0);
+    expect(out.configs[0]?.projectFilter).toEqual(['firefox', 'chromium']);
+    expect(out.configs[0]?.projects).toEqual([
+      { name: 'chromium', use: { headless: true } },
+      { name: 'firefox' },
+    ]);
+  });
+
+  it('exits 2 for an unknown --project, with the closest name, before running anything', async () => {
+    const { io: cli, out } = io(join(dir, 'projects'));
+    expect(await main(['test', '--project', 'chromuim'], cli)).toBe(EXIT_USAGE);
+    expect(out.stderr).toBe(
+      'prism: --project "chromuim" is not a project in prism.config.mjs. Did you mean "chromium"? Projects: chromium, firefox.\n',
+    );
+    expect(out.configs).toEqual([]);
+    const none = io(join(dir, 'project'));
+    expect(await main(['test', '--project', 'chromium'], none.io)).toBe(EXIT_USAGE);
+    expect(none.out.stderr).toBe(
+      "prism: --project chromium needs projects in the config, but prism.config.mjs defines none. Add for example projects: [{ name: 'chromium', use: { platform: 'web' } }].\n",
+    );
+    const noConfig = io(join(dir, 'broken', '..'));
+    expect(await main(['test', '--project', 'chromium'], noConfig.io)).toBe(EXIT_USAGE);
+    expect(noConfig.out.stderr).toContain('but no config file was found.');
   });
 
   it('exits 1 when the run fails', async () => {
@@ -455,6 +486,18 @@ test('other passes', () => {});
       'project/bad.config.mjs': 'export default { testDir: "tests", retry: 1 };\n',
       'project/typo.config.mjs':
         'export default { testDir: "tests", use: { platform: "web", headles: true } };\n',
+      'project/projects.config.mjs': `export default {
+  testDir: 'tests',
+  testMatch: 'other.test.mjs',
+  workers: 2,
+  projects: [{ name: 'alpha', use: { headless: true } }, { name: 'beta' }],
+  reporters: [
+    'list',
+    ['junit', { outputFile: 'out/projects-junit.xml' }],
+    ['html', { outputFile: 'out/projects.html' }],
+  ],
+};
+`,
     });
   });
   afterAll(async () => {
@@ -532,6 +575,33 @@ test('other passes', () => {});
     expect(reporter.stderr).toBe(
       'prism: The reporter "prism-reporter-does-not-exist" needs the package prism-reporter-does-not-exist, which is not installed. Install it with: npm install --save-dev prism-reporter-does-not-exist (or pnpm add -D, yarn add -D).\n',
     );
+  }, 60_000);
+
+  it('runs every project, or the --project ones, and carries the project into each report', async () => {
+    const run = await prism(['test', '--config', 'projects.config.mjs']);
+    expect(run.code, explain(run)).toBe(0);
+    expect(run.stdout).toContain('Running 1 test file in 2 projects (alpha, beta) with 2 workers');
+    expect(run.stdout).toContain('✓ [alpha] other.test.mjs › other passes');
+    expect(run.stdout).toContain('✓ [beta] other.test.mjs › other passes');
+    const junit = readFileSync(join(dir, 'project', 'out', 'projects-junit.xml'), 'utf8');
+    expect(junit).toContain('<testsuite name="alpha › other.test.mjs"');
+    expect(junit).toContain('<testsuite name="beta › other.test.mjs"');
+    expect(junit).toContain('classname="beta › other.test.mjs"');
+    const html = readFileSync(join(dir, 'project', 'out', 'projects.html'), 'utf8');
+    expect(html).toContain('<input type="radio" name="project" id="p-1" value="1">');
+    expect(html).toContain('<label for="p-1">beta <span>1</span></label>');
+
+    const beta = await prism(['test', '--config', 'projects.config.mjs', '--project', 'beta']);
+    expect(beta.code, explain(beta)).toBe(0);
+    expect(beta.stdout).toContain('Running 1 test file in 1 project (beta) with 1 worker');
+    expect(beta.stdout).not.toContain('[alpha]');
+
+    const typo = await prism(['test', '--config', 'projects.config.mjs', '--project', 'alpah']);
+    expect(typo.code, explain(typo)).toBe(2);
+    expect(typo.stderr).toBe(
+      'prism: --project "alpah" is not a project in projects.config.mjs. Did you mean "alpha"? Projects: alpha, beta.\n',
+    );
+    expect(typo.stdout).toBe('');
   }, 60_000);
 
   it('prints the version', async () => {
