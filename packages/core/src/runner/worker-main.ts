@@ -14,6 +14,7 @@ import { runFile, withTimeout, type Current } from './execute.js';
 import { FixturePool } from './fixtures.js';
 import type { HostMessage, JobEntry, WorkerConfig, WorkerMessage } from './messages.js';
 import { serializeError } from './serialize.js';
+import type { WorkerInfo } from './types.js';
 
 /**
  * Sends a message to the host. Messages are never masked as a whole: routing
@@ -219,7 +220,7 @@ async function runOne(
     collected.root,
     collected.tests,
     {
-      workerInfo: { workerIndex: c.workerIndex },
+      workerInfo: workerInfoOf(c),
       workerPool: pool,
       timeoutMs: c.timeoutMs,
       retries: c.retries,
@@ -230,6 +231,10 @@ async function runOne(
     run,
   );
   return retire;
+}
+
+function workerInfoOf(c: WorkerConfig): WorkerInfo {
+  return { workerIndex: c.workerIndex, ...(c.project === undefined ? {} : { project: c.project }) };
 }
 
 async function stop(c: WorkerConfig, pool: FixturePool): Promise<void> {
@@ -271,7 +276,7 @@ process.on('message', (message: HostMessage) => {
       if (config.expectTimeoutMs !== undefined) changes.expectTimeoutMs = config.expectTimeoutMs;
       setAutoWaitDefaults(changes);
       if (config.use !== undefined) setLaunchDefaults(config.use);
-      workerPool = new FixturePool('worker', { workerIndex: config.workerIndex });
+      workerPool = new FixturePool('worker', workerInfoOf(config));
       if (config.heartbeatMs > 0) {
         // Proof that the event loop is not blocked (runner.md §5, watchdog).
         setInterval(() => send({ type: 'alive' }), config.heartbeatMs).unref();

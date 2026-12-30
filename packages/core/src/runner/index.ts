@@ -16,6 +16,7 @@ export { DEFAULT_TEST_TIMEOUT_MS, runTests } from './run.js';
 export { formatTestError } from './serialize.js';
 export type {
   AttemptStatus,
+  Project,
   Reporter,
   RunBeginInfo,
   RunConfig,

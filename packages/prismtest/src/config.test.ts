@@ -65,6 +65,10 @@ describe('validateConfig', () => {
         viewport: { width: 390, height: 844 },
         executablePath: undefined,
       },
+      projects: [
+        { name: 'chromium', use: { platform: 'web', headless: false } },
+        { name: 'api', testMatch: ['api/**'], use: { api: { baseUrl: 'http://localhost:3000' } } },
+      ],
       // A value left undefined (for example from an unset environment variable) is ignored.
       retries: undefined,
     };
@@ -142,6 +146,32 @@ describe('validateConfig', () => {
     ],
     [{ use: { api: { timeoutMs: '5s' } } }, 'use.api.timeoutMs must be a finite number'],
     [{ use: { api: 'http://x' } }, 'use.api must be an object'],
+    [
+      { projects: [] },
+      `Invalid prism.config.ts: "projects" must be a non-empty array of projects, but got an array. For example: projects: [{ name: 'chromium', use: { platform: 'web' } }].`,
+    ],
+    [{ projects: [{ name: '' }] }, '"projects[0].name" must be a non-empty string, but got "".'],
+    [{ projects: ['chromium'] }, '"projects[0]" must be an object { name, use?, testMatch? }'],
+    [
+      { projects: [{ name: 'a' }, { name: 'a' }] },
+      'Invalid prism.config.ts: two projects are named "a". Project names must be unique',
+    ],
+    [
+      { projects: [{ name: 'a', uses: {} }] },
+      'Invalid prism.config.ts: "projects[0]" has the unknown key "uses". Did you mean "use"? A project has name, use, testMatch.',
+    ],
+    [
+      { projects: [{ name: 'phone', use: { headless: 'yes' } }] },
+      'Invalid prism.config.ts: projects["phone"].use.headless must be true or false, but got "yes".',
+    ],
+    [
+      { projects: [{ name: 'api', use: { api: { baseURL: 'http://x' } } }] },
+      'projects["api"].use.api.baseURL is not an option of the api fixture.',
+    ],
+    [
+      { projects: [{ name: 'web', testMatch: 3 }] },
+      '"projects["web"].testMatch" must be a glob or an array of globs, but got 3.',
+    ],
   ] as const)('rejects %j', (config, message) => {
     expect(usageMessage(() => validateConfig(config, 'prism.config.ts'))).toContain(message);
   });

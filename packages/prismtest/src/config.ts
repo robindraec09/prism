@@ -33,6 +33,35 @@ import { UsageError, didYouMean } from './errors.js';
 export type ReporterSpec = string | readonly [name: string, options?: unknown] | Reporter;
 
 /**
+ * One project in the config: the same tests with other launch settings, for
+ * example one project per browser or device (runner.md §5.3). `prism test`
+ * runs every project; `--project <name>` (repeatable) selects some.
+ *
+ * @example
+ * ```ts
+ * // prism.config.ts
+ * import { defineConfig } from 'prismtest';
+ *
+ * export default defineConfig({
+ *   use: { baseUrl: 'http://localhost:3000' },
+ *   projects: [
+ *     { name: 'chromium', use: { platform: 'web', headless: true } },
+ *     { name: 'pixel', use: { platform: 'android', device: 'emulator-5554' } },
+ *     { name: 'api', testMatch: 'api/**\/*.test.ts' },
+ *   ],
+ * });
+ * ```
+ */
+export interface ProjectConfig {
+  /** Unique, non-empty; shown in reports and selected with `--project`. */
+  readonly name: string;
+  /** Laid over the top-level `use` key by key; checked like it, including the driver's options. */
+  readonly use?: LaunchConfig & { readonly api?: ApiConfig };
+  /** Globs relative to `testDir` for this project. Default: the top-level `testMatch`. */
+  readonly testMatch?: string | readonly string[];
+}
+
+/**
  * The `prism.config.ts` file: how `prism test` finds and runs tests. Every
  * option is optional; command-line flags override them.
  *
@@ -112,6 +141,22 @@ export interface PrismConfig {
    * ```
    */
   readonly use?: LaunchConfig & { readonly api?: ApiConfig };
+  /**
+   * Run the tests once per project, each with its own `use` (laid over the
+   * top-level `use`) and optional `testMatch`. `--project <name>` runs only
+   * some of them. Reports show the project of every test.
+   *
+   * @example
+   * ```ts
+   * export default defineConfig({
+   *   projects: [
+   *     { name: 'chromium', use: { platform: 'web' } },
+   *     { name: 'firefox', use: { platform: 'firefox' } },
+   *   ],
+   * });
+   * ```
+   */
+  readonly projects?: readonly ProjectConfig[];
 }
 
 /**
@@ -264,17 +309,65 @@ const CHECKS: Readonly<Record<keyof PrismConfig, Check>> = {
   },
   maxCookiePairs: whole(1, '50_000'),
   execArgv: strings,
-  use: (v, name, where) => {
-    try {
-      checkLaunchOptions(v, name, true);
-      const api = (v as { api?: unknown }).api;
-      if (api !== undefined) checkApiConfig(api, `${name}.api`);
-    } catch (error) {
-      if (!isPrismError(error)) throw error;
-      throw new UsageError(`Invalid ${where}: ${error.message}`);
+  use: checkUse,
+  projects: (v, name, where) => {
+    if (!Array.isArray(v) || v.length === 0) {
+      bad(
+        where,
+        name,
+        'a non-empty array of projects',
+        v,
+        "For example: projects: [{ name: 'chromium', use: { platform: 'web' } }].",
+      );
     }
+    const seen = new Set<string>();
+    v.forEach((project: unknown, i: number) => {
+      const at = `${name}[${i}]`;
+      if (typeof project !== 'object' || project === null || Array.isArray(project)) {
+        bad(
+          where,
+          at,
+          'an object { name, use?, testMatch? }',
+          project,
+          "For example: { name: 'chromium' }.",
+        );
+      }
+      for (const key of Object.keys(project)) {
+        if (!(PROJECT_KEYS as readonly string[]).includes(key)) {
+          throw new UsageError(
+            `Invalid ${where}: "${at}" has the unknown key "${key}".${didYouMean(key, PROJECT_KEYS)} A project has ${PROJECT_KEYS.join(', ')}.`,
+          );
+        }
+      }
+      const p = project as { name?: unknown; use?: unknown; testMatch?: unknown };
+      if (typeof p.name !== 'string' || p.name.trim() === '') {
+        bad(where, `${at}.name`, 'a non-empty string', p.name, "For example: name: 'chromium'.");
+      }
+      if (seen.has(p.name)) {
+        throw new UsageError(
+          `Invalid ${where}: two projects are named "${p.name}". Project names must be unique, because --project and the reports tell projects apart by name.`,
+        );
+      }
+      seen.add(p.name);
+      const label = `${name}[${JSON.stringify(p.name)}]`;
+      if (p.use !== undefined) checkUse(p.use, `${label}.use`, where);
+      if (p.testMatch !== undefined) globs(p.testMatch, `${label}.testMatch`, where);
+    });
   },
 };
+
+const PROJECT_KEYS = ['name', 'use', 'testMatch'] as const;
+
+function checkUse(v: unknown, name: string, where: string): void {
+  try {
+    checkLaunchOptions(v, name, true);
+    const api = (v as { api?: unknown }).api;
+    if (api !== undefined) checkApiConfig(api, `${name}.api`);
+  } catch (error) {
+    if (!isPrismError(error)) throw error;
+    throw new UsageError(`Invalid ${where}: ${error.message}`);
+  }
+}
 
 function checkReporterSpec(spec: unknown, name: string, where: string): void {
   const hint =

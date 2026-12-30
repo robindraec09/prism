@@ -394,6 +394,7 @@ export async function runFile(
       retries: e.retries,
       timeoutMs: e.timeoutMs,
       workerIndex: ctx.workerInfo.workerIndex,
+      ...(ctx.workerInfo.project === undefined ? {} : { project: ctx.workerInfo.project }),
       signal: controller.signal,
     };
     const pool = new FixturePool('test', info, ctx.workerPool);

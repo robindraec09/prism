@@ -334,6 +334,48 @@ describe('listReporter', () => {
     expect(out).not.toContain('\u001b[');
   });
 
+  it('tags tests and run errors with their project, and names the projects at the start', async () => {
+    let out = '';
+    const reporter = listReporter({ write: (t) => (out += t), colors: false });
+    await reporter.onBegin?.({
+      testDir: '/repo/tests',
+      files: ['a'],
+      workers: 2,
+      startTime: 0,
+      projects: ['chromium', 'pixel'],
+    });
+    const failed = {
+      ...testCase('pays', 'failed', [
+        attempt({ status: 'failed', errors: [{ name: 'Error', message: 'boom' }] }),
+      ]),
+      project: 'pixel',
+    };
+    await reporter.onTestEnd?.(failed, failed.attempts[0] ?? attempt({}));
+    await reporter.onError?.({
+      project: 'pixel',
+      relativeFile: 'broken.test.ts',
+      error: { name: 'SyntaxError', message: 'Unexpected token' },
+    });
+    await reporter.onError?.({ project: 'chromium', error: { name: 'Error', message: 'crash' } });
+    await reporter.onEnd?.({
+      status: 'failed',
+      tests: [failed],
+      errors: [],
+      stats: { total: 1, passed: 0, failed: 1, flaky: 0, skipped: 0 },
+      startTime: 0,
+      durationMs: 5,
+      testDir: '/repo/tests',
+      files: ['a'],
+      workers: 2,
+      projects: ['chromium', 'pixel'],
+    });
+    expect(out).toContain('Running 1 test file in 2 projects (chromium, pixel) with 2 workers\n');
+    expect(out).toContain('  ✘ [pixel] cart.test.ts › cart › pays (12ms)\n');
+    expect(out).toContain('  ✘ Error in [pixel] broken.test.ts\n');
+    expect(out).toContain('  ✘ Error outside any test [chromium]\n');
+    expect(out).toContain('  1) [pixel] cart.test.ts:7:3 › cart › pays\n');
+  });
+
   it('colours only when asked', async () => {
     let out = '';
     const reporter = listReporter({ write: (t) => (out += t), colors: true });

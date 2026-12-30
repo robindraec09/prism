@@ -123,11 +123,19 @@ export function toHtml(
   const status = run.status === 'passed' ? 'passed' : 'failed';
   const statusText = status === 'passed' ? 'Passed' : 'Failed';
 
-  const files = new Map<string, TestCaseResult[]>();
+  const projects = projectIndex(run);
+  // One section per file, or per project and file when the run has projects.
+  const files = new Map<string, { project?: string; file: string; tests: TestCaseResult[] }>();
   for (const test of run.tests) {
-    const list = files.get(test.relativeFile);
-    if (list === undefined) files.set(test.relativeFile, [test]);
-    else list.push(test);
+    const key = `${test.project ?? ''}\n${test.relativeFile}`;
+    const group = files.get(key);
+    if (group === undefined) {
+      files.set(key, {
+        ...(test.project === undefined ? {} : { project: test.project }),
+        file: test.relativeFile,
+        tests: [test],
+      });
+    } else group.tests.push(test);
   }
 
   const parts: string[] = [
@@ -140,29 +148,30 @@ export function toHtml(
     '<meta name="color-scheme" content="light dark">',
     '<meta name="generator" content="Prism">',
     `<title>${esc(statusText)} · ${esc(title)}</title>`,
-    `<style>${CSS}</style>`,
+    `<style>${CSS}${projectRules(projects.size)}</style>`,
     '</head>',
     '<body>',
     '<header>',
     `<h1>${esc(title)}</h1>`,
     `<p class="status ${status}">${statusText}${flakyNote(run)}</p>`,
-    `<p class="meta">${meta(run)}</p>`,
+    `<p class="meta">${meta(run, projects)}</p>`,
     '</header>',
     '<main>',
     summary(run),
     runErrors(run.errors),
     '<section aria-labelledby="tests-h">',
     '<h2 id="tests-h">Tests</h2>',
-    filters(run),
+    filters(run, projects),
     '<p id="no-match" class="empty">No tests match the filter.</p>',
   ];
   if (run.tests.length === 0) parts.push('<p class="empty">This run has no tests.</p>');
-  for (const [file, tests] of files) {
+  for (const { project, file, tests } of files.values()) {
+    const at = project === undefined ? undefined : projects.get(project);
     parts.push(
-      '<section class="file">',
-      `<h3>${esc(file)} <span class="muted">${tests.length} ${plural(tests.length, 'test')}</span></h3>`,
+      `<section class="file"${dataProject(at)}>`,
+      `<h3>${projectTag(project)}${esc(file)} <span class="muted">${tests.length} ${plural(tests.length, 'test')}</span></h3>`,
     );
-    for (const test of tests) parts.push(testEntry(test, run.testDir));
+    for (const test of tests) parts.push(testEntry(test, run.testDir, at));
     parts.push('</section>');
   }
   parts.push('</section>', '</main>', `<script>${SCRIPT}</script>`, '</body>', '</html>', '');
@@ -173,7 +182,7 @@ function flakyNote(run: RunResult): string {
   return run.stats.flaky !== 0 ? ` <span class="muted">(${num(run.stats.flaky)} flaky)</span>` : '';
 }
 
-function meta(run: RunResult): string {
+function meta(run: RunResult, projects: ReadonlyMap<string, number>): string {
   const items = [
     `Started ${esc(utc(run.startTime))}`,
     `took ${esc(duration(run.durationMs))}`,
@@ -181,7 +190,57 @@ function meta(run: RunResult): string {
   ];
   if (run.shard !== undefined)
     items.push(`shard ${num(run.shard.current)} of ${num(run.shard.total)}`);
+  if (projects.size > 0) {
+    items.push(
+      `${num(projects.size)} ${plural(projects.size, 'project')}: ${[...projects.keys()].map(esc).join(', ')}`,
+    );
+  }
   return items.join(' · ');
+}
+
+/**
+ * The projects of the run, numbered in config order: `run.projects`, then any
+ * project only a test names (a stored result may hold anything). Empty
+ * without projects. Only these numbers, never names, go into ids, attributes
+ * and CSS.
+ */
+function projectIndex(run: RunResult): Map<string, number> {
+  const names = new Map<string, number>();
+  const add = (name: unknown) => {
+    if (typeof name === 'string' && !names.has(name)) names.set(name, names.size);
+  };
+  if (Array.isArray(run.projects)) run.projects.forEach(add);
+  for (const test of run.tests) add(test.project);
+  return names;
+}
+
+function dataProject(at: number | undefined): string {
+  return at === undefined ? '' : ` data-project="${num(at)}"`;
+}
+
+function projectTag(project: string | undefined): string {
+  return project === undefined ? '' : `<span class="project">${esc(project)}</span> `;
+}
+
+/**
+ * CSS for the project filter, per run: project radio `i` hides the tests and
+ * file sections of other projects, and shows "No tests match" when no test
+ * of the project has the chosen outcome. Numbers only.
+ */
+function projectRules(count: number): string {
+  const rules: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const p = `#p-${i}:checked`;
+    rules.push(
+      `body:has(${p}) .test:not([data-project="${i}"]),body:has(${p}) .file:not([data-project="${i}"]){display:none}`,
+      `body:has(#f-all:checked):has(${p}):not(:has(.test[data-project="${i}"])) #no-match{display:block}`,
+      ...OUTCOMES.map(
+        (o) =>
+          `body:has(#f-${o}:checked):has(${p}):not(:has(.test[data-outcome="${o}"][data-project="${i}"])) #no-match{display:block}`,
+      ),
+    );
+  }
+  return rules.join('\n');
 }
 
 const OUTCOMES: readonly TestOutcome[] = ['passed', 'flaky', 'failed', 'skipped'];
@@ -215,22 +274,37 @@ function runErrors(errors: readonly RunError[]): string {
   ].join('\n');
 }
 
-function filters(run: RunResult): string {
+function filters(run: RunResult, projects: ReadonlyMap<string, number>): string {
   const radio = (value: string, text: string, n: number, checked = false): string =>
     `<input type="radio" name="filter" id="f-${value}" value="${value}"${checked ? ' checked' : ''}>` +
     `<label for="f-${value}" class="${value}">${text} <span>${num(n)}</span></label>`;
+  const projectRadio = (value: string, text: string, n: number, checked = false): string =>
+    `<input type="radio" name="project" id="p-${value}" value="${value}"${checked ? ' checked' : ''}>` +
+    `<label for="p-${value}">${text} <span>${num(n)}</span></label>`;
+  const perProject =
+    projects.size === 0
+      ? []
+      : [
+          '<fieldset class="projects"><legend class="sr-only">Show tests by project</legend>',
+          projectRadio('all', 'All projects', run.stats.total, true),
+          ...[...projects].map(([name, i]) =>
+            projectRadio(String(i), esc(name), run.tests.filter((t) => t.project === name).length),
+          ),
+          '</fieldset>',
+        ];
   return [
     '<div class="filters" role="search" aria-label="Filter tests">',
     '<fieldset><legend class="sr-only">Show tests by outcome</legend>',
     radio('all', 'All', run.stats.total, true),
     ...OUTCOMES.map((o) => radio(o, label(o), run.stats[o])),
     '</fieldset>',
+    ...perProject,
     '<input type="search" id="search" placeholder="Search titles" aria-label="Search test titles" autocomplete="off" hidden>',
     '</div>',
   ].join('\n');
 }
 
-function testEntry(test: TestCaseResult, testDir: string): string {
+function testEntry(test: TestCaseResult, testDir: string, project?: number): string {
   const attempts = test.attempts;
   const head = test.titlePath.slice(0, -1);
   const name =
@@ -238,6 +312,7 @@ function testEntry(test: TestCaseResult, testDir: string): string {
     esc(test.titlePath[test.titlePath.length - 1] ?? test.title);
   const summaryLine = [
     `<span class="badge ${esc(test.outcome)}">${esc(label(test.outcome))}</span>`,
+    test.project === undefined ? '' : projectTag(test.project).trimEnd(),
     `<span class="title">${name}</span>`,
     `<span class="dur">${esc(duration(test.durationMs))}</span>`,
     attempts.length > 1 ? `<span class="tries">${num(attempts.length)} attempts</span>` : '',
@@ -271,7 +346,7 @@ function testEntry(test: TestCaseResult, testDir: string): string {
     body = `<ol class="attempts">${attempts.map(attemptEntry).join('')}</ol>`;
   }
   const open = test.outcome === 'failed' ? ' open' : '';
-  return `<details class="test" data-outcome="${esc(test.outcome)}"${open}><summary>${summaryLine}</summary><div class="body"><p class="facts">${facts.join(' · ')}</p>${body}</div></details>`;
+  return `<details class="test" data-outcome="${esc(test.outcome)}"${dataProject(project)}${open}><summary>${summaryLine}</summary><div class="body"><p class="facts">${facts.join(' · ')}</p>${body}</div></details>`;
 }
 
 function attemptEntry(attempt: TestAttemptResult): string {
@@ -456,25 +531,35 @@ const SCRIPT = `(() => {
   const search = document.getElementById('search');
   const empty = document.getElementById('no-match');
   const radios = Array.from(document.querySelectorAll('input[name="filter"]'));
+  const projectRadios = Array.from(document.querySelectorAll('input[name="project"]'));
   const files = Array.from(document.querySelectorAll('section.file')).map((el) => ({
     el,
     tests: Array.from(el.querySelectorAll('details.test')).map((t) => {
       const title = t.querySelector('.title');
-      return { el: t, outcome: t.dataset.outcome, text: title ? title.textContent.toLowerCase() : '' };
+      return {
+        el: t,
+        outcome: t.dataset.outcome,
+        project: t.dataset.project,
+        text: title ? title.textContent.toLowerCase() : '',
+      };
     }),
   }));
-  const chosen = () => {
-    const r = radios.find((x) => x.checked);
+  const chosen = (list) => {
+    const r = list.find((x) => x.checked);
     return r ? r.value : 'all';
   };
   const apply = () => {
-    const outcome = chosen();
+    const outcome = chosen(radios);
+    const project = chosen(projectRadios);
     const query = search ? search.value.trim().toLowerCase() : '';
     let shown = 0;
     for (const file of files) {
       let any = false;
       for (const t of file.tests) {
-        const hit = (outcome === 'all' || t.outcome === outcome) && (query === '' || t.text.includes(query));
+        const hit =
+          (outcome === 'all' || t.outcome === outcome) &&
+          (project === 'all' || t.project === project) &&
+          (query === '' || t.text.includes(query));
         t.el.hidden = !hit;
         if (hit) { any = true; shown++; }
       }
@@ -482,14 +567,24 @@ const SCRIPT = `(() => {
     }
     if (empty) empty.classList.toggle('show', shown === 0);
   };
+  // The hash is the outcome, then &project=N when project N is chosen: #failed&project=1.
   const fromHash = () => {
-    const wanted = location.hash.slice(1);
-    const r = radios.find((x) => x.value === wanted);
+    const parts = location.hash.slice(1).split('&');
+    const r = radios.find((x) => x.value === parts[0]);
     if (r) r.checked = true;
+    const p = parts.find((x) => x.startsWith('project='));
+    const pr = p ? projectRadios.find((x) => x.value === p.slice('project='.length)) : undefined;
+    if (pr) pr.checked = true;
   };
-  for (const r of radios) {
+  const toHash = () => {
+    const project = chosen(projectRadios);
+    try {
+      history.replaceState(null, '', '#' + chosen(radios) + (project === 'all' ? '' : '&project=' + project));
+    } catch (e) { /* file:// in some browsers */ }
+  };
+  for (const r of radios.concat(projectRadios)) {
     r.addEventListener('change', () => {
-      try { history.replaceState(null, '', '#' + r.value); } catch (e) { /* file:// in some browsers */ }
+      toHash();
       apply();
     });
   }
@@ -554,6 +649,7 @@ pre{margin:.5rem 0;padding:.75rem;background:var(--panel);border:1px solid var(-
 .test .body{padding:0 .75rem .75rem;border-top:1px solid var(--border)}
 .facts{color:var(--muted);font-size:.85rem;margin:.5rem 0}
 .badge{display:inline-block;min-width:4.2rem;text-align:center;padding:0 .4rem;border-radius:4px;font-size:.8rem;font-weight:600;color:#fff}
+.project{display:inline-block;padding:0 .4rem;border:1px solid var(--border);border-radius:4px;font-size:.8rem;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-weight:600}
 .badge.passed{background:var(--pass)}.badge.failed{background:var(--fail)}.badge.flaky{background:var(--flaky)}.badge.skipped{background:var(--skip)}
 @media (prefers-color-scheme:dark){.badge{color:#0d1117}}
 .attempts{list-style:none;margin:0;padding:0}

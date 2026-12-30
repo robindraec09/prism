@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Task | P0-08 |
+| Task | P0-08; P1-03 (`--project`, `projects`) |
 | Requirements | EMU-5 (`prism doctor`), RUN-1 and RUN-3 through `prism test` |
 | Status | Draft, for review |
 | Code | `packages/prismtest/src/*.ts`; `grep` and `fileFilters` in `packages/core/src/runner` |
@@ -15,7 +15,7 @@
 | --- | --- |
 | `test` (with the built-in `app` fixture), `expect`, `by`, `launch`, `runTests`, `registerSecret`, `PrismError`, `PrismAssertionError`, `isPrismError`, `formatTestError` | `@prismtest/core` |
 | types `App`, `LaunchOptions`, `LaunchConfig`, `Reporter`, `RunConfig`, `RunResult`, `TestCaseResult`, `TestAttemptResult`, `TestInfo`, `WorkerInfo`, `TestDetails`, `TestType`, `Locator` | `@prismtest/core` |
-| `defineConfig`, `PrismConfig`, `ReporterSpec`, `listReporter`, `ListReporterOptions` | `prismtest` itself |
+| `defineConfig`, `PrismConfig`, `ProjectConfig`, `ReporterSpec`, `listReporter`, `ListReporterOptions` | `prismtest` itself |
 
 The rest of core (driver interface, protocol types, `act`, locator internals, the driver registry) stays in `@prismtest/core` for driver and plugin authors. Importing `prismtest` registers its bundled drivers (`web`, `chromium`, `android`) for `launch()` (launch.md §3).
 
@@ -42,6 +42,7 @@ prism --help | --version
 | `--reporter <name>` | `reporters` | Repeatable, or comma-separated (`--reporter list,junit`). Replaces the config's list; a name that the config also lists keeps the config's options. Paths resolve from the current directory (§5). |
 | `--forbid-only` | `forbidOnly` | Fail the run if any `test.only` / `describe.only` is used. |
 | `-g, --grep <regex>` | `grep` | Run only tests whose describe and test titles match (§4). |
+| `-p, --project <name>` | `projects` | Run only this project (P1-03, runner.md §5.3); repeatable. Projects run in config order whatever the order of the flags. A name that is not in the config's `projects` is a usage error (exit code 2) with the closest name: `--project "chromuim" is not a project in prism.config.ts. Did you mean "chromium"? Projects: chromium, firefox.`; so is `--project` with a config that has no projects. Not split at commas: a project name may contain one. |
 | `--debug` | | Print stack traces of CLI errors. |
 
 Command-line values win over the config file, which wins over the runner's defaults. Numbers are checked by the CLI so errors name the flag: `--workers must be a whole number >= 1, but got "abc". For example: --workers 4.`
@@ -64,10 +65,16 @@ export default defineConfig({
   grep: /@smoke/,
   reporters: ['list', ['junit', { outputFile: 'test-results/junit.xml' }]],
   secrets: [process.env.API_TOKEN],
+  use: { baseUrl: 'http://localhost:3000' },
+  projects: [
+    { name: 'chromium', use: { platform: 'web', headless: true } },
+    { name: 'pixel', use: { platform: 'android', device: 'emulator-5554' } },
+    { name: 'api', testMatch: 'api/**/*.test.ts' },
+  ],
 });
 ```
 
-`PrismConfig` holds the serialisable part of `RunConfig`: `testDir`, `testMatch`, `testIgnore`, `workers`, `retries`, `timeoutMs`, `actionTimeoutMs`, `expectTimeoutMs`, `forbidOnly`, `grep`, `shard`, `reporters`, `secrets` (undefined and empty entries are dropped, so unset environment variables are harmless), `execArgv`, `workerWatchdogMs` and `use` (launch defaults for the `app` fixture and `launch()`; plain data only, checked as in launch.md §5). `testDir` is resolved from the config file's directory, so `prism test` behaves the same from any working directory when `--config` is given.
+`PrismConfig` holds the serialisable part of `RunConfig`: `testDir`, `testMatch`, `testIgnore`, `workers`, `retries`, `timeoutMs`, `actionTimeoutMs`, `expectTimeoutMs`, `forbidOnly`, `grep`, `shard`, `reporters`, `secrets` (undefined and empty entries are dropped, so unset environment variables are harmless), `execArgv`, `workerWatchdogMs`, `use` (launch defaults for the `app` fixture and `launch()`; plain data only, checked as in launch.md §5) and `projects` (P1-03: `{ name, use?, testMatch? }` each; names unique and non-empty, unknown keys rejected with the closest one, each `use` checked like the top-level `use`, `api` included; runner.md §5.3). `testDir` is resolved from the config file's directory, so `prism test` behaves the same from any working directory when `--config` is given.
 
 - `defineConfig(config)` returns its argument unchanged; it exists for types and editor completion.
 - The file's default export must be the config object. Unknown keys are an error that lists the known ones and suggests the closest (`Unknown option "retry" in prism.config.ts. Did you mean "retries"?`). Values are type-checked with the same kind of message.
