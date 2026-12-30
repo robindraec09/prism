@@ -46,6 +46,17 @@ function record(stdin) {
   appendFileSync(join(state, 'calls.jsonl'), `${JSON.stringify({ tool, args, stdin })}\n`);
 }
 
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+// Like real adb, never lists an emulator whose process is gone, even when it was killed without
+// the chance to remove its entry (SIGKILL, or taskkill /F on Windows).
 function running() {
   return readdirSync(runningDir)
     .filter((f) => f.endsWith('.json'))
@@ -56,7 +67,7 @@ function running() {
         return undefined;
       }
     })
-    .filter((e) => e !== undefined);
+    .filter((e) => e !== undefined && alive(e.pid));
 }
 
 function option(name) {
