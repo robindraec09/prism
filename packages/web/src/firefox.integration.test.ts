@@ -11,14 +11,14 @@ import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 
 import { isPrismError, launch, registerDriver, type DriverSession } from '@prismtest/core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { BidiConnection } from './bidi/connection.js';
 import { WebSocketTransport } from './bidi/transport.js';
 import { SHUTDOWN_WARNING_CODE } from './driver.js';
 import { firefox } from './firefox.js';
 import { findFirefox, launchFirefoxProcess } from './firefox-launcher.js';
-import { CANCELLED_NAVIGATION_URL, type FirefoxSession } from './firefox-session.js';
+import type { FirefoxSession } from './firefox-session.js';
 import { imageSize } from './image.js';
 import { listWindowsProcesses, windowsBrowserTreeRows } from './launcher.js';
 import { web } from './web.js';
@@ -215,7 +215,7 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     await session.navigate(url);
   });
 
-  it('times out a navigation to a hung server and cancels its load, then navigates again at once', async () => {
+  it('times out a navigation to a hung server and stops its load, then navigates again at once', async () => {
     await session.navigate(url);
     const bidi = (session as unknown as { bidi: BidiConnection }).bidi;
     const context = (session as unknown as { context: string }).context;
@@ -230,123 +230,26 @@ describe.skipIf(firefoxPath === undefined)('Firefox over WebDriver BiDi (real br
     const waiting = hanging.length;
     const err = await session.navigate(`${url}hang`, { timeoutMs: 1_000 }).catch((e: unknown) => e);
     expect(isPrismError(err) && err.code).toBe('timeout');
-    expect(hanging.length).toBeGreaterThan(waiting);
-    // The hung server answers late. The load was cancelled (the tab went to an empty page), so
-    // the answer cannot replace the page the next call works on.
-    for (const res of hanging.slice(waiting)) {
+    const held = hanging.slice(waiting);
+    expect(held.length).toBeGreaterThan(0);
+    // The load is stopped: Firefox gives up the request it was waiting on. Without the stop
+    // the request stays open and a late answer replaces the page (checked on Firefox 162).
+    await vi.waitFor(() => expect(held.every((res) => res.destroyed)).toBe(true), {
+      timeout: 5_000,
+    });
+    // A late answer has nowhere to go; the tab still shows the page from before.
+    for (const res of held) {
       if (res.destroyed) continue;
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('<!doctype html><title>Late page</title><p>late</p>');
     }
-    // A negative result: give a late load the time it would take to commit (a local server
-    // answers in milliseconds).
-    await new Promise((resolve) => setTimeout(resolve, 1_000));
-    expect(await page()).toBe(`${CANCELLED_NAVIGATION_URL} `);
+    expect(await page()).toBe(`${url} Prism Firefox page`);
     expect((await session.screenshot()).width).toBe(1280);
     const started = performance.now();
-    await session.navigate(url);
+    await session.navigate(`${url}?next`);
     expect(performance.now() - started).toBeLessThan(5_000);
-    expect(await page()).toBe(`${url} Prism Firefox page`);
+    expect(await page()).toBe(`${url}?next Prism Firefox page`);
   });
-
-  // TEMPORARY DIAGNOSTIC (to be removed): which BiDi command cancels a pending load in Firefox.
-  it('DIAGNOSTIC: cancelling a pending load', async () => {
-    const bidi = (session as unknown as { bidi: BidiConnection }).bidi;
-    const context = (session as unknown as { context: string }).context;
-    const log: string[] = [];
-    const t0 = performance.now();
-    const note = (line: string): void => {
-      log.push(`${String(Math.round(performance.now() - t0)).padStart(6)} ${line}`);
-    };
-    const events = [
-      'browsingContext.navigationStarted',
-      'browsingContext.navigationAborted',
-      'browsingContext.navigationFailed',
-      'browsingContext.navigationCommitted',
-      'browsingContext.load',
-      'browsingContext.domContentLoaded',
-      'network.beforeRequestSent',
-      'network.fetchError',
-    ];
-    const offs = events.map((name) =>
-      bidi.on(name, (params) => {
-        const p = params as { url?: string; request?: { url?: string }; errorText?: string };
-        note(`event ${name} ${p.url ?? p.request?.url ?? ''} ${p.errorText ?? ''}`);
-      }),
-    );
-    const sub = await bidi
-      .send<{ subscription?: string }>('session.subscribe', { events, contexts: [context] })
-      .catch((e: unknown) => {
-        note(`subscribe failed ${String(e)}`);
-        return { subscription: undefined };
-      });
-    const page = async (): Promise<unknown> =>
-      (
-        await bidi.send<{ result?: { value?: unknown } }>('script.evaluate', {
-          expression: "location.href + ' ' + document.title",
-          target: { context },
-          awaitPromise: false,
-        })
-      ).result?.value;
-    const variants: Record<string, () => Promise<unknown>> = {
-      'window.stop': () =>
-        bidi.send('script.evaluate', {
-          expression: 'window.stop()',
-          target: { context },
-          awaitPromise: false,
-        }),
-      'about:blank': () =>
-        bidi.send('browsingContext.navigate', { context, url: 'about:blank', wait: 'none' }),
-      'data:': () =>
-        bidi.send('browsingContext.navigate', { context, url: 'data:text/html,', wait: 'none' }),
-      'http same origin': () =>
-        bidi.send('browsingContext.navigate', { context, url, wait: 'none' }),
-      reload: () => bidi.send('browsingContext.reload', { context, wait: 'none' }),
-      'location.replace data:': () =>
-        bidi.send('script.evaluate', {
-          expression: "location.replace('data:text/html,')",
-          target: { context },
-          awaitPromise: false,
-        }),
-      'none (control)': () => Promise.resolve('nothing sent'),
-    };
-    try {
-      for (const [name, cancel] of Object.entries(variants)) {
-        await session.navigate(url);
-        note(`--- ${name}: start on ${String(await page())}`);
-        const waiting = hanging.length;
-        const first = bidi
-          .send('browsingContext.navigate', { context, url: `${url}hang`, wait: 'complete' })
-          .then(
-            (r) => note(`hang navigate answered ${JSON.stringify(r)}`),
-            (e: unknown) => note(`hang navigate failed ${String(e)}`),
-          );
-        await new Promise((resolve) => setTimeout(resolve, 700));
-        note(`hang requests ${String(hanging.length - waiting)}`);
-        await cancel().then(
-          (r) => note(`${name} answered ${JSON.stringify(r)}`),
-          (e: unknown) => note(`${name} failed ${String(e)}`),
-        );
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        note(`after cancel: ${String(await page())}`);
-        for (const res of hanging.slice(waiting)) {
-          note(`release hang (destroyed ${String(res.destroyed)})`);
-          if (res.destroyed) continue;
-          res.writeHead(200, { 'content-type': 'text/html' });
-          res.end('<!doctype html><title>Late page</title><p>late</p>');
-        }
-        await new Promise((resolve) => setTimeout(resolve, 1_000));
-        note(`RESULT ${name}: ${String(await page())}`);
-        await Promise.race([first, new Promise((resolve) => setTimeout(resolve, 500))]);
-      }
-    } finally {
-      for (const off of offs) off();
-      if (sub.subscription !== undefined) {
-        await bidi.send('session.unsubscribe', { subscriptions: [sub.subscription] });
-      }
-      console.log(`[firefox.integration] DIAGNOSTIC\n${log.join('\n')}`);
-    }
-  }, 60_000);
 
   it('stops listening to network events when navigate returns', async () => {
     const bidi = (session as unknown as { bidi: BidiConnection }).bidi;

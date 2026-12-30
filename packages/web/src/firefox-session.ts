@@ -29,14 +29,8 @@ import { urlScheme } from './session.js';
 
 /** Default bounds of one call (protocol.md §11), as for Chromium. */
 const TIMEOUTS = { call: 10_000, navigate: 30_000 } as const;
-/** How long the next `navigate` waits for the navigation that cancelled a timed-out one. */
+/** How long the next `navigate` waits for the `window.stop()` of a timed-out one. */
 const STOP_WAIT_MS = 2_000;
-/**
- * Where a timed-out `navigate` sends the tab, to cancel its load: an empty page. Not
- * `about:blank`, which Firefox commits in the content process without cancelling a load the
- * parent process runs (seen on Linux CI with Firefox 162).
- */
-export const CANCELLED_NAVIGATION_URL = 'data:text/html,';
 
 /** URL schemes Firefox loads in a page itself; others it would hand to the system or refuse. */
 const LOADED_SCHEMES: ReadonlySet<string> = new Set([
@@ -322,9 +316,9 @@ export class FirefoxSession implements DriverSession {
   private readonly shutdown: () => Promise<void>;
   private closing: Promise<void> | undefined;
   /**
-   * The navigation to {@link CANCELLED_NAVIGATION_URL} sent after a `navigate` that timed out or was cancelled
-   * mid-load, to cancel that load. The next `navigate` waits for it (at most
-   * {@link STOP_WAIT_MS}), so the two cannot overtake each other.
+   * The `window.stop()` sent after a `navigate` that timed out or was cancelled mid-load. The
+   * next `navigate` waits for it (at most {@link STOP_WAIT_MS}), so the stop cannot land on
+   * the new navigation instead of the old one.
    */
   private stopping: Promise<unknown> | undefined;
 
@@ -366,9 +360,8 @@ export class FirefoxSession implements DriverSession {
    * response leaves the page in place and succeeds. While an `http`/`https` navigation runs the
    * session listens to `network.responseStarted` for this tab only, to tell a 204/205 from a
    * real abort, and stops listening before it returns. When the call times out or is
-   * cancelled while the load runs, the load is cancelled by a navigation to an empty
-   * `data:text/html,` page (BiDi cannot stop a load), which the tab then shows; a late response cannot
-   * replace the page under the next call.
+   * cancelled while the load runs, the load is stopped (`window.stop()`), so a late response
+   * cannot replace the page under the next call.
    *
    * @param url - An absolute `http`, `https`, `file`, `data`, `about` or `blob` URL.
    * @param options - The call's `timeoutMs` (default 30 s) and `signal`.
@@ -465,16 +458,17 @@ export class FirefoxSession implements DriverSession {
         offResponse();
         if (navigating && !this.bidi.closed) {
           // browsingContext.navigate has not answered: the call timed out or was cancelled
-          // while the page loaded. BiDi has no command to stop a load, and neither
-          // `window.stop()` in the page nor a navigation to about:blank cancels a load that
-          // Firefox's parent process runs until it commits (both seen on Linux CI with Firefox
-          // 162). Another navigation the parent runs does: the tab goes to an empty data: page,
-          // without waiting for it, so a late response cannot replace the page under the next
-          // call.
+          // while the page loaded. Stop the load, as Chromium's Page.stopLoading does, without
+          // waiting for the answer.
           this.stopping = this.bidi
             .send(
-              'browsingContext.navigate',
-              { context: this.context, url: CANCELLED_NAVIGATION_URL, wait: 'none' },
+              'script.evaluate',
+              {
+                expression: 'window.stop()',
+                target: { context: this.context },
+                awaitPromise: false,
+                resultOwnership: 'none',
+              },
               { signal: AbortSignal.timeout(STOP_WAIT_MS) },
             )
             .catch(() => undefined);
