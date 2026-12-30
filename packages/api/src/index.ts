@@ -2,7 +2,8 @@
  * `@prismtest/api`: Prism's HTTP engine and API testing layer. One request
  * pipeline (defaults, middleware, transport, metrics hooks) serves API tests
  * and load tests. On top of it: auth middleware (API-2), retrying response
- * assertions (API-3), JSON Schema and OpenAPI 3.x validation (API-4), the `api` test fixture
+ * assertions (API-3), JSON Schema and OpenAPI 3.x validation (API-4), a GraphQL client and
+ * GraphQL assertions (API-5), the `api` test fixture
  * and session sharing with UI tests (API-8). See
  * `docs/design/http-engine.md` and `docs/design/api-testing.md`.
  *
@@ -21,6 +22,7 @@
 export {
   createHttpClient,
   type BodylessRequestOptions,
+  type GraphQLResponsePromise,
   type HttpClient,
   type ResponsePromise,
 } from './client.js';
@@ -95,6 +97,16 @@ export {
   type ApiConfig,
   type ApiFixtures,
 } from './fixture.js';
+export {
+  GraphQLResponseError,
+  formatGraphQLError,
+  formatGraphQLPath,
+  parseGraphQLResponse,
+  type GraphQLErrorMatch,
+  type GraphQLFormattedError,
+  type GraphQLRequestOptions,
+  type GraphQLResult,
+} from './graphql.js';
 export {
   formatJsonPath,
   getJsonPath,

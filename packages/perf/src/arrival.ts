@@ -8,6 +8,8 @@ import { setTimeout as sleepFor } from 'node:timers/promises';
 
 import type {
   BodylessRequestOptions,
+  GraphQLRequestOptions,
+  GraphQLResponsePromise,
   HttpClient,
   RequestOptions,
   ResponsePromise,
@@ -114,7 +116,7 @@ export interface RequestSignals {
   release(scope: AbortController): void;
 }
 
-type Opts = BodylessRequestOptions | RequestOptions | undefined;
+type Opts = BodylessRequestOptions | RequestOptions | GraphQLRequestOptions | undefined;
 
 /**
  * Sends a request that has its own signal: combined with a held scope (or the scope's signal
@@ -140,6 +142,22 @@ function sendHeld<T extends Opts>(
   return Object.assign(q, {
     json: <J = unknown>() => q.then((res) => res.json<J>()),
     text: () => q.then((res) => res.text()),
+  });
+}
+
+/** {@link sendHeld} for `graphql()`: the held promise keeps `data()` and `result()` too. */
+function graphqlHeld(
+  client: HttpClient,
+  opts: GraphQLRequestOptions,
+  own: AbortSignal,
+  signals: RequestSignals,
+): GraphQLResponsePromise {
+  let inner: GraphQLResponsePromise | undefined;
+  const q = sendHeld(opts, own, signals, (x) => (inner = client.graphql(x)));
+  // `q` settles after `inner`, with the same response: the readers parse that response.
+  return Object.assign(q, {
+    data: <D>() => q.then(() => (inner as GraphQLResponsePromise).data<D>()),
+    result: <D>() => q.then(() => (inner as GraphQLResponsePromise).result<D>()),
   });
 }
 
@@ -185,6 +203,8 @@ export function iterationClient(client: HttpClient, signals: RequestSignals): Ht
       o?.signal === undefined
         ? client.options(url, plain(o))
         : sendHeld(o, o.signal, signals, (x) => client.options(url, x)),
+    graphql: (o) =>
+      o.signal === undefined ? client.graphql(plain(o)) : graphqlHeld(client, o, o.signal, signals),
     extend: (more) => iterationClient(client.extend(more), signals),
     get cookies() {
       return client.cookies;
