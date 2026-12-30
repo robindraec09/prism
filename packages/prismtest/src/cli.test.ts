@@ -566,7 +566,7 @@ test('other passes', () => {});
     const typo = await prism(['test', '--config', 'typo.config.mjs']);
     expect(typo.code, explain(typo)).toBe(2);
     expect(typo.stderr).toMatch(
-      /^prism: use\.headles is not an option of platform "web" \(@prismtest\/web\)\. Did you mean "headless"\? Options of @prismtest\/web: executablePath, args, .* This was checked before any worker started, .* If a plugin registers "web" in test files only, register it in prism\.config\.ts too\.\n$/,
+      /^prism: use\.headles is not an option of platform "web" \(@prismtest\/web\)\. Did you mean "headless"\? Options of @prismtest\/web: browser, executablePath, args, .* This was checked before any worker started, .* If a plugin registers "web" in test files only, register it in prism\.config\.ts too\.\n$/,
     );
     expect(typo.stdout).toBe('');
 

@@ -1,12 +1,13 @@
 import { PrismError, isPrismError, type CallOptions } from '@prismtest/core';
 
+import { BidiError } from './bidi/connection.js';
 import { CdpError } from './cdp/connection.js';
 import { maskError } from './mask.js';
 
 /**
  * Converts anything a driver call threw into a `PrismError`: `PrismError`s pass through, a
- * closed CDP connection means the browser went away (`app-crashed`), and any other CDP error is
- * `internal`, with the CDP message kept.
+ * closed CDP or WebDriver BiDi connection means the browser went away (`app-crashed`), and any
+ * other protocol error is `internal`, with the browser's message kept.
  *
  * @param err - What was thrown.
  * @param cmd - The protocol command name, for example `action.tap`.
@@ -25,6 +26,14 @@ export function toPrismError(err: unknown, cmd: string): PrismError {
     return new PrismError({
       code: 'app-crashed',
       message: `${cmd} failed because the browser closed its DevTools connection (${err.detail}). The browser crashed or was closed; launch a new session.`,
+      cmd,
+      cause: err,
+    });
+  }
+  if (err instanceof BidiError && err.disconnected) {
+    return new PrismError({
+      code: 'app-crashed',
+      message: `${cmd} failed because the browser closed its WebDriver BiDi connection${err.detail === '' ? '' : ` (${err.detail})`}. The browser crashed or was closed; launch a new session.`,
       cmd,
       cause: err,
     });

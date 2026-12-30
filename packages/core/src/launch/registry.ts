@@ -64,13 +64,19 @@ const NAME = /^[a-z][a-z0-9-]*$/;
 /** Core's own entries, which {@link replaceBuiltinDriver} may replace. */
 const builtinEntries = new WeakSet<Entry>();
 
-/** Built-in names. `web` is Chromium until Firefox (WEB-2) adds a choice of browser. */
+/**
+ * Built-in names. `web` launches Chromium, or Firefox with `browser: 'firefox'` (WEB-2);
+ * `chromium` and `firefox` launch that browser only.
+ */
 function builtins(): Map<string, Entry> {
-  const web: DriverPackage = { packageName: '@prismtest/web', exportName: 'chromium' };
+  const web: DriverPackage = { packageName: '@prismtest/web', exportName: 'web' };
+  const chromium: DriverPackage = { packageName: '@prismtest/web', exportName: 'chromium' };
+  const firefox: DriverPackage = { packageName: '@prismtest/web', exportName: 'firefox' };
   const android: DriverPackage = { packageName: '@prismtest/android', exportName: 'android' };
   const entries: [string, Entry][] = [
     ['web', { source: web }],
-    ['chromium', { source: web }],
+    ['chromium', { source: chromium }],
+    ['firefox', { source: firefox }],
     ['android', { source: android }],
   ];
   for (const [, entry] of entries) builtinEntries.add(entry);
@@ -105,7 +111,7 @@ function isDriverPackage(value: unknown): value is DriverPackage {
 
 /**
  * Registers a driver under a platform name, replacing any earlier one with
- * that name (the built-in `web`, `chromium` and `android` included). Names are
+ * that name (the built-in `web`, `chromium`, `firefox` and `android` included). Names are
  * lower case: letters, digits and `-`. This is the driver part of the plugin
  * API (RUN-6).
  *
@@ -167,7 +173,7 @@ function register(name: string, source: DriverSource): () => void {
  * ```ts
  * import { registeredDrivers } from '@prismtest/core';
  *
- * registeredDrivers(); // ['android', 'chromium', 'web']
+ * registeredDrivers(); // ['android', 'chromium', 'firefox', 'web']
  * ```
  */
 export function registeredDrivers(): string[] {
@@ -275,7 +281,7 @@ async function load(name: string, source: DriverPackage): Promise<Driver<never>>
  * driver a plugin registered first (a test file that imports its plugin
  * before `prismtest`). Plugins call {@link registerDriver} instead.
  *
- * @param name - A built-in name: `web`, `chromium` or `android`.
+ * @param name - A built-in name: `web`, `chromium`, `firefox` or `android`.
  * @param source - The driver, or the package to import it from.
  * @returns `true` when it replaced the built-in entry; `false` when the name
  *   was registered by someone else (or removed), which is left as it is.

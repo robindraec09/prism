@@ -2,7 +2,7 @@
   "name": "@prismtest/web",
   "version": "0.0.0",
   "private": true,
-  "description": "Prism web driver: Chromium over the Chrome DevTools Protocol (WebDriver BiDi for Firefox follows)",
+  "description": "Prism web driver: Chromium over the Chrome DevTools Protocol, Firefox over WebDriver BiDi",
   "license": "MIT",
   "type": "module",
   "exports": {

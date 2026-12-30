@@ -83,7 +83,7 @@ export interface ChromiumLaunchOptions {
  * value types: that `executablePath` is declared `'string'` is kept right by hand
  * (`driver-options.test.ts` checks the rejections of some of them).
  */
-const CHROMIUM_OPTIONS: {
+export const CHROMIUM_OPTIONS: {
   readonly [K in keyof Required<ChromiumLaunchOptions>]: DriverOptionType | DriverOptionSpec;
 } = {
   executablePath: { type: 'string', example: "executablePath: '/usr/bin/chromium'" },
@@ -133,9 +133,18 @@ export const SHUTDOWN_WARNING_CODE = 'PRISM_BROWSER_SHUTDOWN';
 /**
  * `close()` resolves even when the browser's process tree did not clear within the launcher's
  * bound (`DriverSession.close()` has no result to carry it), so say so as a Node process
- * warning: printed to stderr by default, and observable with `process.on('warning')`.
+ * warning: printed to stderr by default, and observable with `process.on('warning')`. Used by
+ * the Chromium and Firefox drivers.
+ *
+ * @internal
+ * @example
+ * ```ts
+ * import { reportKill } from './driver.js'; // internal module
+ *
+ * reportKill(await browser.kill(2_000));
+ * ```
  */
-function reportKill(outcome: KillOutcome): void {
+export function reportKill(outcome: KillOutcome): void {
   if (outcome.cleared) return;
   process.emitWarning(outcome.warning ?? 'The browser did not shut down cleanly.', {
     code: SHUTDOWN_WARNING_CODE,
