@@ -21,10 +21,33 @@ Tests normally reach this through core (`launch()`, locators, auto-wait), not di
 ## Which browser runs
 
 1. The `executablePath` launch option.
-2. The `PRISM_CHROMIUM_PATH` environment variable.
-3. The first of Chrome, Chromium and Edge in their standard install locations (macOS
+2. The `channel` launch option (P1-14): `'msedge'` for stable Microsoft Edge, `'chrome'` for
+   stable Google Chrome, from their standard install locations only. Beta, Dev and Canary are
+   never picked; `PRISM_CHROMIUM_PATH` is ignored, so a variable set for the default browser
+   cannot swap in another one; and a missing browser fails the launch (`unsupported`, with
+   `details.channel` and every place looked in) rather than falling back. `channel` together
+   with `executablePath` is `invalid-request`. The session's `info.device.browser.name` is the
+   channel (`'msedge'`), else `'chromium'`.
+
+   | Channel  | Linux                                                                                  | macOS (`/Applications`, then `~/Applications`) | Windows (`%PROGRAMFILES%`, `%PROGRAMFILES(X86)%`, `%LOCALAPPDATA%`) |
+   | -------- | -------------------------------------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------- |
+   | `msedge` | `microsoft-edge-stable`, `microsoft-edge` on `PATH`; `/opt/microsoft/msedge/msedge`    | `Microsoft Edge.app`                           | `Microsoft\Edge\Application\msedge.exe`                              |
+   | `chrome` | `google-chrome-stable`, `google-chrome` on `PATH`; `/opt/google/chrome/chrome`         | `Google Chrome.app`                            | `Google\Chrome\Application\chrome.exe`                               |
+
+3. The `PRISM_CHROMIUM_PATH` environment variable.
+4. The first of Chrome, Chromium and Edge in their standard install locations (macOS
    `/Applications` and `~/Applications`, Windows program folders, Linux `PATH`,
    `/opt/google/chrome`, `/snap/bin`).
+
+```ts
+// prism.config.ts: the same tests on Chrome and on Edge (projects arrive with P1-03).
+use: { platform: 'web', channel: 'msedge' }
+```
+
+`prism doctor` lists stable Edge in its web group (a warning when it is missing: only tests
+with `channel: 'msedge'` need it). The Edge integration test (`edge.integration.test.ts`) is
+skipped with a message where Edge is not installed, and fails instead on GitHub-hosted runners,
+whose images ship Edge, or with `PRISM_REQUIRE_EDGE=1`.
 
 Nothing is downloaded. Every session gets a fresh temporary profile, removed on `close()`. On
 Linux as root (containers) `--no-sandbox` is added automatically.

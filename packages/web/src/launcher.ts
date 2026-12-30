@@ -64,6 +64,70 @@ export interface ChromiumDiscovery {
   readonly source: 'option' | 'env' | 'system' | undefined;
   /** Every location that was checked, in order (for error messages). */
   readonly searched: readonly string[];
+  /** The channel that was looked for, when one was asked for. */
+  readonly channel?: ChromiumChannel;
+}
+
+/**
+ * A branded browser of the Chromium family, by its stable release channel: `'chrome'` is Google
+ * Chrome, `'msedge'` is Microsoft Edge. Beta, Dev and Canary builds are never picked.
+ *
+ * @example
+ * ```ts
+ * import type { ChromiumChannel } from '@prismtest/web';
+ *
+ * const channel: ChromiumChannel = 'msedge';
+ * ```
+ */
+export type ChromiumChannel = 'chrome' | 'msedge';
+
+/**
+ * Every {@link ChromiumChannel}, in the order error messages list them.
+ *
+ * @example
+ * ```ts
+ * import { CHROMIUM_CHANNELS } from '@prismtest/web';
+ *
+ * CHROMIUM_CHANNELS.includes('msedge'); // true
+ * ```
+ */
+export const CHROMIUM_CHANNELS: readonly ChromiumChannel[] = ['chrome', 'msedge'];
+
+/**
+ * The product name of each channel, for messages and `prism doctor`.
+ *
+ * @example
+ * ```ts
+ * import { CHROMIUM_CHANNEL_NAMES } from '@prismtest/web';
+ *
+ * CHROMIUM_CHANNEL_NAMES.msedge; // 'Microsoft Edge'
+ * ```
+ */
+export const CHROMIUM_CHANNEL_NAMES: Readonly<Record<ChromiumChannel, string>> = {
+  chrome: 'Google Chrome',
+  msedge: 'Microsoft Edge',
+};
+
+/**
+ * What {@link findChromium} looks for.
+ *
+ * @example
+ * ```ts
+ * import { findChromium, type FindChromiumOptions } from '@prismtest/web';
+ *
+ * const options: FindChromiumOptions = { channel: 'msedge' };
+ * findChromium(options).path; // for example '/usr/bin/microsoft-edge-stable'
+ * ```
+ */
+export interface FindChromiumOptions {
+  /** An explicit executable; wins over everything else. */
+  readonly executablePath?: string;
+  /**
+   * A branded browser to find in its standard install locations. Set, it is the only thing
+   * looked for: `PRISM_CHROMIUM_PATH` is ignored, so a variable meant for the default browser
+   * never swaps in another one.
+   */
+  readonly channel?: ChromiumChannel;
 }
 
 function defaultIsExecutable(path: string): boolean {
@@ -84,6 +148,65 @@ const LINUX_NAMES = [
   'microsoft-edge-stable',
   'microsoft-edge',
 ];
+
+/** Stable-channel install locations of each branded browser, per platform. */
+const CHANNEL_LOCATIONS: Readonly<
+  Record<ChromiumChannel, { linuxNames: string[]; linuxFixed: string[]; mac: string; win: string }>
+> = {
+  chrome: {
+    linuxNames: ['google-chrome-stable', 'google-chrome'],
+    linuxFixed: ['/opt/google/chrome/chrome'],
+    mac: 'Google Chrome.app/Contents/MacOS/Google Chrome',
+    win: 'Google\\Chrome\\Application\\chrome.exe',
+  },
+  msedge: {
+    linuxNames: ['microsoft-edge-stable', 'microsoft-edge'],
+    linuxFixed: ['/opt/microsoft/msedge/msedge'],
+    mac: 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    win: 'Microsoft\\Edge\\Application\\msedge.exe',
+  },
+};
+
+/**
+ * Standard install locations of one channel's stable browser for a platform, most preferred
+ * first: on Linux the names on `PATH`, then the vendor's own folder under `/opt`; on macOS the
+ * app in `/Applications`, then in `~/Applications`; on Windows the machine-wide program folders
+ * (64-bit, then 32-bit, where Edge installs), then the per-user one.
+ *
+ * @param channel - The browser to look for.
+ * @param platform - `process.platform` value.
+ * @param env - Environment variables (`PATH`, `PROGRAMFILES`, `LOCALAPPDATA`, …).
+ * @param home - The user's home directory (macOS per-user applications).
+ * @returns Absolute candidate paths; they may not exist.
+ *
+ * @example
+ * ```ts
+ * import { channelCandidates } from './launcher.js'; // internal module
+ *
+ * channelCandidates('msedge', 'darwin', {}, '/Users/ada')[0];
+ * // '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+ * ```
+ */
+export function channelCandidates(
+  channel: ChromiumChannel,
+  platform: NodeJS.Platform,
+  env: Readonly<Record<string, string | undefined>>,
+  home: string,
+): string[] {
+  const where = CHANNEL_LOCATIONS[channel];
+  if (platform === 'darwin')
+    return [`/Applications/${where.mac}`, `${home}/Applications/${where.mac}`];
+  if (platform === 'win32') return windowsRoots(env).map((root) => `${root}\\${where.win}`);
+  const pathDirs = (env['PATH'] ?? '').split(posix.delimiter).filter((dir) => dir !== '');
+  const fromPath = where.linuxNames.flatMap((name) => pathDirs.map((dir) => posix.join(dir, name)));
+  return [...new Set([...fromPath, ...where.linuxFixed])];
+}
+
+function windowsRoots(env: Readonly<Record<string, string | undefined>>): string[] {
+  return [env['PROGRAMFILES'], env['PROGRAMFILES(X86)'], env['LOCALAPPDATA']].filter(
+    (root): root is string => root !== undefined && root !== '',
+  );
+}
 
 /**
  * Standard install locations of Chrome, Chromium and Edge for a platform, most preferred first.
@@ -119,9 +242,7 @@ export function chromiumCandidates(
     ];
   }
   if (platform === 'win32') {
-    const roots = [env['PROGRAMFILES'], env['PROGRAMFILES(X86)'], env['LOCALAPPDATA']].filter(
-      (root): root is string => root !== undefined && root !== '',
-    );
+    const roots = windowsRoots(env);
     const relative = [
       'Google\\Chrome\\Application\\chrome.exe',
       'Chromium\\Application\\chrome.exe',
@@ -137,14 +258,15 @@ export function chromiumCandidates(
 }
 
 /**
- * Finds a Chromium-family browser to launch. Order: the explicit `executablePath`, then the
- * `PRISM_CHROMIUM_PATH` environment variable, then standard install locations of Chrome,
- * Chromium and Edge. Nothing is ever downloaded.
+ * Finds a Chromium-family browser to launch. Order: the explicit `executablePath`; then, with a
+ * `channel`, that browser's standard install locations only; else the `PRISM_CHROMIUM_PATH`
+ * environment variable, then standard install locations of Chrome, Chromium and Edge. Nothing
+ * is ever downloaded.
  *
  * An explicit path or the environment variable is returned as given when it does not exist,
  * so the launch error names the path the user chose instead of silently using another browser.
  *
- * @param executablePath - Explicit path from launch options, if any.
+ * @param options - An explicit path from launch options, or `{ executablePath, channel }`.
  * @param discovery - Overrides for tests.
  * @returns The path, its source and every location checked.
  *
@@ -154,26 +276,33 @@ export function chromiumCandidates(
  *
  * const { path, searched } = findChromium();
  * if (path === undefined) throw new Error(`No Chrome found. Looked in: ${searched.join(', ')}`);
+ * const edge = findChromium({ channel: 'msedge' }).path; // undefined without Edge
  * ```
  */
 export function findChromium(
-  executablePath?: string,
+  options?: string | FindChromiumOptions,
   discovery: DiscoveryEnv = {},
 ): ChromiumDiscovery {
+  const { executablePath, channel } =
+    typeof options === 'string' ? { executablePath: options, channel: undefined } : (options ?? {});
   const env = discovery.env ?? process.env;
+  const withChannel = channel === undefined ? {} : { channel };
   if (executablePath !== undefined && executablePath !== '') {
-    return { path: executablePath, source: 'option', searched: [executablePath] };
+    return { path: executablePath, source: 'option', searched: [executablePath], ...withChannel };
+  }
+  const isExecutable = discovery.isExecutable ?? defaultIsExecutable;
+  const platform = discovery.platform ?? process.platform;
+  const home = discovery.home ?? homedir();
+  if (channel !== undefined) {
+    const searched = channelCandidates(channel, platform, env, home);
+    const path = searched.find((candidate) => isExecutable(candidate));
+    return { path, source: path === undefined ? undefined : 'system', searched, channel };
   }
   const fromEnv = env[CHROMIUM_PATH_ENV];
   if (fromEnv !== undefined && fromEnv !== '') {
     return { path: fromEnv, source: 'env', searched: [`$${CHROMIUM_PATH_ENV}=${fromEnv}`] };
   }
-  const isExecutable = discovery.isExecutable ?? defaultIsExecutable;
-  const searched = chromiumCandidates(
-    discovery.platform ?? process.platform,
-    env,
-    discovery.home ?? homedir(),
-  );
+  const searched = chromiumCandidates(platform, env, home);
   const path = searched.find((candidate) => isExecutable(candidate));
   return { path, source: path === undefined ? undefined : 'system', searched };
 }

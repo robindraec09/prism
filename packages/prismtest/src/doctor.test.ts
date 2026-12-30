@@ -6,6 +6,7 @@ import {
   checkAndroidSdk,
   checkChromium,
   checkDevices,
+  checkEdge,
   checkJava,
   checkNode,
   checkXcode,
@@ -28,6 +29,7 @@ function fakeEnv(over: {
   dirs?: string[];
   executables?: string[];
   chromium?: { path?: string; source?: string };
+  edge?: { path?: string };
   adbPath?: string;
 }): DoctorEnv & { calls: string[] } {
   const calls: string[] = [];
@@ -45,6 +47,7 @@ function fakeEnv(over: {
     isDirectory: (path) => (over.dirs ?? []).includes(path),
     isExecutable: (path) => (over.executables ?? []).includes(path),
     findChromium: () => over.chromium ?? {},
+    findEdge: () => over.edge ?? {},
     androidSdk: () => androidSdkRoot(over.env ?? {}),
     adbPath: () => over.adbPath ?? 'adb',
     parseDevices: (output) =>
@@ -113,6 +116,28 @@ describe('checkChromium', () => {
     for (const r of [checkChromium(good), checkChromium(bad)]) {
       expect(JSON.stringify(r)).not.toContain('secret-project');
     }
+  });
+});
+
+describe('checkEdge', () => {
+  it('shows stable Edge where it is installed', () => {
+    const env = fakeEnv({ edge: { path: '/usr/bin/microsoft-edge-stable' } });
+    expect(checkEdge(env)).toEqual({
+      group: 'web',
+      name: 'Microsoft Edge',
+      status: 'ok',
+      detail: '/usr/bin/microsoft-edge-stable',
+    });
+  });
+
+  it("only warns when Edge is missing: tests without channel: 'msedge' do not need it", () => {
+    expect(checkEdge(fakeEnv({}))).toEqual({
+      group: 'web',
+      name: 'Microsoft Edge',
+      status: 'warn',
+      detail: "no stable Edge found; only tests with channel: 'msedge' need it",
+      fix: "Install Microsoft Edge (stable) to run tests with channel: 'msedge'. Other web tests do not need it.",
+    });
   });
 });
 
@@ -315,6 +340,7 @@ describe('runChecks and formatDoctorReport', () => {
       dirs: ['/sdk'],
       executables: ['/jdk/bin/java'],
       chromium: { path: '/usr/bin/chromium', source: 'system' },
+      edge: { path: '/usr/bin/microsoft-edge-stable' },
       adbPath: '/sdk/platform-tools/adb',
       commands: {
         '/jdk/bin/java -version': ok('', 'openjdk version "17.0.2"'),
@@ -330,6 +356,7 @@ describe('runChecks and formatDoctorReport', () => {
     expect(linux.map((r) => `${r.group}/${r.name}/${r.status}`)).toEqual([
       'node/Node.js/ok',
       'web/Chrome/Chromium/ok',
+      'web/Microsoft Edge/ok',
       'android/Java/ok',
       'android/Android SDK/ok',
       'android/adb/ok',
@@ -348,7 +375,8 @@ describe('runChecks and formatDoctorReport', () => {
     );
     expect(text).toContain('  ok    Android SDK      ANDROID_HOME=/sdk\n');
     expect(text).toContain('iOS\n  iOS testing needs macOS; not checked on linux.\n');
-    expect(text).toContain('6 ok, 0 warnings, 0 failures.');
+    expect(text).toContain('  ok    Microsoft Edge   /usr/bin/microsoft-edge-stable\n');
+    expect(text).toContain('7 ok, 0 warnings, 0 failures.');
     expect(text).not.toContain('tok3n-value');
     expect(text).not.toContain('/home/ada');
   });
@@ -362,7 +390,7 @@ describe('runChecks and formatDoctorReport', () => {
       '                         fix: Install Google Chrome or Chromium',
     );
     expect(optional.text).toContain(
-      '1 ok, 3 warnings, 2 failures. Failures in web, android only matter if you test there; pass --require web --require android to make them fail this command.',
+      '1 ok, 4 warnings, 2 failures. Failures in web, android only matter if you test there; pass --require web --require android to make them fail this command.',
     );
 
     const required = formatDoctorReport(bare, { require: ['android'], platform: 'linux' });

@@ -9,6 +9,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { CdpConnection } from './cdp/connection.js';
 import {
   CHROMIUM_PATH_ENV,
+  channelCandidates,
   chromiumArgs,
   chromiumCandidates,
   findChromium,
@@ -114,6 +115,143 @@ describe('findChromium', () => {
     expect(found.searched).toContain(
       '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     );
+  });
+});
+
+describe('findChromium with a channel (P1-14)', () => {
+  const edgeOnLinux = '/usr/bin/microsoft-edge-stable';
+
+  it('finds stable Edge on Linux, macOS and Windows', () => {
+    expect(
+      findChromium(
+        { channel: 'msedge' },
+        {
+          platform: 'linux',
+          env: { PATH: '/usr/local/bin:/usr/bin' },
+          isExecutable: (p) => p === edgeOnLinux || p === '/usr/bin/google-chrome',
+        },
+      ),
+    ).toEqual({
+      path: edgeOnLinux,
+      source: 'system',
+      channel: 'msedge',
+      searched: [
+        '/usr/local/bin/microsoft-edge-stable',
+        edgeOnLinux,
+        '/usr/local/bin/microsoft-edge',
+        '/usr/bin/microsoft-edge',
+        '/opt/microsoft/msedge/msedge',
+      ],
+    });
+    const mac = '/Users/a/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
+    expect(
+      findChromium(
+        { channel: 'msedge' },
+        { platform: 'darwin', env: {}, home: '/Users/a', isExecutable: (p) => p === mac },
+      ).path,
+    ).toBe(mac);
+    // GitHub's Windows image and a default install put Edge under Program Files (x86).
+    const win = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+    expect(
+      findChromium(
+        { channel: 'msedge' },
+        {
+          platform: 'win32',
+          env: {
+            PROGRAMFILES: 'C:\\Program Files',
+            'PROGRAMFILES(X86)': 'C:\\Program Files (x86)',
+          },
+          isExecutable: (p) => p === win,
+        },
+      ).path,
+    ).toBe(win);
+  });
+
+  it('never falls back to another browser, nor to PRISM_CHROMIUM_PATH', () => {
+    const found = findChromium(
+      { channel: 'msedge' },
+      {
+        platform: 'linux',
+        env: { PATH: '/usr/bin', [CHROMIUM_PATH_ENV]: '/env/chrome' },
+        isExecutable: (p) => p === '/usr/bin/google-chrome' || p === '/env/chrome',
+      },
+    );
+    expect(found).toMatchObject({ path: undefined, source: undefined, channel: 'msedge' });
+    expect(found.searched).not.toContain('/env/chrome');
+    expect(found.searched.every((p) => p.includes('edge'))).toBe(true);
+  });
+
+  it('finds stable Chrome for channel chrome, never Chromium or Edge', () => {
+    const found = findChromium(
+      { channel: 'chrome' },
+      {
+        platform: 'linux',
+        env: { PATH: '/usr/bin' },
+        isExecutable: (p) =>
+          ['/usr/bin/chromium', '/usr/bin/microsoft-edge', '/opt/google/chrome/chrome'].includes(p),
+      },
+    );
+    expect(found.path).toBe('/opt/google/chrome/chrome');
+  });
+
+  it('still takes an explicit path first, and a plain string as before', () => {
+    expect(
+      findChromium(
+        { executablePath: '/opt/edge', channel: 'msedge' },
+        { isExecutable: () => false },
+      ),
+    ).toEqual({ path: '/opt/edge', source: 'option', searched: ['/opt/edge'], channel: 'msedge' });
+    expect(findChromium({}, { env: { [CHROMIUM_PATH_ENV]: '/env/chrome' } }).source).toBe('env');
+  });
+});
+
+describe('channelCandidates', () => {
+  it('lists only stable Edge, never Beta, Dev or Canary', () => {
+    const all = [
+      ...channelCandidates('msedge', 'linux', { PATH: '/usr/bin' }, '/home/a'),
+      ...channelCandidates('msedge', 'darwin', {}, '/Users/a'),
+      ...channelCandidates('msedge', 'win32', { PROGRAMFILES: 'C:\\PF' }, 'C:\\Users\\a'),
+    ];
+    expect(all.filter((p) => /beta|dev|canary|sxs/i.test(p))).toEqual([]);
+  });
+
+  it('looks in /Applications, then ~/Applications on macOS', () => {
+    expect(channelCandidates('msedge', 'darwin', {}, '/Users/a')).toEqual([
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      '/Users/a/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    ]);
+    expect(channelCandidates('chrome', 'darwin', {}, '/Users/a')[0]).toBe(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    );
+  });
+
+  it('looks in the 64-bit, 32-bit and per-user program folders on Windows, skipping unset ones', () => {
+    expect(
+      channelCandidates(
+        'msedge',
+        'win32',
+        {
+          PROGRAMFILES: 'C:\\Program Files',
+          'PROGRAMFILES(X86)': 'C:\\Program Files (x86)',
+          LOCALAPPDATA: '',
+        },
+        'C:\\Users\\a',
+      ),
+    ).toEqual([
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+      'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    ]);
+  });
+
+  it('searches PATH, then /opt, without duplicates on Linux', () => {
+    expect(channelCandidates('msedge', 'linux', { PATH: '/usr/bin:/usr/bin' }, '/home/a')).toEqual([
+      '/usr/bin/microsoft-edge-stable',
+      '/usr/bin/microsoft-edge',
+      '/opt/microsoft/msedge/msedge',
+    ]);
+    expect(channelCandidates('msedge', 'linux', {}, '/home/a')).toEqual([
+      '/opt/microsoft/msedge/msedge',
+    ]);
   });
 });
 

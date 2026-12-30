@@ -68,6 +68,8 @@ export interface DoctorEnv {
   isExecutable(path: string): boolean;
   /** `findChromium` of `@prismtest/web`. */
   findChromium(): { readonly path?: string; readonly source?: string };
+  /** `findChromium({ channel: 'msedge' })` of `@prismtest/web`: stable Microsoft Edge. */
+  findEdge(): { readonly path?: string };
   /**
    * `androidSdkRoot` of `@prismtest/android`: the SDK from `ANDROID_HOME`, else
    * `ANDROID_SDK_ROOT` (empty counts as unset). The same helper picks the adb
@@ -157,6 +159,7 @@ export async function systemDoctorEnv(): Promise<DoctorEnv> {
       }
     },
     findChromium: () => web.findChromium(),
+    findEdge: () => web.findChromium({ channel: 'msedge' }),
     androidSdk: () => android.androidSdkRoot(process.env),
     adbPath: () => android.resolveAdbPath(process.env),
     parseDevices: (output) => android.parseDevices(output),
@@ -231,6 +234,27 @@ export function checkChromium(env: DoctorEnv): CheckResult {
     status: 'fail',
     detail: 'no Chrome, Chromium or Edge found in the standard install locations',
     fix: 'Install Google Chrome or Chromium, or set PRISM_CHROMIUM_PATH to a browser binary. Prism never downloads a browser.',
+  };
+}
+
+/**
+ * Stable Microsoft Edge, which web tests launch with `channel: 'msedge'` (P1-14). Only those
+ * need it, so a missing Edge is a warning, never a failure.
+ *
+ * @example
+ * ```ts
+ * checkEdge(env); // { status: 'ok', detail: '/usr/bin/microsoft-edge-stable', … }
+ * ```
+ */
+export function checkEdge(env: DoctorEnv): CheckResult {
+  const base = { group: 'web', name: 'Microsoft Edge' } as const;
+  const found = env.findEdge();
+  if (found.path !== undefined) return { ...base, status: 'ok', detail: found.path };
+  return {
+    ...base,
+    status: 'warn',
+    detail: "no stable Edge found; only tests with channel: 'msedge' need it",
+    fix: "Install Microsoft Edge (stable) to run tests with channel: 'msedge'. Other web tests do not need it.",
   };
 }
 
@@ -487,7 +511,7 @@ export async function runChecks(
               ]
             : [],
         );
-  return [checkNode(env), checkChromium(env), ...(await android), ...(await ios)];
+  return [checkNode(env), checkChromium(env), checkEdge(env), ...(await android), ...(await ios)];
 }
 
 const GROUP_TITLES: Readonly<Record<DoctorGroup, string>> = {

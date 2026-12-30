@@ -117,6 +117,7 @@ Checks run locally: they read files and environment variables and run local tool
 | --- | --- | --- | --- | --- |
 | node | Node.js version against `prismtest`'s `engines` | satisfies `>=22.12.0` | | older |
 | web | Chrome/Chromium (`findChromium`, nothing downloaded) | found (path) | | none found, or `PRISM_CHROMIUM_PATH` is not an executable |
+| web | Microsoft Edge (`findChromium({ channel: 'msedge' })`, stable only; P1-14) | found (path) | not found (only tests with `channel: 'msedge'` need it) | |
 | android | Java | `java -version` ≥ 17 (from `JAVA_HOME` if set) | not found, or older than 17 (SDK tools need 17) | `JAVA_HOME` set but has no `bin/java`; not found while `--require android` |
 | android | Android SDK | `ANDROID_HOME`, else `ANDROID_SDK_ROOT` (empty counts as unset; `androidSdkRoot`, the same helper `resolveAdbPath` uses) is a directory | not set | set to a missing directory |
 | android | adb | `adb version` runs | | adb cannot run |

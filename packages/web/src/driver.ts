@@ -14,9 +14,12 @@ import {
 import { CdpConnection } from './cdp/connection.js';
 import { installClosedRootCheck } from './closed-roots.js';
 import {
+  CHROMIUM_CHANNEL_NAMES,
+  CHROMIUM_CHANNELS,
   CHROMIUM_PATH_ENV,
   findChromium,
   launchBrowserProcess,
+  type ChromiumChannel,
   type BrowserProcess,
   type KillOutcome,
 } from './launcher.js';
@@ -45,14 +48,22 @@ import {
  *   viewport: { width: 1280, height: 720 },
  *   testIdAttribute: 'data-test',
  * };
+ * const edge: ChromiumLaunchOptions = { channel: 'msedge' };
  * ```
  */
 export interface ChromiumLaunchOptions {
   /**
    * Browser to launch. Default: `$PRISM_CHROMIUM_PATH`, else the first of Chrome, Chromium and
-   * Edge found in their standard install locations.
+   * Edge found in their standard install locations. Not together with `channel`.
    */
   readonly executablePath?: string;
+  /**
+   * A branded browser to launch from its standard install locations: `'msedge'` for stable
+   * Microsoft Edge, `'chrome'` for stable Google Chrome. Set, it ignores `$PRISM_CHROMIUM_PATH`,
+   * and a missing browser fails the launch (`unsupported`) instead of using another one. Default:
+   * no channel (see `executablePath`).
+   */
+  readonly channel?: ChromiumChannel;
   /** Extra command-line flags, appended after Prism's. */
   readonly args?: readonly string[];
   /**
@@ -88,6 +99,7 @@ const CHROMIUM_OPTIONS: {
 } = {
   executablePath: { type: 'string', example: "executablePath: '/usr/bin/chromium'" },
   args: { type: 'string[]', example: "args: ['--lang=de']" },
+  channel: { type: { enum: [...CHROMIUM_CHANNELS] }, example: "channel: 'msedge'" },
   viewport: {
     type: {
       object: {
@@ -262,7 +274,37 @@ async function launchChromium(
       details: { param: 'app' },
     });
   }
-  const discovery = findChromium(options.executablePath);
+  const channel = options.channel;
+  if (channel !== undefined && !CHROMIUM_CHANNELS.includes(channel)) {
+    throw new PrismError({
+      code: 'invalid-request',
+      message: `channel must be one of ${CHROMIUM_CHANNELS.map((c) => `'${c}'`).join(', ')}, but got ${JSON.stringify(channel)}. For example: channel: 'msedge'.`,
+      details: { param: 'channel' },
+    });
+  }
+  if (
+    channel !== undefined &&
+    options.executablePath !== undefined &&
+    options.executablePath !== ''
+  ) {
+    throw new PrismError({
+      code: 'invalid-request',
+      message: `Set either channel or executablePath, not both: channel '${channel}' picks ${CHROMIUM_CHANNEL_NAMES[channel]} from its standard install locations, executablePath names one executable.`,
+      details: { param: 'channel' },
+    });
+  }
+  const discovery = findChromium({
+    ...(options.executablePath === undefined ? {} : { executablePath: options.executablePath }),
+    ...(channel === undefined ? {} : { channel }),
+  });
+  if (discovery.path === undefined && channel !== undefined) {
+    const product = CHROMIUM_CHANNEL_NAMES[channel];
+    throw new PrismError({
+      code: 'unsupported',
+      message: `${product} (channel '${channel}') was not found. Install its stable release, or remove channel to use any Chrome, Chromium or Edge. Prism never downloads a browser. Looked in: ${discovery.searched.join(', ')}`,
+      details: { feature: 'browser', channel, searched: discovery.searched },
+    });
+  }
   if (discovery.path === undefined) {
     throw new PrismError({
       code: 'unsupported',
@@ -387,7 +429,7 @@ async function launchChromium(
             rotation: 0,
             orientation: width >= height ? 'landscape' : 'portrait',
           },
-          browser: { name: 'chromium', version: productVersion },
+          browser: { name: channel ?? 'chromium', version: productVersion },
         },
       },
       shutdown: () => {

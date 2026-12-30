@@ -8,6 +8,7 @@ describe('Chromium options schema (launch.md §9)', () => {
     // The mapped type in driver.ts makes a missing key a type error; this pins the list.
     const keys: Record<keyof ChromiumLaunchOptions, true> = {
       executablePath: true,
+      channel: true,
       args: true,
       viewport: true,
       deviceScaleFactor: true,
@@ -32,6 +33,7 @@ describe('Chromium options schema (launch.md §9)', () => {
       snapshotRetain: 8,
     };
     expect(checkDriverOptions(options, chromium)).toBe(options);
+    expect(checkDriverOptions({ channel: 'msedge' }, chromium)).toEqual({ channel: 'msedge' });
     expect(() => checkDriverOptions({ viewport: null }, chromium)).not.toThrow();
   });
 
@@ -56,6 +58,28 @@ describe('Chromium options schema (launch.md §9)', () => {
     expect(() => checkDriverOptions({ env: { API_TOKEN: 1 } }, chromium)).toThrow(
       'options.env.API_TOKEN must be a string, but got a whole number.',
     );
+  });
+
+  it('rejects an unknown channel, listing the known ones', () => {
+    expect(() => checkDriverOptions({ channel: 'edge' }, chromium)).toThrow(
+      /options\.channel must be one of .*"msedge"/,
+    );
+  });
+
+  it('launch() rejects a channel with an executablePath, and an unknown channel, before any browser starts', async () => {
+    await expect(
+      chromium.launch({ channel: 'msedge', executablePath: '/usr/bin/chromium' }),
+    ).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: expect.stringContaining('Set either channel or executablePath, not both'),
+      details: { param: 'channel' },
+    });
+    await expect(
+      chromium.launch({ channel: 'edge' as ChromiumLaunchOptions['channel'] }),
+    ).rejects.toMatchObject({
+      code: 'invalid-request',
+      message: expect.stringContaining("channel must be one of 'chrome', 'msedge'"),
+    });
   });
 
   it('launch() rejects a typo before any browser starts', async () => {

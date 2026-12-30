@@ -13,9 +13,13 @@ export {
   type ChromiumLaunchOptions,
 } from './driver.js';
 export {
+  CHROMIUM_CHANNEL_NAMES,
+  CHROMIUM_CHANNELS,
   CHROMIUM_PATH_ENV,
   findChromium,
+  type ChromiumChannel,
   type ChromiumDiscovery,
   type DiscoveryEnv,
+  type FindChromiumOptions,
 } from './launcher.js';
 export { ChromiumSession } from './session.js';

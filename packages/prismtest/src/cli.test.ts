@@ -206,6 +206,7 @@ describe('main (in process)', () => {
         isDirectory: () => false,
         isExecutable: () => false,
         findChromium: () => ({ path: '/usr/bin/chromium', source: 'system' }),
+        findEdge: () => ({}),
         androidSdk: () => undefined,
         adbPath: () => 'adb',
         parseDevices: () => [],
