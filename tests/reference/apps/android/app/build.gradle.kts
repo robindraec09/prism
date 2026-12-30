@@ -53,18 +53,19 @@ dependencies {
     // Runtime dependencies: AndroidX (Compose, Activity) and what they pull in, all Apache 2.0.
     // CI checks the APK's runtime classpath against an allowlist of Apache-2.0 groups (ci.yml,
     // job reference-android-app); anything else fails the build. README.md, "Licences".
-    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    // Newest stable releases on Google Maven on 2026-12-31 (read in CI, commit 72857e0, reverted
+    // next), so the Lint checks they bundle load under AGP 9's Lint: those of lifecycle 2.6.2 and
+    // 2.9.0 reference a removed Lint API (ObsoleteLintCustomCheck, an error under warningsAsErrors).
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.activity:activity-compose:1.13.1")
     constraints {
-        // Lifecycle 2.6.2 (pulled in by Activity 1.9.3 and Compose) ships Lint checks built for an
-        // older Lint API, which AGP 9's Lint refuses (ObsoleteLintCustomCheck, an error under
-        // warningsAsErrors). Lifecycle aligns all its artifacts to one version, so this one
-        // constraint moves them all to a release whose checks load.
-        implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.0") {
-            because("Lint checks of lifecycle 2.6.2 are out of date for AGP 9 Lint")
+        // Lifecycle aligns all its artifacts to one version, so this one constraint keeps them all
+        // at a release whose Lint checks load, whatever version Activity and Compose ask for.
+        implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1") {
+            because("the Lint checks of older lifecycle releases do not load under AGP 9 Lint")
         }
     }
 }
