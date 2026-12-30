@@ -127,42 +127,6 @@ jobs:
       # --warning-mode all names each Gradle deprecation in the log (Gradle 9 readiness, P0-19b)
       # instead of only the one-line summary; it does not fail the build. No --stacktrace: with
       # --warning-mode all it prints a stack per deprecation and floods the log.
-      - name: TEMPORARY P0-19c discovery (reverted in the next commit)
-        shell: bash
-        run: |
-          set +e
-          echo "== Gradle current"; curl -fsS https://services.gradle.org/versions/current; echo
-          echo "== Gradle final 9.x releases"
-          curl -fsS https://services.gradle.org/versions/all | python3 -c '
-          import json,sys
-          for v in json.load(sys.stdin):
-              if not v["snapshot"] and not v["nightly"] and not v["releaseNightly"] and not v["broken"] and v["rcFor"]=="" and v["milestoneFor"]=="" and v["version"].startswith("9."):
-                  print(v["version"], v["checksumUrl"])
-          ' | head -12 | tee "$RUNNER_TEMP/g9.txt"
-          while read -r v url; do echo "$v -bin.zip.sha256: $(curl -fsS "$url")"; done < "$RUNNER_TEMP/g9.txt"
-          echo "== gradle.org/release-checksums (binary-only rows)"
-          curl -fsS https://gradle.org/release-checksums/ > "$RUNNER_TEMP/rc.html"
-          python3 - "$RUNNER_TEMP/rc.html" <<'EOF'
-          import re,sys
-          t=re.sub(r"<[^>]+>"," ",open(sys.argv[1]).read()); t=re.sub(r"\s+"," ",t)
-          for m in re.finditer(r"v(9\.\d+(?:\.\d+)?) .{0,600}", t):
-              print(m.group(0)[:600]); print("--")
-          EOF
-          echo "== AGP versions"
-          curl -fsS https://dl.google.com/android/maven2/com/android/tools/build/gradle/maven-metadata.xml | grep -o '<version>[^<]*</version>' | tail -40 | tr '\n' ' '; echo
-          echo "== KGP versions"
-          curl -fsS https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin/maven-metadata.xml | grep -o '<version>2\.[^<]*</version>' | tail -25 | tr '\n' ' '; echo
-          echo "== AGP compatibility page"
-          curl -fsSL https://developer.android.com/build/releases/gradle-plugin > "$RUNNER_TEMP/agp.html"
-          python3 - "$RUNNER_TEMP/agp.html" <<'EOF'
-          import re,sys
-          t=re.sub(r"<[^>]+>"," ",open(sys.argv[1]).read()); t=re.sub(r"\s+"," ",t)
-          for k in ["Maximum API level", "API level support", "Minimum version", "Gradle version", "built-in Kotlin", "builtInKotlin"]:
-              for m in re.finditer(re.escape(k), t):
-                  print(k, "::", t[max(0,m.start()-200):m.start()+700]); print("--")
-          EOF
-          echo "== SDK"; ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
-          exit 0
       - run: ./gradlew --continue --warning-mode all testDebugUnitTest lintDebug assembleDebug
       # Licence guard (CLAUDE.md, P0-20). An allowlist: the APK's runtime classpath may hold only
       # the Kotlin standard library and its annotations (both Apache 2.0). JVM unit-test
