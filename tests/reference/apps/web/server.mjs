@@ -1,5 +1,5 @@
 // @ts-check
-/* global Buffer, URL, URLSearchParams, console, process, setTimeout */
+/* global Buffer, URL, URLSearchParams, clearTimeout, console, process, setTimeout */
 /**
  * Reference web app server (P1-48): serves `public/` on two local origins, with a few JSON
  * endpoints (sign-in, orders, upload echo) and downloads. Node built-ins only; no internet.
@@ -128,14 +128,18 @@ export async function startReferenceWebApp(options = {}) {
     sessions: new Map(),
     orders: initialOrders(),
     nextOrderId: 1004,
+    waits: new Map(),
   };
   const handler = (
     /** @type {import('node:http').IncomingMessage} */ req,
     /** @type {import('node:http').ServerResponse} */ res,
   ) => {
     handle(state, req, res).catch((/** @type {unknown} */ err) => {
-      if (!res.headersSent) sendJson(res, 500, { error: String(err) });
-      else res.destroy();
+      if (res.headersSent || res.destroyed) res.destroy();
+      else if (err instanceof BodyTooLargeError) {
+        // The rest of the body is not read: the connection closes after this answer.
+        sendJson(res, 413, { error: err.message }, { connection: 'close' });
+      } else sendJson(res, 500, { error: String(err) });
     });
   };
   /** @type {import('node:http').Server[]} */
@@ -173,6 +177,7 @@ export async function startReferenceWebApp(options = {}) {
     await Promise.all(servers.map(closeServer));
     throw err;
   }
+  /** @type {Promise<void> | undefined} */
   let closing;
   return {
     originA: state.originA,
@@ -180,7 +185,19 @@ export async function startReferenceWebApp(options = {}) {
     apiOrigin,
     url: (path = '/', origin = 'a') =>
       `${origin === 'b' ? state.originB : state.originA}${path.startsWith('/') ? '' : '/'}${path}`,
-    close: () => (closing ??= Promise.all(servers.map(closeServer)).then(() => undefined)),
+    close: () => {
+      if (closing === undefined) {
+        // Pending ?delay= and ?ms= waits end now, so no timer outlives the server; their
+        // requests are dropped with the connections.
+        for (const [timer, resolveWait] of state.waits) {
+          clearTimeout(timer);
+          resolveWait(false);
+        }
+        state.waits.clear();
+        closing = Promise.all(servers.map(closeServer)).then(() => undefined);
+      }
+      return closing;
+    },
   };
 }
 
@@ -193,6 +210,8 @@ export async function startReferenceWebApp(options = {}) {
  * @property {Map<string, string>} sessions Session token to user name.
  * @property {Order[]} orders
  * @property {number} nextOrderId
+ * @property {Map<ReturnType<typeof setTimeout>, (completed: boolean) => void>} waits Pending
+ *   `?delay=` and `?ms=` waits; `close()` ends them.
  */
 
 /**
@@ -263,7 +282,7 @@ async function handle(state, req, res) {
     return;
   }
   if (path.startsWith('/download/')) {
-    await handleDownload(res, url);
+    await handleDownload(state, res, url);
     return;
   }
   if (method !== 'GET' && method !== 'HEAD') {
@@ -320,7 +339,7 @@ async function handleApi(state, req, res, url, method) {
       else sendJson(res, 200, { user });
       return;
     case 'GET /api/orders': {
-      await delay(url);
+      if (!(await delay(state, res, url))) return;
       if (url.searchParams.get('fail') === '1') {
         sendJson(res, 500, { error: 'The order service failed (requested with fail=1)' });
       } else if (user === undefined) {
@@ -364,10 +383,11 @@ async function handleApi(state, req, res, url, method) {
 }
 
 /**
+ * @param {State} state
  * @param {import('node:http').ServerResponse} res
  * @param {URL} url
  */
-async function handleDownload(res, url) {
+async function handleDownload(state, res, url) {
   const name = url.pathname.slice('/download/'.length);
   switch (name) {
     case 'report.csv':
@@ -387,7 +407,7 @@ async function handleDownload(res, url) {
       return;
     }
     case 'slow.txt':
-      await delay(url, 'ms');
+      if (!(await delay(state, res, url, 'ms'))) return;
       send(res, 200, CONTENT_TYPES['.txt'], 'This download was slow on purpose.\n', {
         'content-disposition': 'attachment; filename="slow.txt"',
       });
@@ -470,14 +490,32 @@ function sendJson(res, status, value, headers = {}) {
 }
 
 /**
- * Waits for `?<param>=<ms>`, at most {@link MAX_DELAY_MS}.
+ * Waits for `?<param>=<ms>`, at most {@link MAX_DELAY_MS}. The wait ends early when the client
+ * goes away or the server closes; the timer never keeps the process alive.
  *
+ * @param {State} state
+ * @param {import('node:http').ServerResponse} res
  * @param {URL} url
  * @param {string} [param]
+ * @returns {Promise<boolean>} Whether to answer: `false` when the wait was cut short.
  */
-async function delay(url, param = 'delay') {
+function delay(state, res, url, param = 'delay') {
   const ms = Math.min(Number(url.searchParams.get(param) ?? '0') || 0, MAX_DELAY_MS);
-  if (ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      state.waits.delete(timer);
+      resolve(!res.destroyed);
+    }, ms);
+    timer.unref();
+    state.waits.set(timer, resolve);
+    res.once('close', () => {
+      if (state.waits.delete(timer)) {
+        clearTimeout(timer);
+        resolve(false);
+      }
+    });
+  });
 }
 
 /** @param {import('node:http').IncomingMessage} req @returns {Record<string, string>} */
@@ -497,17 +535,43 @@ function currentUser(state, req) {
   return token === undefined ? undefined : state.sessions.get(token);
 }
 
-/** @param {import('node:http').IncomingMessage} req @returns {Promise<Buffer>} */
-async function readBody(req) {
-  /** @type {Buffer[]} */
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += /** @type {Buffer} */ (chunk).length;
-    if (size > MAX_BYTES) throw new Error(`request body over ${String(MAX_BYTES)} bytes`);
-    chunks.push(/** @type {Buffer} */ (chunk));
+/** A request body over {@link MAX_BYTES}: answered with 413. */
+class BodyTooLargeError extends Error {
+  constructor() {
+    super(`The request body is over ${String(MAX_BYTES)} bytes.`);
+    this.name = 'BodyTooLargeError';
   }
-  return Buffer.concat(chunks);
+}
+
+/**
+ * Reads the whole request body, up to {@link MAX_BYTES}. Past that it stops keeping the body
+ * and rejects with {@link BodyTooLargeError}.
+ *
+ * @param {import('node:http').IncomingMessage} req
+ * @returns {Promise<Buffer>}
+ */
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    /** @type {Buffer[]} */
+    const chunks = [];
+    let size = 0;
+    /** @param {Buffer} chunk */
+    const onData = (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BYTES) {
+        // Stop keeping it; the rest is drained so the 413 can be sent, then the connection
+        // closes.
+        req.off('data', onData);
+        req.resume();
+        reject(new BodyTooLargeError());
+        return;
+      }
+      chunks.push(chunk);
+    };
+    req.on('data', onData);
+    req.once('end', () => resolve(Buffer.concat(chunks)));
+    req.once('error', reject);
+  });
 }
 
 /**

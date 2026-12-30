@@ -2,7 +2,7 @@ import { readdirSync } from 'node:fs';
 import { request } from 'node:http';
 import { join, relative, sep } from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
   MAX_BYTES,
@@ -207,6 +207,24 @@ describe('reference web app server', () => {
     expect(notMultipart.status).toBe(500);
   });
 
+  it('answers a body over MAX_BYTES with 413 and closes the connection', async () => {
+    const big = new Uint8Array(MAX_BYTES + 1);
+    const upload = await fetch(`${app.originA}/api/upload`, {
+      method: 'POST',
+      headers: { 'content-type': 'multipart/form-data; boundary=x' },
+      body: big,
+    });
+    expect(upload.status).toBe(413);
+    expect(upload.headers.get('connection')).toBe('close');
+    expect(await upload.json()).toEqual({
+      error: `The request body is over ${String(MAX_BYTES)} bytes.`,
+    });
+    const signIn = await fetch(`${app.originA}/api/sign-in`, { method: 'POST', body: big });
+    expect(signIn.status).toBe(413);
+    // The server still answers afterwards.
+    expect((await fetch(`${app.originA}/index.html`)).status).toBe(200);
+  });
+
   it('serves the downloads with the names and sizes the README gives', async () => {
     const report = await fetch(`${app.originA}/download/report.csv`);
     expect(report.headers.get('content-disposition')).toBe('attachment; filename="report.csv"');
@@ -248,6 +266,37 @@ describe('startReferenceWebApp', () => {
     await Promise.all([app.close(), app.close()]);
     await expect(fetch(`${app.originA}/`)).rejects.toThrow();
     await expect(fetch(`${app.originB}/`)).rejects.toThrow();
+  });
+
+  it('cancels pending ?delay= and ?ms= waits on close, so no timer outlives it', async () => {
+    const app = await startReferenceWebApp();
+    const setSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const slow = [
+        fetch(`${app.originA}/api/orders?delay=10000`).catch((e: unknown) => e),
+        fetch(`${app.originB}/download/slow.txt?ms=10000`).catch((e: unknown) => e),
+      ];
+      const waits = (): ReturnType<typeof setTimeout>[] =>
+        setSpy.mock.calls.flatMap((call, i) =>
+          call[1] === 10_000
+            ? [setSpy.mock.results[i]?.value as ReturnType<typeof setTimeout>]
+            : [],
+        );
+      await vi.waitFor(() => expect(waits()).toHaveLength(2), { timeout: 5_000 });
+      for (const timer of waits()) expect(timer.hasRef()).toBe(false);
+      const started = performance.now();
+      await app.close();
+      // Both requests end with the server, not 10 s later.
+      for (const result of await Promise.all(slow)) expect(result).toBeInstanceOf(Error);
+      expect(performance.now() - started).toBeLessThan(2_000);
+      const cleared = clearSpy.mock.calls.map(([timer]) => timer);
+      for (const timer of waits()) expect(cleared).toContain(timer);
+    } finally {
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+      await app.close();
+    }
   });
 
   it('takes fixed ports, host names and an API origin', async () => {

@@ -57,7 +57,8 @@ The sign-in page accepts user `prism`, password `prism-pass` (test data, exporte
 | `GET /download/unicode.txt`  | Saved as `résumé.txt` (`filename*=UTF-8''…`), with `resume.txt` as the ASCII fallback                                              |
 | `GET /files/notes.txt`       | A static file (49 bytes) the download page links with a `download` attribute                                                       |
 
-Delays are capped at 10 s.
+Delays are capped at 10 s, and `close()` ends any still pending (it also ends open connections).
+Request bodies over 16 MiB (`MAX_BYTES`) get 413 `{ error }` and the connection is closed.
 
 **Orders from the API server.** With `apiOrigin` set (the reference API server, P1-47), the
 orders page reads `GET <apiOrigin><ordersPath>` (`ordersPath` defaults to `/orders`) with
@@ -382,6 +383,13 @@ level has a "Press" button with the test ID `press` at the top left of its docum
 its own presses; every press is also reported to this page's `frame-log`, so a press meant for
 an inner frame that lands in a parent shows up. Loaded on origin A, level 2 is an OOPIF in
 Chromium.
+
+The chain has two sites (A → B → A), not three: level 3 is an out-of-process frame inside an
+out-of-process frame, but on its grandparent's site. A third site needs a third host name that
+resolves to this machine everywhere the app runs, and there is none: `[::1]` is missing where IPv6
+is off, `127.0.0.2` is not a loopback address on macOS, and an emulator only reaches `10.0.2.2`.
+A third _port_ would add an origin but not a site, so it would not change how the browser splits
+the frames.
 
 | Test ID              | Element                                                                       | On load |
 | -------------------- | ----------------------------------------------------------------------------- | ------- |
