@@ -18,12 +18,14 @@ on:
     paths:
       - 'packages/android/**'
       - 'packages/android-agent/**'
+      - 'tests/reference/apps/api/**'
       - '.github/workflows/android-emulator.yml'
   push:
     branches: [main]
     paths:
       - 'packages/android/**'
       - 'packages/android-agent/**'
+      - 'tests/reference/apps/api/**'
       - '.github/workflows/android-emulator.yml'
 
 permissions:
@@ -72,7 +74,8 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       # reactivecircus/android-emulator-runner (Apache-2.0), pinned to the v2.38.0 commit. It
       # installs the system image, boots a headless emulator, turns animations off, runs the
-      # script, then shuts the emulator down.
+      # script (each line as its own command), then shuts the emulator down. The first line
+      # checks that the emulator reaches the reference API server through 10.0.2.2 (P1-47).
       - name: Run the device procedure on the emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
@@ -83,7 +86,9 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
-          script: node packages/android/dist/device-check.js --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk --iterations "$ITERATIONS" --out "$RUNNER_TEMP/device-check-api${{ matrix.api-level }}.json" --summary "$GITHUB_STEP_SUMMARY"
+          script: |
+            node tests/reference/apps/api/emulator-check.ts
+            node packages/android/dist/device-check.js --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk --iterations "$ITERATIONS" --out "$RUNNER_TEMP/device-check-api${{ matrix.api-level }}.json" --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload the results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
