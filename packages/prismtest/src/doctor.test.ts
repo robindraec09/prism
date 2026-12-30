@@ -430,6 +430,26 @@ describe('emulator checks (EMU-5)', () => {
       status: 'fail',
       detail: `${emulator} could not run (exit code 1): boom`,
     });
+    const noLib = fakeEnv({
+      env: sdkEnv,
+      emulatorPath: emulator,
+      executables: [emulator],
+      commands: {
+        [`${emulator} -version`]: {
+          code: 127,
+          stdout: '',
+          stderr:
+            '/sdk/emulator/qemu/linux-x86_64/qemu-system-x86_64: error while loading shared libraries: libpulse.so.0: cannot open shared object file: No such file or directory\n',
+        },
+      },
+    });
+    expect(await checkEmulator(noLib)).toMatchObject({
+      status: 'fail',
+      detail: expect.stringMatching(
+        /could not run \(exit code 127\): .*libpulse\.so\.0: cannot open/,
+      ),
+      fix: expect.stringContaining('provides libpulse.so.0'),
+    });
     const good = fakeEnv({
       env: sdkEnv,
       emulatorPath: emulator,

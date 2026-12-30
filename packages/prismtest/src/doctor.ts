@@ -472,11 +472,18 @@ export async function checkEmulator(env: DoctorEnv): Promise<CheckResult> {
   const version = /Android emulator version (\S+)/.exec(`${result.stdout}\n${result.stderr}`)?.[1];
   if (result.error !== undefined || result.code !== 0 || version === undefined) {
     const said = lastLine(result.stderr) ?? lastLine(result.stdout);
+    // Linux: the emulator links system libraries the SDK does not ship (libpulse, libnss3, …).
+    const library = /error while loading shared libraries: ([^:\s]+)/.exec(
+      `${result.stderr}\n${result.stdout}`,
+    )?.[1];
     return {
       ...base,
       status: 'fail',
       detail: `${path} could not run (${result.error ?? `exit code ${String(result.code)}`})${said === undefined ? '' : `: ${said}`}`,
-      fix: 'Reinstall it: sdkmanager "emulator".',
+      fix:
+        library === undefined
+          ? 'Reinstall it: sdkmanager "emulator".'
+          : `Install the system package that provides ${library} (on Debian and Ubuntu, libpulse.so.0 is in libpulse0: sudo apt-get install libpulse0).`,
     };
   }
   return { ...base, status: 'ok', detail: `Android emulator ${version} (${path})` };
