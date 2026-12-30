@@ -1,0 +1,27 @@
+{
+  "description": "checks.within is only valid with a point target.",
+  "screen": "login",
+  "change": "none",
+  "request": {
+    "v": "1.0",
+    "id": "r-23",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": { "within": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n1" } }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-23",
+    "ok": false,
+    "error": {
+      "code": "invalid-request",
+      "message": "checks.within is only valid with a point target; this action has a node target.",
+      "retryable": false,
+      "details": { "param": "checks.within" }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

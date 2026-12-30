@@ -11,6 +11,7 @@
  * install the agent APK, check the instrumentation is listed, check a start without a token fails
  * cleanly, start the agent (`am instrument`, ready line, `adb forward`, `hello`), check the app under
  * test kept running, `tree.get`, the §11 transport checks, a tap that must open a Settings page,
+ * a node-target tap with every check followed by `stale-node` once the screen changed (P1-27),
  * latency series (`tree.get`, find + tap), the token never in logcat, and stop. Exits non-zero when
  * any step fails. The PRD speed target (find + tap median < 300 ms) is reported separately as met or
  * MISSED; a miss is a warning unless `--fail-on-target` is given. See
@@ -30,7 +31,13 @@ import {
 } from './adb.js';
 import type { CallStats } from './client.js';
 import { launchAgent, type LauncherAdb, type RunningAgent } from './launcher.js';
-import type { ActionResult, Snapshot, UiNode } from './protocol.js';
+import {
+  AgentError,
+  type ActionResult,
+  type Checks,
+  type Snapshot,
+  type UiNode,
+} from './protocol.js';
 import { summarize, type Summary } from './stats.js';
 import { centerOf, walk } from './tree.js';
 
@@ -40,6 +47,14 @@ export const SETTINGS_PACKAGE = 'com.android.settings';
 export const HOME_ENTRY = /^Network (&|and) internet$/i;
 /** Text on the page that {@link HOME_ENTRY} opens, on API 29 and 34. */
 export const DETAIL_ENTRY = /^Airplane mode$/i;
+/** The checks of the host's one-round-trip path (protocol.md §9.3), sent with node-target taps. */
+export const NODE_TAP_CHECKS: Checks = {
+  visible: true,
+  enabled: true,
+  onScreen: true,
+  unobscured: true,
+  stableMs: 50,
+};
 
 /**
  * Whether the snapshot shows the Settings home: {@link HOME_ENTRY} is there and
@@ -745,6 +760,62 @@ async function main(): Promise<void> {
       if (!t.opened) throw new Error(t.why);
       return `tapped "Network & internet" at ${fmt(t.res.at.x)},${fmt(t.res.at.y)} (agent ${fmt(t.res.durationMs)} ms); the page opened`;
     });
+
+    // P1-27: a node target with every check taps the row, and the same reference gets
+    // `stale-node` once the screen has changed (protocol.md §7.2, §9.2).
+    await step(
+      'node target: tap with checks, then stale-node after the screen changes',
+      async () => {
+        // Enough retained snapshots that the reference survives the polling below; restored after.
+        await running.client.sessionStart(true, { snapshotRetain: 64 });
+        try {
+          const snap = await resetHome();
+          const node = findByText(snap.root, HOME_ENTRY);
+          if (!node) throw new Error(`no node with text ${String(HOME_ENTRY)}`);
+          const ref = { snapshotId: snap.snapshotId, nodeId: node.id };
+          const res = await running.client.tapNode(ref, { checks: NODE_TAP_CHECKS });
+          const agentMs = running.client.lastStats?.timing?.durationMs ?? NaN;
+          const page = await waitForTree(
+            running,
+            (s) => findByText(s.root, DETAIL_ENTRY) !== undefined,
+            5000,
+          );
+          if (!page.ok)
+            throw new Error(
+              `node tap at ${fmt(res.at.x)},${fmt(res.at.y)} did not open the page; on screen: ${describeScreen(page.snapshot)}`,
+            );
+          const acted = res.actedOn
+            ? `checks ran on ${res.actedOn.role} ${res.actedOn.nodeId}`
+            : 'no retargeting';
+          // The page that opened replaced the home: the old reference must now be stale.
+          const stale = await running.client
+            .tapNode(ref, { checks: NODE_TAP_CHECKS })
+            .then(() => undefined)
+            .catch((e: unknown) => e);
+          if (!(stale instanceof AgentError) || stale.code !== 'stale-node')
+            throw new Error(
+              `tapping ${node.id} of ${snap.snapshotId} after the screen changed: expected stale-node, got ${stale instanceof Error ? stale.message : 'a tap'}`,
+            );
+          // A new session drops the cache: the same reference is now a stale snapshot.
+          await running.client.sessionStart(true);
+          const evicted = await running.client
+            .tapNode(ref)
+            .then(() => undefined)
+            .catch((e: unknown) => e);
+          if (!(evicted instanceof AgentError) || evicted.code !== 'stale-snapshot')
+            throw new Error(
+              `after a new session: expected stale-snapshot, got ${evicted instanceof Error ? evicted.message : 'a tap'}`,
+            );
+          report.measurements['nodeTapAgentMs'] = agentMs;
+          return (
+            `tapped ${node.id} with all checks (${acted}, agent ${fmt(agentMs)} ms), the page opened; ` +
+            `then stale-node: ${stale.message}; then stale-snapshot after a new session`
+          );
+        } finally {
+          await running.client.sessionStart(true).catch(() => undefined);
+        }
+      },
+    );
 
     await step(`latency: tree.get variants (${n} iterations each)`, async () => {
       // Measured on the Settings home (the tap step above left the "Network & internet" page open).

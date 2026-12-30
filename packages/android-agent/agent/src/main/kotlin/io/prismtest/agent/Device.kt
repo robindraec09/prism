@@ -22,6 +22,11 @@ interface DeviceBackend {
 
     /** Injects a tap at device-pixel coordinates and returns after touch-up. */
     fun tap(xPx: Float, yPx: Float, downMs: Long)
+
+    /** Sleeps on the executor thread (the `checks.stableMs` sampling interval). */
+    fun sleepMs(ms: Long) {
+        if (ms > 0) Thread.sleep(ms)
+    }
 }
 
 data class IntRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
@@ -32,6 +37,13 @@ data class IntRect(val left: Int, val top: Int, val right: Int, val bottom: Int)
     fun intersects(o: IntRect) = left < o.right && o.left < right && top < o.bottom && o.top < bottom
 
     fun contains(o: IntRect) = left <= o.left && top <= o.top && right >= o.right && bottom >= o.bottom
+
+    /** Half-open containment of a device-pixel point, as touch dispatch tests it. */
+    fun containsPoint(x: Double, y: Double) = x >= left && x < right && y >= top && y < bottom
+
+    /** The overlap of the two rectangles, or null when they do not overlap. */
+    fun intersect(o: IntRect): IntRect? =
+        if (intersects(o)) IntRect(maxOf(left, o.left), maxOf(top, o.top), minOf(right, o.right), minOf(bottom, o.bottom)) else null
 }
 
 data class ScreenInfo(
@@ -116,6 +128,21 @@ interface A11yNode {
     val childCount: Int
 
     fun child(index: Int): A11yNode?
+
+    /** `getParent()`: null for a window's root view. */
+    val parent: A11yNode?
+
+    /** `getWindowId()`: the window that holds the node. */
+    val windowId: Int
+
+    /**
+     * `refresh()`: reloads the node's fields from the app. False when the node no longer exists
+     * (its view was removed or its window closed). Re-resolution of node targets (protocol.md 7.2).
+     */
+    fun refresh(): Boolean
+
+    /** True when [other] is the same view node (`AccessibilityNodeInfo.equals`: window and node ID). */
+    fun isSameNode(other: A11yNode): Boolean
 }
 
 internal fun round2(d: Double): Double = Math.round(d * 100.0) / 100.0

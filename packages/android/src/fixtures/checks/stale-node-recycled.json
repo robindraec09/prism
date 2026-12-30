@@ -1,0 +1,50 @@
+{
+  "description": "The row's text now shows another order (a recycled RecyclerView row): the fingerprint differs.",
+  "screen": "checks",
+  "change": "row-recycled",
+  "request": {
+    "v": "1.0",
+    "id": "r-13",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-13",
+    "ok": false,
+    "error": {
+      "code": "stale-node",
+      "message": "Node n5 from snapshot k7q2xm4p.s-1 now shows different content (text \"Order #1041\" became \"Order #1057\"), probably a recycled list row. Re-find the element.",
+      "retryable": true,
+      "details": {
+        "snapshotId": "k7q2xm4p.s-1",
+        "nodeId": "n5",
+        "expected": {
+          "role": "text",
+          "testId": null,
+          "nativeType": "android.widget.TextView",
+          "text": "Order #1041",
+          "name": "Order #1041"
+        },
+        "actual": {
+          "role": "text",
+          "testId": null,
+          "nativeType": "android.widget.TextView",
+          "text": "Order #1057",
+          "name": "Order #1057"
+        }
+      }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

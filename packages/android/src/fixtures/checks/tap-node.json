@@ -1,0 +1,28 @@
+{
+  "description": "Tap a button by node target with every check: passes, tapped at the centre.",
+  "screen": "login",
+  "change": "none",
+  "request": {
+    "v": "1.0",
+    "id": "r-10",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-10",
+    "ok": true,
+    "result": { "at": { "x": 180, "y": 524 }, "durationMs": 51 },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

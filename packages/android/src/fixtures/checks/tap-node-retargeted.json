@@ -1,0 +1,37 @@
+{
+  "description": "Tap a text inside a clickable list row: the checks run on the row (actedOn), the tap lands on the text's centre.",
+  "screen": "checks",
+  "change": "none",
+  "request": {
+    "v": "1.0",
+    "id": "r-11",
+    "session": "k7q2xm4p.sess-1",
+    "cmd": "action.tap",
+    "params": {
+      "target": { "node": { "snapshotId": "k7q2xm4p.s-1", "nodeId": "n5" } },
+      "checks": {
+        "visible": true,
+        "enabled": true,
+        "onScreen": true,
+        "unobscured": true,
+        "stableMs": 0
+      }
+    }
+  },
+  "response": {
+    "v": "1.0",
+    "id": "r-11",
+    "ok": true,
+    "result": {
+      "at": { "x": 108, "y": 120 },
+      "durationMs": 51,
+      "actedOn": {
+        "nodeId": "n4",
+        "role": "listitem",
+        "nativeType": "android.widget.LinearLayout",
+        "path": [0, 0, 0, 0]
+      }
+    },
+    "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
+  }
+}

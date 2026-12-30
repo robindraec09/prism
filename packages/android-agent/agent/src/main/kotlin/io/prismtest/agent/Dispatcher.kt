@@ -39,6 +39,10 @@ class Dispatcher(
     private var sessionCounter = 0
     private var snapshotCounter = 0
 
+    /** Retained snapshots for node targets (protocol.md 7.2); cleared when a session ends. */
+    private val cache = SnapshotCache()
+    private val targets = NodeTargets(device, cache, instanceId)
+
     fun versionBody(): Map<String, Any?> = linkedMapOf(
         "protocol" to linkedMapOf("min" to ProtocolInfo.MIN.toString(), "max" to ProtocolInfo.MAX.toString()),
         "agent" to linkedMapOf(
@@ -120,12 +124,13 @@ class Dispatcher(
             // cancellable); it runs to the end, and its waiter gets `cancelled` instead of the
             // result because the session it belonged to has ended.
             session = null
+            cache.clear()
             return linkedMapOf("v" to v, "id" to id, "ok" to true, "result" to emptyMap<String, Any?>(), "timing" to timing())
         }
 
         val handler = handlerFor(cmd) ?: return fail(
             if (cmd in V1_COMMANDS) {
-                ProtocolError.unsupported(cmd, "Command '$cmd' is part of protocol 1.0 but not implemented by the P0-09 spike agent.")
+                ProtocolError.unsupported(cmd, "Command '$cmd' is part of protocol 1.0 but not implemented by this agent yet.")
             } else {
                 ProtocolError("unknown-command", "Command '$cmd' does not exist in protocol $v.", false, mapOf("cmd" to cmd))
             },
@@ -280,12 +285,23 @@ class Dispatcher(
         if (p.has("app")) {
             throw ProtocolError.unsupported("session.start.app", "session.start with 'app' is not implemented in the P0-09 spike; launch the app with adb first.")
         }
+        val retain = p.obj("settings")?.int("snapshotRetain", min = 1)
+        if (retain != null && retain > SnapshotCache.MAX_RETAIN) {
+            throw ProtocolError.invalid(
+                "settings.snapshotRetain",
+                "settings.snapshotRetain is $retain; this agent keeps at most ${SnapshotCache.MAX_RETAIN} snapshots (each holds a native reference per node).",
+            )
+        }
         val current = session
         if (current != null && p.bool("replace") != true) {
             throw ProtocolError("session-active", "Session $current is already active. Stop it, or send replace: true.", false, mapOf("session" to current))
         }
         sessionCounter++
         val s = "$instanceId.sess-$sessionCounter"
+        // Snapshots of an earlier session are not valid in this one (their node targets get
+        // stale-snapshot); the retain count is per session.
+        cache.clear()
+        cache.retain = retain?.toInt() ?: SnapshotCache.DEFAULT_RETAIN
         session = s
         return linkedMapOf("session" to s)
     }
@@ -324,8 +340,10 @@ class Dispatcher(
 
         val (builder, root) = built
         snapshotCounter++
+        val snapshotId = "$instanceId.s-$snapshotCounter"
+        cache.put(CachedSnapshot(snapshotId, builder.cached))
         val result = linkedMapOf<String, Any?>(
-            "snapshotId" to "$instanceId.s-$snapshotCounter",
+            "snapshotId" to snapshotId,
             "capturedAt" to Ids.timestamp(capturedAt),
             "platform" to "android",
             "screen" to device.screen().toJson(),
@@ -356,18 +374,40 @@ class Dispatcher(
 
     private fun tap(p: Params): Map<String, Any?> {
         val target = p.requireObj("target")
-        if (target.has("node") || target.has("locator")) {
+        val kinds = listOf("node", "locator", "point").filter { target.has(it) }
+        if (kinds.size != 1) throw ProtocolError.invalid("target", "target must have exactly one of node, locator, point.")
+        val checksParams = p.obj("checks")
+        if (target.has("locator")) {
             throw ProtocolError.unsupported(
-                "action.tap.target." + (if (target.has("node")) "node" else "locator"),
-                "The P0-09 spike agent only taps point targets; resolve the node on the host and send its centre as a point.",
+                "action.tap.target.locator",
+                "This agent does not advertise find.agent yet; resolve the locator on the host and send a node target.",
             )
         }
-        val point = target.obj("point") ?: throw ProtocolError.invalid("target", "target must have exactly one of node, locator, point.")
+        if (target.has("node")) {
+            // checks.within is for point targets only (protocol.md 7.1).
+            if (checksParams?.has("within") == true) {
+                throw ProtocolError.invalid("checks.within", "checks.within is only valid with a point target; this action has a node target.")
+            }
+            val checks = ChecksSpec.parse(checksParams)
+            val offset = p.obj("offset")?.let { it.requireNumber("x") to it.requireNumber("y") }
+            val ref = target.requireObj("node")
+            val idle = settle(p.obj("settle"))
+            val prepared = targets.prepare(ref, offset, checks, settled = idle?.get("settled") == true)
+            val t0 = System.nanoTime()
+            device.tap(prepared.xPx.toFloat(), prepared.yPx.toFloat(), TAP_DOWN_MS)
+            val result = linkedMapOf<String, Any?>(
+                "at" to linkedMapOf("x" to prepared.xDip, "y" to prepared.yDip),
+                "durationMs" to round2((System.nanoTime() - t0) / 1e6),
+            )
+            if (prepared.actedOn != null) result["actedOn"] = prepared.actedOn
+            if (idle != null) result["idle"] = idle
+            return result
+        }
+        val point = target.requireObj("point")
         val x = point.requireNumber("x")
         val y = point.requireNumber("y")
-        val checks = p.obj("checks")
-        if (checks?.has("within") == true) {
-            throw ProtocolError.unsupported("action.tap.checks.within", "checks.within is not implemented in the P0-09 spike.")
+        if (checksParams?.has("within") == true) {
+            throw ProtocolError.unsupported("action.tap.checks.within", "checks.within is not implemented by this agent yet.")
         }
         // Element checks do not apply to point targets (protocol.md 7.1).
         val screen = device.screen()

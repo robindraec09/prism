@@ -82,9 +82,42 @@ export interface HelloResult {
   };
 }
 
+/** A node of a snapshot or `find` result, used as an action target (protocol.md §7.1, §7.2). */
+export interface NodeRef {
+  snapshotId: string;
+  nodeId: string;
+}
+
+/**
+ * One-shot actionability checks the agent runs before an action (protocol.md §7.1, §9.2).
+ *
+ * @example
+ * ```ts
+ * const checks: Checks = { visible: true, enabled: true, onScreen: true, unobscured: true, stableMs: 0 };
+ * ```
+ */
+export interface Checks {
+  visible?: boolean;
+  enabled?: boolean;
+  onScreen?: boolean;
+  unobscured?: boolean;
+  stableMs?: number;
+  /** Point targets only (hybrid web actions, §4.5). */
+  within?: NodeRef;
+}
+
+/** The actionable ancestor an action was retargeted to (protocol.md §9.2). */
+export interface ActedOn {
+  nodeId: string;
+  role: string;
+  nativeType: string;
+  path: number[];
+}
+
 export interface ActionResult {
   at: { x: number; y: number };
   durationMs: number;
+  actedOn?: ActedOn;
   idle?: Idle;
 }
 

@@ -126,8 +126,11 @@ class DispatcherTest {
         val s = d.call("session.start")["result"].obj()["session"] as String
         assertEquals("invalid-request", d.call("action.tap", mapOf("target" to mapOf("point" to mapOf("x" to 360, "y" to 10))), session = s).errorCode())
         assertEquals("invalid-request", d.call("action.tap", mapOf("target" to mapOf("point" to mapOf("x" to "a", "y" to 10))), session = s).errorCode())
+        // A node target before any snapshot was taken; a locator target needs find.agent.
         val node = mapOf("target" to mapOf("node" to mapOf("snapshotId" to "k7q2xm4p.s-1", "nodeId" to "n5")))
-        assertEquals("unsupported", d.call("action.tap", node, session = s).errorCode())
+        assertEquals("stale-snapshot", d.call("action.tap", node, session = s).errorCode())
+        val locator = mapOf("target" to mapOf("locator" to mapOf("kind" to "testId", "value" to "sign_in")))
+        assertEquals("unsupported", d.call("action.tap", locator, session = s).errorCode())
         assertTrue(device.taps.isEmpty())
     }
 
