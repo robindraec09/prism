@@ -17,6 +17,7 @@
  * MISSED; a miss is a warning unless `--fail-on-target` is given. See
  * docs/design/android-agent.md §5 for the results.
  */
+import { spawn } from 'node:child_process';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -55,6 +56,81 @@ export const NODE_TAP_CHECKS: Checks = {
   unobscured: true,
   stableMs: 50,
 };
+
+/**
+ * Searches a stream for `needle` without keeping it in memory: feed it chunks in order, and it
+ * remembers whether the needle appeared (also across chunk boundaries) and counts lines.
+ *
+ * @example
+ * ```ts
+ * const s = needleScanner('secret');
+ * s.push('…sec');
+ * s.push('ret…\n');
+ * s.found; // true
+ * ```
+ */
+export function needleScanner(needle: string): {
+  push(chunk: string): void;
+  readonly found: boolean;
+  readonly lines: number;
+} {
+  let tail = '';
+  let found = false;
+  let newlines = 0;
+  let any = false;
+  return {
+    push(chunk: string) {
+      if (chunk === '') return;
+      any = true;
+      for (let i = chunk.indexOf('\n'); i !== -1; i = chunk.indexOf('\n', i + 1)) newlines++;
+      if (!found && needle !== '') {
+        const text = tail + chunk;
+        if (text.includes(needle)) found = true;
+        tail = text.slice(Math.max(0, text.length - (needle.length - 1)));
+      }
+    },
+    get found() {
+      return found;
+    },
+    get lines() {
+      return any ? newlines + 1 : 0;
+    },
+  };
+}
+
+/** Runs a command and scans its stdout with {@link needleScanner}; rejects if it fails. */
+function scanCommand(
+  file: string,
+  args: readonly string[],
+  needle: string,
+  timeoutMs: number,
+): Promise<{ found: boolean; lines: number }> {
+  return new Promise((resolve, reject) => {
+    const scanner = needleScanner(needle);
+    const child = spawn(file, [...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let stderr = '';
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.stdout.setEncoding('utf8').on('data', (c: string) => scanner.push(c));
+    child.stderr.setEncoding('utf8').on('data', (c: string) => {
+      if (stderr.length < 4096) stderr += c;
+    });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      // Never echo the needle: it is a secret.
+      if (code !== 0)
+        reject(
+          new Error(
+            `adb ${args.filter((a) => a !== needle).join(' ')} exited with ${signal ?? String(code)}: ${stderr.split(needle).join('***').trim()}`,
+          ),
+        );
+      else resolve({ found: scanner.found, lines: scanner.lines });
+    });
+  });
+}
 
 /**
  * The checks for a node-target tap on `snap`: {@link NODE_TAP_CHECKS}, with `stableMs: 0` when
@@ -559,9 +635,10 @@ async function main(): Promise<void> {
   const tokenNotInLogcat = async (): Promise<string> => {
     const token = secrets[0];
     if (!token) throw new Error('the launcher registered no token');
-    const logcat = await adb.run(['logcat', '-d'], 60_000);
-    if (logcat.includes(token)) throw new Error('the agent token appears in logcat');
-    return `${logcat.split('\n').length} logcat lines checked`;
+    // Streamed: with a 16 MB buffer per log, `logcat -d` can print more than adb.run buffers.
+    const scan = await scanCommand(adb.adbPath, adb.argsFor(['logcat', '-d']), token, 60_000);
+    if (scan.found) throw new Error('the agent token appears in logcat');
+    return `${scan.lines} logcat lines checked`;
   };
 
   const ctx: { agent?: RunningAgent } = {};

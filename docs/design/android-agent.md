@@ -334,4 +334,14 @@ Every `not-interactable` error is retryable and carries `details.reason`, `snaps
 
 ### 10.6 Node-target tap latency on emulators
 
-Recorded from the CI emulator jobs once this step has run there.
+CI run 52776541822 (commit `3482f6e`), 30 iterations per series on the Settings home, Google APIs x86_64 emulators on GitHub's Linux runners. All values in ms. "Agent" is the agent's own time for `action.tap` (protocol `timing.durationMs`), which includes the tap gesture itself; "find + tap" is the host-side total from `tree.get` with settle to the tap result.
+
+| Series | API 34 median | API 34 p95 | API 29 median | API 29 p95 |
+| --- | --- | --- | --- | --- |
+| Point tap: agent | 104.9 | 140.1 | 91.1 | 131.2 |
+| Node-target tap with all checks: agent | 123.9 | 270.3 | 106.6 | 217.1 |
+| Node-target tap with all checks: round trip | 130.1 | 343.8 | 116.6 | 224.6 |
+| Find + point tap (PRD target: median < 300) | 131.8 | 166.5 | 110.3 | 153.2 |
+| Find + node-target tap with all checks (PRD target: median < 300) | 175 | 710.5 | 172 | 465.2 |
+
+Every snapshot settled, so every node-target tap ran with `stableMs: 0` (no stability sleep). The checks (re-resolution, the live ancestor walks and `topmostInteractiveAt`) add about 15–20 ms to the agent's median over a point tap, and the node-target median is close to protocol §9.4's budget of about 120 ms for the action. Both medians meet the PRD target on both API levels. The p95s are much wider than for point taps (worst single samples 900 ms on API 34 and 810 ms on API 29). The cause is not yet known: the shared CI emulators are noisy, and the point series ran on the same emulators right after. P1-28 (`element.find` on the agent) and the auto-wait work should measure it again and look at the tail before auto-wait depends on it.

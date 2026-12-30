@@ -9,6 +9,7 @@ import {
   formatSummary,
   layoutSignature,
   listeningAddresses,
+  needleScanner,
   nodeTapChecks,
   NODE_TAP_CHECKS,
   onHome,
@@ -252,6 +253,25 @@ describe('formatSummary', () => {
     expect(md).toContain('| find + tap median | 222.2 | < 300 | met |');
     expect(md).toContain('| find + tap median | 355.7 | < 300 | **MISSED** (warning only) |');
     expect(md).toContain('| find + tap median | 355.7 | < 300 | **MISSED** (fails the run) |');
+  });
+});
+
+describe('needleScanner', () => {
+  it('finds the needle inside a chunk and across chunk boundaries, and counts lines', () => {
+    const inside = needleScanner('tok123');
+    inside.push('a\nb tok123 c\n');
+    expect(inside.found).toBe(true);
+    const split = needleScanner('tok123');
+    for (const c of ['line one\nxx to', 'k1', '23 yy\n', 'last']) split.push(c);
+    expect(split.found).toBe(true);
+    expect(split.lines).toBe(3);
+  });
+
+  it('does not report a needle that never appears whole', () => {
+    const s = needleScanner('tok123');
+    for (const c of ['tok12', '\n', 'ok123', 'tok', '12', '4']) s.push(c);
+    expect(s.found).toBe(false);
+    expect(needleScanner('x').lines).toBe(0);
   });
 });
 
