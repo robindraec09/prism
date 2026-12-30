@@ -27,7 +27,13 @@ import type { ContextList } from './contexts.js';
 import type { CookieFilter, SessionCookie } from './cookies.js';
 import type { DriverEventListener } from './events.js';
 import type { Point, ScreenInfo } from './geometry.js';
-import type { AppLaunch, InstalledApp, LaunchAppResult, ResetAppOptions } from './lifecycle.js';
+import type {
+  AppLaunch,
+  AppState,
+  InstalledApp,
+  LaunchAppResult,
+  ResetAppOptions,
+} from './lifecycle.js';
 import type { ResolvedLocator } from './locator.js';
 import type { Recording, RecordingOptions } from './recording.js';
 import type { Screenshot, ScreenshotOptions } from './screenshot.js';
@@ -660,12 +666,38 @@ export interface DriverSession {
   readonly launchApp?: (app: AppLaunch, options?: CallOptions) => Promise<LaunchAppResult>;
 
   /**
+   * Stops an app (protocol `app.terminate`, CORE-8). Resolves when the app
+   * is not running or not installed, so teardown code can call it
+   * unconditionally.
+   *
+   * @example
+   * ```ts
+   * await session.terminateApp?.('com.example.shop');
+   * ```
+   */
+  readonly terminateApp?: (id: string, options?: CallOptions) => Promise<void>;
+
+  /**
+   * Reports whether an app is installed, running and in front (protocol
+   * `app.state`, CORE-8): one of `KNOWN_APP_STATES`, or a state from a
+   * newer agent (open string). Changes nothing, so a `timeout` is retryable.
+   *
+   * @example
+   * ```ts
+   * const state = await session.appState?.('com.example.shop');
+   * if (state === 'background') await session.launchApp?.({ id: 'com.example.shop' });
+   * ```
+   */
+  readonly appState?: (id: string, options?: CallOptions) => Promise<AppState>;
+
+  /**
    * Starts recording the screen to a video file on the host (CORE-9). Host
    * tool: Android `adb shell screenrecord` (segments chained past its
    * 3-minute limit), iOS simulator `simctl io recordVideo`. One recording at
    * a time: starting a second rejects with `invalid-request`. `close()`
    * stops a running recording and deletes its file; call
-   * {@link DriverSession.stopRecording} first to keep it.
+   * {@link DriverSession.stopRecording} first to keep it, or
+   * {@link DriverSession.abortRecording} to discard it earlier.
    *
    * @example
    * ```ts
@@ -685,6 +717,21 @@ export interface DriverSession {
    * ```
    */
   readonly stopRecording?: (options?: CallOptions) => Promise<Recording>;
+
+  /**
+   * Stops the running recording and deletes what was written, without
+   * pulling the video to the host (CORE-9). For recordings kept only when a
+   * test fails (P1-35): a passing test aborts instead of stopping. Resolves
+   * when no recording is running, so teardown code can call it
+   * unconditionally.
+   *
+   * @example
+   * ```ts
+   * if (testPassed) await session.abortRecording?.();
+   * else attach(await session.stopRecording!());
+   * ```
+   */
+  readonly abortRecording?: (options?: CallOptions) => Promise<void>;
 
   /**
    * Reports whether the software keyboard is shown, and where (protocol

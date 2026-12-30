@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, expectTypeOf, it } from 'vitest';
 
 import {
@@ -13,6 +15,7 @@ import {
   type ActionOptions,
   type ActionResult,
   type AppLaunch,
+  type AppState,
   type CallOptions,
   type ContextId,
   type ContextList,
@@ -49,8 +52,11 @@ const PHASE_1_MEMBERS = [
   'clearAppData',
   'resetApp',
   'launchApp',
+  'terminateApp',
+  'appState',
   'startRecording',
   'stopRecording',
+  'abortRecording',
   'keyboardState',
   'hideKeyboard',
   'select',
@@ -191,12 +197,19 @@ describe('phase 1 driver interface members (P1-01)', () => {
     expectTypeOf<M<'launchApp'>>().toEqualTypeOf<
       (app: AppLaunch, options?: CallOptions) => Promise<LaunchAppResult>
     >();
+    expectTypeOf<M<'terminateApp'>>().toEqualTypeOf<
+      (id: string, options?: CallOptions) => Promise<void>
+    >();
+    expectTypeOf<M<'appState'>>().toEqualTypeOf<
+      (id: string, options?: CallOptions) => Promise<AppState>
+    >();
     expectTypeOf<M<'startRecording'>>().toEqualTypeOf<
       (options?: RecordingOptions) => Promise<void>
     >();
     expectTypeOf<M<'stopRecording'>>().toEqualTypeOf<
       (options?: CallOptions) => Promise<Recording>
     >();
+    expectTypeOf<M<'abortRecording'>>().toEqualTypeOf<(options?: CallOptions) => Promise<void>>();
     expectTypeOf<M<'keyboardState'>>().toEqualTypeOf<
       (options?: CallOptions) => Promise<KeyboardState>
     >();
@@ -250,7 +263,12 @@ describe('phase 1 driver interface members (P1-01)', () => {
       'app.install() needs the driver member installApp, which the web driver of this session does not implement. ' +
         'App lifecycle needs an Android or iOS driver; a browser session has no apps to install or launch.',
     );
-    expect(error.details).toEqual({ feature: 'installApp', member: 'installApp', platform: 'web' });
+    // details keeps what the caller asked for, so reports can show it without parsing the message.
+    expect(error.details).toEqual({
+      feature: 'app.install()',
+      member: 'installApp',
+      platform: 'web',
+    });
   });
 
   it('has a next step for every optional member', () => {
@@ -293,6 +311,8 @@ describe('phase 1 driver interface members (P1-01)', () => {
       clearAppData: async () => undefined,
       resetApp: async () => undefined,
       launchApp: async (app) => ({ pid: app.coldStart === true ? 2 : 1, launchMs: 800 }),
+      terminateApp: async () => undefined,
+      appState: async (id) => (id === 'com.example.shop' ? 'foreground' : 'notInstalled'),
       startRecording: async (options) => {
         if (recording !== undefined) {
           throw new PrismError({
@@ -308,6 +328,9 @@ describe('phase 1 driver interface members (P1-01)', () => {
         durationMs: 1_000,
         bytes: 2_048,
       }),
+      abortRecording: async () => {
+        recording = undefined;
+      },
       keyboardState: async () => ({ shown: false }),
       hideKeyboard: async () => ({ hidden: true }),
       select: async (target, option) => ({
@@ -342,6 +365,14 @@ describe('phase 1 driver interface members (P1-01)', () => {
       'already running',
     );
     expect((await requireSessionMember(session, 'stopRecording')()).path).toBe('/tmp/a.mp4');
+    await requireSessionMember(session, 'abortRecording')();
+    // After an abort a new recording can start.
+    await requireSessionMember(session, 'startRecording')({ path: '/tmp/b.mp4' });
+    await requireSessionMember(session, 'terminateApp')('com.example.shop');
+    expect(await requireSessionMember(session, 'appState')('com.example.shop')).toBe('foreground');
+    expect(await requireSessionMember(session, 'appState')('com.example.other')).toBe(
+      'notInstalled',
+    );
     const picked = await requireSessionMember(session, 'select')({ point: { x: 1, y: 2 } }, [
       { label: 'Red' },
       { index: 3 },
@@ -425,5 +456,28 @@ describe('phase 1 driver interface members (P1-01)', () => {
     expect(KNOWN_APP_STATES).toEqual(['notInstalled', 'notRunning', 'background', 'foreground']);
     expect(KNOWN_CRASH_KINDS).toEqual(['crash', 'anr', 'killed']);
     expect(KNOWN_VIDEO_FORMATS).toContain('mp4');
+  });
+
+  it('keeps known app states and phase 1 event names in step with protocol.md', () => {
+    const md = readFileSync(
+      new URL('../../../../docs/design/protocol.md', import.meta.url),
+      'utf8',
+    );
+    // §7.1: | `app.state` | `id` → `notInstalled` \| `notRunning` \| ... | Agent | 1 |
+    const appStateRow = md.split('\n').find((line) => line.startsWith('| `app.state` |'));
+    expect(appStateRow).toBeDefined();
+    const result = (appStateRow?.split(/(?<!\\)\|/)[2] ?? '').split('→')[1] ?? '';
+    const states = [...result.matchAll(/`(\w+)`/g)].map((m) => m[1]);
+    expect(states).toEqual([...KNOWN_APP_STATES]);
+
+    // §8: every phase 1 event core understands. Alerts (IOS-4) come with the
+    // alert members, so they are not in DriverEventMap yet.
+    const events = md.slice(md.indexOf('## 8. Events'), md.indexOf('## 9. '));
+    const phase1 = events
+      .split('\n')
+      .filter((line) => /^\| `[\w.]+`.*\| 1 \|$/.test(line))
+      .flatMap((line) => [...(line.split('|')[1] ?? '').matchAll(/`([\w.]+)`/g)].map((m) => m[1]))
+      .filter((name) => name !== 'alert.appeared' && name !== 'alert.dismissed');
+    expect(phase1).toEqual([...KNOWN_DRIVER_EVENTS]);
   });
 });

@@ -58,8 +58,11 @@ const NEXT_STEP: Readonly<Record<OptionalSessionMember, string>> = {
   clearAppData: APP_LIFECYCLE,
   resetApp: APP_LIFECYCLE,
   launchApp: APP_LIFECYCLE,
+  terminateApp: APP_LIFECYCLE,
+  appState: APP_LIFECYCLE,
   startRecording: RECORDING,
   stopRecording: RECORDING,
+  abortRecording: RECORDING,
   keyboardState: KEYBOARD,
   hideKeyboard: KEYBOARD,
   select: 'Tap the field, then tap the option.',
@@ -89,7 +92,8 @@ export const OPTIONAL_SESSION_MEMBERS: readonly OptionalSessionMember[] = Object
  * Builds the `unsupported` error core raises when a session lacks an
  * optional member: it names the feature, the member and the platform, and
  * says what to do instead. `details` is `{ feature, member, platform }`,
- * where `feature` is the member name (as in other `unsupported` errors).
+ * where `feature` is the caller's `feature` string when given (for example
+ * `app.install()`), else the member name (as in other `unsupported` errors).
  *
  * @param feature - What the user called, for the start of the message
  *   (for example `app.install()`). Default: `DriverSession.<member>`.
@@ -114,7 +118,7 @@ export function unsupportedMember(
       `${feature ?? `DriverSession.${member}`} needs the driver member ${member}, ` +
       `which the ${platform} driver of this session does not implement. ${NEXT_STEP[member]}`,
     retryable: false,
-    details: { feature: member, member, platform },
+    details: { feature: feature ?? member, member, platform },
   });
 }
 
