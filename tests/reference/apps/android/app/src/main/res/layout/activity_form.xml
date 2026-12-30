@@ -30,7 +30,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:autofillHints="name"
-            android:hint="@string/form_name_label"
             android:inputType="textPersonName"
             android:minHeight="48dp" />
 
@@ -46,7 +45,6 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:autofillHints="emailAddress"
-            android:hint="@string/form_email_label"
             android:inputType="textEmailAddress"
             android:minHeight="48dp" />
 
