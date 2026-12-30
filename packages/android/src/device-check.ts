@@ -256,7 +256,8 @@ export interface DeviceCheckReport {
   targets?: TargetResult[];
   /**
    * System "isn't responding" dialogs that appeared during the run and were dismissed with "Wait"
-   * (see {@link findAnrDialog}). They come from the emulator, not the agent, but are reported.
+   * (see {@link findAnrDialog}). Only dialogs for other packages are dismissed (see
+   * {@link mayDismissAnr}); they come from the emulator, not the agent, but are reported.
    */
   systemDialogs?: string[];
   ok: boolean;
@@ -314,6 +315,46 @@ export function findAnrDialog(snapshot: Snapshot): AnrDialog | undefined {
 export function currentFocus(dumpsysWindow: string): string | undefined {
   const m = /mCurrentFocus=Window\{\S+ u\d+ ([^}]+)\}/.exec(dumpsysWindow);
   return m?.[1]?.trim();
+}
+
+/**
+ * The package an ANR dialog is about. Reads the focused window first (`Application Not
+ * Responding: <pkg>` while the dialog has focus), then the last `ANR in <pkg>` line of
+ * ActivityManager's logcat. `undefined` when neither names one.
+ *
+ * @example
+ * ```ts
+ * anrPackage('  mCurrentFocus=Window{9f0 u0 Application Not Responding: com.android.settings}', '');
+ * // 'com.android.settings'
+ * ```
+ */
+export function anrPackage(dumpsysWindow: string, logcat: string): string | undefined {
+  const focus = currentFocus(dumpsysWindow);
+  const m = focus !== undefined ? /^Application Not Responding: (\S+)/.exec(focus) : null;
+  if (m?.[1]) return m[1];
+  let last: string | undefined;
+  for (const l of logcat.split(/\r?\n/)) {
+    const a = /ANR in (\S+)/.exec(l);
+    if (a?.[1]) last = a[1];
+  }
+  return last;
+}
+
+/**
+ * Whether an ANR in `pkg` may be dismissed with "Wait" and the run go on. Only ANRs of other
+ * packages (the launcher, system UI) may: an ANR in the app under test or in the agent is exactly
+ * what the procedure must catch, and so is one whose package cannot be identified.
+ *
+ * @example
+ * ```ts
+ * mayDismissAnr('com.google.android.apps.nexuslauncher'); // true
+ * mayDismissAnr('com.android.settings'); // false
+ * ```
+ */
+export function mayDismissAnr(pkg: string | undefined): boolean {
+  if (pkg === undefined) return false;
+  const base = pkg.split(':')[0];
+  return base !== SETTINGS_PACKAGE && base !== AGENT_PACKAGE;
 }
 
 /** PRD "UI speed": median native find + tap below 300 ms on an emulator. */
@@ -456,13 +497,13 @@ function rawStatus(hostPort: number, headers: Record<string, string>): Promise<n
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-/** Takes snapshots until `predicate` holds or `timeoutMs` passes; returns the last snapshot. */
 /**
  * Called with every snapshot a wait helper takes; resolves true when it handled something on
  * screen (a system dialog) so the snapshot must not be judged.
  */
 type SnapshotGuard = (s: Snapshot) => Promise<boolean>;
 
+/** Takes snapshots until `predicate` holds or `timeoutMs` passes; returns the last snapshot. */
 async function waitForTree(
   agent: RunningAgent,
   predicate: (s: Snapshot) => boolean,
@@ -719,9 +760,10 @@ async function main(): Promise<void> {
     );
     const running = ctx.agent;
     if (!running) throw new StepFailed('no agent');
-    // System ANR dialogs ("Pixel Launcher isn't responding") come from the emulator, not from the
-    // app under test or the agent. Tap "Wait", log why the system raised it, and go on; at most
-    // MAX_ANR_DISMISSALS per run, then the run fails.
+    // System ANR dialogs for other packages ("Pixel Launcher isn't responding") come from the
+    // emulator, not from the app under test or the agent. Tap "Wait", log why the system raised it,
+    // and go on; at most MAX_ANR_DISMISSALS per run, then the run fails. An ANR in Settings or the
+    // agent (or one whose package can't be identified) fails the run at once (see mayDismissAnr).
     const systemDialogs: string[] = [];
     report.systemDialogs = systemDialogs;
     const anrGuard: SnapshotGuard = async (snap) => {
@@ -731,8 +773,14 @@ async function main(): Promise<void> {
         throw new Error(
           `system ANR dialog "${anr.title}" appeared again after ${systemDialogs.length} dismissals`,
         );
-      if (!anr.wait) throw new Error(`system ANR dialog "${anr.title}" has no "Wait" button`);
       const out = await shell('logcat -d -s ActivityManager:E; true');
+      const pkg = anrPackage(await shell('dumpsys window windows; true'), out);
+      if (!mayDismissAnr(pkg))
+        throw new Error(
+          `ANR dialog "${anr.title}" is for ${pkg ?? 'an unidentified package'}; ` +
+            `an ANR in ${SETTINGS_PACKAGE} or ${AGENT_PACKAGE} is never dismissed`,
+        );
+      if (!anr.wait) throw new Error(`system ANR dialog "${anr.title}" has no "Wait" button`);
       const lines = out.split(/\r?\n/);
       const at = lines.map((l) => /ANR in /.test(l)).lastIndexOf(true);
       const reason =

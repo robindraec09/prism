@@ -7,6 +7,8 @@ import {
   describeScreen,
   checkTreeShape,
   findAnrDialog,
+  anrPackage,
+  mayDismissAnr,
   findByText,
   formatSummary,
   layoutSignature,
@@ -310,6 +312,38 @@ describe('findAnrDialog', () => {
     expect(
       findAnrDialog(withAnr("Pixel Launcher isn't responding", ['Wait'], 'com.example.shop')),
     ).toBeUndefined();
+  });
+});
+
+describe('anrPackage and mayDismissAnr', () => {
+  const focus = (w: string) => `  mCurrentFocus=Window{9f0 u0 ${w}}\n`;
+  const logcat =
+    '12-30 10:00:00.000  500  520 E ActivityManager: ANR in com.google.android.apps.nexuslauncher\n' +
+    '12-30 10:00:00.000  500  520 E ActivityManager: PID: 1234\n';
+
+  it('names the package from the focused ANR window, then from logcat', () => {
+    expect(anrPackage(focus('Application Not Responding: com.android.settings'), logcat)).toBe(
+      'com.android.settings',
+    );
+    expect(anrPackage(focus('com.android.settings/.Settings'), logcat)).toBe(
+      'com.google.android.apps.nexuslauncher',
+    );
+    expect(
+      anrPackage(
+        '',
+        `${logcat}x E ActivityManager: ANR in io.prismtest.agent (io.prismtest.agent/.X)\n`,
+      ),
+    ).toBe('io.prismtest.agent');
+    expect(anrPackage('  mCurrentFocus=null', '')).toBeUndefined();
+  });
+
+  it('dismisses only ANRs of other packages', () => {
+    expect(mayDismissAnr('com.google.android.apps.nexuslauncher')).toBe(true);
+    expect(mayDismissAnr('com.android.systemui')).toBe(true);
+    expect(mayDismissAnr('com.android.settings')).toBe(false);
+    expect(mayDismissAnr('io.prismtest.agent')).toBe(false);
+    expect(mayDismissAnr('io.prismtest.agent:remote')).toBe(false);
+    expect(mayDismissAnr(undefined)).toBe(false);
   });
 });
 
