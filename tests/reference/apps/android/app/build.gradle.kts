@@ -58,4 +58,13 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.9.3")
+    constraints {
+        // Lifecycle 2.6.2 (pulled in by Activity 1.9.3 and Compose) ships Lint checks built for an
+        // older Lint API, which AGP 9's Lint refuses (ObsoleteLintCustomCheck, an error under
+        // warningsAsErrors). Lifecycle aligns all its artifacts to one version, so this one
+        // constraint moves them all to a release whose checks load.
+        implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.0") {
+            because("Lint checks of lifecycle 2.6.2 are out of date for AGP 9 Lint")
+        }
+    }
 }
