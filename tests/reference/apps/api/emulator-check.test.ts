@@ -27,12 +27,13 @@ describe('emulator check helpers', () => {
   it.skipIf(process.platform === 'win32')(
     'builds a command whose printf writes a valid request',
     () => {
-      const command = deviceCommand(4000, '/openapi.json');
+      const command = deviceCommand(4000, '/openapi.json', 0);
       const sent = execFileSync('sh', ['-c', `nc() { cat; }; ${command}`], { encoding: 'utf8' });
       expect(sent).toBe(
         'GET /openapi.json HTTP/1.1\r\nHost: 10.0.2.2:4000\r\nConnection: close\r\n\r\n',
       );
-      expect(command).toContain('| nc -w 10 10.0.2.2 4000');
+      expect(command).toContain('; sleep 0) | nc -w 10 10.0.2.2 4000');
+      expect(deviceCommand(4000, '/health')).toContain('; sleep 3) | nc');
     },
   );
 });

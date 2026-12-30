@@ -41,13 +41,16 @@ export function parseRawHttp(raw: string): RawResponse {
 }
 
 /**
- * The device shell command that sends `GET path` to the host through `10.0.2.2`. `nc -w 10`
- * gives up after 10 s without data; the server closes the connection after answering.
+ * The device shell command that sends `GET path` to the host through `10.0.2.2`. Older
+ * toybox `nc` (API 29) stops reading when its stdin ends, which cuts long answers, so stdin is
+ * held open for `holdSeconds` while the server answers and closes the connection; `-w 10`
+ * gives up after 10 s without data.
  */
-export function deviceCommand(port: number, path: string): string {
+export function deviceCommand(port: number, path: string, holdSeconds = 3): string {
   if (!/^\/[A-Za-z0-9/_.?=&-]*$/.test(path)) throw new Error(`Unsafe path ${path}`);
+  if (!Number.isInteger(holdSeconds) || holdSeconds < 0) throw new Error('holdSeconds >= 0');
   const request = `GET ${path} HTTP/1.1\\r\\nHost: 10.0.2.2:${port}\\r\\nConnection: close\\r\\n\\r\\n`;
-  return `printf '${request}' | nc -w 10 10.0.2.2 ${port}`;
+  return `(printf '${request}'; sleep ${holdSeconds}) | nc -w 10 10.0.2.2 ${port}`;
 }
 
 async function fromDevice(port: number, path: string): Promise<RawResponse> {
@@ -74,7 +77,12 @@ async function main(): Promise<void> {
     check(health.body.includes('"status":"ok"'), 'the health body is {"status":"ok"}');
 
     const spec = await fromDevice(server.port, '/openapi.json');
-    const servers = (JSON.parse(spec.body) as { servers?: { url: string }[] }).servers;
+    let servers: { url: string }[] | undefined;
+    try {
+      servers = (JSON.parse(spec.body) as { servers?: { url: string }[] }).servers;
+    } catch {
+      check(false, `openapi.json arrives whole (got ${spec.body.length} bytes that are not JSON)`);
+    }
     check(
       servers?.[0]?.url === server.emulatorUrl,
       `openapi.json names the server as the emulator sees it (${servers?.[0]?.url ?? 'none'})`,
