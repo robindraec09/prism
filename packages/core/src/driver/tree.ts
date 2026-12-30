@@ -380,6 +380,12 @@ export interface UiSnapshot {
   readonly nodeCount: number;
   /** `true` if `maxDepth` or `maxNodes` cut the tree. */
   readonly truncated: boolean;
+  /**
+   * Protocol 1.1 (§2.1): captures the agent took to get a consistent tree
+   * (`2` when the first was torn by a UI change). Diagnostics only; absent
+   * from 1.0 agents and web drivers.
+   */
+  readonly captureAttempts?: number;
 }
 
 /**

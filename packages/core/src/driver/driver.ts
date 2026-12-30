@@ -505,9 +505,11 @@ export interface DriverSession {
   /**
    * Reads the cookies of the browser (web) or WebView cookie store, for
    * example to hand a UI login to API calls (API-8). Partitioned (CHIPS)
-   * cookies are left out. Web only for now: there is no agent command, so
-   * native drivers leave it out until WebView cookies get one (a protocol
-   * change). Core fails with `unsupported` when it is missing.
+   * cookies are left out. Never an agent command: browser drivers implement
+   * it, and in a hybrid app the web backend attached to the WebView reads
+   * the WebView's store (protocol 1.1 `cookies.get`, §4.5.2, §7.5; Android
+   * in P1-40, iOS in phase 2). Native-only drivers leave it out, and core
+   * fails with `unsupported` when it is missing.
    *
    * @param filter - Which cookies to return (see {@link CookieFilter}); every cookie when absent.
    *   An invalid filter rejects with `invalid-request` (drivers check it with `compileCookieFilter`).
@@ -523,8 +525,8 @@ export interface DriverSession {
    * Adds cookies to the browser (web) or WebView cookie store, replacing
    * cookies with the same name, domain, host-only flag and path, for example
    * to sign the UI in with an API session (API-8). Pages see them on their
-   * next request; navigate or reload afterwards. Web only for now, like
-   * {@link DriverSession.getCookies}.
+   * next request; navigate or reload afterwards. Browser and hybrid WebView
+   * stores, through the web backend, like {@link DriverSession.getCookies}.
    *
    * Contract, all or nothing: when the call resolves, the store holds every
    * cookie as given (except ones whose `expires` is already past: those
@@ -561,7 +563,8 @@ export interface DriverSession {
   /**
    * Removes cookies from the browser (web) or WebView cookie store: the ones
    * the filter selects, or every cookie (partitioned ones included) when
-   * there is no filter. Web only for now, like {@link DriverSession.getCookies}.
+   * there is no filter. Browser and hybrid WebView stores, through the web
+   * backend, like {@link DriverSession.getCookies}.
    *
    * @example
    * ```ts
