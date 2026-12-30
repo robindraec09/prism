@@ -227,7 +227,7 @@ class TreeBuilder(private val opts: TreeOptions, private val screen: ScreenInfo)
         node: A11yNode?,
     ): CachedNode {
         val fingerprint = fp ?: Fingerprint(m["role"] as String, null, m["nativeType"] as String, null, m["name"] as String?)
-        val c = CachedNode(m["id"] as String, cached.size, parent, path, kind, fingerprint, parentRole, clickable, px, windowId, node)
+        val c = CachedNode(m["id"] as String, cached.size, parent, path, kind, fingerprint, parentRole, clickable, px, windowId, node, m)
         cached.add(c)
         return c
     }

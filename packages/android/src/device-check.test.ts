@@ -9,6 +9,8 @@ import {
   formatSummary,
   layoutSignature,
   listeningAddresses,
+  nodeTapChecks,
+  NODE_TAP_CHECKS,
   onHome,
   type DeviceCheckReport,
 } from './device-check.js';
@@ -210,6 +212,8 @@ describe('formatSummary', () => {
         treeGet: { default: { ...series, nodeCount: summarize([100, 100, 100]) } },
         tap: series,
         findTap: { totalMs: summarize([100, 120, 140]), targetMedianMs: 300 },
+        nodeTap: series,
+        findNodeTap: { totalMs: summarize([150, 160, 170]), targetMedianMs: 300 },
       },
     };
     const md = formatSummary(report);
@@ -222,6 +226,10 @@ describe('formatSummary', () => {
     expect(md).toContain('| action.tap: round trip ms | 3 | 12 | 14 | 10 | 14 |');
     expect(md).toContain(
       '| find + tap: total ms (target median < 300) | 3 | 120 | 140 | 100 | 140 |',
+    );
+    expect(md).toContain('| action.tap node target + checks: agent ms | 3 | 9 | 10 | 8 | 10 |');
+    expect(md).toContain(
+      '| find + node-target tap: total ms (target median < 300) | 3 | 160 | 170 | 150 | 170 |',
     );
     expect(md).toContain('| agent start-up ms | 1 | 812 | - | - | - |');
     expect(md).not.toContain('| Target |');
@@ -244,6 +252,23 @@ describe('formatSummary', () => {
     expect(md).toContain('| find + tap median | 222.2 | < 300 | met |');
     expect(md).toContain('| find + tap median | 355.7 | < 300 | **MISSED** (warning only) |');
     expect(md).toContain('| find + tap median | 355.7 | < 300 | **MISSED** (fails the run) |');
+  });
+});
+
+describe('nodeTapChecks', () => {
+  it('sends every check, with stableMs 0 only after a settled snapshot (protocol.md §9.3)', () => {
+    expect(nodeTapChecks({ idle: { settled: true, waitedMs: 50 } })).toEqual({
+      ...NODE_TAP_CHECKS,
+      stableMs: 0,
+    });
+    expect(nodeTapChecks({ idle: { settled: false, waitedMs: 200 } })).toBe(NODE_TAP_CHECKS);
+    expect(nodeTapChecks({})).toBe(NODE_TAP_CHECKS);
+    expect(NODE_TAP_CHECKS).toMatchObject({
+      visible: true,
+      enabled: true,
+      onScreen: true,
+      unobscured: true,
+    });
   });
 });
 

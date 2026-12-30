@@ -52,6 +52,11 @@ class CachedNode(
     val windowId: Int?,
     /** The `AccessibilityNodeInfo` adapter for views; null for synthetic nodes. */
     val node: A11yNode?,
+    /**
+     * The node as `tree.get` emitted it (with its `children`), for the action result's `match`
+     * (protocol.md 7.1). Shares the maps of the response; nothing is copied.
+     */
+    val json: Map<String, Any?> = emptyMap(),
 ) {
     val role: String get() = fingerprint.role
 }
@@ -83,10 +88,25 @@ class SnapshotCache(retain: Int = DEFAULT_RETAIN) {
             trim()
         }
 
+    /**
+     * Incremented by every [clear]. A command reads it before it captures a snapshot and passes it
+     * to [put], so a snapshot taken across a `session.stop` or `session.start { replace: true }`
+     * never lands in the next session's cache.
+     */
+    @get:Synchronized
+    var generation: Long = 0
+        private set
+
+    /**
+     * Adds [s] unless the cache was cleared since [generation] was read (then [s] belongs to an
+     * ended session and is dropped). Returns whether it was added.
+     */
     @Synchronized
-    fun put(s: CachedSnapshot) {
+    fun put(s: CachedSnapshot, generation: Long = this.generation): Boolean {
+        if (generation != this.generation) return false
         snapshots.addLast(s)
         trim()
+        return true
     }
 
     @Synchronized
@@ -98,6 +118,7 @@ class SnapshotCache(retain: Int = DEFAULT_RETAIN) {
     @Synchronized
     fun clear() {
         snapshots.clear()
+        generation++
     }
 
     private fun trim() {

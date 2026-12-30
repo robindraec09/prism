@@ -57,6 +57,20 @@ export const NODE_TAP_CHECKS: Checks = {
 };
 
 /**
+ * The checks for a node-target tap on `snap`: {@link NODE_TAP_CHECKS}, with `stableMs: 0` when
+ * the snapshot's settle reached idle (protocol.md §9.3: a settled find already shows the layout
+ * is stable).
+ *
+ * @example
+ * ```ts
+ * await client.tapNode({ snapshotId: snap.snapshotId, nodeId }, { checks: nodeTapChecks(snap) });
+ * ```
+ */
+export function nodeTapChecks(snap: Pick<Snapshot, 'idle'>): Checks {
+  return snap.idle?.settled === true ? { ...NODE_TAP_CHECKS, stableMs: 0 } : NODE_TAP_CHECKS;
+}
+
+/**
  * Whether the snapshot shows the Settings home: {@link HOME_ENTRY} is there and
  * {@link DETAIL_ENTRY} is not. The page {@link HOME_ENTRY} opens has the same text as its title,
  * so the entry alone does not tell the two screens apart.
@@ -353,6 +367,11 @@ export function formatSummary(report: DeviceCheckReport): string {
   add('action.tap: round trip ms', tap?.roundTripMs);
   const findTap = m['findTap'] as unknown as { totalMs?: Summary } | undefined;
   add('find + tap: total ms (target median < 300)', findTap?.totalMs);
+  const nodeTap = m['nodeTap'] as unknown as CallSeries | undefined;
+  add('action.tap node target + checks: agent ms', nodeTap?.agentMs);
+  add('action.tap node target + checks: round trip ms', nodeTap?.roundTripMs);
+  const findNodeTap = m['findNodeTap'] as unknown as { totalMs?: Summary } | undefined;
+  add('find + node-target tap: total ms (target median < 300)', findNodeTap?.totalMs);
   if (typeof report.measurements['startupMs'] === 'number')
     rows.push(`| agent start-up ms | 1 | ${fmt(report.measurements['startupMs'])} | - | - | - |`);
   if (rows.length > 0) {
@@ -713,8 +732,11 @@ async function main(): Promise<void> {
     };
     // Taps HOME_ENTRY on `snap` and waits for the page it opens. Resolves with the tap result and
     // whether the page opened; on failure also with what is on screen and the last activity starts.
+    // With `node`, taps by node target with every check (NODE_TAP_CHECKS; stableMs 0 after a
+    // settled snapshot, protocol.md §9.3) instead of at the node's centre.
     const tapHomeEntry = async (
       snap: Snapshot,
+      node = false,
     ): Promise<{
       res: ActionResult;
       tappedAt: number;
@@ -723,11 +745,16 @@ async function main(): Promise<void> {
       why: string;
       foreign: boolean;
     }> => {
-      const node = findByText(snap.root, HOME_ENTRY);
-      if (!node || !onHome(snap))
+      const entry = findByText(snap.root, HOME_ENTRY);
+      if (!entry || !onHome(snap))
         throw new Error(`not on the Settings home; on screen: ${describeScreen(snap)}`);
-      const c = centerOf(node);
-      const res = await running.client.tap(c.x, c.y);
+      const c = centerOf(entry);
+      const res = node
+        ? await running.client.tapNode(
+            { snapshotId: snap.snapshotId, nodeId: entry.id },
+            { checks: nodeTapChecks(snap) },
+          )
+        : await running.client.tap(c.x, c.y);
       const tappedAt = performance.now();
       const stats = running.client.lastStats;
       const page = await waitForTree(
@@ -852,22 +879,31 @@ async function main(): Promise<void> {
       const d = treeGet['default'] as CallSeries;
       return `default: agent median ${fmt(d.agentMs.median)} ms, round trip median ${fmt(d.roundTripMs.median)} ms`;
     });
-    await step(`latency: find + tap (${n} iterations)`, async () => {
+    // Shared by both find + tap series: iterations interrupted by another app's window (see
+    // tapHomeEntry) are reported and run again, at most MAX_INTERRUPTIONS times per series. A tap
+    // that opens nothing, or the wrong Settings page, fails the step.
+    const findTapSeries = async (
+      node: boolean,
+    ): Promise<{
+      totals: number[];
+      taps: CallStats[];
+      interruptions: string[];
+      settled: number;
+    }> => {
       const totals: number[] = [];
       const taps: CallStats[] = [];
-      // Iterations interrupted by another app's window (see tapHomeEntry) are reported and run
-      // again, at most MAX_INTERRUPTIONS times. A tap that opens nothing, or the wrong Settings
-      // page, fails the step.
       const interruptions: string[] = [];
+      let settled = 0;
       for (let i = 0; totals.length < n; i++) {
         await resetHome();
-        // Timed like the spike's --find-tap: tree.get with settle, host-side match, tap the centre.
+        // Timed like the spike's --find-tap: tree.get with settle, host-side match, tap.
         const t0 = performance.now();
         const snap = await running.client.treeGet({ settle: { maxWaitMs: 200, quietMs: 50 } });
-        const t = await tapHomeEntry(snap);
+        const t = await tapHomeEntry(snap, node);
         if (t.opened) {
           totals.push(t.tappedAt - t0);
           if (t.stats) taps.push(t.stats);
+          if (snap.idle?.settled === true) settled++;
           continue;
         }
         if (!t.foreign || interruptions.length >= MAX_INTERRUPTIONS)
@@ -875,6 +911,32 @@ async function main(): Promise<void> {
         interruptions.push(`iteration ${i}: ${t.why}`);
         log(`interrupted, running again: ${t.why}`);
       }
+      return { totals, taps, interruptions, settled };
+    };
+    // P1-27: the node-target tap with every check, as a series (auto-wait runs on this path, and
+    // protocol §9.4 budgets about 120 ms for the action), reported against the PRD target too.
+    await step(`latency: find + node-target tap with all checks (${n} iterations)`, async () => {
+      const { totals, taps, interruptions, settled } = await findTapSeries(true);
+      const totalMs = summarize(totals);
+      const tap = callSeries(taps);
+      report.measurements['findNodeTap'] = {
+        totalMs,
+        targetMedianMs: FIND_TAP_TARGET_MEDIAN_MS,
+        settledSnapshots: settled,
+        interruptions,
+      };
+      report.measurements['nodeTap'] = tap;
+      return (
+        `find + node tap median ${fmt(totalMs.median)} ms, p95 ${fmt(totalMs.p95)} ms; ` +
+        `action.tap with checks: agent median ${fmt(tap.agentMs.median)} ms, p95 ${fmt(tap.agentMs.p95)} ms; ` +
+        `${settled}/${totals.length} snapshots settled (stableMs 0)` +
+        (interruptions.length > 0
+          ? `; ${interruptions.length} interrupted iteration(s) run again: ${interruptions.join(' | ')}`
+          : '')
+      );
+    });
+    await step(`latency: find + tap (${n} iterations)`, async () => {
+      const { totals, taps, interruptions } = await findTapSeries(false);
       const totalMs = summarize(totals);
       report.measurements['findTap'] = {
         totalMs,
@@ -899,7 +961,20 @@ async function main(): Promise<void> {
       FIND_TAP_TARGET_MEDIAN_MS,
       failOnTarget,
     );
-    report.targets = [target];
+    const findNodeTap = report.measurements['findNodeTap'] as { totalMs?: Summary } | undefined;
+    const nodeTarget = checkTarget(
+      'find + node-target tap with all checks, median (PRD: < 300 ms on an emulator)',
+      findNodeTap?.totalMs?.median ?? NaN,
+      FIND_TAP_TARGET_MEDIAN_MS,
+      failOnTarget,
+    );
+    report.targets = [target, nodeTarget];
+    if (!nodeTarget.met) {
+      const msg = `PRD target MISSED: find + node-target tap median ${fmt(nodeTarget.value)} ms, target < ${nodeTarget.limit} ms`;
+      log(msg);
+      if (process.env['GITHUB_ACTIONS'] === 'true') console.log(`::warning::${msg}`);
+      if (failOnTarget) report.ok = false;
+    }
     if (!target.met) {
       const msg = `PRD target MISSED: find + tap median ${fmt(target.value)} ms, target < ${target.limit} ms`;
       log(msg);

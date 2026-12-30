@@ -48,6 +48,8 @@ export {
   type CommandResponse,
   type HelloResult,
   type Idle,
+  type Match,
+  type MatchAncestor,
   type NodeRef,
   type ProtocolErrorBody,
   type Rect,

@@ -70,6 +70,11 @@ class PreparedAction(
     val yDip: Double,
     /** `actedOn` (protocol.md 7.1 ActionResult) when retargeting chose another node; else null. */
     val actedOn: Map<String, Any?>?,
+    /**
+     * `match` (protocol.md 7.1 ActionResult, 9.2): the node the target named, as the snapshot
+     * holds it, with its path and sibling count (a `Match`, 4.2).
+     */
+    val match: Map<String, Any?>,
 )
 
 /**
@@ -164,7 +169,35 @@ class NodeTargets(
             "nativeType" to target.fingerprint.nativeType,
             "path" to target.path,
         )
-        return PreparedAction(xPx, yPx, round2(xPx / density), round2(yPx / density), actedOn)
+        return PreparedAction(xPx, yPx, round2(xPx / density), round2(yPx / density), actedOn, matchOf(snap, match))
+    }
+
+    /**
+     * The `Match` for [n] (protocol.md 10.1): its snapshot node without `children` but with
+     * `childCount`, its path, the number of children of its parent (1 for the root) and its
+     * ancestors from the root, which action results always carry.
+     */
+    private fun matchOf(snap: CachedSnapshot, n: CachedNode): Map<String, Any?> {
+        val node = LinkedHashMap<String, Any?>()
+        for ((k, v) in n.json) if (k != "children") node[k] = v
+        node["childCount"] = (n.json["children"] as? List<*>)?.size ?: 0
+        val siblings = snap.parentOf(n)?.let { (it.json["children"] as? List<*>)?.size } ?: 1
+        val ancestors = ArrayList<Map<String, Any?>>()
+        var a = snap.parentOf(n)
+        while (a != null) {
+            ancestors.add(
+                linkedMapOf(
+                    "role" to a.role,
+                    "nativeType" to a.fingerprint.nativeType,
+                    "testId" to a.json["testId"],
+                    "name" to a.json["name"],
+                    "index" to (a.path.lastOrNull() ?: 0),
+                ),
+            )
+            a = snap.parentOf(a)
+        }
+        ancestors.reverse()
+        return linkedMapOf("node" to node, "path" to n.path, "siblingCount" to siblings, "ancestors" to ancestors)
     }
 
     // ---- lookup and re-resolution (7.2) ---------------------------------------------------------

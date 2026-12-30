@@ -52,6 +52,24 @@ class NodeTargetsTest {
     }
 
     @Test
+    fun theResultCarriesTheMatchedNodeAsTheSnapshotHoldsIt() {
+        val a = agent(loginScreen())
+        val s = a.treeGet()
+        val match = a.tap(s, "n5")["result"].obj()["match"].obj()
+        val node = match["node"].obj()
+        assertEquals("n5", node["id"])
+        assertEquals("Sign in", node["name"])
+        assertEquals(0, node["childCount"])
+        assertFalse(node.containsKey("children"))
+        assertEquals(listOf(0, 0, 2), match["path"])
+        assertEquals(3, match["siblingCount"])
+        assertEquals(
+            listOf("screen" to 0, "window" to 0, "generic" to 0),
+            match["ancestors"].list().map { it.obj()["role"] to it.obj()["index"] },
+        )
+    }
+
+    @Test
     fun withoutChecksANodeTargetIsStillReResolvedButNotChecked() {
         val a = agent(loginScreen())
         val s = a.treeGet()
@@ -71,6 +89,11 @@ class NodeTargetsTest {
         val result = r["result"].obj()
         assertEquals(mapOf("nodeId" to "n4", "role" to "listitem", "nativeType" to "android.widget.LinearLayout", "path" to listOf(0, 0, 0, 0)), result["actedOn"])
         assertEquals(mapOf("x" to 108.0, "y" to 120.0), result["at"]) // centre of the text, not the row
+        // match is the text the target named (for HEAL-1), actedOn the row the checks ran on.
+        val match = result["match"].obj()
+        assertEquals("n5", match["node"].obj()["id"])
+        assertEquals(listOf(0, 0, 0, 0, 0), match["path"])
+        assertEquals("listitem", match["ancestors"].list().last().obj()["role"])
     }
 
     @Test

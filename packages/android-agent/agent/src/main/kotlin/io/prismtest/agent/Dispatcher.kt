@@ -322,6 +322,9 @@ class Dispatcher(
         )
         val idle = settle(p.obj("settle"))
 
+        // Read before the capture: if the session ends meanwhile, the snapshot is not cached.
+        val generation = cache.generation
+
         // One traversal; if the UI changed while we walked it, retry once (protocol.md 9.1, 1).
         var attempt = 0
         var changed: Boolean
@@ -341,7 +344,7 @@ class Dispatcher(
         val (builder, root) = built
         snapshotCounter++
         val snapshotId = "$instanceId.s-$snapshotCounter"
-        cache.put(CachedSnapshot(snapshotId, builder.cached))
+        cache.put(CachedSnapshot(snapshotId, builder.cached), generation)
         val result = linkedMapOf<String, Any?>(
             "snapshotId" to snapshotId,
             "capturedAt" to Ids.timestamp(capturedAt),
@@ -399,6 +402,7 @@ class Dispatcher(
                 "at" to linkedMapOf("x" to prepared.xDip, "y" to prepared.yDip),
                 "durationMs" to round2((System.nanoTime() - t0) / 1e6),
             )
+            result["match"] = prepared.match
             if (prepared.actedOn != null) result["actedOn"] = prepared.actedOn
             if (idle != null) result["idle"] = idle
             return result

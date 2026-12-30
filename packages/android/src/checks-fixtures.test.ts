@@ -61,6 +61,18 @@ describe('checks fixtures (action.tap with node targets, protocol.md §7.2, §9.
       expect(res.result.at.y).toBeGreaterThanOrEqual(0);
       expect(res.result.durationMs).toBeGreaterThanOrEqual(0);
       if (res.result.actedOn) expect(res.result.actedOn.path.length).toBeGreaterThan(0);
+      // match is the node the target named, with its place in the snapshot (§10.1).
+      const match = res.result.match;
+      const ref = (request.params as { target: { node: { nodeId: string } } }).target.node;
+      expect(match?.node.id).toBe(ref.nodeId);
+      expect(match?.node).not.toHaveProperty('children');
+      expect(match?.node.childCount).toBeGreaterThanOrEqual(0);
+      expect(match?.siblingCount).toBeGreaterThanOrEqual(1);
+      expect(match?.ancestors?.length).toBe(match?.path.length);
+      expect(match?.ancestors?.map((a) => a.index)).toEqual([
+        0,
+        ...(match?.path.slice(0, -1) ?? []),
+      ]);
       return;
     }
     const err = new AgentError(res.error);

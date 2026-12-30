@@ -297,9 +297,10 @@ Every `tree.get` stores its snapshot in the cache (`SnapshotCache.kt`), keeping 
 
 An action with `target: { node: { snapshotId, nodeId } }`:
 
-1. **Lookup.** A malformed `snapshotId` or a `nodeId` that the snapshot does not have is `invalid-request` (a host bug). A snapshot of another `instanceId`, or one no longer in the cache (evicted, or from an ended session), is `stale-snapshot` (`details.retained` lists the cached IDs).
+1. **Lookup.** A malformed `snapshotId` or a `nodeId` that the snapshot does not have is `invalid-request` (a host bug). A snapshot of another `instanceId`, or one no longer in the cache (evicted, or from an ended session), is `stale-snapshot` (`details.retained` lists the cached IDs). `session.stop` and `session.start { replace: true }` clear the cache on the server thread and bump its generation; a `tree.get` that was still running when that happened reads the generation before it captures, and its snapshot is not cached, so it can't take one of the new session's `snapshotRetain` slots.
 2. **Retargeting** (§9.2) on the cached tree: a node whose role is `text`, `image`, `generic` or `heading` and that was not clickable itself is replaced, for the checks, by its nearest ancestor whose role is a control or that was clickable. The tap point stays on the original node. `actedOn` reports the ancestor.
-3. **Re-resolution** (§7.2) of the original node and, if different, the retargeted one: `refresh()` false, or the node's window no longer among `getWindows()`, is `stale-node` with `details.actual: null`; a recomputed fingerprint that differs is `stale-node` with `details.expected` and `actual`, and the message names the first field that changed. The window check is an addition to §7.2: a view of an activity that went to the back stack can still refresh, but a tap at its old place would hit whatever is drawn there now.
+3. **Re-resolution** (§7.2) of the original node and, if different, the retargeted one: `refresh()` false, or the node's window no longer among `getWindows()`, is `stale-node` with `details.actual: null`; a recomputed fingerprint that differs is `stale-node` with `details.expected` and `actual`, and the message names the first field that changed. The window rule (a node whose window has gone is `stale-node`, even when `refresh()` succeeds) is written into protocol.md §7.2 as a clarification by P1-02 (#116); this note does not restate it as Android-only. A view of an activity that went to the back stack can still refresh, but a tap at its old place would hit whatever is drawn there now.
+4. **Result.** A passing tap returns `at`, `durationMs`, `match` and, when retargeting chose an ancestor, `actedOn` (§7.1). `match` is the node the target named as the snapshot holds it, in the `Match` shape of protocol §10.1: the node without `children` and with `childCount`, its `path`, `siblingCount`, and `ancestors` from the root. The cache keeps the maps `tree.get` emitted, so nothing is copied for it.
 
 ### 10.3 Checks
 
@@ -321,7 +322,7 @@ Every `not-interactable` error is retryable and carries `details.reason`, `snaps
 
 ### 10.4 Choices to confirm
 
-1. **A clickable node is never retargeted**, even when its role is `generic`: §9.2 defines "actionable" for ancestors as a control role or `raw.clickable`, and the agent applies the same definition to the node itself. The web driver retargets by role only (it has no `clickable`).
+1. **A clickable node is never retargeted**, even when its role is `generic`: §9.2 defines "actionable" for ancestors as a control role or `raw.clickable`, and the agent applies the same definition to the node itself. This rule is written into protocol.md §9.2 by P1-02 (#116), so it holds for every agent, not only this one. The web driver retargets by role only (it has no `clickable`).
 2. **`system-alert` vs `obscured`** for system windows (above): status and navigation bars are `obscured`, dialogs of system packages are `system-alert`.
 3. **Limits**: `snapshotRetain` at most 64 and `stableMs` at most 5,000 ms; larger values are `invalid-request` naming the parameter.
 
@@ -329,3 +330,8 @@ Every `not-interactable` error is retryable and carries `details.reason`, `snaps
 
 - JVM: `SnapshotCacheTest` (retention, eviction, paths and fingerprints recorded by `TreeBuilder`), `NodeTargetsTest` (taps, retargeting, every staleness case, each check and the precedence order), and `ChecksFixturesTest`, which replays the recorded exchanges in `packages/android/src/fixtures/checks/` against the real `Dispatcher`. The host runs the same files in `checks-fixtures.test.ts`.
 - Emulator (`device-check.ts`, step "node target: tap with checks, then stale-node after the screen changes"): taps the Settings "Network & internet" entry by node target with every check, waits for the page, taps the same reference again and expects `stale-node`, then expects `stale-snapshot` after a new session.
+- Emulator latency (`device-check.ts`, step "latency: find + node-target tap with all checks"): the same series as the point find + tap of §5.1 (`tree.get` with settle 200/50, host-side match), but the tap is a node target with every check, `stableMs: 0` after a settled snapshot and 50 ms otherwise (`nodeTapChecks`, protocol §9.3). It reports the find + tap median and p95 against the PRD target, and the agent time of `action.tap` with the checks (protocol §9.4 budgets about 120 ms for the action). Results are in §10.6.
+
+### 10.6 Node-target tap latency on emulators
+
+Recorded from the CI emulator jobs once this step has run there.

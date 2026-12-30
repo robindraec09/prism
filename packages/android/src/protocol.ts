@@ -114,9 +114,32 @@ export interface ActedOn {
   path: number[];
 }
 
+/** One ancestor of a {@link Match}, root first (protocol.md §10.1). */
+export interface MatchAncestor {
+  role: string;
+  nativeType: string;
+  testId?: string | null;
+  name?: string | null;
+  index: number;
+}
+
+/**
+ * A matched node with its position (protocol.md §10.1): the node without `children` (with
+ * `childCount`), its path from the root, its parent's child count and, in action results, its
+ * ancestors.
+ */
+export interface Match {
+  node: Omit<UiNode, 'children'> & { childCount: number };
+  path: number[];
+  siblingCount: number;
+  ancestors?: MatchAncestor[];
+}
+
 export interface ActionResult {
   at: { x: number; y: number };
   durationMs: number;
+  /** The node the target named, as its snapshot holds it (§7.1, §9.2); kept for HEAL-1. */
+  match?: Match;
   actedOn?: ActedOn;
   idle?: Idle;
 }

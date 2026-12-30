@@ -22,7 +22,67 @@
     "v": "1.0",
     "id": "r-10",
     "ok": true,
-    "result": { "at": { "x": 180, "y": 524 }, "durationMs": 51 },
+    "result": {
+      "at": { "x": 180, "y": 524 },
+      "durationMs": 51,
+      "match": {
+        "node": {
+          "id": "n5",
+          "role": "button",
+          "name": "Sign in",
+          "text": "Sign in",
+          "value": null,
+          "testId": "com.example.shop:id/sign_in",
+          "nativeType": "android.widget.Button",
+          "bounds": { "x": 16, "y": 500, "width": 328, "height": 48 },
+          "visible": true,
+          "onScreen": true,
+          "enabled": true,
+          "focused": false,
+          "selected": false,
+          "checked": null,
+          "scrollable": false,
+          "password": false,
+          "webContent": false,
+          "context": "native",
+          "raw": {
+            "className": "android.widget.Button",
+            "resourceId": "com.example.shop:id/sign_in",
+            "package": "com.example.shop",
+            "clickable": true,
+            "drawingOrder": 0,
+            "actions": ["click"],
+            "boundsPx": [48, 1500, 1032, 1644]
+          },
+          "childCount": 0
+        },
+        "path": [0, 0, 2],
+        "siblingCount": 3,
+        "ancestors": [
+          {
+            "role": "screen",
+            "nativeType": "prism.Screen",
+            "testId": null,
+            "name": null,
+            "index": 0
+          },
+          {
+            "role": "window",
+            "nativeType": "prism.Window",
+            "testId": null,
+            "name": "Shop",
+            "index": 0
+          },
+          {
+            "role": "generic",
+            "nativeType": "android.widget.FrameLayout",
+            "testId": null,
+            "name": null,
+            "index": 0
+          }
+        ]
+      }
+    },
     "timing": { "startedAt": "2026-12-30T10:15:02.114Z", "durationMs": 3 }
   }
 }

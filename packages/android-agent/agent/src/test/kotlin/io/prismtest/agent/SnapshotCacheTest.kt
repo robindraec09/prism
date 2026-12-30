@@ -1,6 +1,7 @@
 package io.prismtest.agent
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -26,6 +27,18 @@ class SnapshotCacheTest {
         assertEquals(listOf("k7q2xm4p.s-4"), c.ids())
         c.clear()
         assertEquals(emptyList<String>(), c.ids())
+    }
+
+    @Test
+    fun aSnapshotCapturedBeforeAClearIsNotCached() {
+        val c = SnapshotCache()
+        c.put(snap(1))
+        val gen = c.generation // a tree.get starts
+        c.clear() // session.stop or session.start { replace: true } on the server thread
+        assertFalse(c.put(snap(2), gen))
+        assertEquals(emptyList<String>(), c.ids())
+        assertTrue(c.put(snap(3), c.generation))
+        assertEquals(listOf("k7q2xm4p.s-3"), c.ids())
     }
 
     @Test(expected = IllegalArgumentException::class)
