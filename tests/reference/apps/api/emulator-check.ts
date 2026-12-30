@@ -1,0 +1,99 @@
+/**
+ * Checks that an Android emulator reaches the reference API server through `10.0.2.2` (P1-47).
+ * Starts the server on the host's 127.0.0.1, then sends raw HTTP requests from inside the
+ * emulator with toybox `nc` over `adb shell`, and checks the answers, including that URLs the
+ * server builds use the emulator's host name. Run with one booted emulator (or `ANDROID_SERIAL`):
+ *
+ *     node tests/reference/apps/api/emulator-check.ts
+ *
+ * Used by `.github/workflows/android-emulator.yml`. Exit code 0 when every check passes.
+ */
+import { execFile } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+import { startReferenceApi } from './server.ts';
+
+const run = promisify(execFile);
+
+/** A raw HTTP/1.1 response read from `nc`. */
+export interface RawResponse {
+  status: number;
+  headers: Map<string, string>;
+  body: string;
+}
+
+/** Parses a raw HTTP/1.1 response (`Connection: close`, `content-length` or to EOF). */
+export function parseRawHttp(raw: string): RawResponse {
+  const end = raw.indexOf('\r\n\r\n');
+  if (end === -1) throw new Error(`No HTTP response head in ${JSON.stringify(raw.slice(0, 200))}`);
+  const [statusLine = '', ...lines] = raw.slice(0, end).split('\r\n');
+  const status = /^HTTP\/1\.[01] (\d{3})/.exec(statusLine)?.[1];
+  if (status === undefined)
+    throw new Error(`Not an HTTP status line: ${JSON.stringify(statusLine)}`);
+  const headers = new Map<string, string>();
+  for (const line of lines) {
+    const colon = line.indexOf(':');
+    if (colon > 0)
+      headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+  }
+  return { status: Number(status), headers, body: raw.slice(end + 4) };
+}
+
+/**
+ * The device shell command that sends `GET path` to the host through `10.0.2.2`. `nc -w 10`
+ * gives up after 10 s without data; the server closes the connection after answering.
+ */
+export function deviceCommand(port: number, path: string): string {
+  if (!/^\/[A-Za-z0-9/_.?=&-]*$/.test(path)) throw new Error(`Unsafe path ${path}`);
+  const request = `GET ${path} HTTP/1.1\\r\\nHost: 10.0.2.2:${port}\\r\\nConnection: close\\r\\n\\r\\n`;
+  return `printf '${request}' | nc -w 10 10.0.2.2 ${port}`;
+}
+
+async function fromDevice(port: number, path: string): Promise<RawResponse> {
+  const { stdout } = await run('adb', ['shell', deviceCommand(port, path)], {
+    timeout: 30_000,
+    maxBuffer: 1024 * 1024,
+  });
+  return parseRawHttp(stdout);
+}
+
+async function main(): Promise<void> {
+  const server = await startReferenceApi();
+  const failures: string[] = [];
+  const check = (ok: boolean, message: string): void => {
+    process.stdout.write(`${ok ? 'ok  ' : 'FAIL'} ${message}\n`);
+    if (!ok) failures.push(message);
+  };
+  try {
+    const health = await fromDevice(server.port, '/health');
+    check(
+      health.status === 200,
+      `GET ${server.emulatorUrl}/health answers 200 (got ${health.status})`,
+    );
+    check(health.body.includes('"status":"ok"'), 'the health body is {"status":"ok"}');
+
+    const spec = await fromDevice(server.port, '/openapi.json');
+    const servers = (JSON.parse(spec.body) as { servers?: { url: string }[] }).servers;
+    check(
+      servers?.[0]?.url === server.emulatorUrl,
+      `openapi.json names the server as the emulator sees it (${servers?.[0]?.url ?? 'none'})`,
+    );
+
+    const redirect = await fromDevice(server.port, '/redirect/1');
+    check(
+      redirect.status === 302 && redirect.headers.get('location') === '/redirect/0',
+      `redirects use relative locations (${redirect.status} ${redirect.headers.get('location') ?? ''})`,
+    );
+  } finally {
+    await server.close();
+  }
+  if (failures.length > 0) {
+    process.stderr.write(`${failures.length} check(s) failed.\n`);
+    process.exitCode = 1;
+  }
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  await main();
+}

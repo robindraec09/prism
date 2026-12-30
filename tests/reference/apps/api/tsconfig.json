@@ -1,0 +1,20 @@
+{
+  // The reference API server runs as TypeScript on Node (type stripping), like the runner's
+  // test files: erasable syntax only and `.ts` import specifiers. Typechecked by `pnpm typecheck`.
+  // `erasableSyntaxOnly` is not set because it would also apply to @prismtest/api's sources;
+  // server.test.ts runs cli.ts under Node's type stripping, which refuses other syntax.
+  "extends": "../../../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "declaration": false,
+    "sourceMap": false,
+    "inlineSources": false,
+    // The tests use @prismtest/api's sources (as Vitest's aliases do), so no build is needed.
+    "paths": {
+      "@prismtest/api": ["../../../../packages/api/src/index.ts"],
+      "@prismtest/core": ["../../../../packages/core/src/index.ts"]
+    }
+  },
+  "include": ["*.ts"]
+}
