@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Prism Reference</string>
+
+    <!-- Home -->
+    <string name="home_title">Prism reference app</string>
+    <string name="nav_form">View form</string>
+    <string name="nav_list">View list</string>
+    <string name="nav_long_press">Long-press menu</string>
+    <string name="nav_permission">Permission request</string>
+    <string name="nav_webview">WebView</string>
+    <string name="nav_compose">Compose screens</string>
+    <string name="crash">Crash the app</string>
+    <string name="crash_message">Prism reference app: crash button pressed</string>
+
+    <!-- View form -->
+    <string name="form_title">View form</string>
+    <string name="form_name_label">Name</string>
+    <string name="form_email_label">Email</string>
+    <string name="form_plan_label">Plan</string>
+    <string name="form_plan_basic">Basic</string>
+    <string name="form_plan_pro">Pro</string>
+    <string name="form_newsletter">Send me the newsletter</string>
+    <string name="form_terms">I accept the terms</string>
+    <string name="form_submit">Submit</string>
+    <string name="form_error_name">Name is required</string>
+    <string name="form_error_terms">Accept the terms to continue</string>
+    <string name="form_result">Submitted: %1$s &lt;%2$s&gt;, plan %3$s, newsletter %4$s</string>
+    <string name="yes">yes</string>
+    <string name="no">no</string>
+
+    <!-- View list -->
+    <string name="list_title">View list</string>
+    <string name="list_item">Item %1$d</string>
+    <string name="list_none_selected">Nothing selected</string>
+    <string name="list_selected">Selected: %1$s</string>
+
+    <!-- Long-press menu -->
+    <string name="long_press_title">Long-press menu</string>
+    <string name="long_press_target">Long-press me</string>
+    <string name="long_press_menu_title">Actions</string>
+    <string name="menu_copy">Copy</string>
+    <string name="menu_rename">Rename</string>
+    <string name="menu_delete">Delete</string>
+    <string name="long_press_none">No action chosen</string>
+    <string name="long_press_chosen">Chose: %1$s</string>
+
+    <!-- Permission -->
+    <string name="permission_title">Permission request</string>
+    <string name="permission_request">Request contacts permission</string>
+    <string name="permission_granted">Contacts permission: granted</string>
+    <string name="permission_denied">Contacts permission: denied</string>
+    <string name="permission_not_granted">Contacts permission: not granted</string>
+
+    <!-- WebView -->
+    <string name="webview_title">WebView</string>
+    <string name="webview_loading">Loading %1$s</string>
+    <string name="webview_loaded">Loaded %1$s</string>
+
+    <!-- Order (deep link) -->
+    <string name="order_title">Order %1$s</string>
+    <string name="order_no_api">No API server given; add ?api=&lt;base URL&gt; to the link</string>
+    <string name="order_loading">Loading from %1$s</string>
+    <string name="order_loaded">Loaded</string>
+    <string name="order_error">Error: %1$s</string>
+    <string name="order_field">%1$s: %2$s</string>
+    <string name="order_missing_id">No order ID in the link</string>
+</resources>

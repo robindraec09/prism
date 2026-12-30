@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Prism reference WebView page</title>
+    <style>
+      body {
+        font-family: sans-serif;
+        margin: 16px;
+      }
+      input,
+      button {
+        font-size: 18px;
+        margin: 8px 0;
+        padding: 8px;
+        width: 100%;
+        box-sizing: border-box;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Bundled fallback for the WebView screen when no URL is given (README.md, "Contract"). -->
+    <h1 data-testid="web-title">Bundled page</h1>
+    <label for="greeting-name">Name</label>
+    <input id="greeting-name" data-testid="web-name" type="text" autocomplete="off" />
+    <button data-testid="web-greet" type="button">Greet</button>
+    <p data-testid="web-result" aria-live="polite"></p>
+    <script>
+      document.querySelector('[data-testid="web-greet"]').addEventListener('click', () => {
+        const name = document.querySelector('[data-testid="web-name"]').value.trim();
+        document.querySelector('[data-testid="web-result"]').textContent =
+          name === '' ? 'Hello, stranger' : `Hello, ${name}`;
+      });
+    </script>
+  </body>
+</html>

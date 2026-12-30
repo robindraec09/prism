@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fitsSystemWindows="true"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <TextView
+        android:id="@+id/long_press_title"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="16dp"
+        android:text="@string/long_press_title"
+        android:textSize="22sp" />
+
+    <Button
+        android:id="@+id/long_press_target"
+        android:layout_width="match_parent"
+        android:layout_height="96dp"
+        android:text="@string/long_press_target" />
+
+    <TextView
+        android:id="@+id/long_press_result"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:text="@string/long_press_none" />
+</LinearLayout>

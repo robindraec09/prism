@@ -199,3 +199,100 @@ jobs:
             packages/android-agent/*/build/test-results/
           if-no-files-found: ignore
           retention-days: 7
+
+  # Reference Android app (tests/reference/apps/android, P1-49): the app the Android reference
+  # specs drive. Its own Gradle build, separate from the agent's. Runs on every push and PR, like
+  # android-agent, so it can be a required check. The emulator install check is in
+  # android-emulator.yml.
+  reference-android-app:
+    name: reference-android-app (gradle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tests/reference/apps/android
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      # Same settings as android-agent: wrapper validation on, MIT 'basic' cache provider (P0-31).
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          validate-wrappers: true
+          cache-provider: basic
+      - run: ./gradlew --continue --warning-mode all lintDebug assembleDebug
+      # Licence guard (CLAUDE.md; P1-49: "Apache-2.0 runtime only"). Unlike the agent, the app uses
+      # AndroidX and Compose, so the allowlist is by group: every entry below is published under
+      # Apache 2.0. Anything else on the APK's runtime classpath fails the job until its licence is
+      # checked and it is added here with a reason.
+      - name: Check the APK's runtime dependencies (allowlist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! deps=$(./gradlew -q :app:dependencies --configuration debugRuntimeClasspath); then
+            echo "::error::Gradle failed to list debugRuntimeClasspath."
+            exit 1
+          fi
+          found=$(printf '%s\n' "$deps" | sed -n 's/^.*[+\\]--- //p' | awk '{print $1}' \
+            | awk -F: 'NF >= 2 { print $1 ":" $2; next } { print }' | sort -u)
+          if [ -z "$found" ]; then
+            echo "::error::No dependencies parsed from the Gradle output; the format may have changed."
+            exit 1
+          fi
+          echo "Runtime dependencies:"; echo "$found"
+          # androidx.*: AndroidX, Apache 2.0. org.jetbrains.kotlin(x): Kotlin stdlib, coroutines and
+          # kotlinx-serialization (core and its BOM, which lifecycle 2.11's saved-state support
+          # pulls in), Apache 2.0. org.jetbrains:annotations, com.google.guava:listenablefuture and
+          # org.jspecify:jspecify: Apache 2.0.
+          bad=$(printf '%s\n' "$found" | grep -v -x -E \
+            'androidx\.[a-z0-9.]+:[A-Za-z0-9._-]+|org\.jetbrains\.kotlin:kotlin-stdlib[a-z0-9-]*|org\.jetbrains\.kotlinx:kotlinx-coroutines-[a-z0-9-]+|org\.jetbrains\.kotlinx:kotlinx-serialization-(bom|core|core-jvm)|org\.jetbrains:annotations|com\.google\.guava:listenablefuture|org\.jspecify:jspecify' \
+            || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Not on the reference app's Apache-2.0 allowlist (P1-49): ${bad//$'\n'/ }"
+            exit 1
+          fi
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          if [ ! -f "$apk" ]; then
+            echo "::error::$apk was not built."
+            exit 1
+          fi
+          unzip -p "$apk" 'classes*.dex' > "$RUNNER_TEMP/reference-classes.dex"
+          if ! grep -a -q -F 'Lio/prismtest/reference/MainActivity;' "$RUNNER_TEMP/reference-classes.dex"; then
+            echo "::error::MainActivity not found in the APK's dex; the scan is not reading it."
+            exit 1
+          fi
+          hits=$(grep -a -o -E 'L(org/junit|org/hamcrest|androidx/test)/[A-Za-z0-9_/$]*' \
+            "$RUNNER_TEMP/reference-classes.dex" | sort -u || true)
+          if [ -n "$hits" ]; then
+            echo "$hits" | head -20
+            echo "::error::Test framework classes in the reference app's dex."
+            exit 1
+          fi
+          echo "Allowlist and dex scan passed."
+      - name: Print lint report
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          for f in */build/reports/lint-results-*.txt; do
+            echo "===== $f"
+            cat "$f"
+          done
+      - name: Upload the APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: reference-android-app
+          path: tests/reference/apps/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload lint reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: reference-android-app-reports
+          path: tests/reference/apps/android/*/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
