@@ -4,26 +4,41 @@ import type {
   CallOptions,
   ElementActionOptions,
   DragOptions,
+  HideKeyboardResult,
   HitTestResult,
   Key,
+  KeyboardState,
   LongPressOptions,
   PinchOptions,
   ScrollIntoViewOptions,
   ScrollIntoViewResult,
   ScrollOptions,
   ScrollResult,
+  SelectOption,
+  SelectResult,
   SwipeOptions,
   Target,
   TypeOptions,
   TypeResult,
 } from './actions.js';
+import type {
+  AppLaunchOptions,
+  AppLaunchResult,
+  AppState,
+  InstallAppOptions,
+  InstallAppResult,
+  ResetAppOptions,
+} from './app-lifecycle.js';
+import type { ContextInfo, ListContextsOptions } from './contexts.js';
+import type { DriverEventListener } from './events.js';
+import type { RecordingOptions, ScreenRecorder } from './recording.js';
 import type { Capability } from './capabilities.js';
 import type { DriverOptionsSchema } from '../launch/schema.js';
 import type { CookieFilter, SessionCookie } from './cookies.js';
 import type { Point, ScreenInfo } from './geometry.js';
 import type { ResolvedLocator } from './locator.js';
 import type { Screenshot, ScreenshotOptions } from './screenshot.js';
-import type { FindResult, Idle, NodeRef, Platform, Settle, UiSnapshot } from './tree.js';
+import type { ContextId, FindResult, Idle, NodeRef, Platform, Settle, UiSnapshot } from './tree.js';
 import type { AgentInfo, ProtocolVersion } from './wire.js';
 
 /**
@@ -569,6 +584,211 @@ export interface DriverSession {
    * ```
    */
   readonly clearCookies?: (filter?: CookieFilter) => Promise<void>;
+
+  // ---- Phase 1 members (driver-interface.md §5). All optional; a driver
+  // ---- without one makes core fail with `unsupported` naming it.
+
+  /**
+   * Installs an app file on the device: an `.apk` on Android, an `.app`
+   * bundle on the iOS simulator. Replaces an installed app with the same ID
+   * (keeping its data). Host tool, not a protocol command (protocol.md §7.1).
+   *
+   * Rejects with `invalid-request` (`details.path`) when the file does not
+   * exist or is not an app for this platform, and with `install-failed`
+   * (`details.reason`, the platform's code such as
+   * `INSTALL_FAILED_VERSION_DOWNGRADE`) when the device refuses it.
+   *
+   * @example
+   * ```ts
+   * const { appId } = await session.installApp?.('build/app-debug.apk', { grantPermissions: true }) ?? {};
+   * ```
+   */
+  readonly installApp?: (path: string, options?: InstallAppOptions) => Promise<InstallAppResult>;
+
+  /**
+   * Uninstalls an app. An app that is not installed is not an error.
+   *
+   * @example
+   * ```ts
+   * await session.uninstallApp?.('com.example.shop');
+   * ```
+   */
+  readonly uninstallApp?: (appId: string, options?: CallOptions) => Promise<void>;
+
+  /**
+   * Deletes an app's data and caches, as a fresh install would have them
+   * (Android `pm clear`; iOS simulator: the app's data container). Stops the
+   * app if it runs; an app that is not running is cleared as it is.
+   * Rejects with `invalid-request` (`details.appId`) when the app is not
+   * installed.
+   *
+   * @example
+   * ```ts
+   * await session.clearAppData?.('com.example.shop');
+   * ```
+   */
+  readonly clearAppData?: (appId: string, options?: CallOptions) => Promise<void>;
+
+  /**
+   * Returns an app to its first-launch state: stops it, clears its data and,
+   * unless `relaunch: false`, launches it again with the given options.
+   * Same errors as {@link DriverSession.clearAppData} and
+   * {@link DriverSession.launchApp}.
+   *
+   * @example
+   * ```ts
+   * await session.resetApp?.('com.example.shop', { deepLink: 'shop://welcome' });
+   * ```
+   */
+  readonly resetApp?: (appId: string, options?: ResetAppOptions) => Promise<void>;
+
+  /**
+   * Launches an app, optionally with arguments or through a deep link
+   * (protocol `app.launch`). Rejects with `invalid-request`
+   * (`details.appId`) when the app is not installed, with `app-crashed` when
+   * it dies while starting, and with `timeout` (not retryable) when it does
+   * not show a window in time.
+   *
+   * @example
+   * ```ts
+   * const { launchMs } = await session.launchApp?.('com.example.shop', { coldStart: true }) ?? {};
+   * ```
+   */
+  readonly launchApp?: (appId: string, options?: AppLaunchOptions) => Promise<AppLaunchResult>;
+
+  /**
+   * Stops an app (protocol `app.terminate`). An app that is not running is
+   * not an error.
+   *
+   * @example
+   * ```ts
+   * await session.terminateApp?.('com.example.shop');
+   * ```
+   */
+  readonly terminateApp?: (appId: string, options?: CallOptions) => Promise<void>;
+
+  /**
+   * Reports whether an app is installed, running and in front (protocol
+   * `app.state`).
+   *
+   * @example
+   * ```ts
+   * const state = await session.appState?.('com.example.shop'); // 'foreground'
+   * ```
+   */
+  readonly appState?: (appId: string, options?: CallOptions) => Promise<AppState>;
+
+  /**
+   * Starts recording the screen (native) or the page (web) into files under
+   * `options.dir`. One recording per session at a time: a second call while
+   * one runs rejects with `invalid-request` (`details.param: 'recording'`).
+   * `close()` aborts a recording that was not stopped. A platform that
+   * cannot record (for example a protected `FLAG_SECURE` window) rejects
+   * with `unsupported` naming the reason.
+   *
+   * @example
+   * ```ts
+   * const recorder = await session.startRecording?.({ dir: 'test-results/video' });
+   * // … test steps …
+   * const recording = await recorder?.stop();
+   * ```
+   */
+  readonly startRecording?: (options: RecordingOptions) => Promise<ScreenRecorder>;
+
+  /**
+   * Reports whether the on-screen keyboard is shown and where (protocol
+   * `keyboard.state`).
+   *
+   * @example
+   * ```ts
+   * const keyboard = await session.keyboardState?.();
+   * ```
+   */
+  readonly keyboardState?: (options?: CallOptions) => Promise<KeyboardState>;
+
+  /**
+   * Hides the on-screen keyboard (protocol `keyboard.hide`); auto-wait calls
+   * it for `keyboard-covering` (protocol.md §9.3). Resolves `{ hidden: false }`
+   * when no keyboard was shown. Rejects with `unsupported` when the keyboard
+   * has no key that dismisses it (some iOS keyboards).
+   *
+   * @example
+   * ```ts
+   * await session.hideKeyboard?.();
+   * ```
+   */
+  readonly hideKeyboard?: (options?: CallOptions) => Promise<HideKeyboardResult>;
+
+  /**
+   * Selects one option, or several in a multi-select, of a select control
+   * (web `<select>`, native `combobox` or picker). Web drivers set it the way
+   * a user would and fire `input` and `change`; native drivers tap the
+   * control, find the option and tap it (a host composite, protocol.md §7.1).
+   *
+   * Rejects with `element-not-found` (`details.option`, retryable: options
+   * may load late) when no option matches; with `not-interactable` reason
+   * `not-editable` (not retryable) when the target is not a select control;
+   * with `invalid-request` when several options are given for a
+   * single-choice control.
+   *
+   * @example
+   * ```ts
+   * await session.select?.({ node: countryRef }, { label: 'Norway' });
+   * await session.select?.({ node: toppingsRef }, [{ value: 'olives' }, { value: 'basil' }]);
+   * ```
+   */
+  readonly select?: (
+    target: Target,
+    option: SelectOption | readonly SelectOption[],
+    options?: ElementActionOptions,
+  ) => Promise<SelectResult>;
+
+  /**
+   * Lists the contexts of the session (protocol.md §2.8): `native` first on
+   * native sessions, then each web context, in the order the agent reports
+   * the WebViews (protocol `context.list`, joined with web targets on the
+   * host). Web sessions list their pages.
+   *
+   * @example
+   * ```ts
+   * const webContexts = (await session.listContexts?.())?.filter((c) => c.kind === 'web') ?? [];
+   * ```
+   */
+  readonly listContexts?: (options?: ListContextsOptions) => Promise<readonly ContextInfo[]>;
+
+  /**
+   * Attaches to a context and returns a session scoped to it: its `tree`,
+   * `find` and actions work in that context only, and its `close()` detaches
+   * without ending the parent session. Closing the parent closes it too.
+   *
+   * Rejects with `context-not-found` (retryable: WebViews appear late) when
+   * no such context exists now, and with `unsupported` when the context is
+   * listed with `attachable: false` (the message is its
+   * `notAttachableReason`, which says how to enable WebView debugging).
+   *
+   * @example
+   * ```ts
+   * const web = await session.attachContext?.('web:6F1A0C');
+   * const result = await web?.find?.({ kind: 'css', selector: '#pay' });
+   * ```
+   */
+  readonly attachContext?: (id: ContextId, options?: CallOptions) => Promise<DriverSession>;
+
+  /**
+   * Subscribes to session events (`app.crashed`, `app.stateChanged`,
+   * `webview.created`, `webview.destroyed`, `agent.warning`). Returns a
+   * function that unsubscribes. Events are hints (protocol.md §8): core
+   * never relies on one alone. Listeners are dropped at `close()`.
+   *
+   * @example
+   * ```ts
+   * const off = session.onEvent?.((e) => {
+   *   if (e.name === 'app.crashed') console.warn(`${e.data.appId} crashed`);
+   * });
+   * off?.();
+   * ```
+   */
+  readonly onEvent?: (listener: DriverEventListener) => () => void;
 }
 
 /**

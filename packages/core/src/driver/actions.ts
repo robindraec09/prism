@@ -1,4 +1,4 @@
-import type { Point } from './geometry.js';
+import type { Point, Rect } from './geometry.js';
 import type { ResolvedLocator } from './locator.js';
 import type { OpenString } from './open-string.js';
 import type { Ancestor, Idle, NodeMatch, NodeRef, Role, Settle } from './tree.js';
@@ -536,4 +536,81 @@ export type Key = NamedKey | { readonly androidKeyCode: number };
 export interface HitTestResult {
   readonly snapshotId: string;
   readonly match: NodeMatch;
+}
+
+/**
+ * One option to pick with `DriverSession.select`: by its visible label,
+ * by its value (web `<option value>`; native pickers have none) or by its
+ * zero-based position in the list. Exactly one of the three.
+ *
+ * @example
+ * ```ts
+ * import type { SelectOption } from '@prismtest/core';
+ *
+ * const byLabel: SelectOption = { label: 'Express delivery' };
+ * const byValue: SelectOption = { value: 'express' };
+ * const third: SelectOption = { index: 2 };
+ * ```
+ */
+export type SelectOption =
+  | { readonly label: string; readonly value?: never; readonly index?: never }
+  | { readonly value: string; readonly label?: never; readonly index?: never }
+  | { readonly index: number; readonly label?: never; readonly value?: never };
+
+/**
+ * Result of `DriverSession.select`: the action result of the last
+ * gesture, plus the options selected afterwards, as the control reports them.
+ *
+ * @example
+ * ```ts
+ * import type { SelectResult } from '@prismtest/core';
+ *
+ * const r: SelectResult = {
+ *   at: { x: 120, y: 340 }, durationMs: 210,
+ *   selected: [{ label: 'Express delivery', value: 'express', index: 2 }],
+ * };
+ * ```
+ */
+export interface SelectResult extends ActionResult {
+  /** Every option selected after the call, in list order. */
+  readonly selected: readonly {
+    readonly label: string;
+    /** Web `<option value>`; absent on native pickers. */
+    readonly value?: string;
+    readonly index: number;
+  }[];
+}
+
+/**
+ * What the on-screen keyboard looks like now (protocol `keyboard.state`).
+ *
+ * @example
+ * ```ts
+ * import type { KeyboardState } from '@prismtest/core';
+ *
+ * const k: KeyboardState = { shown: true, bounds: { x: 0, y: 520, width: 360, height: 280 } };
+ * const covers = (s: KeyboardState, y: number) => s.shown && s.bounds !== undefined && y >= s.bounds.y;
+ * ```
+ */
+export interface KeyboardState {
+  readonly shown: boolean;
+  /** The keyboard's area in DIP, when shown and known. */
+  readonly bounds?: Rect;
+  /** `true` when a hardware keyboard is connected (the soft keyboard may then stay hidden). */
+  readonly hardwareKeyboard?: boolean;
+}
+
+/**
+ * Result of `DriverSession.hideKeyboard` (protocol `keyboard.hide`).
+ * `hidden: false` means no keyboard was shown, so nothing was pressed.
+ *
+ * @example
+ * ```ts
+ * import type { HideKeyboardResult } from '@prismtest/core';
+ *
+ * const r: HideKeyboardResult = { hidden: true };
+ * ```
+ */
+export interface HideKeyboardResult {
+  readonly hidden: boolean;
 }

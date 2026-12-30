@@ -188,8 +188,10 @@ export type {
   Direction,
   DragOptions,
   ElementActionOptions,
+  HideKeyboardResult,
   HitTestResult,
   Key,
+  KeyboardState,
   KnownTypeMethod,
   LocatorTarget,
   LongPressOptions,
@@ -201,6 +203,8 @@ export type {
   ScrollIntoViewResult,
   ScrollOptions,
   ScrollResult,
+  SelectOption,
+  SelectResult,
   SwipeOptions,
   Target,
   TypeMethod,
@@ -254,6 +258,36 @@ export type {
   CookieSameSite,
   SessionCookie,
 } from './driver/cookies.js';
+
+export { KNOWN_APP_STATES } from './driver/app-lifecycle.js';
+export type {
+  AppLaunchOptions,
+  AppLaunchResult,
+  AppState,
+  InstallAppOptions,
+  InstallAppResult,
+  KnownAppState,
+  ResetAppOptions,
+} from './driver/app-lifecycle.js';
+export type {
+  Recording,
+  RecordingFile,
+  RecordingOptions,
+  ScreenRecorder,
+} from './driver/recording.js';
+export type { ContextInfo, ListContextsOptions, WebViewDescriptor } from './driver/contexts.js';
+export { DRIVER_EVENT_NAMES } from './driver/events.js';
+export type {
+  AgentWarningEvent,
+  AppCrashedEvent,
+  AppStateChangedEvent,
+  DriverEvent,
+  DriverEventBase,
+  DriverEventListener,
+  WebViewEvent,
+} from './driver/events.js';
+export { PHASE1_SESSION_MEMBERS, requireSessionMember } from './driver/members.js';
+export type { OptionalSessionMember } from './driver/members.js';
 
 export { KNOWN_CAPABILITIES } from './driver/capabilities.js';
 export type { Capability, KnownCapability } from './driver/capabilities.js';

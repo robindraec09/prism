@@ -2,8 +2,8 @@
 
 | | |
 | --- | --- |
-| Task | P0-03 |
-| Requirements | CORE-1 (types for CORE-2, CORE-3, CORE-4, CORE-5, CORE-9 used by later tasks) |
+| Task | P0-03; phase 1 members P1-01 (§4.1) |
+| Requirements | CORE-1 (types for CORE-2, CORE-3, CORE-4, CORE-5, CORE-9 used by later tasks); P1-01: CORE-4, CORE-8, CORE-9, HYB-1, HYB-3 |
 | Protocol version | 1.0.0, revision 5 ([`protocol.md`](./protocol.md), [`protocol.schema.json`](./protocol.schema.json)) |
 | Status | Draft, for review |
 | Code | `packages/core/src/driver/*.ts`, exported from `packages/core/src/index.ts` |
@@ -33,11 +33,16 @@ await session.close();
 | `geometry.ts` | `Point`, `Rect`, `Insets`, `Rotation`, `Orientation`, `ScreenInfo` |
 | `tree.ts` | Roles, platforms, context IDs, `UiNode`/`UiNodeBase`/`MatchedNode`, `UiSnapshot`, `Idle`, `Settle`, `NodeRef`, `NodeFingerprint`, `NodeMatch`, `Ancestor`, `FindResult` |
 | `locator.ts` | Locator AST (`Locator`, `ResolvedLocator`, one type per kind), `TextMatch`, `LocatorFilter` |
-| `actions.ts` | `CallOptions`, `Target`, `Checks`, `ActionOptions`, `ActionResult`, `ActedOn`, typing, swipe, scroll, drag, pinch, keys, hit test |
+| `actions.ts` | `CallOptions`, `Target`, `Checks`, `ActionOptions`, `ActionResult`, `ActedOn`, typing, swipe, scroll, drag, pinch, keys, hit test; `SelectOption`, `SelectResult`, `KeyboardState`, `HideKeyboardResult` (P1-01) |
 | `screenshot.ts` | `ScreenshotOptions`, `Screenshot` |
 | `cookies.ts` | `SessionCookie`, `CookieSameSite`, `CookieFilter`, `CookieMatcher`, `CookieCaller`, `compileCookieFilter`, `checkSessionCookie`, `isHostOnlyCookie`, `registerCookieSecrets` (P0-25b) |
 | `errors.ts` | Error codes, `not-interactable` reasons, `PrismError`, `WireError`, `defaultRetryable` |
 | `capabilities.ts` | Capability names |
+| `app-lifecycle.ts` | `AppState`, `KNOWN_APP_STATES`, `InstallAppOptions`/`Result`, `AppLaunchOptions`/`Result`, `ResetAppOptions` (P1-01) |
+| `recording.ts` | `RecordingOptions`, `RecordingFile`, `Recording`, `ScreenRecorder` (P1-01) |
+| `contexts.ts` | `ContextInfo`, `WebViewDescriptor`, `ListContextsOptions` (P1-01) |
+| `events.ts` | `DriverEvent` and one type per event, `DriverEventListener`, `DRIVER_EVENT_NAMES` (P1-01) |
+| `members.ts` | `PHASE1_SESSION_MEMBERS`, `OptionalSessionMember`, `requireSessionMember` (P1-01) |
 | `driver.ts` | `Driver`, `DriverSession`, `DriverLaunchOptions`, `SessionInfo`, `DeviceInfo`, `AppSpec`, `TreeOptions`, `FindOptions`, `WaitForIdleOptions` |
 | `wire.ts` | `PROTOCOL_VERSION`, envelope types (`WireRequest`, `WireResponse`, `WireEvent`, frames), `hello`/`/version`/`/v1/health` bodies, `WireScreenshot` |
 
@@ -72,6 +77,14 @@ await session.close();
 | `screenshot(options)` → `Screenshot` | `screen.screenshot` → `Screenshot` (wire) | `data` is decoded bytes (`Uint8Array`), never base64 or an artifact ID; `WireScreenshot` is the wire form |
 | `navigate?(url)` | — | Web only (CDP `Page.navigate`, BiDi `browsingContext.navigate`); no agent command |
 | `getCookies?(filter)`, `setCookies?(cookies)`, `clearCookies?(filter)` | — | Web only for now (CDP `Storage.getCookies`/`setCookies`/`clearCookies`, BiDi `storage.*` later); no agent command. Native WebView cookies would need new agent commands, a protocol minor version; leaving them out of protocol 1.0 is proposed, pending a maintainer decision (roadmap backlog B-09, hybrid WebView cookies) |
+| `installApp?`, `uninstallApp?`, `clearAppData?`, `resetApp?` | — | Host tools (`adb install`, `pm uninstall`, `pm clear`; `simctl install`/`uninstall`, data container), protocol.md §7.1. `resetApp` = `app.terminate` + clear data + `app.launch` |
+| `launchApp?(appId, options)`, `terminateApp?(appId)`, `appState?(appId)` | `app.launch`, `app.terminate`, `app.state` | `appId` is the wire `id`; the other `launchApp` options are the wire params |
+| `startRecording?(options)` → `ScreenRecorder` | — | Host tools (Android `screenrecord`, iOS `simctl io recordVideo`); web: CDP `Page.startScreencast` |
+| `keyboardState?`, `hideKeyboard?` | `keyboard.state`, `keyboard.hide` | Same results |
+| `select?(target, option, options)` | — | Host composite on native (tap the `combobox`, find the option, tap it); browser-native on web |
+| `listContexts?` → `ContextInfo[]` | `context.list` → WebView descriptors | The host joins descriptors with CDP/WIP targets (protocol.md §2.8, §4.5); `native` is listed first |
+| `attachContext?(id)` → `DriverSession` | — | The host attaches its web backend to the WebView; the returned session works in that context only |
+| `onEvent?(listener)` | `GET /v1/events` frames (§8) | Envelope fields (`v`, `session`, `seq`) stay in the driver; resume and gaps are the driver's job. Events with unknown names are dropped |
 | `close()` | `session.stop`, then agent shutdown / forward removal | Idempotent |
 | Rejection `PrismError` | Response `error` | `PrismError.fromWire(error)`; transport failures become host-synthesised codes (`agent-crashed`, `timeout`) |
 | `CallOptions.timeoutMs` | Envelope `timeoutMs` | Per-call budget, not the auto-wait timeout. Moved to the envelope; never sent in `params` |
@@ -132,6 +145,35 @@ The Chromium driver uses the browser-level `Storage` domain (its page lives in t
 
 The Chromium driver's page session auto-attaches to frame targets with `Target.setAutoAttach` (`autoAttach: true`, `waitForDebuggerOnStart: true`, `flatten: true`, no `filter`), and so does each frame target's session, for the incremental closed-shadow-root check (P0-06d, `packages/web/README.md`, "Frames"). `setAutoAttach` replaces a session's whole setting, so any later call on those sessions, for example for WEB-4 frame or worker support, must send the same flags. A new frame target then stays paused until the driver has turned on its frame events, or for at most 2 s; other auto-attached targets (workers, worklets) are resumed and detached at once. A `filter` must not be used to leave workers out: in Chrome 158 a worker that the filter excludes still waits for a debugger and never runs.
 
+### 4.1 Phase 1 members (P1-01, a minor change)
+
+Phase 1 adds fourteen **optional** members. Every phase 0 member keeps its name, signature and contract, so a driver with only the required members still compiles (type test in `members.test.ts`). Core never calls a phase 1 member directly: it gets it through `requireSessionMember(session, member, feature)`, which returns the member bound to its session, or throws `unsupported` (`retryable: false`, `details: { feature, member, platform }`) whose message names the member, what the caller was doing and the platform. `PHASE1_SESSION_MEMBERS` lists them; a test checks the error for each one.
+
+| Member | What it does | Errors (besides `timeout`, `cancelled`, `session-not-found`) | Web (Chromium, Firefox) | Android | iOS |
+| --- | --- | --- | --- | --- | --- |
+| `installApp(path, { grantPermissions?, allowDowngrade? })` → `{ appId, version? }` | Installs an `.apk` / `.app`; replaces the same app and keeps its data | `invalid-request` (`details.path`: missing file, not an app for this platform); `install-failed` (`details.reason`: the platform's code, for example `INSTALL_FAILED_VERSION_DOWNGRADE`; a host-synthesised code registered in protocol 1.1, P1-02) | No | P1-34 (`adb install`) | Phase 2 (`simctl install`) |
+| `uninstallApp(appId)` | Uninstalls; not installed is not an error | — | No | P1-34 | Phase 2 |
+| `clearAppData(appId)` | Stops the app and clears its data and caches | `invalid-request` (`details.appId`: not installed) | No | P1-34 (`pm clear`) | Phase 2 |
+| `resetApp(appId, { relaunch?, …launch options })` | Terminate, clear data, launch again (unless `relaunch: false`) | As `clearAppData` and `launchApp` | No | P1-34 | Phase 2 |
+| `launchApp(appId, { activity?, args?, env?, deepLink?, coldStart? })` → `{ pid?, launchMs? }` | `app.launch` | `invalid-request` (not installed, malformed deep link); `app-crashed` (died while starting); `timeout` not retryable | No | P1-32, P1-34 | Phase 2 |
+| `terminateApp(appId)` | `app.terminate`; not running is not an error | — | No | P1-32, P1-34 | Phase 2 |
+| `appState(appId)` → `AppState` | `app.state` | — | No | P1-32, P1-34 | Phase 2 |
+| `startRecording({ dir, maxDurationMs?, maxFps?, maxSize? })` → `ScreenRecorder` | Records into files under `dir`; `stop()` returns `Recording` (files in time order, chunked or one per frame), `abort()` deletes them; `close()` aborts | `invalid-request` (`details.param: 'recording'`: one already running; `dir` missing); `unsupported` (platform cannot record, for example a `FLAG_SECURE` window) | Chromium P1-25 (screencast frames); Firefox `unsupported` | P1-35 (`screenrecord`, chained past 3 min) | Phase 2 (`simctl io recordVideo`) |
+| `keyboardState()` → `{ shown, bounds?, hardwareKeyboard? }` | `keyboard.state` | — | No (no soft keyboard) | P1-31 | Phase 2 |
+| `hideKeyboard()` → `{ hidden }` | `keyboard.hide`; `hidden: false` when none was shown. Auto-wait uses it for `keyboard-covering` (P1-05) | `unsupported` (no dismiss key, some iOS keyboards) | No | P1-31 | Phase 2 |
+| `select(target, option \| option[], options?)` → `SelectResult` | Picks options by `label`, `value` or `index`; `selected` reports the state after | `element-not-found` (`details.option`, retryable); `not-interactable` reason `not-editable` (not a select control, not retryable); `invalid-request` (several options for a single-choice control) | Chromium P1-15, Firefox P1-23 (`<select>`, `input` and `change` fired) | P1-34 (host composite) | Phase 2 |
+| `listContexts()` → `ContextInfo[]` | `native` first, then each web context (`context.list` joined with web targets); a WebView without debugging is listed with `attachable: false` and a `notAttachableReason` that gives the fix | — | Tabs as `web:*` contexts (P1-16, P1-24) | P1-32 (agent), P1-38 (host join) | Phase 2 |
+| `attachContext(id)` → `DriverSession` | A session scoped to that context: its `close()` detaches; closing the parent closes it | `context-not-found` (retryable); `unsupported` for `attachable: false` (message = `notAttachableReason`) | P1-16, P1-24 | P1-38 | Phase 2 |
+| `onEvent(listener)` → unsubscribe | Events `app.crashed`, `app.stateChanged`, `webview.created`, `webview.destroyed`, `agent.warning` (`DriverEvent`, a closed union; unknown names dropped). Hints only (protocol.md §8). Listeners are dropped at `close()`; a listener that throws is ignored | — | Not in phase 1 | P1-32 | Phase 2 |
+
+Choices made here (open for review):
+
+1. **`appId` is a parameter, not session state.** Tests install, clear or launch apps other than the one under test (a companion app, Settings), and the wire commands take `id` too.
+2. **`attachContext` returns a `DriverSession`**, not a context argument on every member. Core's hybrid work (P1-39) searches and acts through the child session, so `find`, `tap` and the auto-wait code need no `context` parameter, and the web backend that implements it is the same `@prismtest/web` session code. `FindOptions` still has no `context` option.
+3. **Recordings are files on the host**, not bytes in memory: an Android recording of a long test is tens of megabytes. Frame-based recordings (a browser screencast) are the same type with one `image/*` file per frame, so the trace (P1-08) and reporters handle both.
+4. **`select` refuses a non-select target with `not-interactable` reason `not-editable`**, reusing the "cannot take this input" reason of `type` rather than adding a wire reason for a host composite. To revisit if a native agent ever implements `select` itself.
+5. **Events are a callback, not an async iterator**, so a driver can deliver synchronously in `seq` order and a forgotten subscription does not hold the session open.
+
 ## 5. Deliberately not in this task
 
 | Not here | Where |
@@ -139,9 +181,10 @@ The Chromium driver's page session auto-attaches to frame targets with `Target.s
 | Locator engine: `by.*` builders, platform branch selection, matching on a snapshot, text normalisation, innermost rule ([`locator-engine.md`](./locator-engine.md)); XPath projection is a follow-up | P0-04 |
 | Auto-wait and retrying `expect`: retry loop, back-off, `stableMs` choice, `scrollIntoView` on `off-screen`, timeouts per action | P0-05 |
 | User-facing `launch()` (CORE-1): config schema, choosing a driver for `browser` / `android` / `ios` / `cloud`, driver registration | P0-18, see [`launch.md`](./launch.md) (web and Android names registered; iOS and cloud later) |
-| Hybrid contexts: `context.list`, WebView attach, `webview(name)`, automatic context switching (HYB-1..3) | Phase 1. `FindOptions` has no `context` option yet on purpose |
-| App lifecycle (CORE-8), device controls (CORE-7), screen recording (CORE-9), `select` composite, alerts, keyboard state | Phase 1, as optional members in a minor change to this interface |
-| Events (`app.crashed`, `alert.appeared`, …) | Phase 1 |
+| Hybrid contexts: WebView attach, `webview(name)`, automatic context switching (HYB-1..3) | Driver members in P1-01 (§4.1); attach P1-38, switching P1-39. `FindOptions` has no `context` option, on purpose (§4.1 choice 2) |
+| App lifecycle (CORE-8), screen recording (CORE-9), `select` composite, keyboard state | Done in P1-01 (§4.1) as optional members |
+| Device controls (CORE-7), alerts (IOS-4) | Later minor changes to this interface |
+| Events | `app.crashed`, `app.stateChanged`, `webview.*`, `agent.warning` in P1-01 (§4.1); `alert.*` with the iOS driver (phase 2) |
 | Wire transport (HTTP client, auth token, gzip, artifact download, `busy` polling) | Android and iOS host drivers; a shared transport may move into core later if both need the same code |
 
 ## 6. Open points for review
