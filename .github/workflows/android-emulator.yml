@@ -19,14 +19,18 @@ on:
       - 'packages/android/**'
       - 'tests/reference/apps/android/**'
       - 'packages/android-agent/**'
+      - 'tests/reference/apps/api/**'
       - '.github/workflows/android-emulator.yml'
+      - 'packages/prismtest/src/doctor.ts'
   push:
     branches: [main]
     paths:
       - 'packages/android/**'
       - 'tests/reference/apps/android/**'
       - 'packages/android-agent/**'
+      - 'tests/reference/apps/api/**'
       - '.github/workflows/android-emulator.yml'
+      - 'packages/prismtest/src/doctor.ts'
 
 permissions:
   contents: read
@@ -79,7 +83,8 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       # reactivecircus/android-emulator-runner (Apache-2.0), pinned to the v2.38.0 commit. It
       # installs the system image, boots a headless emulator, turns animations off, runs the
-      # script, then shuts the emulator down.
+      # script (each line as its own command), then shuts the emulator down. It checks API
+      # connectivity (P1-47) and the reference app (P1-49) before the device procedure.
       - name: Run the device procedure on the emulator
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
@@ -91,6 +96,7 @@ jobs:
           profile: pixel_6
           disable-animations: true
           script: |
+            node tests/reference/apps/api/emulator-check.ts
             bash tests/reference/apps/android/scripts/install-check.sh tests/reference/apps/android/app/build/outputs/apk/debug/app-debug.apk
             node packages/android/dist/device-check.js --agent-apk packages/android-agent/agent/build/outputs/apk/debug/agent-debug.apk --iterations "$ITERATIONS" --out "$RUNNER_TEMP/device-check-api${{ matrix.api-level }}.json" --summary "$GITHUB_STEP_SUMMARY"
       - name: Upload the results
@@ -101,3 +107,54 @@ jobs:
           path: ${{ runner.temp }}/device-check-api${{ matrix.api-level }}.json
           if-no-files-found: ignore
           retention-days: 30
+
+  # P1-36 (EMU-1, EMU-5): the emulator management library on a real SDK. `prism doctor --require
+  # android` must pass, then emulator-check.js creates an AVD, boots it headless, writes a file
+  # into /data, shuts it down, wipes it, boots again, checks the file is gone, and deletes the AVD.
+  emulator-lifecycle:
+    name: emulator lifecycle (API 34)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SYSTEM_IMAGE: 'system-images;android-34;default;x86_64'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 'lts/*'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      # The emulator links libpulse, which ubuntu-24.04 runners lack (prism doctor reports it).
+      - name: Install the emulator's system libraries
+        run: sudo apt-get update -q && sudo apt-get install -y -q libpulse0
+      # The runner image ships the SDK with its licences accepted; this only downloads the image.
+      # No `yes |`: if a new licence ever needs accepting, the step fails instead of accepting it.
+      - name: Install the system image
+        timeout-minutes: 10
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "$SYSTEM_IMAGE" < /dev/null'
+      - name: prism doctor --require android
+        run: node packages/prismtest/dist/bin.js doctor --require android
+      - name: Create, boot, shut down, wipe and delete an AVD
+        run: node packages/android/dist/emulator-check.js --system-image "$SYSTEM_IMAGE" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload the emulator logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-lifecycle-logs
+          # Emulators.boot() writes each emulator's output to os.tmpdir(), /tmp on this runner.
+          path: /tmp/prism-emulator-*.log
+          if-no-files-found: ignore
+          retention-days: 7
